@@ -24,7 +24,8 @@ export interface BlameLine extends BlameCommit {
   readonly uncommitted: boolean;
 }
 
-const ZERO_SHA = "0".repeat(40);
+/** The id Git gives lines not committed yet: all zeros, 40 of them or 64 (SHA-256). */
+const isZeroId = (id: string) => /^0+$/.test(id);
 
 /**
  * Parse `git blame --porcelain` output. Each line group starts with a header
@@ -41,7 +42,7 @@ export function parseBlamePorcelain(output: string): BlameLine[] {
   let sha = "";
   let final = 0;
   for (const raw of output.split("\n")) {
-    const header = /^([0-9a-f]{40}) \d+ (\d+)(?: \d+)?$/.exec(raw);
+    const header = /^([0-9a-f]{40}(?:[0-9a-f]{24})?) \d+ (\d+)(?: \d+)?$/.exec(raw);
     if (header) {
       sha = header[1]!;
       final = Number(header[2]);
@@ -65,7 +66,7 @@ export function parseBlamePorcelain(output: string): BlameLine[] {
         authorMail: commit.authorMail,
         authorTime: commit.authorTime,
         summary: commit.summary,
-        uncommitted: sha === ZERO_SHA,
+        uncommitted: isZeroId(sha),
       });
     }
   }
@@ -93,7 +94,7 @@ export function relativeTime(epochMs: number, now: number = Date.now()): string 
 
 /** The one-line annotation shown after the current line: author · when · summary. */
 export function describeBlameLine(line: BlameLine | undefined, now: number = Date.now()): string {
-  if (!line || line.uncommitted || line.sha === ZERO_SHA) return "You · Uncommitted changes";
+  if (!line || line.uncommitted || isZeroId(line.sha)) return "You · Uncommitted changes";
   const when = line.authorTime ? relativeTime(line.authorTime * 1000, now) : "";
   return (
     [line.author, when].filter(Boolean).join(", ") + (line.summary ? ` • ${line.summary}` : "")

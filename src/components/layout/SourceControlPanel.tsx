@@ -15,6 +15,7 @@ import {
 } from "../../services/git/hooks";
 import { useGitRevision } from "../../services/git/revision";
 import { guardedAffecting } from "../../services/git/sync";
+import { confirmAbort, confirmSkip } from "../../services/git/operationConfirm";
 import type { RefreshField } from "../../services/git/store";
 import { RepositoriesSection } from "../git/RepositoriesSection";
 import { CommitComposer } from "../git/CommitComposer";
@@ -1442,6 +1443,7 @@ export function SourceControlPanel({
                           <button
                             disabled={busy || loading || dirty}
                             onClick={() =>
+                              confirmAbort(OPERATION_LABEL[operationInProgress], conflictCount) &&
                               void guarded("abort", () => activeRepo.store.repository.abort())
                             }
                             className="flex-1 rounded bg-surface-hover py-1 text-[11px] text-ink transition-colors hover:bg-border-strong disabled:opacity-40"
@@ -1455,6 +1457,7 @@ export function SourceControlPanel({
                             <button
                               disabled={busy || loading || dirty}
                               onClick={() =>
+                                confirmSkip(OPERATION_LABEL[operationInProgress]) &&
                                 void guarded("skip", () => activeRepo.store.repository.skip())
                               }
                               className="flex-1 rounded bg-surface-hover py-1 text-[11px] text-ink transition-colors hover:bg-border-strong disabled:opacity-40"
