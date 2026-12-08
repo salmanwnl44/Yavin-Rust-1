@@ -237,6 +237,7 @@ impl WorkspaceManager {
         if validated.exists() {
             return Err(format!("File already exists: {}", validated.display()));
         }
+        validate_new_components(&validated)?;
         if let Some(parent) = validated.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
@@ -256,6 +257,7 @@ impl WorkspaceManager {
             return Err("Content exceeds the editor's 10 MB file size limit".into());
         }
         let validated = self.validate_path(path)?;
+        validate_new_components(&validated)?;
         if let Some(parent) = validated.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
@@ -287,6 +289,7 @@ impl WorkspaceManager {
         if validated.exists() {
             return Err(format!("Directory already exists: {}", validated.display()));
         }
+        validate_new_components(&validated)?;
         fs::create_dir_all(&validated).map_err(|e| e.to_string())
     }
 
@@ -302,6 +305,9 @@ impl WorkspaceManager {
         if fs::symlink_metadata(&new_val).is_ok() && !is_case_only_rename(&old_val, &new_val) {
             return Err(format!("Destination already exists: {}", new_val.display()));
         }
+        // The new name only: a file that already has a name Windows cannot handle is renamed
+        // away from it this way.
+        validate_final_name(&new_val)?;
 
         fs::rename(&old_val, &new_val).map_err(|e| e.to_string())
     }
@@ -574,10 +580,87 @@ pub fn duplicate_destination(path_str: &str) -> Result<String, String> {
     }
 }
 
+/// The device names Windows reserves in every folder, with or without an extension.
+const RESERVED_NAMES: [&str; 22] = [
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+/// Whether `name` may be given to a new file or folder (WS-8).
+///
+/// Paths reach the file system in their verbatim form, which switches off the name rules
+/// Windows otherwise applies. So "notes.txt " or "report." was created exactly as typed, and
+/// "nul" or "con.txt" became a real file: names that Explorer, Git and most tools can then
+/// neither open nor delete. A name with a colon created an alternate data stream on another
+/// file instead of a file. Only a *new* name is checked: a file that already has such a name
+/// can still be opened, renamed and deleted.
+pub fn validate_new_name(name: &str) -> Result<(), String> {
+    let refuse = |why: &str| Err(format!("\"{name}\" cannot be used as a name: {why}."));
+    if name.is_empty() || name == "." || name == ".." {
+        return refuse("it is empty or a folder reference");
+    }
+    if name.contains(['/', '\0']) {
+        return refuse("it contains a character no file name may have");
+    }
+    if !cfg!(windows) {
+        return Ok(());
+    }
+    if let Some(bad) = name
+        .chars()
+        .find(|c| matches!(c, '<' | '>' | ':' | '"' | '\\' | '|' | '?' | '*') || c.is_control())
+    {
+        return if bad.is_control() {
+            refuse("it contains a control character")
+        } else {
+            refuse(&format!("it contains {bad}"))
+        };
+    }
+    if name.ends_with(' ') || name.ends_with('.') {
+        return refuse("a name cannot end with a space or a full stop");
+    }
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    if RESERVED_NAMES
+        .iter()
+        .any(|reserved| reserved.eq_ignore_ascii_case(stem))
+    {
+        return refuse("Windows reserves it for a device");
+    }
+    if name.encode_utf16().count() > 255 {
+        return refuse("it is longer than 255 characters");
+    }
+    Ok(())
+}
+
+/// Checks every part of `path` that does not exist yet: the new file or folder, and any
+/// folder that would be created on the way to it.
+fn validate_new_components(path: &Path) -> Result<(), String> {
+    let mut current = path;
+    while fs::symlink_metadata(current).is_err() {
+        let Some(name) = current.file_name() else {
+            break;
+        };
+        validate_new_name(&name.to_string_lossy())?;
+        match current.parent() {
+            Some(parent) => current = parent,
+            None => break,
+        }
+    }
+    Ok(())
+}
+
+/// Checks the last part of `path` alone, for an operation that names its destination.
+fn validate_final_name(path: &Path) -> Result<(), String> {
+    match path.file_name() {
+        Some(name) => validate_new_name(&name.to_string_lossy()),
+        None => Err("The destination has no name.".into()),
+    }
+}
+
 /// Copies file or directory recursively.
 pub fn copy_path(src: &str, dest: &str) -> Result<(), String> {
     let s = Path::new(src);
     let d = Path::new(dest);
+    validate_final_name(d)?;
     if !s.exists() {
         return Err(format!("Source does not exist: {}", src));
     }
@@ -915,6 +998,81 @@ mod tests {
 
         assert!(mgr.list_directory(tmp_dir.join("missing"), 1).is_err());
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn a_new_name_windows_cannot_handle_is_refused() {
+        for good in [
+            "a.txt",
+            ".gitignore",
+            "con1.txt",
+            "nulls",
+            "a b.txt",
+            "résumé.md",
+        ] {
+            assert!(validate_new_name(good).is_ok(), "{good}");
+        }
+        for bad in ["", ".", "..", "a/b"] {
+            assert!(validate_new_name(bad).is_err(), "{bad:?}");
+        }
+        if cfg!(windows) {
+            for bad in [
+                "notes.txt ",
+                "report.",
+                "nul",
+                "NUL",
+                "con.txt",
+                "Com1.log",
+                "lpt9",
+                "a.txt:x",
+                "a<b",
+                "a>b",
+                "a|b",
+                "a?b",
+                "a*b",
+                "a\"b",
+                "tab\tname",
+            ] {
+                assert!(validate_new_name(bad).is_err(), "{bad:?}");
+            }
+            assert!(validate_new_name(&"x".repeat(256)).is_err());
+            assert!(validate_new_name(&"x".repeat(255)).is_ok());
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn creating_or_renaming_to_an_unusable_name_changes_nothing() {
+        let root = unique_temp_dir("names");
+        fs::create_dir_all(&root).unwrap();
+        let manager = WorkspaceManager::new(&root).unwrap();
+        let at = |name: &str| root.join(name);
+
+        assert!(manager.create_file(at("report.")).is_err());
+        assert!(manager.create_file(at("nul")).is_err());
+        assert!(manager.create_file_with(at("notes.txt "), "x").is_err());
+        assert!(manager.create_directory(at("aux")).is_err());
+        // A folder made on the way is checked too.
+        assert!(manager.create_file(at("con").join("a.txt")).is_err());
+        assert_eq!(
+            fs::read_dir(&root).unwrap().count(),
+            0,
+            "nothing was created"
+        );
+
+        // A colon would have made an alternate data stream on a.txt, not a file.
+        manager.create_file_with(at("a.txt"), "body").unwrap();
+        assert!(manager.create_file_with(at("a.txt:x"), "stream").is_err());
+        assert!(manager.rename_path(at("a.txt"), at("prn.txt")).is_err());
+        assert!(copy_path(&clean_path_str(at("a.txt")), &clean_path_str(at("b.txt."))).is_err());
+        assert_eq!(fs::read_to_string(at("a.txt")).unwrap(), "body");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+
+        // An ordinary name still works, in a new folder too.
+        manager.create_file(at("src").join("ok.txt")).unwrap();
+        manager.rename_path(at("a.txt"), at("b.txt")).unwrap();
+        assert!(at("b.txt").exists());
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
