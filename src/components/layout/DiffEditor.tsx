@@ -1,7 +1,7 @@
 import { useMemo, useRef, useState } from "react";
 import { FileIcon } from "../ui/FileIcons";
 import { ArrowDownIcon, ArrowUpIcon, CloseIcon, DiffIcon, PlusIcon, UndoIcon } from "../ui/Icons";
-import { parseUnifiedDiff } from "../../services/git/diffHunks";
+import { parseUnifiedDiff, splitFileDiffs } from "../../services/git/diffHunks";
 import { diffWords, wordDiffCells, type WordSegment } from "../../services/git/wordDiff";
 
 // Total LCS cells one diff may spend on intra-line highlights (~250 ms worst case);
@@ -155,57 +155,64 @@ export function DiffEditor({
   // `stageHunks`/`unstageHunks`/`discardHunks` (services/git/repository.ts) apply
   // patches by, so a hunk clicked here is always the hunk actually acted on.
   const { lines, stats, hunkIndices } = useMemo(() => {
-    const { headerLines, hunks } = parseUnifiedDiff(document.text);
     const parsed: ParsedDiffLine[] = [];
     let additions = 0;
     let deletions = 0;
     const hunkPositions: number[] = [];
+    // One file at a time (GIT-10): a stash or commit of several files is several diffs, and
+    // each file's header and line numbers are its own. Hunks are numbered across the whole
+    // view; for the one-file diffs that hunks are staged from, that is the file's own index.
+    let hunkBase = 0;
+    for (const fileText of splitFileDiffs(document.text)) {
+      const { headerLines, hunks } = parseUnifiedDiff(fileText);
 
-    for (const line of headerLines) {
-      if (
-        line.startsWith("diff --git") ||
-        line.startsWith("index ") ||
-        line.startsWith("--- ") ||
-        line.startsWith("+++ ")
-      ) {
-        parsed.push({ type: "header", text: line });
-      }
-    }
-
-    hunks.forEach((hunk, hunkIndex) => {
-      // Hunk header format: @@ -oldStart,oldLen +newStart,newLen @@
-      const match = hunk.header.match(/@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
-      let oldNum = match ? parseInt(match[1], 10) : 0;
-      let newNum = match ? parseInt(match[2], 10) : 0;
-
-      hunkPositions.push(parsed.length);
-      parsed.push({ type: "hunk", text: hunk.header, hunkIndex: hunkIndex + 1 });
-
-      for (const line of hunk.lines) {
-        if (line.startsWith("+")) {
-          additions++;
-          parsed.push({
-            type: "add",
-            newLineNumber: newNum++,
-            text: line.slice(1),
-          });
-        } else if (line.startsWith("-")) {
-          deletions++;
-          parsed.push({
-            type: "delete",
-            oldLineNumber: oldNum++,
-            text: line.slice(1),
-          });
-        } else {
-          parsed.push({
-            type: "context",
-            oldLineNumber: oldNum > 0 ? oldNum++ : undefined,
-            newLineNumber: newNum > 0 ? newNum++ : undefined,
-            text: line.startsWith(" ") ? line.slice(1) : line,
-          });
+      for (const line of headerLines) {
+        if (
+          line.startsWith("diff --git") ||
+          line.startsWith("index ") ||
+          line.startsWith("--- ") ||
+          line.startsWith("+++ ")
+        ) {
+          parsed.push({ type: "header", text: line });
         }
       }
-    });
+
+      hunks.forEach((hunk, hunkIndex) => {
+        // Hunk header format: @@ -oldStart,oldLen +newStart,newLen @@
+        const match = hunk.header.match(/@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+        let oldNum = match ? parseInt(match[1], 10) : 0;
+        let newNum = match ? parseInt(match[2], 10) : 0;
+
+        hunkPositions.push(parsed.length);
+        parsed.push({ type: "hunk", text: hunk.header, hunkIndex: hunkBase + hunkIndex + 1 });
+
+        for (const line of hunk.lines) {
+          if (line.startsWith("+")) {
+            additions++;
+            parsed.push({
+              type: "add",
+              newLineNumber: newNum++,
+              text: line.slice(1),
+            });
+          } else if (line.startsWith("-")) {
+            deletions++;
+            parsed.push({
+              type: "delete",
+              oldLineNumber: oldNum++,
+              text: line.slice(1),
+            });
+          } else {
+            parsed.push({
+              type: "context",
+              oldLineNumber: oldNum > 0 ? oldNum++ : undefined,
+              newLineNumber: newNum > 0 ? newNum++ : undefined,
+              text: line.startsWith(" ") ? line.slice(1) : line,
+            });
+          }
+        }
+      });
+      hunkBase += hunks.length;
+    }
 
     attachWordDiffs(parsed);
 

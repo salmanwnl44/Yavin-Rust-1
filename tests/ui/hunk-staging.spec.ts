@@ -461,3 +461,36 @@ test("a diff with one enormous changed line opens promptly and keeps the whole l
     timeout: 10000,
   });
 });
+
+// GIT-10. A patch of two files (what "View Stash..." and a commit's diff are): the second
+// file's own header lines used to be read as lines of the first file's last hunk.
+const TWO_FILE_DIFF = [
+  "diff --git a/a.ts b/a.ts",
+  "index abc..def 100644",
+  "--- a/a.ts",
+  "+++ b/a.ts",
+  "@@ -1,2 +1,2 @@",
+  " one",
+  "-two",
+  "+TWO",
+  "diff --git a/b.ts b/b.ts",
+  "index 123..456 100644",
+  "--- a/b.ts",
+  "+++ b/b.ts",
+  "@@ -40,1 +40,2 @@",
+  " forty",
+  "+forty-one",
+].join("\n");
+
+test("GIT-10 a diff of two files counts and numbers each file's own lines", async ({ page }) => {
+  const region = await panel(page, TWO_FILE_DIFF);
+  await region.getByText("a.ts").click();
+  const diffView = page.locator("section[aria-label='Git diff editor']");
+  await expect(diffView.getByText("forty-one")).toBeVisible();
+  // Two lines added and one removed in all: `+++ b/b.ts` and `--- a/b.ts` are not changes.
+  await expect(diffView.getByText("+2", { exact: true })).toBeVisible();
+  await expect(diffView.getByText("-1", { exact: true })).toBeVisible();
+  await expect(diffView.getByText("+3", { exact: true })).toHaveCount(0);
+  // The second file's lines are numbered from its own hunk header, not on from the first's.
+  await expect(diffView.getByText("41", { exact: true }).first()).toBeVisible();
+});

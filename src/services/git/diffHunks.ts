@@ -47,6 +47,44 @@ export function parseUnifiedDiff(text: string): ParsedDiff {
   return { headerLines, hunks };
 }
 
+/** A line that starts one file's diff inside a patch of several. */
+const FILE_START = /^diff --(?:git|cc|combined) /;
+
+/**
+ * Splits a patch into one diff per file (GIT-10).
+ *
+ * `parseUnifiedDiff` reads one file's diff. A stash or a commit touching several files is
+ * several of them end to end, and read as one, every later file's `diff --git`, `index`,
+ * `---` and `+++` lines fell inside the hunk before them: shown as context, removed and
+ * added lines, counted in the statistics, and numbered on from the previous file.
+ *
+ * A line of file content never starts a file here: inside a hunk every line carries its
+ * space, plus, minus or backslash marker first. Anything before the first file (a commit's
+ * own header) stays with the first part; a patch of one file comes back as it was. Joining
+ * the parts reproduces the text exactly.
+ */
+export function splitFileDiffs(text: string): string[] {
+  const parts: string[] = [];
+  let start = 0;
+  let seen = false;
+  let at = 0;
+  while (at <= text.length) {
+    const end = text.indexOf("\n", at);
+    const line = text.slice(at, end === -1 ? text.length : end);
+    if (FILE_START.test(line)) {
+      if (seen) {
+        parts.push(text.slice(start, at));
+        start = at;
+      }
+      seen = true;
+    }
+    if (end === -1) break;
+    at = end + 1;
+  }
+  parts.push(text.slice(start));
+  return parts;
+}
+
 /**
  * Rebuilds a valid patch containing only the selected hunks (by index into
  * `parsed.hunks`), keeping every other hunk's header/lines untouched. This mirrors

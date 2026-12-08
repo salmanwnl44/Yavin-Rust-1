@@ -22,7 +22,7 @@ export { parseCommitDetails, parseGraphLog, parseRefLabels } from "./parsers/log
 export { Repository } from "./repository.ts";
 
 export type { DiffHunk, ParsedDiff } from "./diffHunks.ts";
-export { parseUnifiedDiff, buildPatch } from "./diffHunks.ts";
+export { parseUnifiedDiff, buildPatch, splitFileDiffs } from "./diffHunks.ts";
 
 export type { RepoSnapshot } from "./store.ts";
 export { RepoStore, DIRTY_BLOCKED } from "./store.ts";

@@ -195,3 +195,74 @@ test("a binary file's diff is safely non-hunked, never throws", () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("GIT-10 a patch of several files is one diff per file, each with its own statistics", async () => {
+  const { splitFileDiffs } = await import("./diffHunks.ts");
+  const one = [
+    "diff --git a/a.txt b/a.txt",
+    "index 1111111..2222222 100644",
+    "--- a/a.txt",
+    "+++ b/a.txt",
+    "@@ -1,2 +1,2 @@",
+    " keep",
+    "-old a",
+    "+new a",
+    "",
+  ].join("\n");
+  const two = [
+    "diff --git a/b.txt b/b.txt",
+    "index 3333333..4444444 100644",
+    "--- a/b.txt",
+    "+++ b/b.txt",
+    "@@ -10,1 +10,2 @@",
+    " ten",
+    "+eleven",
+    "",
+  ].join("\n");
+  const patch = one + two;
+
+  // Read as one file, the second file's header lands in the first file's hunk and is counted.
+  const merged = parseUnifiedDiff(patch);
+  assert.equal(merged.hunks[0].deletions, 1);
+  assert.equal(merged.hunks[0].lines.includes("diff --git a/b.txt b/b.txt"), true);
+
+  const parts = splitFileDiffs(patch);
+  assert.deepEqual(parts, [one, two]);
+  assert.equal(parts.join(""), patch, "nothing is lost or added");
+  const [first, second] = parts.map(parseUnifiedDiff);
+  assert.equal(first.headerLines[0], "diff --git a/a.txt b/a.txt");
+  assert.deepEqual(
+    [first.hunks.length, first.hunks[0].additions, first.hunks[0].deletions],
+    [1, 1, 1],
+  );
+  assert.equal(
+    first.hunks[0].lines.some((line) => line.startsWith("diff --git")),
+    false,
+  );
+  assert.equal(second.headerLines[0], "diff --git a/b.txt b/b.txt");
+  assert.equal(second.hunks[0].header, "@@ -10,1 +10,2 @@");
+  assert.deepEqual([second.hunks[0].additions, second.hunks[0].deletions], [1, 0]);
+});
+
+test("GIT-10 one file, a commit header before it, and file content that looks like a header", async () => {
+  const { splitFileDiffs } = await import("./diffHunks.ts");
+  assert.deepEqual(splitFileDiffs(SAMPLE_DIFF), [SAMPLE_DIFF]);
+  assert.deepEqual(splitFileDiffs(""), [""]);
+  const withHeader = `commit abc\nAuthor: someone\n\n    message\n\n${SAMPLE_DIFF}`;
+  assert.deepEqual(splitFileDiffs(withHeader), [withHeader]);
+  // A changed line whose text is "diff --git ..." carries its marker, so it starts nothing.
+  const tricky = [
+    "diff --git a/notes.md b/notes.md",
+    "--- a/notes.md",
+    "+++ b/notes.md",
+    "@@ -1,1 +1,2 @@",
+    " see:",
+    "+diff --git a/x b/x",
+    "",
+  ].join("\n");
+  assert.deepEqual(splitFileDiffs(tricky), [tricky]);
+  // A merge's combined diff starts its files with `diff --cc`.
+  const combined =
+    "diff --cc a.txt\n@@@ -1,1 -1,1 +1,1 @@@\n  x\ndiff --cc b.txt\n@@@ -1 -1 +1 @@@\n  y\n";
+  assert.equal(splitFileDiffs(combined).length, 2);
+});
