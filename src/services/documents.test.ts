@@ -169,6 +169,21 @@ test("a file that cannot be loaded opens no document and is left alone", async (
   assert.equal((await docs.open("/w/locked.ts"))?.text, "keep");
 });
 
+test("GIT-4 a CRLF or BOM file read from disk is the same text as its open document", async () => {
+  const { sameAsDocumentText } = await import("./documents.ts");
+  const disk = "﻿one\r\ntwo\r\n";
+  const document = decode(disk).text;
+  assert.equal(document, "one\ntwo\n");
+  // Character for character they differ, which is what refused every Discard of such a file.
+  assert.notEqual(document, disk);
+  assert.equal(sameAsDocumentText(document, disk), true);
+  assert.equal(sameAsDocumentText(document, document), true);
+  assert.equal(sameAsDocumentText(document, "one\r\ntwo\r\n"), true);
+  // A real difference is still one.
+  assert.equal(sameAsDocumentText(document, "one\r\nTWO\r\n"), false);
+  assert.equal(sameAsDocumentText(document, "one\ntwo"), false);
+});
+
 test("decode and encode round-trip, and mixed endings take the majority", () => {
   for (const raw of ["", "a", "a\nb", "a\r\nb\r\n", "\uFEFF", "\uFEFFx\r\ny"]) {
     const decoded = decode(raw);
