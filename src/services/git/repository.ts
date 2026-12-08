@@ -314,12 +314,18 @@ export class Repository {
       );
   }
 
-  async unstage(absolutePath: string): Promise<string> {
-    const path = relativeToRoot(this.root, absolutePath);
+  /**
+   * `originalAbsolutePath` is where a staged rename came from. A rename is two index changes --
+   * the new path added, the old one deleted -- and unstaging only the new path left the
+   * deletion staged, to go into the next commit unseen (GIT-7).
+   */
+  async unstage(absolutePath: string, originalAbsolutePath?: string): Promise<string> {
+    const paths = [relativeToRoot(this.root, absolutePath)];
+    if (originalAbsolutePath) paths.push(relativeToRoot(this.root, originalAbsolutePath));
     const hasHead = await this.ok(["rev-parse", "--verify", "HEAD"]);
     return hasHead
-      ? this.run(["restore", "--staged", "--", path])
-      : this.run(["rm", "--cached", "--", path]);
+      ? this.run(["restore", "--staged", "--", ...paths])
+      : this.run(["rm", "--cached", "--", paths[0]]);
   }
 
   /**
@@ -374,7 +380,9 @@ export class Repository {
     return this.run(["switch", "--", name]);
   }
 
-  async createBranch(name: string): Promise<string> {
+  async createBranch(given: string): Promise<string> {
+    // A pasted name often carries a space at either end, which is never part of it.
+    const name = given.trim();
     await this.run(["check-ref-format", "--branch", name]);
     return this.run(["switch", "-c", name]);
   }
@@ -431,7 +439,9 @@ export class Repository {
    * configured upstream. Still a plain, non-force, fast-forward-or-fail pull. */
   async pullFrom(remote: string, branch: string): Promise<string> {
     await this.knownRemote(remote);
-    return this.run(["pull", remote, branch]);
+    // Pinned, like every other pull: `pull.rebase` or `pull.ff` in the user's configuration
+    // would otherwise make this merge or rebase (GIT-7).
+    return this.run(["pull", "--ff-only", "--no-autostash", remote, branch]);
   }
   push(): Promise<string> {
     return this.run(["push"]);

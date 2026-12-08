@@ -511,7 +511,7 @@ export function SourceControlPanel({
     }
     void guarded(fullyStaged ? "unstage" : "stage", () =>
       fullyStaged
-        ? activeRepo.store.repository.unstage(entry.path)
+        ? activeRepo.store.repository.unstage(entry.path, entry.originalPath)
         : entry.conflict
           ? // resolveFile stages and verifies no unmerged index stage is left (WS10).
             activeRepo.store.repository.resolveFile(entry.path).then(() => "")
@@ -659,7 +659,8 @@ export function SourceControlPanel({
       if (!activeRepo) return "";
       // GIT-2: unstaging a conflicted file would drop its conflict state and keep its markers.
       const plain = bulkUnstageable(targetEntries);
-      for (const entry of plain) await activeRepo.store.repository.unstage(entry.path);
+      for (const entry of plain)
+        await activeRepo.store.repository.unstage(entry.path, entry.originalPath);
       await callbacks.current.onChanged();
       const skipped = targetEntries.length - plain.length;
       return `Unstaged ${plain.length} file${plain.length === 1 ? "" : "s"}.${
@@ -771,7 +772,9 @@ export function SourceControlPanel({
   };
   const unstageOne = (entry: GitEntry) => {
     if (!activeRepo) return;
-    void guarded("unstage", () => activeRepo.store.repository.unstage(entry.path));
+    void guarded("unstage", () =>
+      activeRepo.store.repository.unstage(entry.path, entry.originalPath),
+    );
   };
 
   /** Adds an untracked file to the repository's `.gitignore` (created if missing), through the

@@ -186,3 +186,38 @@ test("GIT-5 Commit decides from the live index, and an amend never sweeps in uns
     r.dispose();
   }
 });
+
+test("GIT-7 unstaging a staged rename unstages its deletion too", async () => {
+  const { writeFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const r = realRepo();
+  try {
+    writeFileSync(join(r.root, "f.txt"), "one\ntwo\nthree\n");
+    r.git("add", "f.txt");
+    r.git("commit", "-m", "first");
+    r.git("mv", "f.txt", "g.txt");
+    assert.match(r.git("status", "--porcelain"), /^R  f\.txt -> g\.txt/m);
+
+    await r.repository.unstage(join(r.root, "g.txt"), join(r.root, "f.txt"));
+    // Nothing is left staged: before, `D  f.txt` stayed in the index.
+    assert.equal(r.git("diff", "--cached", "--name-only").trim(), "");
+    assert.match(r.git("status", "--porcelain"), /^\?\? g\.txt/m);
+  } finally {
+    r.dispose();
+  }
+});
+
+test("GIT-7 a new branch name is trimmed", async () => {
+  const { writeFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const r = realRepo();
+  try {
+    writeFileSync(join(r.root, "a.txt"), "one\n");
+    r.git("add", "a.txt");
+    r.git("commit", "-m", "first");
+    await r.repository.createBranch("  feature/pasted ");
+    assert.equal(r.git("branch", "--show-current").trim(), "feature/pasted");
+  } finally {
+    r.dispose();
+  }
+});
