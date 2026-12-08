@@ -455,6 +455,66 @@ export function compileReplacer(
   }
   return (matchedText) => {
     const m = re!.exec(matchedText);
+    // The search matched this text and JavaScript's engine does not (its `\w` is ASCII, its
+    // case folding differs). Expanding the groups as empty and writing that deleted the text;
+    // a template that names groups is refused instead.
+    if (!m && usesGroups) throw new Error(DISAGREE);
     return expandReplacement(replacement, m ?? [matchedText]);
+  };
+}
+
+const DISAGREE =
+  "The pattern does not match one of the results the way the search did, so its capture groups cannot be filled in. Nothing was replaced; search again, or simplify the pattern.";
+
+/** One match's capture groups, from the engine that searched (`search_captures`). */
+export interface MatchCaptures {
+  /** Group 0 (the whole match) first; null for a group that took no part. */
+  readonly groups: readonly (string | null)[];
+  readonly names: Readonly<Record<string, string>>;
+}
+
+/** The capture groups of each matched text, or null where the pattern does not match it. */
+export type CaptureLookup = (
+  query: string,
+  caseSensitive: boolean,
+  texts: string[],
+) => Promise<(MatchCaptures | null)[]>;
+
+/**
+ * The per-hit replacement function for the `hits` about to be replaced (ED-3). As
+ * {@link compileReplacer}, but a regex replacement that names capture groups gets them from
+ * `lookup` -- the search's own engine -- so what is written is what that engine matched. A hit
+ * the engine does not match whole (the file changed, say) refuses the replace.
+ *
+ * Without a `lookup` (the browser preview has no native side) this is `compileReplacer`.
+ */
+export async function prepareReplacer(
+  mode: ReplaceMode,
+  replacement: string,
+  hits: readonly SearchHit[],
+  lookup: CaptureLookup | null,
+): Promise<(matchedText: string, hit: SearchHit) => string> {
+  if (!mode.regex) return () => replacement;
+  const usesGroups = /\$(?:\d|&|<)/.test(replacement);
+  if (!usesGroups || !lookup) return compileReplacer(mode, replacement);
+  const texts = [...new Set(hits.map((hit) => lineBody(hit.text).slice(hit.start, hit.end)))];
+  let found: (MatchCaptures | null)[];
+  try {
+    found = await lookup(mode.query, mode.caseSensitive, texts);
+  } catch {
+    // No answer from the engine: the strict JavaScript path, which refuses what it cannot match.
+    return compileReplacer(mode, replacement);
+  }
+  if (!Array.isArray(found) || found.length !== texts.length)
+    return compileReplacer(mode, replacement);
+  const captures = new Map(texts.map((text, index) => [text, found[index] ?? null]));
+  return (matchedText) => {
+    const match = captures.get(matchedText);
+    if (!match) throw new Error(DISAGREE);
+    const groups: (string | undefined)[] & { groups?: Record<string, string> } = match.groups.map(
+      (group) => group ?? undefined,
+    );
+    groups.groups = { ...match.names };
+    return expandReplacement(replacement, groups);
   };
 }
