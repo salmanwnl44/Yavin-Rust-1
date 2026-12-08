@@ -42,6 +42,8 @@ anyhow = "1"
 ide-terminal-protocol = { path = "crates/ide-terminal-protocol" }
 ureq = { version = "3", default-features = false, features = ["native-tls"] }
 zip = { version = "8.6.0", default-features = false, features = ["deflate"] }
+# The capture groups of a search match (ED-3): the engine ripgrep searches with.
+regex = "1"
 sha2 = "0.10"
 # HMAC-SHA256 for authenticated trust records (EXT-19): RustCrypto, beside sha2.
 hmac = "0.12"

@@ -2,13 +2,19 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   EMPTY_RESULT,
   compileReplacer,
+  prepareReplacer,
+  type CaptureLookup,
   describeSearchResult,
   replaceHitsWith,
   searchWorkspace,
 } from "../../services/search";
 import { workspaces } from "../../services/workspaces";
 import type { SearchHit, SearchResult } from "../../services/search";
-import type { SearchOptions } from "../../services/native";
+import { native, type SearchOptions } from "../../services/native";
+
+/** A match's capture groups from the engine that searched (ED-3), for a regex replacement. */
+const captureLookup: CaptureLookup = (query, caseSensitive, texts) =>
+  native("search_captures", { query, caseSensitive, texts });
 import { relativePath as relativeTo } from "../../services/resource";
 import { ChevronIcon, FileIcon } from "../ui/FileIcons";
 import {
@@ -301,8 +307,13 @@ export function SearchPanel({
   const makePreview = async () => {
     setWriting(true);
     try {
-      const replace = compileReplacer({ regex, caseSensitive, query }, replacement);
       const chosen = result.hits.filter((h) => selected.has(hitId(h)));
+      const replace = await prepareReplacer(
+        { regex, caseSensitive, query },
+        replacement,
+        chosen,
+        captureLookup,
+      );
       const changes: Replacement[] = [];
       let bytes = 0;
       for (const path of new Set(chosen.map((h) => h.path))) {
@@ -368,7 +379,12 @@ export function SearchPanel({
 
     setWriting(true);
     try {
-      const replace = compileReplacer({ regex, caseSensitive, query }, replacement);
+      const replace = await prepareReplacer(
+        { regex, caseSensitive, query },
+        replacement,
+        chosen,
+        captureLookup,
+      );
       const changes: Replacement[] = [];
       let bytes = 0;
       for (const path of new Set(chosen.map((h) => h.path))) {
