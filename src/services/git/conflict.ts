@@ -89,6 +89,8 @@ export interface ConflictRegion {
   /** Present only for a diff3-style conflict (a `|||||||` base section); null otherwise. */
   readonly base: readonly string[] | null;
   readonly incoming: readonly string[];
+  /** The markers were written with a carriage return (a CRLF file): put back the same way. */
+  readonly carriageReturn?: boolean;
 }
 
 type Segment =
@@ -105,8 +107,14 @@ const BASE = "|||||||";
 const SEP = "=======";
 const INCOMING = ">>>>>>>";
 
+/** A line without the carriage return a CRLF file leaves on it (lines are split on LF alone). Git
+ * writes its markers with the file's own line endings, so in a CRLF checkout -- the Git for
+ * Windows default -- a separator line is `=======` followed by a carriage return. Markers are
+ * recognised on this; content lines keep theirs, so a resolved CRLF file is still CRLF. */
+const bare = (line: string): string => (line.endsWith("\r") ? line.slice(0, -1) : line);
+
 /** Parse a file's text into text/conflict segments and its conflict regions. Robust to a file with
- * no conflicts (one text segment) and to diff3 (`|||||||`) base sections. */
+ * no conflicts (one text segment), to diff3 (`|||||||`) base sections, and to CRLF line endings. */
 export function parseConflicts(text: string): ParsedConflicts {
   const lines = text.split("\n");
   const segments: Segment[] = [];
@@ -120,13 +128,14 @@ export function parseConflicts(text: string): ParsedConflicts {
   };
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
-    if (!line.startsWith(`${CURRENT} `) && line !== CURRENT) {
+    const opening = bare(line);
+    if (!opening.startsWith(`${CURRENT} `) && opening !== CURRENT) {
       text_buffer.push(line);
       continue;
     }
     // A conflict opens here; scan to its `>>>>>>>`.
     const startLine = i + 1;
-    const currentLabel = line.slice(CURRENT.length).trim();
+    const currentLabel = opening.slice(CURRENT.length).trim();
     const current: string[] = [];
     const base: string[] = [];
     const incoming: string[] = [];
@@ -137,12 +146,13 @@ export function parseConflicts(text: string): ParsedConflicts {
     let j = i + 1;
     for (; j < lines.length; j++) {
       const l = lines[j]!;
-      if (l === BASE || l.startsWith(`${BASE} `)) {
+      const marker = bare(l);
+      if (marker === BASE || marker.startsWith(`${BASE} `)) {
         section = "base";
         sawBase = true;
-      } else if (l === SEP) section = "incoming";
-      else if (l === INCOMING || l.startsWith(`${INCOMING} `)) {
-        incomingLabel = l.slice(INCOMING.length).trim();
+      } else if (marker === SEP) section = "incoming";
+      else if (marker === INCOMING || marker.startsWith(`${INCOMING} `)) {
+        incomingLabel = marker.slice(INCOMING.length).trim();
         closed = true;
         break;
       } else if (section === "current") current.push(l);
@@ -164,6 +174,7 @@ export function parseConflicts(text: string): ParsedConflicts {
       current,
       base: sawBase ? base : null,
       incoming,
+      ...(line.endsWith("\r") ? { carriageReturn: true } : {}),
     };
     regions.push(region);
     segments.push({ kind: "conflict", region });
@@ -180,9 +191,11 @@ export function parseConflicts(text: string): ParsedConflicts {
 export type Choice = "current" | "incoming" | "both" | "base" | "manual";
 
 const markerLines = (region: ConflictRegion): string[] => {
-  const out = [`${CURRENT} ${region.currentLabel}`.trimEnd(), ...region.current];
-  if (region.base) out.push(`${BASE}`, ...region.base);
-  out.push(SEP, ...region.incoming, `${INCOMING} ${region.incomingLabel}`.trimEnd());
+  // Markers put back as they were written: with the file's carriage returns, if it had them.
+  const end = region.carriageReturn ? "\r" : "";
+  const out = [`${CURRENT} ${region.currentLabel}`.trimEnd() + end, ...region.current];
+  if (region.base) out.push(BASE + end, ...region.base);
+  out.push(SEP + end, ...region.incoming, `${INCOMING} ${region.incomingLabel}`.trimEnd() + end);
   return out;
 };
 

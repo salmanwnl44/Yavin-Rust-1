@@ -2489,6 +2489,21 @@ export default function App() {
           ? repo.conflictBase(path)
           : repo.conflictSide(path, side === "current" ? "ours" : "theirs"),
       apply: async (text) => {
+        // The resolution must be on disk before it is staged: `git add` stages the file, not
+        // the editor. For an open document that means saving it -- as a whole, its other
+        // unsaved edits included, since they are what the Result pane showed. (Left unsaved,
+        // the file on disk, markers and all, was what got staged as "resolved".)
+        const open = documentsRef.current?.get(path);
+        if (open) {
+          if (open.save.kind === "saving") throw new Error("The file is being saved; try again.");
+          if (open.text !== text) documents.edit(open.key, text);
+          await documents.save(open.key);
+          const saved = documentsRef.current?.get(path);
+          if (!saved || saved.dirty || saved.text !== text)
+            throw new Error("The resolved file could not be saved; it was not staged.");
+          bumpGitRevision();
+          return;
+        }
         const before = await read();
         const { errors } = await applyReplacements([{ path, before, after: text }]);
         if (errors.length) throw new Error(errors.join(" "));

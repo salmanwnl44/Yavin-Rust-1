@@ -31,6 +31,7 @@ import {
 } from "../../services/git/changeGroups";
 import type { ChangeGroup } from "../../services/git/changeGroups";
 import { hasConflictMarkers } from "../../services/git/conflict";
+import { bulkStageSummary, bulkUnstageable, planBulkStage } from "../../services/git/bulkStage";
 import { buildChangeMenu, gitignoreLine, withIgnored } from "../../services/git/changeMenu";
 import { InlineGraphSection } from "../git/InlineGraphSection";
 import { StashesSection } from "../git/StashesSection";
@@ -641,17 +642,30 @@ export function SourceControlPanel({
   const stageAll = (targetEntries: GitEntry[]) =>
     guarded("stage", async () => {
       if (!activeRepo) return "";
-      for (const entry of targetEntries) await activeRepo.store.repository.stage(entry.path);
+      // GIT-2: a conflicted file among them is staged only if it has no markers left, and then
+      // as a resolution (the index is verified); the rest are named, not staged.
+      const plan = await planBulkStage(targetEntries, (path) =>
+        native("read_file_content", { path }),
+      );
+      for (const path of plan.stage) await activeRepo.store.repository.stage(path);
+      for (const path of plan.resolve) await activeRepo.store.repository.resolveFile(path);
       await callbacks.current.onChanged();
-      return `Staged ${targetEntries.length} files.`;
+      return bulkStageSummary(plan);
     });
 
   const unstageAll = (targetEntries: GitEntry[]) =>
     guarded("unstage", async () => {
       if (!activeRepo) return "";
-      for (const entry of targetEntries) await activeRepo.store.repository.unstage(entry.path);
+      // GIT-2: unstaging a conflicted file would drop its conflict state and keep its markers.
+      const plain = bulkUnstageable(targetEntries);
+      for (const entry of plain) await activeRepo.store.repository.unstage(entry.path);
       await callbacks.current.onChanged();
-      return `Unstaged ${targetEntries.length} files.`;
+      const skipped = targetEntries.length - plain.length;
+      return `Unstaged ${plain.length} file${plain.length === 1 ? "" : "s"}.${
+        skipped
+          ? ` ${skipped} conflicted file${skipped === 1 ? " was" : "s were"} left as ${skipped === 1 ? "it is" : "they are"}.`
+          : ""
+      }`;
     });
 
   // Source Control follows the folder that is open. When that folder is not a repository (and
