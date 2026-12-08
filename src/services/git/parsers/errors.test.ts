@@ -157,3 +157,36 @@ test("pulling a branch that is not on the remote yet says so plainly", () => {
     /does not have this branch/,
   );
 });
+
+// GIT-6. Verified with real Git: a conflicting merge exits 1 with this on standard output and
+// nothing on standard error, and so does a commit with nothing to commit.
+test("GIT-6 a failure Git reports on standard output is still explained", async () => {
+  const { gitFailureText } = await import("./errors.ts");
+  const merge = gitFailureText({
+    stdout:
+      "Auto-merging a.txt\nCONFLICT (content): Merge conflict in a.txt\nAutomatic merge failed; fix conflicts and then commit the result.\n",
+    stderr: "",
+  });
+  assert.match(describeGitError(merge), /^Conflicts need resolving\./);
+  assert.match(describeGitError(merge), /CONFLICT \(content\): Merge conflict in a\.txt/);
+  assert.equal(categorizeGitError(merge), "conflict");
+
+  const commit = gitFailureText({
+    stdout: "On branch main\nnothing to commit, working tree clean\n",
+    stderr: "",
+  });
+  assert.equal(categorizeGitError(commit), "nothing-to-commit");
+  assert.notEqual(describeGitError(commit), "The Git operation failed.");
+
+  // Standard error first when there is any; both are kept.
+  const both = gitFailureText({ stdout: "hint on stdout\n", stderr: "fatal: on stderr\n" });
+  assert.equal(both, "Git: fatal: on stderr\nhint on stdout");
+  // Nothing said at all is still the plain message.
+  assert.equal(
+    describeGitError(gitFailureText({ stdout: " \n", stderr: "" })),
+    "The Git operation failed.",
+  );
+  // A long output keeps its end, where the reason is.
+  const long = gitFailureText({ stdout: `${"x".repeat(10_000)}\nCONFLICT at the end`, stderr: "" });
+  assert.ok(long.length < 4100 && long.endsWith("CONFLICT at the end"));
+});

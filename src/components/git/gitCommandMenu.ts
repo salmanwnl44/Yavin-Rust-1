@@ -172,7 +172,7 @@ export function buildGitCommandMenu({
           disabled: !canCommitAny,
           onSelect: () => {
             void guardedAffecting(entry, "commit", dirty, () =>
-              repo.commit(getMessage(), { all: staged.length === 0 }),
+              repo.commit(getMessage(), { all: "if-nothing-staged" }),
             ).then((ok) => ok && onCommitted());
           },
         },
@@ -214,7 +214,8 @@ export function buildGitCommandMenu({
           disabled: !canCommitAny,
           onSelect: () => {
             void guardedAffecting(entry, "commit", dirty, () =>
-              repo.commit(getMessage(), { all: staged.length === 0, amend: true }),
+              // An amend never sweeps unstaged work in: with nothing staged it rewords (GIT-5).
+              repo.commit(getMessage(), { amend: true }),
             ).then((ok) => ok && onCommitted());
           },
         },
@@ -242,7 +243,7 @@ export function buildGitCommandMenu({
           disabled: !canCommitAny,
           onSelect: () => {
             void guardedAffecting(entry, "commit", dirty, () =>
-              repo.commit(getMessage(), { all: staged.length === 0, signoff: true }),
+              repo.commit(getMessage(), { all: "if-nothing-staged", signoff: true }),
             ).then((ok) => ok && onCommitted());
           },
         },

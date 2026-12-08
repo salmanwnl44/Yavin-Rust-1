@@ -268,8 +268,29 @@ export function changedSpan(
   after: string,
 ): { start: number; end: number; text: string } {
   const shorter = Math.min(before.length, after.length);
-  const prefix = matching(before, after, shorter, false);
-  const suffix = matching(before, after, shorter - prefix, true);
+  // The comparison is by UTF-16 unit, and two different characters can share a unit: every
+  // emoji from U+1F600 to U+1F64F starts with the same high surrogate. Both ends are moved off
+  // the middle of a pair, so the span never starts or ends inside a character and its text is
+  // never half of one. (A span that did was sent to language servers as it was: a position
+  // inside a character and text that is not valid Unicode.)
+  const high = (code: number) => code >= 0xd800 && code <= 0xdbff;
+  const low = (code: number) => code >= 0xdc00 && code <= 0xdfff;
+  let prefix = matching(before, after, shorter, false);
+  // Inside a pair only if a low surrogate follows on either side (a lone one is its own unit).
+  if (
+    prefix > 0 &&
+    high(before.charCodeAt(prefix - 1)) &&
+    (low(before.charCodeAt(prefix)) || low(after.charCodeAt(prefix)))
+  )
+    prefix--;
+  let suffix = matching(before, after, shorter - prefix, true);
+  if (
+    suffix > 0 &&
+    low(before.charCodeAt(before.length - suffix)) &&
+    (high(before.charCodeAt(before.length - suffix - 1)) ||
+      high(after.charCodeAt(after.length - suffix - 1)))
+  )
+    suffix--;
   return {
     start: prefix,
     end: before.length - suffix,

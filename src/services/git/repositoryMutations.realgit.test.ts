@@ -149,6 +149,44 @@ test("renameBranch renames the branch, including the one currently checked out",
   }
 });
 
+test("GIT-5 Commit decides from the live index, and an amend never sweeps in unstaged work", async () => {
+  const { writeFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const r = realRepo();
+  try {
+    const write = (name: string, text: string) => writeFileSync(join(r.root, name), text);
+    write("a.txt", "one\n");
+    write("b.txt", "one\n");
+    r.git("add", "a.txt", "b.txt");
+    r.git("commit", "-m", "first");
+    const changedIn = (commit: string) =>
+      r.git("show", "--name-only", "--format=", commit).trim().split(/\s+/).filter(Boolean);
+
+    // Something is staged: only that is committed, the other file stays modified.
+    write("a.txt", "two\n");
+    write("b.txt", "work in progress\n");
+    r.git("add", "a.txt");
+    assert.equal(await r.repository.hasStagedChanges(), true);
+    await r.repository.commit("second", { all: "if-nothing-staged" });
+    assert.deepEqual(changedIn("HEAD"), ["a.txt"]);
+    assert.match(r.git("status", "--porcelain"), /^ M b\.txt/m);
+
+    // Nothing staged, an amend: the message changes, the work in progress is not committed.
+    assert.equal(await r.repository.hasStagedChanges(), false);
+    await r.repository.commit("second, reworded", { all: "if-nothing-staged", amend: true });
+    assert.equal(r.git("log", "-1", "--format=%s").trim(), "second, reworded");
+    assert.deepEqual(changedIn("HEAD"), ["a.txt"]);
+    assert.match(r.git("status", "--porcelain"), /^ M b\.txt/m);
+
+    // Nothing staged, a plain commit: every tracked change, as before.
+    await r.repository.commit("third", { all: "if-nothing-staged" });
+    assert.deepEqual(changedIn("HEAD"), ["b.txt"]);
+    assert.equal(r.git("status", "--porcelain").trim(), "");
+  } finally {
+    r.dispose();
+  }
+});
+
 test("GIT-7 unstaging a staged rename unstages its deletion too", async () => {
   const { writeFileSync } = await import("node:fs");
   const { join } = await import("node:path");

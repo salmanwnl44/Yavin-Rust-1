@@ -1,6 +1,6 @@
 import { cancelRepoOperations, closeRepo, gitExec, openRepo, repoState } from "./backend.ts";
 import type { GitOperation, RepoInfo } from "./backend.ts";
-import { describeGitError } from "./parsers/errors.ts";
+import { describeGitError, gitFailureText } from "./parsers/errors.ts";
 import { buildPatch, parseUnifiedDiff } from "./diffHunks.ts";
 import { relativePath } from "../resource.ts";
 
@@ -66,7 +66,7 @@ export class Repository {
     } catch (error) {
       throw new Error(describeGitError(error));
     }
-    if (output.code !== 0) throw new Error(describeGitError(`Git: ${output.stderr.trim()}`));
+    if (output.code !== 0) throw new Error(describeGitError(gitFailureText(output)));
     return output.stdout;
   }
 
@@ -93,7 +93,7 @@ export class Repository {
     } catch (error) {
       throw new Error(describeGitError(error));
     }
-    if (output.code !== 0) throw new Error(describeGitError(`Git: ${output.stderr.trim()}`));
+    if (output.code !== 0) throw new Error(describeGitError(gitFailureText(output)));
     return output.stdout;
   }
 
@@ -333,15 +333,32 @@ export class Repository {
    * replaces HEAD instead of adding a new commit, `signoff` appends a Signed-off-by trailer.
    * All three are ordinary Git commit modes; none of them can touch history beyond HEAD itself.
    */
+  /** Whether the index holds anything to commit, asked of Git now rather than read from a snapshot. */
+  async hasStagedChanges(): Promise<boolean> {
+    return (await this.run(["diff", "--cached", "--name-only"])).trim() !== "";
+  }
+
+  /**
+   * `all`: true commits every tracked change; `"if-nothing-staged"` does so only when the
+   * index is empty -- decided here, from the index as it is now (GIT-5). A snapshot taken
+   * before the user staged something would sweep their other work into the commit.
+   *
+   * An amend never takes that second meaning: with nothing staged it rewords the last commit
+   * and leaves work in progress where it is. `all: true` with `amend` is still honoured.
+   */
   async commit(
     message: string,
-    options: { all?: boolean; amend?: boolean; signoff?: boolean } = {},
+    options: { all?: boolean | "if-nothing-staged"; amend?: boolean; signoff?: boolean } = {},
   ): Promise<string> {
     if (!message.trim()) throw new Error("Enter a commit message");
     const conflicted = await this.run(["diff", "--name-only", "--diff-filter=U"]);
     if (conflicted.trim()) throw new Error("Resolve and stage conflicts before committing");
     const args = ["commit", "-m", message];
-    if (options.all) args.push("-a");
+    const all =
+      options.all === "if-nothing-staged"
+        ? !options.amend && !(await this.hasStagedChanges())
+        : options.all;
+    if (all) args.push("-a");
     if (options.amend) args.push("--amend");
     if (options.signoff) args.push("-s");
     return this.run(args);
