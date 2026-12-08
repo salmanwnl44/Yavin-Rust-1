@@ -14,7 +14,6 @@ use crate::{with_workspace, Workspace};
 use ide_workspace::file_tree::clean_path_str;
 use ide_workspace::lsp_process::{resolve_program, ServerEvents, ServerProcess};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -285,7 +284,7 @@ fn find(id: &str) -> Option<&'static ServerSpec> {
 #[derive(Default)]
 pub struct LspSessions {
     next: AtomicU32,
-    live: Mutex<HashMap<u32, Arc<ServerProcess>>>,
+    live: ide_workspace::lsp_process::Running,
 }
 
 #[derive(Serialize)]
@@ -378,9 +377,7 @@ impl ServerEvents for Emitting {
         );
     }
     fn exit(&self, code: Option<i32>, error: Option<String>) {
-        if let Ok(mut live) = self.app.state::<LspSessions>().live.lock() {
-            live.remove(&self.session);
-        }
+        self.app.state::<LspSessions>().live.ended(self.session);
         let _ = self.app.emit(
             "lsp-exit",
             Exit {
@@ -452,11 +449,7 @@ pub async fn lsp_start(
             session,
         }),
     )?;
-    sessions
-        .live
-        .lock()
-        .map_err(|e| e.to_string())?
-        .insert(session, Arc::new(process));
+    sessions.live.add(session, process);
     Ok(Started {
         session,
         program: program.to_string_lossy().into_owned(),
@@ -526,10 +519,7 @@ pub async fn lsp_choose_program(
 fn live(sessions: &LspSessions, session: u32) -> Result<Arc<ServerProcess>, String> {
     sessions
         .live
-        .lock()
-        .map_err(|e| e.to_string())?
-        .get(&session)
-        .cloned()
+        .get(session)
         .ok_or_else(|| "The language server has stopped.".to_string())
 }
 
@@ -555,11 +545,7 @@ pub fn lsp_stop(sessions: State<'_, LspSessions>, session: u32) -> Result<(), St
 
 /// Ends every server: the window is closing, or the workspace changing.
 pub fn stop_all(sessions: &LspSessions) {
-    let all: Vec<_> = match sessions.live.lock() {
-        Ok(mut live) => live.drain().map(|(_, process)| process).collect(),
-        Err(_) => return,
-    };
-    for process in all {
+    for process in sessions.live.take_all() {
         process.stop();
     }
 }
