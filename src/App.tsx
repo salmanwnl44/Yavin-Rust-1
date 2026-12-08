@@ -171,6 +171,7 @@ import {
 import { APP_VERSION } from "./appVersion";
 import { PREVIEW_AI_ASSISTANT, PREVIEW_LOCAL_HISTORY } from "./services/previewFeatures";
 import { saveAllProblem, saveEach } from "./services/saveAll";
+import { deleteEach, deleteProblem, outermost } from "./services/explorerDelete";
 import { ExtensionError } from "./services/extensions/errors";
 import { registryRefusal, registryTrust } from "./services/extensions/marketplace/registryTrust";
 import { discoverInstalledOnce } from "./services/extensions/discovery";
@@ -1313,6 +1314,15 @@ export default function App() {
     {
       if (documents.anySaving())
         throw new Error("Wait for file saves to finish before renaming files.");
+      // A document open at the destination whose file is gone from disk holds the only copy
+      // of its text. The rename would succeed there, and the moved document would take its
+      // place without it ever being closed (ED-4).
+      const occupant = documents.get(newPath);
+      // (A rename that only changes the case of a name finds the document being renamed.)
+      if (occupant && occupant !== documents.get(oldPath) && !isWithin(newPath, oldPath))
+        throw new Error(
+          `${occupant.name} is open in an editor. Save or close it before renaming onto it.`,
+        );
       await native("rename_path", { oldPath, newPath });
       // What the Explorer knows moves with it, and its expansion and selection follow.
       explorer.moved(oldPath, newPath);
@@ -1330,13 +1340,16 @@ export default function App() {
     }
   };
   /** Deletes entries (Module 03 operations), closing what was open inside them. */
-  const deleteEntries = async (entries: { path: string; isDir: boolean }[]) => {
-    const doomed = (path: string) => entries.some((entry) => isWithin(path, entry.path));
-    for (const entry of entries) {
+  const deleteEntries = async (selected: { path: string; isDir: boolean }[]) => {
+    // Every entry is tried, and the window is brought up to date for whatever was deleted,
+    // whether or not something else failed (ED-4).
+    const outcome = await deleteEach(outermost(selected, isWithin), async (entry) => {
       await native("delete_path", { path: entry.path, recursive: entry.isDir });
       explorer.removed(entry.path);
       documents.removed(entry.path);
-    }
+    });
+    const entries = outcome.done;
+    const doomed = (path: string) => entries.some((entry) => isWithin(path, entry.path));
     setTabs((prev) => prev.filter((tab) => !doomed(tab.path)));
     for (const tab of openTabs)
       if (doomed(tab.path)) {
@@ -1346,7 +1359,11 @@ export default function App() {
       }
     if (doomed(activeTabId)) setActiveTabId("welcome");
     setRecentFiles((prev) => prev.filter((file) => !doomed(file.path)));
-    await refreshAround(...entries.map((entry) => entry.path));
+    await refreshAround(...selected.map((entry) => entry.path));
+    const problem = deleteProblem(outcome);
+    // Said in the banner, not thrown into the confirmation: asking again would try the
+    // entries that are already gone.
+    if (problem) reportError(problem);
   };
 
   // --- Language servers (Module 10) ------------------------------------------------------
