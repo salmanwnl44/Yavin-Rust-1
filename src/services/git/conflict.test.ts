@@ -187,3 +187,55 @@ test("hasConflictMarkers detects remaining markers after a partial hand edit", (
   assert.equal(hasConflictMarkers("no markers here\n"), false);
   assert.equal(hasConflictMarkers(TWO_WAY), true);
 });
+
+// With core.autocrlf=true (the Git for Windows default) Git writes the file, markers included,
+// with CRLF. Read raw -- a conflicted file that is not open in a tab -- every line keeps its CR.
+test("GIT-2 a CRLF file's markers are recognised and each choice resolves to that side alone", () => {
+  const crlf = [
+    "top",
+    "<<<<<<< HEAD",
+    "ours",
+    "=======",
+    "theirs",
+    ">>>>>>> feature",
+    "end",
+    "",
+  ].join("\r\n");
+  const parsed = parseConflicts(crlf);
+  assert.equal(parsed.regions.length, 1);
+  const [region] = parsed.regions;
+  assert.deepEqual(region!.current, ["ours\r"]);
+  assert.deepEqual(region!.incoming, ["theirs\r"]);
+  assert.equal(region!.currentLabel, "HEAD");
+  assert.equal(region!.incomingLabel, "feature");
+  assert.ok(hasConflictMarkers(crlf));
+  const pick = (choice: "current" | "incoming" | "both") =>
+    applyResolutions(parsed, new Map([[0, choice]]));
+  assert.equal(pick("current"), "top\r\nours\r\nend\r\n");
+  assert.equal(pick("incoming"), "top\r\ntheirs\r\nend\r\n");
+  assert.equal(pick("both"), "top\r\nours\r\ntheirs\r\nend\r\n");
+  for (const choice of ["current", "incoming", "both"] as const)
+    assert.equal(hasConflictMarkers(pick(choice)), false, choice);
+});
+
+test("GIT-2 an unresolved region of a CRLF file is put back with its line endings, diff3 base included", () => {
+  const crlf = [
+    "<<<<<<< HEAD",
+    "ours",
+    "||||||| base",
+    "was",
+    "=======",
+    "theirs",
+    ">>>>>>> feature",
+    "",
+  ].join("\r\n");
+  const parsed = parseConflicts(crlf);
+  assert.deepEqual(parsed.regions[0]!.base, ["was\r"]);
+  // The parser does not keep the diff3 base label, so it is the one thing not put back.
+  assert.equal(applyResolutions(parsed, new Map()), crlf.replace("||||||| base", "|||||||"));
+  const lf = crlf.replaceAll("\r\n", "\n");
+  assert.equal(
+    applyResolutions(parseConflicts(lf), new Map()),
+    lf.replace("||||||| base", "|||||||"),
+  );
+});

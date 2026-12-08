@@ -313,6 +313,11 @@ interface Commands {
     args: { workspace: string; id: string; options: SearchOptions };
     result: ToolOutput;
   };
+  /** The capture groups of each matched text, from the engine that searched (ED-3). */
+  search_captures: {
+    args: { query: string; caseSensitive: boolean; texts: string[] };
+    result: ({ groups: (string | null)[]; names: Record<string, string> } | null)[];
+  };
   cancel_search: { args: { id: string }; result: void };
   git_open_repo: { args: { path: string }; result: { repoId: string; root: string } };
   git_init_repo: { args: { path: string }; result: { repoId: string; root: string } };

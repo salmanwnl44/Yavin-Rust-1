@@ -21,12 +21,11 @@ use crate::{with_workspace, Workspace};
 use ide_workspace::lsp_process::{resolve_program, ServerEvents, ServerProcess};
 use ide_workspace::process::kill_tree;
 use serde::Serialize;
-use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -119,7 +118,7 @@ fn interpreter(path: &str) -> Result<PathBuf, String> {
 #[derive(Default)]
 pub struct DapSessions {
     next: AtomicU32,
-    live: Mutex<HashMap<u32, Arc<ServerProcess>>>,
+    live: ide_workspace::lsp_process::Running,
 }
 
 #[derive(Clone, Serialize)]
@@ -166,9 +165,7 @@ impl ServerEvents for Emitting {
         );
     }
     fn exit(&self, code: Option<i32>, error: Option<String>) {
-        if let Ok(mut live) = self.app.state::<DapSessions>().live.lock() {
-            live.remove(&self.session);
-        }
+        self.app.state::<DapSessions>().live.ended(self.session);
         let _ = self.app.emit(
             "dap-exit",
             Exit {
@@ -318,11 +315,7 @@ pub async fn dap_start(
         None => ServerProcess::spawn(&program, spec.args, &folder, events)
             .map_err(|why| format!("AdapterFailedToStart: {why}"))?,
     };
-    sessions
-        .live
-        .lock()
-        .map_err(|e| e.to_string())?
-        .insert(session, Arc::new(process));
+    sessions.live.add(session, process);
     Ok(Started {
         session,
         program: program.to_string_lossy().into_owned(),
@@ -370,10 +363,7 @@ pub fn dap_available_adapters(
 fn live(sessions: &DapSessions, session: u32) -> Result<Arc<ServerProcess>, String> {
     sessions
         .live
-        .lock()
-        .map_err(|e| e.to_string())?
-        .get(&session)
-        .cloned()
+        .get(session)
         .ok_or_else(|| "SessionTerminated: The debug adapter has stopped.".to_string())
 }
 
@@ -402,11 +392,7 @@ pub fn dap_stop(sessions: State<'_, DapSessions>, session: u32) -> Result<(), St
 
 /// Ends every adapter: the window is closing, the page reloaded, or the workspace changed.
 pub fn stop_all(sessions: &DapSessions) {
-    let all: Vec<_> = match sessions.live.lock() {
-        Ok(mut live) => live.drain().map(|(_, process)| process).collect(),
-        Err(_) => return,
-    };
-    for process in all {
+    for process in sessions.live.take_all() {
         process.stop();
     }
 }

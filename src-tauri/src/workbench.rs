@@ -3,7 +3,7 @@ use ide_workspace::file_tree::{temp_nonce, temp_path_for};
 use ide_workspace::process::ToolOutput;
 use ide_workspace::recovery::{DiskState, Role};
 use ide_workspace::resource_events::{Expectation, OperationKind};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     process::Command,
@@ -135,6 +135,81 @@ fn search_args(options: &SearchOptions) -> Vec<String> {
     args.push("--".into());
     args.push(if options.buffer.is_some() { "-" } else { "." }.into());
     args
+}
+
+/// One match's capture groups, as a regex replacement needs them (ED-3).
+#[derive(Serialize, Debug, PartialEq)]
+pub struct Captures {
+    /// Group 0 (the whole match) first; `None` for a group that took no part.
+    groups: Vec<Option<String>>,
+    /// Named groups that took part, by name.
+    names: std::collections::BTreeMap<String, String>,
+}
+
+/// The most matched texts one call resolves, and the longest each may be.
+const MAX_CAPTURE_TEXTS: usize = 20_000;
+const MAX_CAPTURE_TEXT: usize = 64 * 1024;
+
+/// The capture groups of `query` in each of `texts`, where a text is the exact span a search for
+/// `query` matched. `None` for a text the pattern does not match whole: the caller refuses the
+/// replacement, it never guesses.
+///
+/// This is the same engine, with the same settings, that found the match -- ripgrep's search is
+/// Rust's `regex` with Unicode classes and Unicode case folding. Working the groups out a second
+/// time with JavaScript's `RegExp` (ASCII `\w`, other folding) disagreed on text such as `héllo`:
+/// the second match failed, every group became empty, and the file was written that way.
+pub fn captures_of(
+    query: &str,
+    case_sensitive: bool,
+    texts: &[String],
+) -> Result<Vec<Option<Captures>>, String> {
+    if texts.len() > MAX_CAPTURE_TEXTS {
+        return Err(format!(
+            "Too many matches to replace at once ({}); select fewer.",
+            texts.len()
+        ));
+    }
+    let pattern = regex::RegexBuilder::new(&format!(r"\A(?:{query})\z"))
+        .case_insensitive(!case_sensitive)
+        // As ripgrep sets them: `^` and `$` are line anchors.
+        .multi_line(true)
+        .build()
+        .map_err(|error| format!("The pattern could not be read: {error}"))?;
+    let names: Vec<Option<&str>> = pattern.capture_names().collect();
+    Ok(texts
+        .iter()
+        .map(|text| {
+            if text.len() > MAX_CAPTURE_TEXT {
+                return None;
+            }
+            let found = pattern.captures(text)?;
+            let groups: Vec<Option<String>> = found
+                .iter()
+                .map(|group| group.map(|group| group.as_str().to_string()))
+                .collect();
+            let named = names
+                .iter()
+                .enumerate()
+                .filter_map(|(index, name)| {
+                    Some(((*name)?.to_string(), groups.get(index)?.clone()?))
+                })
+                .collect();
+            Some(Captures {
+                groups,
+                names: named,
+            })
+        })
+        .collect())
+}
+
+/// `captures_of`, for the window: what a regex replace-in-files expands its template with.
+#[tauri::command(async)]
+pub fn search_captures(
+    query: String,
+    case_sensitive: bool,
+    texts: Vec<String>,
+) -> Result<Vec<Option<Captures>>, String> {
+    captures_of(&query, case_sensitive, &texts)
 }
 
 /// Runs ripgrep (`binary`) in `folder` for `options`, until it ends or `cancelled` is set.
@@ -421,6 +496,51 @@ mod search_tests {
         request.query = "q".into();
         request.buffer = Some("b".repeat(MAX_BUFFER + 1));
         assert!(search_scope(&manager, &workspace, &request).is_err());
+    }
+
+    #[test]
+    fn capture_groups_come_from_the_engine_that_searched() {
+        let texts = |list: &[&str]| list.iter().map(|text| text.to_string()).collect::<Vec<_>>();
+        // `\w` is Unicode, as it is in the search: the whole word is group 1. (JavaScript's `\w`
+        // is ASCII: it did not match this text at all, and group 1 was written as nothing.)
+        let found = captures_of(r"(\w+)_x", true, &texts(&["héllo_x", "plain_x"])).unwrap();
+        assert_eq!(
+            found[0].as_ref().unwrap().groups,
+            [Some("héllo_x".to_string()), Some("héllo".to_string())]
+        );
+        assert_eq!(
+            found[1].as_ref().unwrap().groups[1].as_deref(),
+            Some("plain")
+        );
+        // Named groups, and one that took no part.
+        let found = captures_of(
+            r"(?P<key>\w+)=(?P<value>\d+)?",
+            true,
+            &texts(&["n=", "n=42"]),
+        )
+        .unwrap();
+        let first = found[0].as_ref().unwrap();
+        assert_eq!(first.groups[2], None);
+        assert_eq!(first.names.get("key").map(String::as_str), Some("n"));
+        assert!(!first.names.contains_key("value"));
+        assert_eq!(
+            found[1]
+                .as_ref()
+                .unwrap()
+                .names
+                .get("value")
+                .map(String::as_str),
+            Some("42")
+        );
+        // Unicode case folding, as `--ignore-case` does it.
+        assert!(captures_of("straße", false, &texts(&["STRAßE"])).unwrap()[0].is_some());
+        assert!(captures_of("straße", true, &texts(&["STRAßE"])).unwrap()[0].is_none());
+        // A text the pattern does not match whole is refused, never guessed at.
+        let found = captures_of(r"(\d+)", true, &texts(&["12", "12a", ""])).unwrap();
+        assert!(found[0].is_some() && found[1].is_none() && found[2].is_none());
+        // A pattern that cannot be read is an error, and so is an unreasonable request.
+        assert!(captures_of("(", true, &texts(&["x"])).is_err());
+        assert!(captures_of("x", true, &vec!["x".to_string(); MAX_CAPTURE_TEXTS + 1]).is_err());
     }
 
     #[test]

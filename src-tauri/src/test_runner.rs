@@ -745,11 +745,7 @@ pub async fn run_test(
     // Cargo's grammar takes no path, so it needs no containment step.
     let (root, argv, result_file) = with_workspace(&state, |manager| {
         let root = manager.root().to_path_buf();
-        let validate = |file: &str| {
-            manager
-                .validate_path(file)
-                .map(|path| path.to_string_lossy().into_owned())
-        };
+        let validate = |file: &str| manager.validate_path(file).map(plain_selector);
         let (argv, result_file): (Vec<String>, Option<PathBuf>) = match adapter_def.grammar {
             Grammar::Node => (authorize_args(adapter_def.base, &args, validate)?, None),
             Grammar::Cargo => (authorize_cargo(&args)?, None),
@@ -835,6 +831,17 @@ pub fn cancel_test(state: State<'_, Workspace>, runs: State<'_, TestRuns>) -> Re
         runs.cancel_for_root(&root);
     }
     Ok(())
+}
+
+/// A validated file as a runner is given it. Validation returns the canonical path, which on
+/// Windows is the extended-length form (`\\?\C:\...`); a runner matches a selector against the
+/// paths it lists itself (`C:/...`), and that form matches none of them, so a single-file run
+/// selected nothing. The plain form of the same file is given instead, wherever it names the same
+/// file (`terminal::process_cwd`).
+fn plain_selector(path: PathBuf) -> String {
+    crate::terminal::process_cwd(path)
+        .to_string_lossy()
+        .into_owned()
 }
 
 #[cfg(test)]
@@ -1029,6 +1036,30 @@ mod tests {
         let exact = authorize_cargo(&args(&["--exact", "math::tests::adds"])).unwrap();
         assert_eq!(exact.last().unwrap(), "--exact");
         assert!(exact.contains(&"math::tests::adds".to_string()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_selector_is_the_plain_path_of_the_validated_file() {
+        let dir = std::env::temp_dir().join(format!("yavin-selector-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.test.ts");
+        std::fs::write(&file, "").unwrap();
+        // What validation returns: the canonical, extended-length path.
+        let canonical = std::fs::canonicalize(&file).unwrap();
+        assert!(canonical.to_string_lossy().starts_with(r"\\?\"));
+        let selector = plain_selector(canonical.clone());
+        assert!(!selector.starts_with(r"\\?\"), "{selector}");
+        assert!(selector.ends_with(r"\a.test.ts"), "{selector}");
+        // The same file, and a form a runner's own forward-slash listing contains.
+        assert_eq!(std::fs::canonicalize(&selector).unwrap(), canonical);
+        let listed = std::fs::canonicalize(&dir)
+            .unwrap()
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .replace('\\', "/");
+        assert!(selector.replace('\\', "/").starts_with(&listed));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
