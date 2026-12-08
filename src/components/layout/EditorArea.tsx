@@ -348,7 +348,7 @@ export function EditorArea({
               title="Save File (Ctrl+S)"
             >
               <span>Save</span>
-              <kbd className="text-[9px] opacity-70">⌘S</kbd>
+              <kbd className="text-[9px] opacity-70">Ctrl+S</kbd>
             </button>
           )}
 
