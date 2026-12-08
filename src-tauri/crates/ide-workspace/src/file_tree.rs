@@ -328,11 +328,6 @@ impl WorkspaceManager {
             fs::remove_file(&validated).map_err(|e| e.to_string())
         }
     }
-
-    /// Lists directory tree up to max_depth.
-    pub fn list_tree(&self, max_depth: Option<usize>) -> Result<FileNode, String> {
-        list_directory_inner(&self.root, 0, max_depth.unwrap_or(6), &self.root)
-    }
 }
 
 /// Reads file content with size limit (10MB) and binary detection guards.
@@ -540,87 +535,7 @@ fn list_directory_inner(
     })
 }
 
-/// Standalone guarded read function.
-pub fn read_file_content(path: &str) -> Result<String, String> {
-    let p = Path::new(path);
-    if !p.exists() {
-        return Err(format!("File does not exist: {}", path));
-    }
-    read_file_content_guarded(p)
-}
-
-/// Standalone atomic write function.
-pub fn write_file_content(path: &str, content: &str) -> Result<(), String> {
-    atomic_write_file(Path::new(path), content)
-}
-
-/// Standalone create file function.
-pub fn create_file(path: &str) -> Result<(), String> {
-    let p = Path::new(path);
-    if p.exists() {
-        return Err(format!("File already exists: {}", path));
-    }
-    if let Some(parent) = p.parent() {
-        if !parent.exists() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-    }
-    File::create(p).map_err(|e| format!("Failed to create file: {}", e))?;
-    Ok(())
-}
-
-/// Standalone create directory function.
-pub fn create_directory(path: &str) -> Result<(), String> {
-    let p = Path::new(path);
-    if p.exists() {
-        return Err(format!("Directory already exists: {}", path));
-    }
-    fs::create_dir_all(p).map_err(|e| format!("Failed to create directory: {}", e))
-}
-
-/// Standalone rename function.
-pub fn rename_path(old_path: &str, new_path: &str) -> Result<(), String> {
-    let src = Path::new(old_path);
-    let dst = Path::new(new_path);
-    if !src.exists() {
-        return Err(format!("Source does not exist: {}", old_path));
-    }
-    if dst.exists() {
-        return Err(format!("Target already exists: {}", new_path));
-    }
-    if let Some(parent) = dst.parent() {
-        if !parent.exists() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-    }
-    fs::rename(src, dst).map_err(|e| format!("Failed to rename: {}", e))
-}
-
-/// Standalone delete function.
-pub fn delete_path(path: &str, recursive: bool) -> Result<(), String> {
-    let p = Path::new(path);
-    if !p.exists() {
-        return Err(format!("Path does not exist: {}", path));
-    }
-    if p.is_dir() {
-        if recursive {
-            fs::remove_dir_all(p).map_err(|e| e.to_string())
-        } else {
-            fs::remove_dir(p).map_err(|e| e.to_string())
-        }
-    } else {
-        fs::remove_file(p).map_err(|e| e.to_string())
-    }
-}
-
-/// Duplicates a file or directory with a unique `_copy` name.
-pub fn duplicate_path(path_str: &str) -> Result<String, String> {
-    let destination = duplicate_destination(path_str)?;
-    copy_path(path_str, &destination)?;
-    Ok(destination)
-}
-
-/// The path `duplicate_path` would copy `path_str` to: the first free `_copy` name beside it.
+/// The path a duplicate of `path_str` is copied to: the first free `_copy` name beside it.
 /// Separate so a caller can know the destination before anything is written.
 pub fn duplicate_destination(path_str: &str) -> Result<String, String> {
     let p = Path::new(path_str);
