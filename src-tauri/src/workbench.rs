@@ -1,6 +1,6 @@
 use crate::{expecting_operation, made_folders, with_workspace, Planned, Watch, Workspace};
 use ide_workspace::file_tree::{temp_nonce, temp_path_for};
-use ide_workspace::process::{capture, ToolOutput};
+use ide_workspace::process::ToolOutput;
 use ide_workspace::recovery::{DiskState, Role};
 use ide_workspace::resource_events::{Expectation, OperationKind};
 use serde::Deserialize;
@@ -146,7 +146,16 @@ fn run_search(
 ) -> Result<ToolOutput, String> {
     let mut cmd = Command::new(binary);
     cmd.current_dir(folder).args(search_args(&options));
-    capture(cmd, options.buffer, cancelled)
+    use ide_workspace::process::{capture_classified, CaptureError, DEFAULT_TIMEOUT};
+    capture_classified(cmd, options.buffer, cancelled, DEFAULT_TIMEOUT).map_err(|error| match error {
+        CaptureError::Cancelled => "Cancelled".to_string(),
+        // Its own words: the shared runner's are written for Git.
+        CaptureError::TimedOut => format!(
+            "The search was stopped after {} seconds. Narrow it with a folder or a file pattern and search again.",
+            DEFAULT_TIMEOUT.as_secs()
+        ),
+        CaptureError::Failed(error) => error,
+    })
 }
 
 #[tauri::command]

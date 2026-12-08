@@ -12,8 +12,21 @@ pub struct ToolOutput {
     pub stdout: String,
     pub stderr: String,
     pub code: i32,
+    /// Standard output passed its limit; the tool was stopped and what is here is its start.
     pub truncated: bool,
+    /// Standard error passed its limit; what is here is its start (the tool ran on).
+    pub stderr_truncated: bool,
+    /// The tool ended but something it started still held its output open, so reading stopped
+    /// after `DRAIN_AFTER_EXIT`: what that process wrote later is not here.
+    pub output_incomplete: bool,
 }
+
+/// How long output is still read after the tool itself has ended. Its own output is in the pipe
+/// by then and is read in well under this; only a process it started and left running (a signing
+/// agent, a daemon) can keep the pipe open longer, and waiting for that one would never end.
+pub const DRAIN_AFTER_EXIT: Duration = Duration::from_secs(2);
+/// The most of standard error that is kept.
+const STDERR_LIMIT: usize = 64 * 1024;
 
 /// How long a tool may run before it is killed. Generous for interactive commands, which all
 /// finish in well under a second; a command that is still going after two minutes has hung.
@@ -64,10 +77,63 @@ pub fn capture_classified(
 /// and killing it at two minutes would make the feature useless on exactly the repositories
 /// people most want it for.
 pub fn capture_within(
-    mut command: Command,
+    command: Command,
     input: Option<String>,
     cancel: Arc<AtomicBool>,
     timeout: Duration,
+) -> Result<ToolOutput, String> {
+    run(command, input, cancel, Some(timeout))
+}
+
+/// `capture` with no deadline at all: it runs until it ends or its caller cancels it. For work
+/// whose length is the user's to judge -- a checkout of a large tree, a commit whose hooks run a
+/// test suite -- where any fixed limit would kill legitimate work half-way through a change to
+/// the working tree.
+pub fn capture_until_cancelled(
+    command: Command,
+    input: Option<String>,
+    cancel: Arc<AtomicBool>,
+) -> Result<ToolOutput, String> {
+    run(command, input, cancel, None)
+}
+
+/// Reads `from` to its end into `into`, keeping at most `limit` bytes (one more marks the
+/// overflow) and raising `over` past it. With `stop_at_limit` reading ends there; without, the
+/// rest is read and dropped so the writer is never blocked. Says so on `done` when it ends.
+fn collect(
+    mut from: impl Read + Send + 'static,
+    into: Arc<std::sync::Mutex<Vec<u8>>>,
+    limit: usize,
+    stop_at_limit: bool,
+    over: Arc<AtomicBool>,
+    done: std::sync::mpsc::Sender<()>,
+) {
+    std::thread::spawn(move || {
+        let mut buffer = [0; 16 * 1024];
+        loop {
+            let count = match from.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => count,
+            };
+            let mut kept = into.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let room = limit.saturating_sub(kept.len());
+            kept.extend_from_slice(&buffer[..count.min(room)]);
+            if count > room {
+                over.store(true, Ordering::Relaxed);
+                if stop_at_limit {
+                    break;
+                }
+            }
+        }
+        let _ = done.send(());
+    });
+}
+
+fn run(
+    mut command: Command,
+    input: Option<String>,
+    cancel: Arc<AtomicBool>,
+    timeout: Option<Duration>,
 ) -> Result<ToolOutput, String> {
     const LIMIT: u64 = 16 * 1024 * 1024;
     command
@@ -88,35 +154,38 @@ pub fn capture_within(
         .map_err(|e| format!("Cannot start tool: {e}"))?;
     let stdout = child.stdout.take().ok_or("Missing tool output")?;
     let stderr = child.stderr.take().ok_or("Missing tool errors")?;
+    // The tool and everything it starts are in one job, so stopping it stops all of them:
+    // `taskkill /T` (the fallback) cannot find the children of a parent that has already gone.
+    // The job does not end them when it closes: what a tool leaves running on purpose after a
+    // normal exit (a signing agent, a file-system monitor) is not Yavin's to end.
+    #[cfg(windows)]
+    let job = crate::lsp_process::job::Job::lasting().filter(|job| job.assign(&child));
     let overflow = Arc::new(AtomicBool::new(false));
-    let too_large = overflow.clone();
-    let reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let result = stdout.take(LIMIT + 1).read_to_end(&mut bytes);
-        if bytes.len() as u64 > LIMIT {
-            too_large.store(true, Ordering::Relaxed);
-        }
-        result.map(|_| bytes)
-    });
-    let error_reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        // Drain stderr even after the display limit to avoid blocking the process.
-        let mut stderr = stderr;
-        let mut buffer = [0; 4096];
-        loop {
-            let count = stderr.read(&mut buffer)?;
-            if count == 0 {
-                break;
-            }
-            if bytes.len() < 65536 {
-                bytes.extend_from_slice(&buffer[..count]);
-            }
-        }
-        Ok::<_, std::io::Error>(bytes)
-    });
-    let writer = child.stdin.take().map(|mut stdin| {
-        std::thread::spawn(move || stdin.write_all(input.unwrap_or_default().as_bytes()))
-    });
+    let stderr_overflow = Arc::new(AtomicBool::new(false));
+    let bytes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let errors = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (done, finished) = std::sync::mpsc::channel();
+    collect(
+        stdout,
+        bytes.clone(),
+        LIMIT as usize,
+        true,
+        overflow.clone(),
+        done.clone(),
+    );
+    // Standard error is read to its end even past its limit, so the tool is never blocked on it.
+    collect(
+        stderr,
+        errors.clone(),
+        STDERR_LIMIT,
+        false,
+        stderr_overflow.clone(),
+        done,
+    );
+    // Never joined: a process the tool started may hold the pipe and never read it.
+    if let Some(mut stdin) = child.stdin.take() {
+        std::thread::spawn(move || stdin.write_all(input.unwrap_or_default().as_bytes()));
+    }
     let start = Instant::now();
     // Decided once per tick, and only once the process is confirmed still running --
     // `try_wait()` is checked first every iteration (see the loop below) so a process
@@ -132,37 +201,44 @@ pub fn capture_within(
         kill_reason = stop_reason(
             cancel.load(Ordering::Relaxed),
             overflow.load(Ordering::Relaxed),
-            start.elapsed() > timeout,
+            timeout.is_some_and(|timeout| start.elapsed() > timeout),
         );
         if kill_reason.is_some() && !killed {
             killed = true;
+            #[cfg(windows)]
+            if let Some(job) = &job {
+                job.terminate();
+            }
             kill_tree(&mut child);
         }
         std::thread::sleep(poll_interval(start.elapsed()));
     };
-    // A cancelled or timed-out run has nothing worth waiting for. Joining the readers
-    // here waits for EOF on the pipes, which any surviving descendant (a network
-    // helper git spawned, say) keeps open -- a cancel measured at 40 s with one
-    // orphaned `git-remote-http`, all of it while the worktree/network locks stay
-    // held. The detached readers finish on their own when the pipes finally close.
+    // A cancelled or timed-out run has nothing worth waiting for.
     outcome(kill_reason, overflow.load(Ordering::Relaxed))?;
-    let bytes = reader
-        .join()
-        .map_err(|_| "Output reader failed")?
-        .map_err(|e| e.to_string())?;
-    let errors = error_reader
-        .join()
-        .map_err(|_| "Error reader failed")?
-        .map_err(|e| e.to_string())?;
-    if let Some(writer) = writer {
-        let _ = writer.join();
+    // The tool has ended, so its output is already written: reading it to the end takes
+    // moments. It is waited for with a deadline all the same, because the pipes close only when
+    // every process holding them has -- and one the tool started and left running (measured:
+    // 40 s behind an orphaned `git-remote-http`; without a limit, a signing agent that inherited
+    // the handles made the call never return) may hold them for as long as it lives.
+    let deadline = Instant::now() + DRAIN_AFTER_EXIT;
+    let mut output_incomplete = false;
+    for _ in 0..2 {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if finished.recv_timeout(left).is_err() {
+            output_incomplete = true;
+            break;
+        }
     }
+    let take = |from: &Arc<std::sync::Mutex<Vec<u8>>>| {
+        std::mem::take(&mut *from.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
+    };
+    let (bytes, errors) = (take(&bytes), take(&errors));
     let truncated = overflow.load(Ordering::Relaxed);
     // `outcome` only ever sees `kill_reason` -- a value already fixed during the loop
     // above -- never the live `cancel` flag. That is what makes it structurally
     // impossible for a cancel flag flipping true *after* the process already finished
     // to turn an otherwise-successful result into a reported cancellation. (Called
-    // once more here only because `truncated` is final once the readers are joined.)
+    // once more here only because `truncated` is final once the output is read.)
     outcome(kill_reason, truncated)?;
     Ok(ToolOutput {
         // Lossy, like stderr below, rather than failing the whole call: a path that is not
@@ -175,6 +251,8 @@ pub fn capture_within(
         stderr: String::from_utf8_lossy(&errors).into_owned(),
         code: status.code().unwrap_or(-1),
         truncated,
+        stderr_truncated: stderr_overflow.load(Ordering::Relaxed),
+        output_incomplete,
     })
 }
 
@@ -337,6 +415,80 @@ mod tests {
             "cancel took {:?}; it must not wait for the grandchild to exit",
             start.elapsed()
         );
+    }
+
+    /// The tool ends at once but leaves a process running that inherited its output pipe
+    /// (`start /B`): the same shape as a commit whose signing agent stays up. Reading to the end
+    /// of the pipe would last as long as that process -- 30 s here, for ever for an agent.
+    #[cfg(windows)]
+    #[test]
+    fn a_tool_that_has_ended_is_not_waited_on_for_what_it_left_running() {
+        let mut command = Command::new("cmd");
+        command.args(["/C", "echo done& start /B ping -n 30 127.0.0.1"]);
+        let start = Instant::now();
+        let output = capture(command, None, Arc::new(AtomicBool::new(false))).unwrap();
+        assert!(
+            start.elapsed() < DRAIN_AFTER_EXIT + Duration::from_secs(5),
+            "took {:?}: it waited for the process the tool left running",
+            start.elapsed()
+        );
+        assert_eq!(output.code, 0);
+        assert!(output.stdout.contains("done"), "{:?}", output.stdout);
+        assert!(output.output_incomplete);
+    }
+
+    #[test]
+    fn output_read_to_its_end_is_complete_and_says_when_standard_error_was_cut() {
+        let quiet = if cfg!(windows) {
+            let mut command = Command::new("cmd");
+            command.args(["/C", "echo out& echo err 1>&2"]);
+            command
+        } else {
+            let mut command = Command::new("sh");
+            command.args(["-c", "echo out; echo err 1>&2"]);
+            command
+        };
+        let output = capture(quiet, None, Arc::new(AtomicBool::new(false))).unwrap();
+        assert!(output.stdout.contains("out") && output.stderr.contains("err"));
+        assert!(!output.truncated && !output.stderr_truncated && !output.output_incomplete);
+
+        // About 100 KiB on standard error: past its limit, and the tool still runs to its end.
+        let loud = if cfg!(windows) {
+            let mut command = Command::new("cmd");
+            command.args([
+                "/C",
+                "for /L %i in (1,1,2000) do @echo 0123456789012345678901234567890123456789012345678 1>&2",
+            ]);
+            command
+        } else {
+            let mut command = Command::new("sh");
+            command.args([
+                "-c",
+                "head -c 100000 /dev/zero | tr '\\0' 'x' 1>&2; echo end",
+            ]);
+            command
+        };
+        let output = capture(loud, None, Arc::new(AtomicBool::new(false))).unwrap();
+        assert_eq!(output.code, 0);
+        assert!(output.stderr_truncated);
+        assert_eq!(output.stderr.len(), STDERR_LIMIT);
+        assert!(!output.truncated && !output.output_incomplete);
+    }
+
+    #[test]
+    fn a_run_without_a_deadline_ends_only_when_cancelled() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            flag.store(true, Ordering::Relaxed);
+        });
+        let start = Instant::now();
+        assert_eq!(
+            capture_until_cancelled(long_running(), None, cancel).unwrap_err(),
+            "Cancelled"
+        );
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     /// A real, end-to-end proof that cancellation still actually terminates a
