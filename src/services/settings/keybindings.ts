@@ -15,8 +15,7 @@
  * ```
  *
  * - **Preferences only, user scope.** A keybinding is the person's, the same in every workspace,
- *   like `editor.zoom`; there is no per-workspace keymap. (The native keymap enforcement surface
- *   -- `ide-config/keymap.rs` -- stays the runtime owner; this store only records the preference.)
+ *   like `editor.zoom`; there is no per-workspace keymap. The command registry applies them.
  * - **Never trusted.** The stored record is validated on load: a binding whose key is not a valid
  *   shortcut, or whose command id is not a string, is dropped and reported once; an override for a
  *   command this build does not know is kept untouched (an extension's command may return). A
