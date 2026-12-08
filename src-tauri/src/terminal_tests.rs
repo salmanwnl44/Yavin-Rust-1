@@ -2255,3 +2255,61 @@ fn capture_real_task_tool_output() {
     .unwrap();
     let _ = std::fs::remove_dir_all(&work);
 }
+
+/// TERM-3: a profile's variables are filled in, as the protocol has always said they are.
+#[test]
+fn a_profile_variable_can_be_written_in_terms_of_another() {
+    let inherited = |name: &str| match name {
+        "PATH" | "Path" => Some("C:/Windows".to_string()),
+        "HOME" => Some("/home/me".to_string()),
+        _ => None,
+    };
+    let env = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect()
+    };
+    let value_of = |out: &[(String, String)], name: &str| {
+        out.iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.clone())
+            .unwrap()
+    };
+
+    // Windows: %NAME% and ${NAME}; before, PATH became the literal text "%PATH%;C:/tools".
+    let windows = expanded_env(
+        &env(&[
+            ("TOOLS", "C:/tools"),
+            ("PATH", "%PATH%;%tools%/bin"),
+            ("BOTH", "${TOOLS}|%TOOLS%"),
+            ("UNKNOWN", "%NOT_SET%;${NOT_SET}"),
+            ("PLAIN", "100% sure, $5 and a lone %"),
+        ]),
+        true,
+        inherited,
+    );
+    assert_eq!(value_of(&windows, "PATH"), "C:/Windows;C:/tools/bin");
+    assert_eq!(value_of(&windows, "BOTH"), "C:/tools|C:/tools");
+    // A name set nowhere stays as written, so the mistake can be seen.
+    assert_eq!(value_of(&windows, "UNKNOWN"), "%NOT_SET%;${NOT_SET}");
+    assert_eq!(value_of(&windows, "PLAIN"), "100% sure, $5 and a lone %");
+
+    // Elsewhere only ${NAME}, names are case-sensitive, and an earlier entry wins over the
+    // inherited value. Order matters: a later entry is not visible to an earlier one.
+    let unix = expanded_env(
+        &env(&[
+            ("FIRST", "${SECOND}"),
+            ("SECOND", "two"),
+            ("HOME", "/srv"),
+            ("WHERE", "${HOME}/bin:%HOME%:${home}"),
+        ]),
+        false,
+        inherited,
+    );
+    assert_eq!(value_of(&unix, "FIRST"), "${SECOND}");
+    assert_eq!(value_of(&unix, "WHERE"), "/srv/bin:%HOME%:${home}");
+    // Nothing is dropped or reordered.
+    assert_eq!(unix.len(), 4);
+    assert_eq!(unix[1], ("SECOND".to_string(), "two".to_string()));
+}
