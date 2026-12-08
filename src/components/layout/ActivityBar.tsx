@@ -8,6 +8,7 @@ export function ActivityBar({
   onOpenSettings,
   onOpenAccounts = onOpenSettings,
   extensionTabs = [],
+  showLocalHistory = false,
 }: {
   activeTab: string;
   /** Extensions' own Activity Bar containers (IDE-08): `ext:<containerId>` tabs, a generic icon. */
@@ -18,6 +19,8 @@ export function ActivityBar({
   onSelectTab: (tab: string) => void;
   /** The gear: the Settings view (Ctrl+,). */
   onOpenSettings: () => void;
+  /** Local History is unfinished (nothing records history yet): shown only when asked for. */
+  showLocalHistory?: boolean;
   /** The account button; there are no accounts yet. */
   onOpenAccounts?: () => void;
 }) {
@@ -169,7 +172,7 @@ export function ActivityBar({
   ];
 
   const tabs = [
-    ...topTabs,
+    ...topTabs.filter((tab) => showLocalHistory || tab.id !== "history"),
     ...extensionTabs.map((tab) => ({
       id: tab.id,
       name: tab.title,

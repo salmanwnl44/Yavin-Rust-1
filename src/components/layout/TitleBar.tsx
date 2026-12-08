@@ -10,6 +10,7 @@ export function TitleBar({
   onToggleAI,
   onOpenCommandPalette,
   isAIOpen,
+  showAI = false,
   commands,
   onError,
 }: {
@@ -18,6 +19,8 @@ export function TitleBar({
   onToggleAI: () => void;
   onOpenCommandPalette: () => void;
   isAIOpen: boolean;
+  /** The AI panel has no provider behind it yet; its toggle is shown only when asked for. */
+  showAI?: boolean;
   commands: AppCommand[];
   onError: (error: unknown) => void;
 }) {
@@ -127,29 +130,31 @@ export function TitleBar({
 
       {/* Right: Layout Actions & Custom Native Window Controls */}
       <div className="flex items-center gap-1.5" data-tauri-drag-region>
-        {/* AI Assistant Pill Toggle */}
-        <button
-          onClick={onToggleAI}
-          className={`flex items-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-medium border transition-all ${
-            isAIOpen
-              ? "border-indigo-500/60 bg-indigo-950/50 text-indigo-200 shadow-[0_0_12px_rgba(99,102,241,0.3)]"
-              : "border-[#202020] bg-[#0c0c0c] text-zinc-300 hover:border-[#383838] hover:text-white"
-          }`}
-          title="Toggle Yavin AI Assistant"
-        >
-          <svg
-            width="12"
-            height="12"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2"
-            className={isAIOpen ? "text-indigo-400" : "text-zinc-400"}
+        {/* AI Assistant Pill Toggle: only when the unfinished panel is asked for. */}
+        {showAI && (
+          <button
+            onClick={onToggleAI}
+            className={`flex items-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-medium border transition-all ${
+              isAIOpen
+                ? "border-indigo-500/60 bg-indigo-950/50 text-indigo-200 shadow-[0_0_12px_rgba(99,102,241,0.3)]"
+                : "border-[#202020] bg-[#0c0c0c] text-zinc-300 hover:border-[#383838] hover:text-white"
+            }`}
+            title="Toggle Yavin AI Assistant"
           >
-            <path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3L12 3z" />
-          </svg>
-          <span className="hidden sm:inline">AI Assistant</span>
-        </button>
+            <svg
+              width="12"
+              height="12"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              className={isAIOpen ? "text-indigo-400" : "text-zinc-400"}
+            >
+              <path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3L12 3z" />
+            </svg>
+            <span className="hidden sm:inline">AI Assistant</span>
+          </button>
+        )}
 
         {/* Layout Toggles */}
         <button
