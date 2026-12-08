@@ -295,6 +295,10 @@ export function createSessionCoordinator(options: SessionCoordinatorOptions) {
         )
         .finally(() => {
           if (state === "saving") move("active");
+          // A change made while this write was on its way (ED-10): its timer fired during the
+          // write, found the session saving, and was spent -- leaving the change unsaved, with
+          // nothing to write it until something else changed. It is written now.
+          if (dirty && !timer && state === "active") timer = setTimeout(() => void write(), delay);
         });
       return writing;
     };

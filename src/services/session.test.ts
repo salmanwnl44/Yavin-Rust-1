@@ -64,16 +64,30 @@ test("views and the layout are read back, and damaged entries of them drop out",
         ],
         layout: { sidebarView: "debug", sidebarOpen: true, panelOpen: true },
       },
-      { folder: "/other", files: [], layout: { sidebarView: "<script>" } },
+      { folder: "/other", files: [], layout: { sidebarView: "<script>", sidebarOpen: false } },
+      {
+        folder: "/ext",
+        files: [],
+        layout: { sidebarView: "ext:acme.probe-view", panelOpen: true },
+      },
+      { folder: "/none", files: [], layout: "nonsense" },
     ],
   });
-  const [work, other] = session.workspaces;
+  const [work, other, ext, none] = session.workspaces;
   assert.equal(work.workspaceId, "file:///work");
   assert.deepEqual(
     work.views?.map((view) => [view.file, view.line, view.column]),
     [["/work/a.ts", 4, 2]],
   );
   assert.deepEqual(work.layout, { sidebarView: "debug", sidebarOpen: true, panelOpen: true });
-  assert.equal(other.layout, null);
+  // ED-10: a view that cannot be one falls back alone; the rest of the layout is kept.
+  assert.deepEqual(other.layout, { sidebarView: "explorer", sidebarOpen: false, panelOpen: false });
+  // An extension's own view is a view.
+  assert.deepEqual(ext.layout, {
+    sidebarView: "ext:acme.probe-view",
+    sidebarOpen: true,
+    panelOpen: true,
+  });
+  assert.equal(none.layout, null);
   assert.equal(other.workspaceId, undefined);
 });
