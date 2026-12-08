@@ -316,14 +316,25 @@ test("an editor following its document to a new key takes focus only if it had i
 test("changedSpan finds the same span as a character-by-character comparison, at any size", () => {
   const naive = (before: string, after: string) => {
     const shorter = Math.min(before.length, after.length);
+    const high = (text: string, at: number) => /[\uD800-\uDBFF]/.test(text[at] ?? "");
+    const low = (text: string, at: number) => /[\uDC00-\uDFFF]/.test(text[at] ?? "");
     let prefix = 0;
     while (prefix < shorter && before[prefix] === after[prefix]) prefix++;
+    // LANG-2: never inside a surrogate pair of either text.
+    if (prefix > 0 && high(before, prefix - 1) && (low(before, prefix) || low(after, prefix)))
+      prefix--;
     let suffix = 0;
     while (
       suffix < shorter - prefix &&
       before[before.length - 1 - suffix] === after[after.length - 1 - suffix]
     )
       suffix++;
+    if (
+      suffix > 0 &&
+      low(before, before.length - suffix) &&
+      (high(before, before.length - suffix - 1) || high(after, after.length - suffix - 1))
+    )
+      suffix--;
     return {
       start: prefix,
       end: before.length - suffix,

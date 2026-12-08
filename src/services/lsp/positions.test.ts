@@ -152,3 +152,39 @@ test("rapid edits: a thousand keystrokes stay in step, and converting is fast", 
   assert.equal(server, client);
   assert.ok(performance.now() - started < 2000);
 });
+
+// U+1F600 and U+1F601 are both the high surrogate D83D and then a different low one. Compared
+// by UTF-16 unit, an edit between two of them has a common prefix that ends inside a character.
+test("LANG-2 an edit between characters that share a surrogate is whole characters in every encoding", () => {
+  const grin = String.fromCodePoint(0x1f600);
+  const beam = String.fromCodePoint(0x1f601);
+  const lone = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+  const cases: [string, string][] = [
+    [grin + grin, grin + beam + grin], // inserted between two
+    [grin + beam + grin, grin + grin], // removed from between two
+    [`a${grin}b`, `a${beam}b`], // one replaced by another
+    [`${grin}\n${grin}`, `${grin}\n${beam}${grin}`],
+    [grin, grin + beam], // appended
+    [beam + grin, grin], // removed from the front
+  ];
+  for (const [before, after] of cases)
+    for (const encoding of ["utf-16", "utf-8", "utf-32"] as const) {
+      const change = incrementalChange(before, after, encoding)!;
+      const where = `${JSON.stringify(before)} -> ${JSON.stringify(after)} (${encoding})`;
+      assert.equal(lone.test(change.text), false, `half a character sent: ${where}`);
+      assert.equal(
+        applyTextEdits(before, [{ range: change.range, newText: change.text }], encoding),
+        after,
+        where,
+      );
+    }
+  // The first case, exactly: the new character goes in after the first one, whole.
+  assert.deepEqual(incrementalChange(grin + grin, grin + beam + grin, "utf-8"), {
+    range: { start: { line: 0, character: 4 }, end: { line: 0, character: 4 } },
+    text: beam,
+  });
+  assert.deepEqual(incrementalChange(grin + grin, grin + beam + grin, "utf-16"), {
+    range: { start: { line: 0, character: 2 }, end: { line: 0, character: 2 } },
+    text: beam,
+  });
+});

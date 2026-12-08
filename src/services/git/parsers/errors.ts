@@ -104,6 +104,25 @@ const failures: [RegExp, string][] = [
  * Turns Git's stderr into something the user can act on, keeping the original text so
  * nothing is hidden. Unrecognized failures are passed through untouched.
  */
+/** The most of standard output that is quoted in a failure. */
+const MAX_FAILURE_OUTPUT = 4000;
+
+/**
+ * What a failed Git command said, as `describeGitError` reads it (`Git: ...`).
+ *
+ * Git does not put every failure on standard error. A merge, a `pull --no-rebase` or a
+ * `stash pop` that conflicts exits 1 with "CONFLICT ... Automatic merge failed" on standard
+ * output and nothing on standard error; so does a commit with nothing to commit. Reading
+ * standard error alone turned all of those into "The Git operation failed." with no guidance.
+ * Standard error comes first when there is any; standard output follows, its end kept when it is
+ * long (the reason is the last thing Git prints).
+ */
+export function gitFailureText(output: { stdout: string; stderr: string }): string {
+  const said = output.stdout.trim();
+  const tail = said.length > MAX_FAILURE_OUTPUT ? `...${said.slice(-MAX_FAILURE_OUTPUT)}` : said;
+  return `Git: ${[output.stderr.trim(), tail].filter(Boolean).join("\n")}`;
+}
+
 export function describeGitError(error: unknown): string {
   const raw = String(error instanceof Error ? error.message : error)
     .replace(/^Error:\s*/, "")
