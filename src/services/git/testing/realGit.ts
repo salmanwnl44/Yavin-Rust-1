@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Repository } from "../repository.ts";
@@ -18,6 +18,31 @@ interface Invoker {
 
 const roots = new Map<string, string>();
 let installed = false;
+
+/**
+ * The environment every Git process in a test runs with: the machine's global and system
+ * configuration are switched off, so a fixture behaves the same on a developer's machine as on
+ * a CI runner. Without this a developer's global `user.name`, `core.autocrlf` or
+ * `commit.gpgsign` leaked into the fixtures -- the identity test passed only where no global
+ * identity existed.
+ */
+let isolated: NodeJS.ProcessEnv | undefined;
+function gitEnv(): NodeJS.ProcessEnv {
+  if (!isolated) {
+    const home = mkdtempSync(join(tmpdir(), "yavin-git-home-"));
+    const empty = join(home, "gitconfig");
+    writeFileSync(empty, "");
+    process.once("exit", () => rmSync(home, { recursive: true, force: true }));
+    isolated = {
+      ...process.env,
+      LC_ALL: "C",
+      GIT_TERMINAL_PROMPT: "0",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: empty,
+    };
+  }
+  return isolated;
+}
 
 /**
  * Per-command replacements for tests that need a native command to misbehave (for
@@ -56,6 +81,7 @@ function install() {
           const top = spawnSync("git", ["rev-parse", "--show-toplevel"], {
             cwd: path,
             encoding: "utf8",
+            env: gitEnv(),
           });
           if (top.status !== 0) throw new Error(`Not a Git repository: ${path}`);
           const root = top.stdout.trim();
@@ -70,6 +96,7 @@ function install() {
           const top = spawnSync("git", ["rev-parse", "--show-toplevel"], {
             cwd,
             encoding: "utf8",
+            env: gitEnv(),
           });
           return top.status === 0 && top.stdout.trim().toLowerCase() === cwd.toLowerCase()
             ? "ready"
@@ -87,7 +114,7 @@ function install() {
             cwd,
             input: (args.input as string | undefined) ?? undefined,
             encoding: "utf8",
-            env: { ...process.env, LC_ALL: "C", GIT_TERMINAL_PROMPT: "0" },
+            env: gitEnv(),
           });
           return {
             stdout: result.stdout ?? "",
@@ -109,7 +136,7 @@ function install() {
 
 /** Runs `git` directly (for building fixtures and for ground truth). */
 export function git(cwd: string, ...args: string[]): string {
-  const result = spawnSync("git", args, { cwd, encoding: "utf8" });
+  const result = spawnSync("git", args, { cwd, encoding: "utf8", env: gitEnv() });
   if (result.status !== 0) throw new Error(`git ${args.join(" ")}: ${result.stderr}`);
   return result.stdout;
 }

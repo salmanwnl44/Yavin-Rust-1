@@ -162,6 +162,7 @@ import {
   MARKETPLACE_RECOMMENDATIONS,
 } from "./services/extensions/marketplace/setup";
 import { APP_VERSION } from "./appVersion";
+import { PREVIEW_AI_ASSISTANT, PREVIEW_LOCAL_HISTORY } from "./services/previewFeatures";
 import { ExtensionError } from "./services/extensions/errors";
 import { registryRefusal, registryTrust } from "./services/extensions/marketplace/registryTrust";
 import { discoverInstalledOnce } from "./services/extensions/discovery";
@@ -1669,6 +1670,24 @@ export default function App() {
     () => settings.get(MARKETPLACE_RECOMMENDATIONS, null),
     () => settings.get(MARKETPLACE_RECOMMENDATIONS, null),
   );
+  // Unfinished features, off unless the user turns them on (previewFeatures.ts).
+  const showLocalHistory = useSyncExternalStore(
+    (listener) => settings.subscribe(null, listener),
+    () => settings.get(PREVIEW_LOCAL_HISTORY, null),
+    () => settings.get(PREVIEW_LOCAL_HISTORY, null),
+  );
+  const showAI = useSyncExternalStore(
+    (listener) => settings.subscribe(null, listener),
+    () => settings.get(PREVIEW_AI_ASSISTANT, null),
+    () => settings.get(PREVIEW_AI_ASSISTANT, null),
+  );
+  // A hidden feature is not left showing: a restored layout may name the Local History view.
+  useEffect(() => {
+    if (!showLocalHistory && activeActivityTab === "history") setActiveActivityTab("explorer");
+  }, [showLocalHistory, activeActivityTab]);
+  useEffect(() => {
+    if (!showAI) setIsAIOpen(false);
+  }, [showAI]);
   /** The extension whose page is open in the editor area, if any. */
   const [extensionPage, setExtensionPage] = useState<string | null>(null);
   /** The command palette's last request to the Extensions view. */
@@ -3395,13 +3414,17 @@ export default function App() {
       checked: isTerminalOpen,
       run: () => showTerminal((prev) => !prev),
     },
-    {
-      id: "view.ai",
-      menu: "View",
-      label: "AI Assistant Panel",
-      checked: isAIOpen,
-      run: () => setIsAIOpen((prev) => !prev),
-    },
+    ...(showAI
+      ? [
+          {
+            id: "view.ai",
+            menu: "View" as const,
+            label: "AI Assistant Panel",
+            checked: isAIOpen,
+            run: () => setIsAIOpen((prev) => !prev),
+          },
+        ]
+      : []),
     {
       id: "view.wrap",
       menu: "View",
@@ -4191,6 +4214,7 @@ export default function App() {
           onToggleAI={() => setIsAIOpen((prev) => !prev)}
           onOpenCommandPalette={() => openPalette("files")}
           isAIOpen={isAIOpen}
+          showAI={showAI}
           commands={commands}
           onError={reportError}
         />
@@ -4200,6 +4224,7 @@ export default function App() {
           {/* Leftmost Activity Bar */}
           <ActivityBar
             activeTab={activeActivityTab}
+            showLocalHistory={showLocalHistory}
             extensionTabs={extensionSnapshot.viewContainers.map((container) => ({
               id: `ext:${container.id}`,
               title: container.title,
@@ -4341,7 +4366,7 @@ export default function App() {
           <LocalHistoryPanel
             key={`history:${workspacePath}`}
             service={workspace.services.localGit}
-            visible={isSidebarOpen && activeActivityTab === "history"}
+            visible={showLocalHistory && isSidebarOpen && activeActivityTab === "history"}
             onDiff={setDiff}
             onChanged={reconcileWorkspace}
           />
@@ -4596,7 +4621,7 @@ export default function App() {
           </div>
 
           {/* Right AI Drawer */}
-          {isAIOpen && <AIAssistantPanel onClose={() => setIsAIOpen(false)} />}
+          {showAI && isAIOpen && <AIAssistantPanel onClose={() => setIsAIOpen(false)} />}
 
           {/* WS14/WS15: the shared hierarchy drawer (call or type) — the editor stays visible so
               navigating a node updates it. onNavigate converts the LSP (0-based) item location to

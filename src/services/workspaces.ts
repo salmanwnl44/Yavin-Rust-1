@@ -15,6 +15,7 @@ import type { TerminalUi } from "./terminalUi.ts";
 import { createProfileRegistry } from "./terminalProfiles.ts";
 import { createTerminalSettings } from "./terminalSettings.ts";
 import { createSettingsRegistry } from "./settings/settings.ts";
+import { PREVIEW_SETTING_LIST } from "./previewFeatures.ts";
 import { createKeybindingsStore } from "./settings/keybindings.ts";
 import { commandRegistry } from "./commandRegistry.ts";
 import { ICON_THEME_SETTING, iconThemes } from "./extensions/iconThemes.ts";
@@ -145,6 +146,7 @@ export const settings = createSettingsRegistry([
   ...MARKETPLACE_SETTING_LIST,
   ...HOST_RESOURCE_SETTING_LIST,
   ICON_THEME_SETTING,
+  ...PREVIEW_SETTING_LIST,
 ]);
 
 /**
