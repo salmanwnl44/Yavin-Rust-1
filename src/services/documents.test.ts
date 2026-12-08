@@ -912,3 +912,61 @@ test("a file marked read-only on disk opens as read-only, and a reload sees it c
   assert.equal((await failing.open("/w/d.ts"))?.readOnly, false);
   assert.equal(failing.createUntitled().readOnly, false);
 });
+
+test("ED-5 a disk read begun before a save cannot put the pre-save text back", async () => {
+  const fake = fakeDisk({ "/w/a.ts": "old" });
+  // This disk answers a read with what the file held when the read began, as a real one does.
+  let release: (() => void) | null = null;
+  let held = false;
+  const io: DocumentIO = {
+    ...fake.io,
+    async read(path) {
+      const text = fake.disk.get(path);
+      if (held) await new Promise<void>((resolve) => (release = resolve));
+      if (text === undefined) throw new Error("The system cannot find the file specified.");
+      return text;
+    },
+  };
+  const docs = createDocumentService(io);
+  const doc = (await docs.open("/w/a.ts"))!;
+  docs.edit("/w/a.ts", "new");
+
+  // A watcher event (or a re-check after a Git operation) starts reading the file...
+  held = true;
+  const checking = docs.revalidate();
+  await flush();
+  held = false;
+  // ...and the user saves, which finishes first.
+  await docs.save("/w/a.ts");
+  assert.equal(fake.disk.get("/w/a.ts"), "new");
+
+  // The read comes back with the text from before the save.
+  release!();
+  await checking;
+  await flush();
+  assert.equal(doc.text, "new", "the editor still shows what was saved");
+  assert.equal(documentStatus(doc), "clean");
+  // And the next edit saves without a false conflict.
+  docs.edit("/w/a.ts", "newer");
+  await docs.save("/w/a.ts");
+  assert.equal(fake.disk.get("/w/a.ts"), "newer");
+});
+
+test("ED-5 a rescan does not call a briefly locked file deleted", async () => {
+  const { docs, failures, disk } = setup({ "/w/a.ts": "a", "/w/b.ts": "b" });
+  const locked = (await docs.open("/w/a.ts"))!;
+  const removed = (await docs.open("/w/b.ts"))!;
+  failures.read.add("/w/a.ts");
+  disk.delete("/w/b.ts");
+  await docs.applyResourceChanges([], ["/w"]);
+  // Held by a build or a scanner: unreadable for now, not gone, and not made dirty.
+  assert.equal(locked.external?.kind, "unreadable");
+  assert.equal(locked.dirty, false);
+  // Really not there: deleted, as before.
+  assert.equal(removed.external?.kind, "deleted");
+  // Once it can be read again, nothing is left to resolve.
+  failures.read.delete("/w/a.ts");
+  await docs.applyResourceChanges([], ["/w"]);
+  assert.equal(locked.external, null);
+  assert.equal(documentStatus(locked), "clean");
+});
