@@ -48,6 +48,8 @@ jobs:
           cache-dependency-path: package-lock.json
       - run: npm ci
       - run: npm run format:check
+      # The extension host's JavaScript, assembled as the host assembles it (HOST-11).
+      - run: node scripts/check-host-js.mjs
       - run: npm test
       - run: npm run build
 
