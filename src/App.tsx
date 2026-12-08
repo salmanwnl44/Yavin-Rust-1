@@ -163,6 +163,7 @@ import {
 } from "./services/extensions/marketplace/setup";
 import { APP_VERSION } from "./appVersion";
 import { PREVIEW_AI_ASSISTANT, PREVIEW_LOCAL_HISTORY } from "./services/previewFeatures";
+import { saveAllProblem, saveEach } from "./services/saveAll";
 import { ExtensionError } from "./services/extensions/errors";
 import { registryRefusal, registryTrust } from "./services/extensions/marketplace/registryTrust";
 import { discoverInstalledOnce } from "./services/extensions/discovery";
@@ -3143,16 +3144,24 @@ export default function App() {
       run: async () => {
         if (documents.anySaving()) throw new Error("A save is already in progress.");
         const dirtyTabs = tabs.filter((tab) => tab.dirty);
-        // Files first, in tab order; then each untitled document asks where it goes.
-        for (const tab of dirtyTabs)
-          if (documents.get(tab.path)?.source.kind === "disk") await documents.save(tab.path);
-        for (const tab of dirtyTabs)
-          if (documents.get(tab.path)?.source.kind === "untitled") await saveAs(tab.path);
+        // Files first, in tab order; then each untitled document asks where it goes. Each is
+        // saved on its own (ED-6): one that cannot be does not leave the rest unsaved.
+        const kindOf = (path: string) => documents.get(path)?.source.kind;
+        const outcome = await saveEach([
+          ...dirtyTabs
+            .filter((tab) => kindOf(tab.path) === "disk")
+            .map((tab) => ({ name: tab.name, save: () => documents.save(tab.path) })),
+          ...dirtyTabs
+            .filter((tab) => kindOf(tab.path) === "untitled")
+            .map((tab) => ({ name: tab.name, save: () => saveAs(tab.path) })),
+        ]);
         // Every other write path (single save, hunk reconcile, every Explorer
         // op) already bumps this once its own writes settle; Save All omitted
         // it, leaving Git status to fall back entirely on the ~300ms watcher
         // latency instead of the immediate trigger every other path gets.
         if (dirtyTabs.length) bumpGitRevision();
+        const problem = saveAllProblem(outcome);
+        if (problem) throw new Error(problem);
       },
     },
     {
