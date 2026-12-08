@@ -5,7 +5,11 @@ name: Checks
 # a job skipped or cancelled counts as failed. Release tags (v*) also run the security mutation
 # proofs and the packaged-installer tests. No job here has any signing secret.
 on:
+  # Branches are checked through their pull request; a push runs the checks only on main and on
+  # release tags. (Before, every push to a branch with a pull request ran everything twice.)
   push:
+    branches: [main]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
   # Daily: the deployed registry's signature, freshness and expiry (the monitor).
@@ -14,6 +18,12 @@ on:
 
 permissions:
   contents: read
+
+# A newer push to the same pull request replaces the run before it. Runs on main and on tags are
+# never cancelled.
+concurrency:
+  group: checks-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
   run:
