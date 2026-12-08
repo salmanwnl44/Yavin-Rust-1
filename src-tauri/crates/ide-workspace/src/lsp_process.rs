@@ -27,7 +27,68 @@ pub trait ServerEvents: Send + Sync + 'static {
 /// ends when the last of it -- this, its reader -- is gone: its job closes.)
 pub struct ServerProcess {
     child: Arc<Mutex<Process>>,
-    stdin: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
+    /// Messages on their way to the server, in the order they were sent. A thread of its own
+    /// writes them (`run`), so a server that has stopped reading blocks that thread and nothing
+    /// else: not the caller of `send`, and never `stop`. `None` once stopped.
+    outbox: Mutex<Option<std::sync::mpsc::SyncSender<Vec<u8>>>>,
+}
+
+/// The most messages that may wait for a server to read them. A server this far behind is not
+/// coming back: it is ended, and the session with it, since dropping one message (an edit, say)
+/// would leave it wrong about every document from then on.
+pub const MAX_WAITING_MESSAGES: usize = 4096;
+
+/// The listed servers, and the sessions whose exit came before their listing.
+type RunningState = (
+    std::collections::HashMap<u32, Arc<ServerProcess>>,
+    std::collections::HashSet<u32>,
+);
+
+/// The servers that are running, by session number.
+///
+/// A server is added after it has started, and its exit is reported from a thread of its own --
+/// which, for a server that ends at once, can be before it was added. That order is remembered
+/// (`ended` before `add`), so such a server is never left listed as running.
+#[derive(Default)]
+pub struct Running {
+    state: Mutex<RunningState>,
+}
+
+impl Running {
+    /// Lists `process` as session `session`, unless it has already ended.
+    pub fn add(&self, session: u32, process: ServerProcess) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.1.remove(&session) {
+            state.0.insert(session, Arc::new(process));
+        }
+    }
+
+    /// Session `session` has ended (its exit was reported).
+    pub fn ended(&self, session: u32) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.0.remove(&session).is_none() {
+            state.1.insert(session);
+        }
+    }
+
+    pub fn get(&self, session: u32) -> Option<Arc<ServerProcess>> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.0.get(&session).cloned()
+    }
+
+    /// Every running server, no longer listed: for stopping them all.
+    pub fn take_all(&self) -> Vec<Arc<ServerProcess>> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.0.drain().map(|(_, process)| process).collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 /// The process behind a server: an ordinary child, or one in an OS sandbox (EXT-10).
@@ -365,29 +426,59 @@ impl ServerProcess {
             events.exit(wait_for_exit(&watched), broken);
         });
 
+        let outbox = stdin.map(|mut pipe| {
+            let (outbox, waiting) = std::sync::mpsc::sync_channel::<Vec<u8>>(MAX_WAITING_MESSAGES);
+            std::thread::spawn(move || {
+                // Ends when `stop` drops the other end, or when the server's input has closed:
+                // a write to a process that was ended fails rather than waits.
+                for message in waiting {
+                    if pipe
+                        .write_all(&message)
+                        .and_then(|()| pipe.flush())
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            outbox
+        });
         ServerProcess {
             child,
-            stdin: Arc::new(Mutex::new(stdin)),
+            outbox: Mutex::new(outbox),
         }
     }
 
-    /// Writes one message, framed. Fails once the server has gone.
+    /// Hands one message, framed, to the writer; messages reach the server in the order they
+    /// were sent. Never waits for the server. Fails once the server has gone -- and ends a
+    /// server that has left `MAX_WAITING_MESSAGES` unread.
     pub fn send(&self, body: &str) -> Result<(), String> {
-        let mut stdin = self.stdin.lock().map_err(|e| e.to_string())?;
-        let pipe = stdin.as_mut().ok_or("The language server has stopped.")?;
-        pipe.write_all(&frame(body))
-            .and_then(|()| pipe.flush())
-            .map_err(|e| format!("The language server has stopped: {e}"))
+        use std::sync::mpsc::TrySendError;
+        let sent = {
+            let outbox = self.outbox.lock().map_err(|e| e.to_string())?;
+            let outbox = outbox.as_ref().ok_or("The language server has stopped.")?;
+            outbox.try_send(frame(body))
+        };
+        match sent {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Disconnected(_)) => Err("The language server has stopped.".into()),
+            Err(TrySendError::Full(_)) => {
+                self.stop();
+                Err("The language server stopped reading and was ended.".into())
+            }
+        }
     }
 
     /// Ends the process and everything it started. The exit is still reported, once, by the
     /// reader thread when the output closes.
     pub fn stop(&self) {
-        if let Ok(mut stdin) = self.stdin.lock() {
-            stdin.take();
-        }
+        // The process first: that is what unblocks a writer waiting on a server that is not
+        // reading. Neither lock is ever held across a write, so neither can be waited on.
         if let Ok(mut child) = self.child.lock() {
             child.end();
+        }
+        if let Ok(mut outbox) = self.outbox.lock() {
+            outbox.take();
         }
     }
 
@@ -691,6 +782,130 @@ setInterval(() => {}, 1000);"#,
         assert!(exit.starts_with("exit "), "{exit}");
         assert!(started.elapsed() < Duration::from_secs(8));
         assert!(idle.send("{}").is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A server that never reads its input (suspended in a debugger, deadlocked): the pipe to it
+    /// fills, and a write waits for ever. That wait held the lock `stop` needed, so stopping the
+    /// server -- and with it closing Yavin -- waited for ever too.
+    #[test]
+    fn a_server_that_is_not_reading_blocks_neither_send_nor_stop() {
+        let Some(node) = node() else { return };
+        let dir = temp("deaf");
+        std::fs::write(dir.join("idle.js"), "setInterval(() => {}, 1000);").unwrap();
+        let (sender, received) = mpsc::channel();
+        let deaf = ServerProcess::spawn(
+            &node,
+            &["idle.js"],
+            &dir,
+            Arc::new(Recorder(Mutex::new(sender))),
+        )
+        .unwrap();
+        // Far more than any pipe holds: 64 MiB.
+        let big = format!("\"{}\"", "x".repeat(1024 * 1024));
+        let started = Instant::now();
+        for _ in 0..64 {
+            deaf.send(&big).unwrap();
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "send waited for the server: {:?}",
+            started.elapsed()
+        );
+        let stopping = Instant::now();
+        deaf.stop();
+        assert!(
+            stopping.elapsed() < Duration::from_secs(5),
+            "stop waited for the server: {:?}",
+            stopping.elapsed()
+        );
+        let exit = received.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(exit.starts_with("exit "), "{exit}");
+        assert!(deaf.send("{}").is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A server that ends at once reports its exit before `spawn`'s caller has listed it.
+    #[test]
+    fn a_server_whose_exit_is_reported_before_it_is_listed_is_not_left_listed() {
+        let Some(node) = node() else { return };
+        let dir = temp("early");
+        std::fs::write(dir.join("idle.js"), "setInterval(() => {}, 1000);").unwrap();
+        let spawn = || {
+            let (sender, _received) = mpsc::channel();
+            ServerProcess::spawn(
+                &node,
+                &["idle.js"],
+                &dir,
+                Arc::new(Recorder(Mutex::new(sender))),
+            )
+            .unwrap()
+        };
+        let running = Running::default();
+        // The exit first, then the listing: nothing is listed, and nothing is remembered.
+        let early = spawn();
+        early.stop();
+        running.ended(7);
+        running.add(7, early);
+        assert!(running.get(7).is_none() && running.is_empty());
+        // The usual order.
+        running.add(8, spawn());
+        assert_eq!(running.len(), 1);
+        running.get(8).unwrap().stop();
+        running.ended(8);
+        assert!(running.is_empty());
+        // A number is used once, but one that were reused would be listed again.
+        running.add(7, spawn());
+        assert_eq!(running.len(), 1);
+        for process in running.take_all() {
+            process.stop();
+        }
+        assert!(running.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn messages_reach_the_server_in_the_order_they_were_sent() {
+        let Some(node) = node() else { return };
+        let dir = temp("order");
+        // Echoes every framed body it reads back as one framed message.
+        std::fs::write(
+            dir.join("echo.js"),
+            r#"let buffer = Buffer.alloc(0);
+process.stdin.on("data", (chunk) => {
+  buffer = Buffer.concat([buffer, chunk]);
+  for (;;) {
+    const end = buffer.indexOf("\r\n\r\n");
+    if (end < 0) return;
+    const length = Number(/Content-Length: (\d+)/i.exec(buffer.subarray(0, end).toString())[1]);
+    if (buffer.length < end + 4 + length) return;
+    const body = buffer.subarray(end + 4, end + 4 + length);
+    buffer = buffer.subarray(end + 4 + length);
+    process.stdout.write(`Content-Length: ${body.length}\r\n\r\n`);
+    process.stdout.write(body);
+  }
+});"#,
+        )
+        .unwrap();
+        let (sender, received) = mpsc::channel();
+        let echo = ServerProcess::spawn(
+            &node,
+            &["echo.js"],
+            &dir,
+            Arc::new(Recorder(Mutex::new(sender))),
+        )
+        .unwrap();
+        for n in 0..500 {
+            echo.send(&format!("{{\"n\":{n}}}")).unwrap();
+        }
+        for n in 0..500 {
+            let message = received.recv_timeout(Duration::from_secs(20)).unwrap();
+            assert!(
+                message.contains(&format!("{{\"n\":{n}}}")),
+                "{n}: {message}"
+            );
+        }
+        echo.stop();
         let _ = std::fs::remove_dir_all(dir);
     }
 
