@@ -108,6 +108,14 @@ pub mod job {
             }
         }
 
+        /// A job that groups processes so they can be ended together (`terminate`) but does not
+        /// end them when it closes: for a tool whose own leftovers are not Yavin's to end.
+        pub fn lasting() -> Option<Job> {
+            // SAFETY: a plain Win32 call; the handle it returns is owned by the `Job`.
+            let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            (!handle.is_null()).then_some(Job(handle))
+        }
+
         /// Puts `child` in the job; what it starts from now on is in the job too.
         pub fn assign(&self, child: &Child) -> bool {
             // SAFETY: both handles are live: the job's is owned here, the child's by `child`.
