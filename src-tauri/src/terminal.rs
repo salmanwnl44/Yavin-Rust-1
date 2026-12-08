@@ -487,7 +487,9 @@ pub fn open(
     command.env("TERM", "xterm-256color");
     command.env("COLORTERM", "truecolor");
     if let Some(profile) = &request.profile {
-        for (name, value) in &profile.env {
+        for (name, value) in
+            expanded_env(&profile.env, cfg!(windows), |name| std::env::var(name).ok())
+        {
             command.env(name, value);
         }
     }
@@ -1317,6 +1319,86 @@ pub fn terminal_stats(
     session_id: TerminalId,
 ) -> Option<StreamStats> {
     stats(&terminals, &session_id)
+}
+
+/// A profile's environment with its references filled in (TERM-3).
+///
+/// A profile's variables are ordered so that one "may be written in terms of an earlier one",
+/// but nothing ever expanded them: `PATH=%PATH%;C:\tools` replaced PATH with that literal
+/// text and the shell lost every program on it. `${NAME}` is expanded everywhere and
+/// `%NAME%` on Windows, from the profile's earlier entries first and then from the
+/// environment the shell inherits. A name that is set nowhere is left as written, so a typo
+/// is visible in the shell instead of silently becoming nothing.
+fn expanded_env(
+    env: &[(String, String)],
+    windows: bool,
+    inherited: impl Fn(&str) -> Option<String>,
+) -> Vec<(String, String)> {
+    let mut done: Vec<(String, String)> = Vec::with_capacity(env.len());
+    for (name, value) in env {
+        let lookup = |wanted: &str| {
+            done.iter()
+                .rev()
+                .find(|(earlier, _)| {
+                    if windows {
+                        earlier.eq_ignore_ascii_case(wanted)
+                    } else {
+                        earlier == wanted
+                    }
+                })
+                .map(|(_, value)| value.clone())
+                .or_else(|| inherited(wanted))
+        };
+        let expanded = expand_references(value, windows, lookup);
+        done.push((name.clone(), expanded));
+    }
+    done
+}
+
+/// One value's `${NAME}` (and, with `percent`, `%NAME%`) references replaced by `lookup`.
+fn expand_references(
+    value: &str,
+    percent: bool,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> String {
+    let is_name = |name: &str| {
+        !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '(' | ')'))
+    };
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(at) = rest.find(|c| c == '$' || (percent && c == '%')) {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        let (open, close) = if tail.starts_with("${") {
+            (2, '}')
+        } else if tail.starts_with('%') {
+            (1, '%')
+        } else {
+            out.push('$');
+            rest = &tail[1..];
+            continue;
+        };
+        let found = tail[open..]
+            .find(close)
+            .map(|end| (&tail[open..open + end], open + end + 1))
+            .filter(|(name, _)| is_name(name));
+        match found.and_then(|(name, used)| lookup(name).map(|value| (value, used))) {
+            Some((replacement, used)) => {
+                out.push_str(&replacement);
+                rest = &tail[used..];
+            }
+            // Not a reference, or a name set nowhere: kept as written.
+            None => {
+                out.push_str(&tail[..1]);
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 #[cfg(test)]
