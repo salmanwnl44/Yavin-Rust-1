@@ -1,8 +1,10 @@
 # Yavin IDE
 
-A **local-first, AI-native desktop IDE** built with React 19, TypeScript, Vite, Tailwind CSS 4, and Tauri 2. TypeScript owns the application logic and state; Rust provides native OS mechanics, scoped filesystem access, process isolation, and security enforcement. Monaco powers the editor; xterm.js + a custom `portable-pty`/ConPTY runtime power the terminal.
+A **local-first desktop IDE** built with React 19, TypeScript, Vite, Tailwind CSS 4, and Tauri 2. TypeScript owns the application logic and state; Rust provides native OS mechanics, scoped filesystem access, process isolation, and security enforcement. Monaco powers the editor; xterm.js + a custom `portable-pty`/ConPTY runtime power the terminal.
 
-> **Status:** active development. The core IDE (editor, terminal, language intelligence, Git, tasks, settings) is implemented and tested. The extension ecosystem and the C2 contained-server capability are **deferred/disabled** (not shipped). See [`ARCHITECTURE.md`](ARCHITECTURE.md) and the `*_DESIGN.md` / audit docs for details.
+> **Status:** active development. The core IDE (editor, terminal, language intelligence, Git, tasks, debugging, settings) and the extension system (marketplace, signed registry, sandboxed extension host) are implemented and tested. AI assistance is planned and not connected yet; the AI panel and the Local History view are unfinished and hidden unless turned on under Settings › Preview features. The C2 contained-server capability is **disabled** (not shipped).
+>
+> **Supported platform:** Windows 10/11 x64 only. The Unix code paths compile, but macOS and Linux builds are not supported yet: search is bound to a bundled `rg.exe`, and no extension code runs off Windows. See [`ARCHITECTURE.md`](ARCHITECTURE.md) and the `*_DESIGN.md` / audit docs for details.
 
 ---
 
@@ -78,7 +80,7 @@ npm run format:check           # Prettier
 - **TypeScript owns logic & state; Rust owns OS mechanics & isolation.**
 - **`ResourceId`** is the canonical resource identity; **`DocumentService`** is the single source of truth for document contents; **`EditorModelBridge`** is the Monaco↔document sync boundary.
 - Subprocesses (LSP, DAP, terminal) share one **process-containment** mechanism (Windows Job Object / Unix process groups).
-- Code execution (LSP, tasks, debugging, terminal) is gated behind **Workspace Trust**; the extension ecosystem and the C2 contained-server capability are **deferred and disabled** by default.
+- Code execution (LSP, tasks, debugging, terminal) is gated behind **Workspace Trust**; extension code runs in a separate sandboxed host; the C2 contained-server capability is **disabled** by default.
 
 Deeper references live in [`ARCHITECTURE.md`](ARCHITECTURE.md), [`PROCESS_CAPABILITY_DESIGN.md`](PROCESS_CAPABILITY_DESIGN.md), [`MENUS.md`](MENUS.md), and the `C2_*` / audit documents.
 

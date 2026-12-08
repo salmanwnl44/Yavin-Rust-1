@@ -1,5 +1,7 @@
 # Search and source control plan
 
+> **Historical.** This plan was written before search and source control were built. Its description of the "current" product (a textarea editor, a placeholder sidebar) no longer holds; see `ARCHITECTURE.md` for what exists now.
+
 Research date: 7 September 2026. This is a proposed implementation plan, based on official IDE documentation and inspection of Yavin's active code. No IDE runtime comparison or performance benchmark was conducted.
 
 ## Direction

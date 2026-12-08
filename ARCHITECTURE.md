@@ -19,7 +19,7 @@ Complex features belong in TypeScript. Add a Web Worker for expensive browser-sa
 - Workspace data comes from the native shell. Browser preview has no fabricated files or successful saves.
 - Save completion preserves dirty state when edits occur during the write. Rename/move/delete remap or remove descendant document paths.
 - Quick open uses actual workspace files and full paths. Git parsing is TypeScript and supports NUL-delimited names and rename records.
-- The active Cargo workspace contains only the Tauri application and `ide-workspace`. Unused editor/service dependencies and the opener plugin were removed.
+- The active Cargo workspace contains the Tauri application and four crates: `ide-workspace`, `ide-localgit`, `ide-terminal-protocol` and `ide-plugin-host`. Unused editor/service dependencies and the opener plugin were removed.
 - Tauri commands enforce the native-selected workspace boundary. The native folder dialog is the only operation that changes that boundary after initialization.
 - Saves use a sibling temporary file followed by replacement, without first deleting the original. Copy rejects existing destinations, self-descendants, and symbolic links encountered during recursion.
 - Production CSP is enabled; remote font requests have been removed. Window permissions remain local.
@@ -28,7 +28,7 @@ Complex features belong in TypeScript. Add a Web Worker for expensive browser-sa
 
 ## Preserved historical work
 
-The five excluded crates (`ide-core`, `ide-config`, `ide-syntax`, `ide-lsp`, `ide-dap`) and the inactive `search.rs`/`watcher.rs` are pre-existing, uncommitted work retained for reference. They are not compiled, linked, or maintained as part of the active application. Their old Cargo inheritance is not a supported standalone build. Do not extend them or reconnect complex Rust logic. Port useful behavior into TypeScript only when the corresponding feature is implemented. `ide-plugin-host`, once excluded too, was rebuilt in IDE-08 as the extension host (see [Extensions](#extensions)). Another, `ide-terminal`, was an empty PTY placeholder and was removed in TERMINAL-00; the terminal's contract crate is `ide-terminal-protocol` (see [Terminal](#terminal)).
+The five excluded crates (`ide-core`, `ide-config`, `ide-syntax`, `ide-lsp`, `ide-dap`) and `ide-workspace/src/search.rs` are earlier work kept in the repository for reference (`watcher.rs` is in use). They are not compiled, linked, or maintained as part of the active application. Their old Cargo inheritance is not a supported standalone build. Do not extend them or reconnect complex Rust logic. Port useful behavior into TypeScript only when the corresponding feature is implemented. `ide-plugin-host`, once excluded too, was rebuilt in IDE-08 as the extension host (see [Extensions](#extensions)). Another, `ide-terminal`, was an empty PTY placeholder and was removed in TERMINAL-00; the terminal's contract crate is `ide-terminal-protocol` (see [Terminal](#terminal)).
 
 ## Remaining product and release work
 
@@ -768,7 +768,7 @@ The Accounts button keeps its old action (the command palette); there are no acc
 | Commit drafts                                                             | keep: data, not preferences                                                           |
 | Minimap look; panel view; SCM sort, tree, grouped, sections; Outline open | migrate later: view preferences with their own menus and tests, low value to move now |
 
-**Deferred:** custom keybindings (Keyboard Shortcuts stays a read-only list), File › Preferences submenus, project `.yavin/` settings, and syncing.
+**Deferred:** File › Preferences submenus, project `.yavin/` settings, and syncing.
 
 **Tests.**
 
@@ -2203,7 +2203,7 @@ What changed, as verified (the evidence, every issue and its status: [EXTENSION_
 
 **Freshness floor.** Each pinned registry has a required `minSequence`: an index below it is a replay on every device -- a first install, a reinstall, a reset or lost record of accepted indexes -- whatever the registry serves. Each release raises it to the published sequence; a release can therefore never accept an index older than it shipped with, while a device's own record (EXT-20) still protects it beyond that.
 
-**CI.** Independent jobs -- version, typescript, ui, rust (fmt, clippy and tests, default and `test-registry`), registry -- plus, on release tags and manual runs, the security mutation proofs (`scripts/security-mutations.mjs`, 104) and the packaged-installer tests (`npm run test:real-host`, which tests the MSI of this version, just built). `release-gate` fails unless every job required for the run passed (skipped counts as failed). No job holds a signing secret. Not yet run on GitHub (EXT-24 R8).
+**CI.** Independent jobs -- version, typescript, ui, rust (fmt, clippy and tests, default and `test-registry`), registry -- plus, on release tags and manual runs, the security mutation proofs (`scripts/security-mutations.mjs`, 203) and the packaged-installer tests (`npm run test:real-host`, which tests the MSI of this version, just built). `release-gate` fails unless every job required for the run passed (skipped counts as failed). No job holds a signing secret. Not yet run on GitHub (EXT-24 R8).
 
 **Also fixed.** A lazily loaded editor no longer takes focus over a move the user made since opening the file (`src/services/focusIntent.ts`); the terminal tests identify processes by PID and start time (a reused PID had named system services as the shell's children); the packaged harness resolves 8.3 paths.
 

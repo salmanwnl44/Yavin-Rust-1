@@ -9,7 +9,7 @@ serde_json = "1"
 [package]
 name = "yavin-ide"
 version = "0.1.0"
-description = "Yavin IDE — a cross-platform code editor"
+description = "Yavin IDE — a desktop code editor (Windows)"
 authors = ["you"]
 edition = "2021"
 
