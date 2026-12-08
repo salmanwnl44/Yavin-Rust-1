@@ -16,6 +16,12 @@ type Options = {
 
 async function open(page: Page, options: Options = {}) {
   await page.addInitScript((opts: Options) => {
+    // Local History is a preview feature, off by default (previewFeatures.ts): shown here by the
+    // user's setting, as a user who turns it on would have it.
+    localStorage.setItem(
+      "yavin.settings.user",
+      JSON.stringify({ version: 1, values: { "preview.localHistory": true } }),
+    );
     const hex = (n: number) => n.toString(16).padStart(64, "0");
     const total = opts.commits ?? 3;
     const kindOf = (n: number) =>
