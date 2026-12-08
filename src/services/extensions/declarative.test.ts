@@ -192,6 +192,11 @@ test("manifests: themes and snippets are checked; a VS Code report is data, and 
   const adapted = readManifest({ ...base, vsix: report });
   assert.ok(adapted.ok && adapted.manifest.vsix?.publisher === "Dracula-Theme");
   assert.equal(readManifest({ ...base, vsix: { ...report, signature: "verified" } }).ok, false);
+  // New packages carry no signature field at all; the old fixed value still reads.
+  const { signature: _legacy, ...unsigned } = report;
+  const current = readManifest({ ...base, vsix: unsigned });
+  assert.ok(current.ok && !("signature" in (current.manifest.vsix ?? {})));
+  assert.ok(adapted.ok && !("signature" in (adapted.manifest.vsix ?? {})));
   assert.equal(readManifest({ ...base, vsix: { ...report, supported: "all" } }).ok, false);
   assert.equal(readManifest({ ...base, main: "out/x.js", vsix: report }).ok, false, "never code");
 });

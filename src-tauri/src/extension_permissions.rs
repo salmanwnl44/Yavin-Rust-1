@@ -21,7 +21,9 @@
 //! | `commands.execute:<id>` | `commands.execute` of a command `<id>` contributes (another extension's) |
 //! | `secrets` | `secrets.get`, `secrets.store`, `secrets.delete` -- its own, kept by Yavin in the OS credential store (EXT-13) |
 //!
-//! Nothing else exists: no network, process, file-write or settings-of-others capability, and
+//! | `process` | running a program through the capability broker. Defined and grantable, but no release ships a program profile, so a grant allows nothing yet |
+//!
+//! Nothing else exists: no network, file-write or settings-of-others capability, and
 //! a request for a method not listed here needs a capability no extension can have (`Unknown`).
 //! A manifest without `permissions` was made before them (legacy): with code, it is taken to
 //! request `LEGACY` -- what the API let every extension do, except running other extensions'

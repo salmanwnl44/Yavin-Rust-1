@@ -13,7 +13,6 @@ const origin = (over: Partial<VsixOrigin> = {}): VsixOrigin => ({
   supported: ['Colour theme "X"'],
   ignored: [],
   rejected: [],
-  signature: "not verified",
   ...over,
 });
 const runtime = {

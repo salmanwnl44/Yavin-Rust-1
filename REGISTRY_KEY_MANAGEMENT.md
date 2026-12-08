@@ -69,7 +69,7 @@ Yavins without the new key refuse the new index (`UntrustedKey`: "update Yavin")
 
 ## Loss (no backup)
 
-No new index can be signed. The current index stays valid until it expires (2027-10-19); after that no extension with code installs or updates from the registry until a Yavin release pins a new key. Recovery is rotation without the old key (steps 1–2 of rotation, then sign with the new key) — users must update Yavin first. This is why the backup is required.
+No new index can be signed. The current index stays valid until it expires (2027-10-19); after that nothing installs or updates from the registry -- extensions without code included, because a pinned registry whose index does not verify is refused whole -- until a Yavin release pins a new key. Recovery is rotation without the old key (steps 1–2 of rotation, then sign with the new key) — users must update Yavin first. This is why the backup is required.
 
 ## Retirement
 

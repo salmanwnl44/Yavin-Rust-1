@@ -186,11 +186,8 @@ export interface VsixOrigin {
   supported: string[];
   ignored: string[];
   rejected: string[];
-  /**
-   * Fixed: the manifest itself makes no claim about a signature. What the package's signature
-   * was found to be is the inventory's record (EXT-09, `NativeSignature`), never the manifest's.
-   */
-  signature: "not verified";
+  // No signature here: what the package's signature was found to be is the inventory's record
+  // (EXT-09, `NativeSignature`), never the manifest's.
 }
 
 export interface ExtensionManifest {
@@ -888,7 +885,8 @@ export function readManifest(value: unknown): ManifestResult {
       name === undefined ||
       vscode === undefined ||
       typeof origin.code !== "boolean" ||
-      origin.signature !== "not verified"
+      // Copies installed by earlier versions carry a fixed "not verified"; nothing else is valid.
+      (origin.signature !== undefined && origin.signature !== "not verified")
     )
       error("vsix", "Must be the report of a VS Code package Yavin adapted.");
     else {
@@ -904,7 +902,6 @@ export function readManifest(value: unknown): ManifestResult {
         supported,
         ignored,
         rejected,
-        signature: "not verified",
       };
       // Its code is loaded only when the adapter said how it runs (EXT-25).
       if (main !== null && !runtime)
