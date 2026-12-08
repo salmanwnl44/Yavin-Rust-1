@@ -1510,9 +1510,10 @@ export function SourceControlPanel({
                         onCommit={(message) =>
                           guarded("commit", () =>
                             // Nothing staged means "commit every tracked change", exactly as
-                            // the dropdown's own Commit item does.
+                            // the dropdown's own Commit item does -- decided from the index
+                            // as it is when the commit runs, not from this snapshot (GIT-5).
                             activeRepo.store.repository.commit(message, {
-                              all: stagedCount === 0,
+                              all: "if-nothing-staged",
                             }),
                           )
                         }
