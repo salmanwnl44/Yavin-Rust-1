@@ -1,5 +1,6 @@
 import { listen } from "@tauri-apps/api/event";
 import { native } from "../native.ts";
+import { orderedSender } from "../orderedSend.ts";
 import type { AdapterChannel, AdapterTransport } from "./connection.ts";
 
 /**
@@ -74,7 +75,8 @@ export function createNativeAdapterTransport(): AdapterTransport {
       const detach: (() => void)[] = [];
       const channel: AdapterChannel = {
         program,
-        send: (message) => native("dap_send", { session, message }),
+        // In the order sent: see `orderedSender`.
+        send: orderedSender((message: string) => native("dap_send", { session, message })),
         onMessage(listener) {
           const stop = attach(messages, session, (payload) => listener(payload.message));
           detach.push(stop);
