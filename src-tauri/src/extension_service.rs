@@ -3413,7 +3413,7 @@ pub fn extensions_diagnostics_report(
     id: Option<String>,
 ) -> Result<String, String> {
     let records = service.diagnostics_for(webview.label(), id.as_deref());
-    Ok(diag::render_report(&records, env!("CARGO_PKG_VERSION")))
+    Ok(diag::render_report(&records, env!("YAVIN_VERSION")))
 }
 
 /// Clears what the calling window may see.
