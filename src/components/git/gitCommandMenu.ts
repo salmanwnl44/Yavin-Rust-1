@@ -1,6 +1,7 @@
 import type { RepoEntry } from "../../services/git/registry";
 import { guardedAffecting } from "../../services/git/sync";
 import { syncAction } from "./syncAction";
+import { confirmAbort } from "../../services/git/operationConfirm";
 import type { MenuEntry } from "./GitMenu";
 import type { DialogRequest, DialogOption } from "../ui/AppDialog";
 import type { DiffDocument } from "../layout/DiffEditor";
@@ -206,7 +207,10 @@ export function buildGitCommandMenu({
         {
           label: "Abort Rebase",
           disabled: snapshot.operationInProgress !== "rebase",
-          onSelect: () => run("abort", () => repo.abort()),
+          onSelect: () => {
+            if (confirmAbort("Rebase", snapshot.entries.filter((e) => e.conflict).length))
+              run("abort", () => repo.abort());
+          },
         },
         { separator: true },
         {

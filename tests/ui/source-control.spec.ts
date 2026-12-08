@@ -517,6 +517,20 @@ test("a continue that actually completes the merge resets the commit graph", asy
 test("an aborted merge clears the banner", async ({ page }) => {
   const region = await panel(page, { state: "merge", status: "UU conflict.ts\0" });
   const banner = region.getByRole("alert").filter({ hasText: "in progress" });
+  // GIT-12: Abort asks first, and declining it runs nothing.
+  const asked: string[] = [];
+  page.once("dialog", (dialog) => {
+    asked.push(dialog.message());
+    void dialog.dismiss();
+  });
+  await banner.getByRole("button", { name: "Abort" }).click();
+  await expect.poll(() => asked.length).toBe(1);
+  expect(asked[0]).toContain("Abort the merge?");
+  expect(asked[0]).toContain("1 file is still in conflict");
+  expect(await gitCalls(page, "abort")).toBe(0);
+  await expect(banner).toBeVisible();
+
+  page.once("dialog", (dialog) => void dialog.accept());
   await banner.getByRole("button", { name: "Abort" }).click();
   await expect.poll(() => gitCalls(page, "abort")).toBe(1);
 
@@ -558,6 +572,11 @@ test("skipping the last commit of a rebase completes it and resets the commit gr
   const before = await logCalls();
 
   const banner = region.getByRole("alert").filter({ hasText: "in progress" });
+  // GIT-12: Skip asks first; it drops the commit being applied.
+  page.once("dialog", (dialog) => {
+    expect(dialog.message()).toContain("Skip this commit?");
+    void dialog.accept();
+  });
   await banner.getByRole("button", { name: "Skip" }).click();
   await expect.poll(() => gitCalls(page, "skip")).toBe(1);
 

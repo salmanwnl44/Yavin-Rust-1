@@ -142,3 +142,29 @@ test("the cache is bounded (LRU eviction) so a long session cannot grow it witho
   cache.invalidate();
   assert.equal(cache.size(), 0);
 });
+
+test("GIT-12 a SHA-256 repository's blame is read, not shown as uncommitted", () => {
+  const id = "ab".repeat(32);
+  const zero = "0".repeat(64);
+  const lines = parseBlamePorcelain(
+    [
+      `${id} 1 1 1`,
+      "author Ada",
+      "author-mail <ada@example.com>",
+      "author-time 1700000000",
+      "summary First",
+      "filename a.txt",
+      "\tone",
+      `${zero} 2 2 1`,
+      "author Not Committed Yet",
+      "summary Version of a.txt",
+      "filename a.txt",
+      "\ttwo",
+    ].join("\n"),
+  );
+  assert.equal(lines.length, 2);
+  assert.deepEqual([lines[0].sha, lines[0].author, lines[0].uncommitted], [id, "Ada", false]);
+  assert.match(describeBlameLine(lines[0], 1700000000_000), /^Ada/);
+  assert.equal(lines[1].uncommitted, true);
+  assert.equal(describeBlameLine(lines[1]), "You · Uncommitted changes");
+});
