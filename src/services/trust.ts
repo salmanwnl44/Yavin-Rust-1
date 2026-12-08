@@ -63,9 +63,16 @@ export const forgetTrustedFolder = async (folder: string): Promise<TrustState> =
  */
 export const RESTRICTED_SUMMARY = [
   "Running your project's compiler or linter, so the Problems view stays empty.",
+  "Language servers: no completions, hovers or go to definition from them.",
+  "Tasks, and starting a debug session.",
+  "Extensions that have not declared they are safe in Restricted Mode.",
 ] as const;
 
+/**
+ * The last line is a warning as much as a reassurance: both keep working, and a command typed
+ * in the terminal, or a Git hook in this folder, runs whether the folder is trusted or not.
+ */
 export const STILL_WORKS_SUMMARY = [
   "Reading, editing, saving and searching files.",
-  "Source Control, and the integrated terminal.",
+  "Source Control and the integrated terminal. What you run there yourself, and this folder's Git hooks, are not held back.",
 ] as const;
