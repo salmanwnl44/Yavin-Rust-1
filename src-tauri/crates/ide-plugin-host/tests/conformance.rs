@@ -522,11 +522,13 @@ fn status_bar_items_show_change_hide_and_run_their_commands() {
         p.request("statusBar.activate", json!({"id": "acme.probe#status#999"}))["result"],
         Value::Null
     );
-    // A timed status message comes and goes (no sleep: its removal is awaited).
-    p.ok("T.msg = vscode.window.setStatusBarMessage('Saved', 20);");
+    // A timed status message comes and goes (no sleep: its removal is awaited). It stays long
+    // enough to be seen: at 20 ms, a busy machine could take longer than that to settle, and the
+    // message was gone before it was looked for.
+    p.ok("T.msg = vscode.window.setStatusBarMessage('Saved', 400);");
     p.settle();
     assert_eq!(p.world.status.len(), 1);
-    p.ok("await new Promise((r) => setTimeout(r, 40));");
+    p.ok("await new Promise((r) => setTimeout(r, 700));");
     p.settle();
     assert!(
         p.world.status.is_empty(),
