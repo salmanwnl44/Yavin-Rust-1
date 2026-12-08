@@ -509,7 +509,7 @@ export function SourceControlPanel({
     }
     void guarded(fullyStaged ? "unstage" : "stage", () =>
       fullyStaged
-        ? activeRepo.store.repository.unstage(entry.path)
+        ? activeRepo.store.repository.unstage(entry.path, entry.originalPath)
         : entry.conflict
           ? // resolveFile stages and verifies no unmerged index stage is left (WS10).
             activeRepo.store.repository.resolveFile(entry.path).then(() => "")
@@ -649,7 +649,8 @@ export function SourceControlPanel({
   const unstageAll = (targetEntries: GitEntry[]) =>
     guarded("unstage", async () => {
       if (!activeRepo) return "";
-      for (const entry of targetEntries) await activeRepo.store.repository.unstage(entry.path);
+      for (const entry of targetEntries)
+        await activeRepo.store.repository.unstage(entry.path, entry.originalPath);
       await callbacks.current.onChanged();
       return `Unstaged ${targetEntries.length} files.`;
     });
@@ -756,7 +757,9 @@ export function SourceControlPanel({
   };
   const unstageOne = (entry: GitEntry) => {
     if (!activeRepo) return;
-    void guarded("unstage", () => activeRepo.store.repository.unstage(entry.path));
+    void guarded("unstage", () =>
+      activeRepo.store.repository.unstage(entry.path, entry.originalPath),
+    );
   };
 
   /** Adds an untracked file to the repository's `.gitignore` (created if missing), through the

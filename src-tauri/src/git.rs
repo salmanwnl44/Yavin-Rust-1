@@ -3418,6 +3418,10 @@ mod tests {
             &["fetch", "--all"],
             &["fetch", "--prune", "--all"],
             &["pull", "origin", "main"],
+            // "Pull from…" as it is sent: pinned fast-forward-only (GIT-7).
+            &["pull", "--ff-only", "--no-autostash", "origin", "main"],
+            // Unstaging a staged rename names both of its paths (GIT-7).
+            &["restore", "--staged", "--", "g.txt", "f.txt"],
             &["push", "origin", "main"],
             &["push", "--tags"],
             &["push", "origin", "--delete", "feature"],

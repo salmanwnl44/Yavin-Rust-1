@@ -283,7 +283,7 @@ export function buildGitCommandMenu({
           disabled: staged.length === 0,
           onSelect: () =>
             run("unstage", async () => {
-              for (const e of staged) await repo.unstage(e.path);
+              for (const e of staged) await repo.unstage(e.path, e.originalPath);
               return `Unstaged ${staged.length} files.`;
             }),
         },
