@@ -1,6 +1,6 @@
 import { cancelRepoOperations, closeRepo, gitExec, openRepo, repoState } from "./backend.ts";
 import type { GitOperation, RepoInfo } from "./backend.ts";
-import { describeGitError } from "./parsers/errors.ts";
+import { describeGitError, gitFailureText } from "./parsers/errors.ts";
 import { buildPatch, parseUnifiedDiff } from "./diffHunks.ts";
 import { relativePath } from "../resource.ts";
 
@@ -66,7 +66,7 @@ export class Repository {
     } catch (error) {
       throw new Error(describeGitError(error));
     }
-    if (output.code !== 0) throw new Error(describeGitError(`Git: ${output.stderr.trim()}`));
+    if (output.code !== 0) throw new Error(describeGitError(gitFailureText(output)));
     return output.stdout;
   }
 
@@ -93,7 +93,7 @@ export class Repository {
     } catch (error) {
       throw new Error(describeGitError(error));
     }
-    if (output.code !== 0) throw new Error(describeGitError(`Git: ${output.stderr.trim()}`));
+    if (output.code !== 0) throw new Error(describeGitError(gitFailureText(output)));
     return output.stdout;
   }
 
