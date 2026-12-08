@@ -1063,3 +1063,32 @@ test("the preview's code blocks, outline, find, images and footnotes", async ({
   await expectText(page, "def hello():\n    return 'hi'");
   expect(await editorLanguage(page)).toBe("python");
 });
+
+test("ED-9 a shortcut is not run against the window behind the trust dialog", async ({ page }) => {
+  await fixture(page, { "/work/a.ts": "a", "/work/b.ts": "b" });
+  await open(page, "a.ts");
+  await open(page, "b.ts");
+  const tabs = page.locator('[role="tab"][aria-controls="editor-panel"]');
+  await expect(page.getByRole("tab", { name: /b[.]ts/ })).toBeVisible();
+  const before = await tabs.count();
+
+  await page.keyboard.press("Control+Shift+p");
+  await page
+    .getByRole("combobox", { name: "Search files or commands" })
+    .fill(">Manage Workspace Trust");
+  await page
+    .getByRole("option", { name: /Manage Workspace Trust/ })
+    .first()
+    .click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toBeVisible();
+  // What Restricted Mode holds back is said in full, not only the compiler and linter.
+  await expect(dialog).toContainText("Language servers");
+  await expect(dialog).toContainText("Tasks, and starting a debug session");
+
+  // Close Tab would have closed b.ts behind the dialog.
+  await page.keyboard.press("Control+w");
+  await expect(dialog).toBeVisible();
+  await expect(tabs).toHaveCount(before);
+  await expect(page.getByRole("tab", { name: /b[.]ts/ })).toBeVisible();
+});

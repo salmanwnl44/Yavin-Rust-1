@@ -4132,19 +4132,15 @@ export default function App() {
    * listed without a dependency array -- which removed and re-added a window listener on
    * every single render of the application, several times a second while Git polls.
    */
-  const keyContext = useRef({ commands, dialog, isCommandPaletteOpen, run });
-  keyContext.current = { commands, dialog, isCommandPaletteOpen, run };
+  // `modal`: anything in front of the window that must be answered first. A shortcut is not
+  // run against the window behind it -- Ctrl+W under the trust prompt closed a tab (ED-9).
+  const modal = dialog !== null || isCommandPaletteOpen || trustDialog !== null;
+  const keyContext = useRef({ commands, modal, run });
+  keyContext.current = { commands, modal, run };
   useEffect(() => {
     const handler = (event: KeyboardEvent) => {
-      const { commands, dialog, isCommandPaletteOpen, run } = keyContext.current;
-      if (
-        event.defaultPrevented ||
-        event.isComposing ||
-        event.repeat ||
-        dialog ||
-        isCommandPaletteOpen
-      )
-        return;
+      const { commands, modal, run } = keyContext.current;
+      if (event.defaultPrevented || event.isComposing || event.repeat || modal) return;
       const command = commands.find(
         (item) =>
           item.shortcut && item.scope !== "terminal" && matchesShortcut(event, item.shortcut),
