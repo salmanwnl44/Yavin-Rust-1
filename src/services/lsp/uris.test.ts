@@ -31,3 +31,10 @@ test("POSIX and UNC paths, and what is not a file", () => {
   for (const other of ["untitled:Untitled-1", "https://example.com/a.ts", "not a uri", "jdt://x"])
     assert.equal(fromLspUri(other), null, other);
 });
+
+test("ED-12 a UNC file URI opens at its UNC path, host included", async () => {
+  const { lspPath } = await import("./uris.ts");
+  const unc = lspPath("file://server/share/dir/x.py");
+  assert.ok(unc && /server/i.test(unc) && /share/.test(unc) && /x\.py$/.test(unc), String(unc));
+  assert.equal(lspPath("untitled:Untitled-1"), null);
+});

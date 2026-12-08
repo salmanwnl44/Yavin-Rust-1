@@ -98,6 +98,7 @@ import { createLspManager } from "./services/lsp/manager";
 import { describeStatus } from "./services/lsp/manager";
 import { createNativeTransport, nativeAvailability } from "./services/lsp/nativeTransport";
 import { applyWorkspaceEdit } from "./services/lsp/workspaceEdit";
+import { lspPath } from "./services/lsp/uris";
 import type { WorkspaceEditHost } from "./services/lsp/workspaceEdit";
 import { flattenSymbols } from "./services/lsp/symbols";
 import { createOutlineStore, toOutline } from "./services/lsp/outline";
@@ -3245,8 +3246,13 @@ export default function App() {
       id: "file.reveal",
       menu: "File",
       label: "Reveal in File Explorer",
-      disabled: !desktop || !hasEditor,
-      run: () => handleReveal(activeTabId),
+      // Only a file on disk has somewhere to be revealed: an untitled document or a webview
+      // tab has no path, and its tab id failed path validation with an error banner (ED-12).
+      disabled: !desktop || activeDocument?.source.kind !== "disk" || !activeDocument.path,
+      run: () => {
+        if (activeDocument?.source.kind === "disk" && activeDocument.path)
+          handleReveal(activeDocument.path);
+      },
     },
     {
       id: "file.settings",
@@ -4641,8 +4647,10 @@ export default function App() {
                   setHierarchy(null);
                 }}
                 onNavigate={(item: HierarchyItem) => {
-                  const path = item.uri.replace(/^file:\/\//, "").replace(/^\/([a-zA-Z]:)/, "$1");
-                  openLocation(decodeURIComponent(path), {
+                  // Parsed as every other server URI is, so a UNC path keeps its host (ED-12).
+                  const path = lspPath(item.uri);
+                  if (!path) return;
+                  openLocation(path, {
                     startLineNumber: item.selectionRange.start.line + 1,
                     startColumn: item.selectionRange.start.character + 1,
                     endLineNumber: item.selectionRange.end.line + 1,
