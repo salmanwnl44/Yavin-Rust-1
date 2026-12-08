@@ -1,0 +1,6 @@
+# The one Rust toolchain for local builds and CI. Raise it deliberately, in its own change: a
+# newer clippy can add lints that fail `-D warnings` with no change to the code.
+[toolchain]
+channel = "1.100.0"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

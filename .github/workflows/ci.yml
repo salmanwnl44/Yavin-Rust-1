@@ -24,12 +24,12 @@ jobs:
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0 # the release tags
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: 24
+          node-version-file: .nvmrc
       - name: Version is valid and above every release
         run: node scripts/release-version.mjs
       - name: Release tag matches the version
@@ -40,10 +40,10 @@ jobs:
     if: github.event_name != 'schedule'
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: 24
+          node-version-file: .nvmrc
           cache: npm
           cache-dependency-path: package-lock.json
       - run: npm ci
@@ -55,10 +55,10 @@ jobs:
     if: github.event_name != 'schedule'
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: 24
+          node-version-file: .nvmrc
           cache: npm
           cache-dependency-path: package-lock.json
       - run: npm ci
@@ -66,7 +66,7 @@ jobs:
       - run: npx playwright test --reporter=github,line
       - name: Keep the failures' traces
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ui-test-results-${{ github.sha }}
           path: test-results
@@ -76,19 +76,18 @@ jobs:
     if: github.event_name != 'schedule'
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: 24
+          node-version-file: .nvmrc
           cache: npm
           cache-dependency-path: package-lock.json
       # The `checkers` real_tests shell out to the project's TypeScript (npx tsc); without the
       # installed node deps npx resolves the wrong `tsc` package and cancels. The other Windows
       # jobs already `npm ci`; the rust job needs it too for cargo test's real_tests.
       - run: npm ci
-      - run: rustup update stable
-      - run: rustup default stable
-      - run: rustup component add rustfmt clippy
+      # The toolchain and its components come from rust-toolchain.toml.
+      - run: rustup toolchain install
       - run: ./scripts/setup-search.ps1
         shell: pwsh
       - run: cargo fmt --all --check
@@ -109,10 +108,10 @@ jobs:
   registry:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: 24
+          node-version-file: .nvmrc
       - name: The registry in the repository is built, signed and not near expiry
         run: node scripts/build-registry.mjs --check
       - name: The deployed registry verifies under the pinned key
@@ -127,12 +126,12 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 240
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: 24
-      - run: rustup update stable
-      - run: rustup default stable
+          node-version-file: .nvmrc
+      # The toolchain and its components come from rust-toolchain.toml.
+      - run: rustup toolchain install
       - run: ./scripts/setup-search.ps1
         shell: pwsh
       - name: Every security protection is caught by its tests when removed
@@ -143,14 +142,14 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: 24
+          node-version-file: .nvmrc
           cache: npm
           cache-dependency-path: package-lock.json
-      - run: rustup update stable
-      - run: rustup default stable
+      # The toolchain and its components come from rust-toolchain.toml.
+      - run: rustup toolchain install
       - run: npm ci
       - run: ./scripts/setup-search.ps1
         shell: pwsh
