@@ -444,3 +444,57 @@ test("replacing never touches a line that changed since it was found", () => {
     /Overlapping/,
   );
 });
+
+// ED-3. The search (ripgrep: Unicode classes) matched the whole of this word; JavaScript's
+// ASCII-only class does not match it at all. The groups were then expanded as empty strings and the
+// file was written with the word gone.
+const UNICODE_WORD = "h" + String.fromCodePoint(0xe9) + "llo_x";
+const WORD_PATTERN = "(" + String.fromCodePoint(0x5c) + "w+)_x";
+const unicodeHit = { path: "/w/a.ts", line: 1, text: UNICODE_WORD + "!", start: 0, end: 7 };
+
+test("ED-3 a regex replacement the JavaScript engine cannot match is refused, never written empty", () => {
+  const mode = { regex: true, caseSensitive: true, query: WORD_PATTERN };
+  const replace = compileReplacer(mode, "$1_y");
+  assert.throws(
+    () => replaceHitsWith(UNICODE_WORD + "!", [unicodeHit], replace),
+    /Nothing was replaced/,
+  );
+  // A template that names no group needs no second match: it is still written.
+  assert.equal(replaceHitsWith(UNICODE_WORD + "!", [unicodeHit], compileReplacer(mode, "z")), "z!");
+});
+
+test("ED-3 capture groups come from the search's own engine when it can be asked", async () => {
+  const { prepareReplacer } = await import("./search.ts");
+  const mode = { regex: true, caseSensitive: true, query: WORD_PATTERN };
+  const asked: string[][] = [];
+  const stem = UNICODE_WORD.slice(0, 5);
+  const engine = async (_query: string, _case: boolean, texts: string[]) => {
+    asked.push(texts);
+    return texts.map((text) =>
+      text === UNICODE_WORD ? { groups: [text, stem], names: { word: stem } } : null,
+    );
+  };
+  const replace = await prepareReplacer(mode, "$1_y $<word>", [unicodeHit, unicodeHit], engine);
+  assert.deepEqual(asked, [[UNICODE_WORD]], "each distinct matched text is asked about once");
+  assert.equal(
+    replaceHitsWith(UNICODE_WORD + "!", [unicodeHit], replace),
+    stem + "_y " + stem + "!",
+  );
+  // A result the engine does not match whole (the line changed under it) refuses the replace.
+  const other = { ...unicodeHit, text: "other_x!", end: 7 };
+  const refused = await prepareReplacer(mode, "$1_y", [other], engine);
+  assert.throws(() => replaceHitsWith("other_x!", [other], refused), /Nothing was replaced/);
+  // No engine to ask (the browser preview), or no answer: the strict JavaScript path.
+  for (const lookup of [null, async () => Promise.reject(new Error("no native side"))]) {
+    const fallback = await prepareReplacer(mode, "$1_y", [unicodeHit], lookup);
+    assert.throws(
+      () => replaceHitsWith(UNICODE_WORD + "!", [unicodeHit], fallback),
+      /Nothing was replaced/,
+    );
+  }
+  // A plain replacement, and a regex one without groups, never ask.
+  asked.length = 0;
+  await prepareReplacer({ ...mode, regex: false }, "$1", [unicodeHit], engine);
+  await prepareReplacer(mode, "plain", [unicodeHit], engine);
+  assert.deepEqual(asked, []);
+});

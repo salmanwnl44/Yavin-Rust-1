@@ -231,6 +231,16 @@ export function decode(raw: string): Decoded {
   };
 }
 
+/**
+ * Whether `text` -- read from disk, or already a document's -- is what the open document holds.
+ * A document's text has no byte order mark and only LF line endings, whatever its file has, so a
+ * CRLF or BOM file read from disk never equals its own document character for character. Every
+ * check of "is the editor still showing what I read?" goes through this.
+ */
+export function sameAsDocumentText(documentText: string, text: string): boolean {
+  return documentText === text || documentText === decode(text).text;
+}
+
 /** Document text back to disk text. `decode(encode(t, e, l))` is `{ text: t, ... }`. */
 export function encode(text: string, encoding: Encoding, lineEnding: LineEnding): string {
   const body = lineEnding === "crlf" ? text.replace(/\n/g, "\r\n") : text;

@@ -1148,7 +1148,7 @@ fn resolve_cwd(requested: Option<&str>, fallback: PathBuf) -> Result<PathBuf, Te
 /// paths cannot express -- so the shell is never quietly given a different folder.
 ///
 /// Anywhere else a path has no such prefix, and this returns it unchanged.
-fn process_cwd(path: PathBuf) -> PathBuf {
+pub(crate) fn process_cwd(path: PathBuf) -> PathBuf {
     use std::path::{Component, Prefix};
 
     let mut components = path.components();
