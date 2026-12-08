@@ -5,8 +5,7 @@ This is the runbook for turning a checkout into a validated Windows installer. I
 release must pass. It describes what exists; it does not grant or automate a production release
 (none is triggered from here, and no signing secret lives in this repository).
 
-Single source of truth for everything versioned: `src-tauri/tauri.conf.json` `"version"` (currently
-**2.2.0**). Do not spell the version anywhere else — `release-version.mjs` fails the build if you do.
+Single source of truth for everything versioned: `src-tauri/tauri.conf.json` `"version"`. Do not spell the version anywhere else — `release-version.mjs` fails the build if you do.
 
 ---
 
@@ -225,9 +224,6 @@ yet; building it is out of WS23's scope.
 
 ## 8. Known release blockers / open items
 
-- **`RELEASE_NOTES.md` is stale** — it documents 2.1.0 while the version is 2.2.0. A release of
-  2.2.0 must add a 2.2.0 section with its MSI SHA-256 (from step 11). _(Not fabricated here — the
-  release owner writes real notes.)_
 - **Runtime version string mismatch** — the HTTP User-Agent (`marketplace.rs`) and the
   extension-diagnostics report header (`extension_service.rs`) use `env!("CARGO_PKG_VERSION")`,
   which is the crate's `0.1.0`, not the product `2.2.0`. Cosmetic/telemetry only (the UI version is
