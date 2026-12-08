@@ -72,7 +72,13 @@ import { WorkspaceTrustDialog } from "./components/trust/WorkspaceTrustDialog";
 
 import { isTauri } from "@tauri-apps/api/core";
 import type { EditorTab, OpenTab, RecentFile } from "./types";
-import { createDocumentService, DocumentError, documentStatus } from "./services/documents";
+import {
+  createDocumentService,
+  decode as decodeDocumentText,
+  DocumentError,
+  documentStatus,
+  sameAsDocumentText,
+} from "./services/documents";
 import type { DocumentIO, DocumentService, TextDocument } from "./services/documents";
 import { languageLabel } from "./services/language";
 import { native, onResourceChanges, onWatcherStatus } from "./services/native";
@@ -2709,11 +2715,15 @@ export default function App() {
           // An open file is changed in its document -- an undoable edit -- and, for `saved`,
           // saved from there, so the document's base and the disk never disagree.
           if (doc.save.kind === "saving") throw new Error("File is being saved");
-          if (doc.text !== change.before) throw new Error("Editor changed; preview again");
+          // `before` may be the file as read from disk (Discard, Accept Ours/Theirs): the same
+          // text as the document unless the file is CRLF or has a byte order mark (GIT-4).
+          if (!sameAsDocumentText(doc.text, change.before))
+            throw new Error("Editor changed; preview again");
           if (saved && doc.dirty)
             throw new Error("The editor has unsaved changes; save or revert it first");
           // The document's edit reaches its editor as one undoable step (the model bridge).
-          documents.edit(doc.key, change.after);
+          // As document text; the save writes the file's own line endings and mark back.
+          documents.edit(doc.key, decodeDocumentText(change.after).text);
           if (saved) await documents.save(doc.key);
         } else {
           await native("write_file_guarded", {
