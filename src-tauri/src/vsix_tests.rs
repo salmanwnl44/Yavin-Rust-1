@@ -211,7 +211,8 @@ fn the_adapter_keeps_themes_and_snippets_and_reports_everything_else() {
     );
     let report = &generated["vsix"];
     assert_eq!(report["code"], true);
-    assert_eq!(report["signature"], "not verified");
+    // The manifest makes no signature claim: that is the inventory's record alone.
+    assert!(report.get("signature").is_none());
     let supported = report["supported"].to_string();
     assert!(supported.contains("compatibility layer"), "{supported}");
     // Its grammar has no scope name: refused, and said.

@@ -72,7 +72,7 @@ fn unsupported(key: &str) -> String {
             format!("{key}: tasks are not supported.")
         }
         "customEditors" | "notebooks" | "notebookRenderer" => {
-            format!("{key}: custom editors and notebooks need webviews, which are not supported.")
+            format!("{key}: custom editors and notebooks are not supported (webview panels are).")
         }
         "jsonValidation" => "jsonValidation: JSON schemas from extensions are not applied.".into(),
         "walkthroughs" | "viewsWelcome" => format!("{key}: not shown."),
@@ -601,7 +601,7 @@ fn map_code(
         ));
     }
 
-    // View containers and views (tree views; webview views are not supported).
+    // View containers and views (tree views; webview views -- unlike webview panels -- are not supported).
     let mut containers = Vec::new();
     let mut container_ids: BTreeMap<String, String> = BTreeMap::new();
     let mut panels: BTreeSet<String> = BTreeSet::new();
@@ -675,7 +675,7 @@ fn map_code(
     }
     if webviews > 0 {
         report.ignored.push(format!(
-            "{webviews} webview views: webviews are not supported"
+            "{webviews} webview views: webviews in the side bar are not supported (webview panels are)"
         ));
     }
     if !views.is_empty() {
@@ -1336,9 +1336,6 @@ pub fn adapt(
         "supported": report.supported,
         "ignored": report.ignored,
         "rejected": report.rejected,
-        // Fixed: the manifest makes no signature claim; the inventory records what was
-        // found (EXT-09, `package_trust.rs`). Kept so installed copies still read.
-        "signature": "not verified",
     });
     let display = text_of(manifest.get("displayName"), &nls, 100)
         .unwrap_or_else(|| name.chars().take(100).collect());
