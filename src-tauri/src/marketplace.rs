@@ -337,7 +337,7 @@ fn agent(timeout: Duration) -> ureq::Agent {
         .http_status_as_error(false)
         .timeout_connect(Some(Duration::from_secs(10)))
         .timeout_global(Some(timeout))
-        .user_agent(concat!("Yavin/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("Yavin/", env!("YAVIN_VERSION")))
         .build()
         .into()
 }

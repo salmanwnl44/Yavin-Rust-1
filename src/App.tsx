@@ -161,6 +161,7 @@ import {
   MARKETPLACE_SOURCE,
   MARKETPLACE_RECOMMENDATIONS,
 } from "./services/extensions/marketplace/setup";
+import { APP_VERSION } from "./appVersion";
 import { PREVIEW_AI_ASSISTANT, PREVIEW_LOCAL_HISTORY } from "./services/previewFeatures";
 import { ExtensionError } from "./services/extensions/errors";
 import { registryRefusal, registryTrust } from "./services/extensions/marketplace/registryTrust";
@@ -4077,8 +4078,7 @@ export default function App() {
       run: () =>
         setDialog({
           title: "About Yavin IDE",
-          message:
-            "Yavin IDE 2.0.0\nReact + TypeScript + Vite + Tauri\n\nBrowse and edit workspace files, and run a shell in the terminal panel. AI services and language servers are not connected.\n\nBrowser preview keeps edits only in memory; open the desktop application to save files.",
+          message: `Yavin IDE ${APP_VERSION}\nReact + TypeScript + Vite + Tauri\n\nBrowser preview keeps edits only in memory; open the desktop application to save files.`,
         }),
     },
   ];

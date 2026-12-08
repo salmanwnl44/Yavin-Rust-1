@@ -59,6 +59,18 @@ test("EXT-24 the window's code spells the version out nowhere: it reads it from 
   assert.deepEqual(hardcoded("2.2.0", files), files.slice(0, 2));
 });
 
+test("native code never takes the product version from the crate", async () => {
+  const { crateVersioned } = await import("./release-version.mjs");
+  const { mkdtempSync, writeFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { tmpdir } = await import("node:os");
+  const dir = mkdtempSync(join(tmpdir(), "yavin-version-"));
+  const files = ["agent.rs", "report.rs"].map((name) => join(dir, name));
+  writeFileSync(files[0], 'user_agent(concat!("Yavin/", env!("CARGO_PKG_VERSION")))');
+  writeFileSync(files[1], 'render(env!("YAVIN_VERSION"))');
+  assert.deepEqual(crateVersioned(files), [files[0]]);
+});
+
 test("EXT-24 the production configuration has nothing only a test build may have", async () => {
   const { productionProblems } = await import("./release-version.mjs");
   const window = { title: "Yavin IDE" };

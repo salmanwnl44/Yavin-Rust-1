@@ -19,6 +19,8 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+# Reading the product version out of tauri.conf.json (build.rs).
+serde_json = { workspace = true }
 
 [features]
 # Accepts plain-HTTP extension registries on the loopback interface: the end-to-end test's local

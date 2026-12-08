@@ -103,6 +103,23 @@ function sources(dir, out = []) {
   return out;
 }
 
+/**
+ * Native sources that take the product version from the crate (CARGO_PKG_VERSION): the crate's
+ * version is not Yavin's, which build.rs passes as YAVIN_VERSION from tauri.conf.json.
+ */
+export function crateVersioned(files) {
+  return files.filter((file) => /CARGO_PKG_VERSION/.test(readFileSync(file, "utf8")));
+}
+
+function rustSources(dir, out = []) {
+  for (const name of readdirSync(dir)) {
+    const path = join(dir, name);
+    if (statSync(path).isDirectory()) rustSources(path, out);
+    else if (name.endsWith(".rs")) out.push(path);
+  }
+  return out;
+}
+
 /** Where the version is spelled out in the window's code (it must come from tauri.conf.json). */
 export function hardcoded(version, files) {
   const pattern = new RegExp(`["'\`v]${version.replaceAll(".", "\\.")}["'\`\\s<]`);
@@ -127,6 +144,10 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   );
   for (const file of hardcoded(version, sources(join(app, "src"))))
     problems.push(`${file.slice(app.length)} spells out ${version}: read it from appVersion.ts.`);
+  for (const file of crateVersioned(rustSources(join(app, "src-tauri", "src"))))
+    problems.push(
+      `${file.slice(app.length)} reads CARGO_PKG_VERSION: the product version is env!("YAVIN_VERSION").`,
+    );
   for (const note of notes) console.log(`note: ${note}`);
   if (problems.length) {
     for (const problem of problems) console.error(`version: ${problem}`);
