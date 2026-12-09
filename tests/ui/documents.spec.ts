@@ -23,6 +23,13 @@ async function fixture(page: Page, files: Record<string, string>) {
     const listeners: Record<string, number[]> = {};
     let nextId = 1;
     let operation = 0;
+    // As the native side decides what a file command may touch (ED-2): the workspace, plus
+    // any file the user picked in a dialog. Nothing else, however it is named.
+    const granted = new Set<string>();
+    const reachable = (file: string) => {
+      if (file.startsWith("/work/") || granted.has(file)) return;
+      throw `Outside this folder: ${file}`;
+    };
     Object.assign(window, {
       __disk: disk,
       __saveTarget: null as string | null,
@@ -57,16 +64,19 @@ async function fixture(page: Page, files: Record<string, string>) {
               })),
             };
           if (command === "read_file_content") {
+            reachable(path);
             if (!(path in disk)) throw "The system cannot find the file specified.";
             return disk[path];
           }
           if (command === "write_file_guarded") {
+            reachable(path);
             if (disk[path] !== args.expected)
               throw "File changed on disk. Reopen or review its current contents before saving.";
             disk[path] = args.content as string;
             return ++operation;
           }
           if (command === "create_file_with_content") {
+            reachable(path);
             if (path in disk) throw `File already exists: ${path}`;
             disk[path] = args.content as string;
             return ++operation;
@@ -76,8 +86,12 @@ async function fixture(page: Page, files: Record<string, string>) {
             w.__sessionWrites = (w.__sessionWrites ?? 0) + 1;
             return null;
           }
-          if (command === "save_file_dialog")
-            return (window as unknown as { __saveTarget: string | null }).__saveTarget;
+          if (command === "save_file_dialog") {
+            const target = (window as unknown as { __saveTarget: string | null }).__saveTarget;
+            // The dialog is what grants a file outside the workspace.
+            if (target) granted.add(target);
+            return target;
+          }
           return null;
         },
       },
@@ -205,6 +219,26 @@ test("an untitled file becomes a file on disk with Save As", async ({ page }) =>
   await expect(page.getByTitle("Unsaved changes (Ctrl+S to save)")).toBeVisible();
   await menu(page, "Edit", "Redo");
   await expectText(page, "# Notes\n");
+  await expect(page.getByTitle("Unsaved changes (Ctrl+S to save)")).toHaveCount(0);
+});
+
+test("ED-2 an untitled file is saved to a folder outside the workspace", async ({ page }) => {
+  await fixture(page, { "/work/a.ts": "a" });
+  await menu(page, "File", "New Text File");
+  await fillEditor(page, "away\n");
+  await page.evaluate(() => {
+    (window as unknown as { __saveTarget: string }).__saveTarget = "/elsewhere/notes.txt";
+  });
+  // This used to fail with "Open a workspace first": the text could only be thrown away.
+  await menu(page, "File", "Save");
+  await expect(page.getByRole("textbox", { name: "notes.txt", exact: true })).toBeAttached();
+  expect(await disk(page, "/elsewhere/notes.txt")).toBe("away\n");
+  await expect(page.getByTitle("Unsaved changes (Ctrl+S to save)")).toHaveCount(0);
+  // It is an ordinary file on disk now: saving again goes back to the same place, through the
+  // guarded write, with no dialog.
+  await fillEditor(page, "away again\n");
+  await menu(page, "File", "Save");
+  expect(await disk(page, "/elsewhere/notes.txt")).toBe("away again\n");
   await expect(page.getByTitle("Unsaved changes (Ctrl+S to save)")).toHaveCount(0);
 });
 

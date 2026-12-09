@@ -1,4 +1,7 @@
-use crate::{expecting_operation, made_folders, with_workspace, Planned, Watch, Workspace};
+use crate::{
+    expecting_operation, made_folders, with_file, with_workspace, ExternalFiles, Planned, Watch,
+    Workspace,
+};
 use ide_workspace::file_tree::{temp_nonce, temp_path_for};
 use ide_workspace::process::ToolOutput;
 use ide_workspace::recovery::{DiskState, Role};
@@ -267,12 +270,14 @@ pub async fn search_project(
 #[tauri::command(async)]
 pub fn write_file_guarded(
     state: State<'_, Workspace>,
+    external: State<'_, ExternalFiles>,
     watch: State<'_, Watch>,
     path: String,
     expected: String,
     content: String,
 ) -> Result<u64, String> {
-    with_workspace(&state, |manager| {
+    // Inside the workspace, or a file outside it that the user picked in a dialog (ED-2).
+    with_file(&state, &external, &path, |manager| {
         if manager.read_file(&path)? != expected {
             return Err(
                 "File changed on disk. Reopen or review its current contents before saving.".into(),
