@@ -259,6 +259,15 @@ pub async fn stop_listening_process(port: u16, pid: u32) -> Result<(), String> {
         if pid == std::process::id() {
             return Err("That port belongs to Yavin itself.".into());
         }
+        // The process is ended with everything it started. If Yavin is among those -- the
+        // port's holder is what launched Yavin: a development server's shell, a script that
+        // opened the IDE -- stopping it would end Yavin too, unsaved work and all (WS-9).
+        if is_ancestor(&process_parents(), pid, std::process::id()) {
+            return Err(
+                "That port belongs to the process Yavin was started from. Stopping it would close Yavin as well."
+                    .into(),
+            );
+        }
 
         let holder = detect()?
             .into_iter()
@@ -279,9 +288,96 @@ pub async fn stop_listening_process(port: u16, pid: u32) -> Result<(), String> {
     .map_err(|e| e.to_string())?
 }
 
+/// Whether `ancestor` started `of`, directly or through other processes. `parents` maps a
+/// process to the one that started it. A chain that loops (a recycled pid) ends the walk.
+fn is_ancestor(parents: &std::collections::HashMap<u32, u32>, ancestor: u32, of: u32) -> bool {
+    let mut current = of;
+    for _ in 0..64 {
+        match parents.get(&current) {
+            Some(&parent) if parent == ancestor => return true,
+            Some(&parent) if parent != 0 && parent != current => current = parent,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Every running process and the one that started it. Empty when it cannot be read, which
+/// leaves the caller's other checks in charge.
+#[cfg(windows)]
+fn process_parents() -> std::collections::HashMap<u32, u32> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    let mut parents = std::collections::HashMap::new();
+    // SAFETY: the snapshot handle is checked before use and closed once; `entry` is a plain
+    // structure whose size field is set as the API requires.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return parents;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snapshot, &mut entry) != 0 {
+            loop {
+                parents.insert(entry.th32ProcessID, entry.th32ParentProcessID);
+                if Process32NextW(snapshot, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snapshot);
+    }
+    parents
+}
+
+#[cfg(not(windows))]
+fn process_parents() -> std::collections::HashMap<u32, u32> {
+    // `kill <pid>` ends one process, not its tree, so there is nothing to guard here.
+    std::collections::HashMap::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_process_yavin_was_started_from_is_recognised() {
+        let parents: std::collections::HashMap<u32, u32> = [
+            (100, 50),
+            (50, 10),
+            (10, 4),
+            (200, 100),
+            (7, 7),
+            (8, 9),
+            (9, 8),
+        ]
+        .into_iter()
+        .collect();
+        // 100 is Yavin: 50 and 10 started it, directly and indirectly.
+        assert!(is_ancestor(&parents, 50, 100));
+        assert!(is_ancestor(&parents, 10, 100));
+        // What Yavin started, an unrelated process and Yavin itself are not its ancestors.
+        assert!(!is_ancestor(&parents, 200, 100));
+        assert!(!is_ancestor(&parents, 999, 100));
+        assert!(!is_ancestor(&parents, 100, 100));
+        // A process listed as its own parent, or a loop of recycled ids, ends the walk.
+        assert!(!is_ancestor(&parents, 1, 7));
+        assert!(!is_ancestor(&parents, 1, 8));
+        assert!(!is_ancestor(&std::collections::HashMap::new(), 50, 100));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn this_process_has_a_parent_in_the_process_list() {
+        let parents = process_parents();
+        let parent = parents.get(&std::process::id()).copied();
+        assert!(parent.is_some(), "the test process is listed");
+        assert!(is_ancestor(&parents, parent.unwrap(), std::process::id()));
+    }
 
     #[test]
     fn netstat_listening_rows_become_ports_and_connections_are_ignored() {
