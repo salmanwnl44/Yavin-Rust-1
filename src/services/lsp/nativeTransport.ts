@@ -1,5 +1,6 @@
 import { listen } from "@tauri-apps/api/event";
 import { native } from "../native";
+import { orderedSender } from "../orderedSend";
 import type { ServerChannel, ServerTransport } from "./client";
 
 /**
@@ -94,7 +95,8 @@ export function createNativeTransport(
       let ended = false;
       const channel: ServerChannel = {
         program,
-        send: (message) => native("lsp_send", { session, message }),
+        // In the order sent: see `orderedSender`.
+        send: orderedSender((message: string) => native("lsp_send", { session, message })),
         onMessage: (listener) => attach(messages, session, (payload) => listener(payload.message)),
         onClose: (listener) =>
           attach(exits, session, (payload) => {
