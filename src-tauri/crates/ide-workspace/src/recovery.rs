@@ -570,7 +570,7 @@ pub struct RecoveryReport {
 fn item(record: &IntentRecord, outcome: Outcome, message: String) -> RecoveryItem {
     RecoveryItem {
         version: RECORD_VERSION,
-        id: format!("{}-{}", record.instance, record.operation),
+        id: recovery_id([&record.instance, &record.operation.to_string()]),
         kind: Some(record.kind),
         outcome,
         paths: record.effects.iter().map(|e| e.path.clone()).collect(),
@@ -833,10 +833,7 @@ fn unresolved_folder(root: &Path) -> PathBuf {
 }
 
 fn keep_unresolved(root: &Path, item: &RecoveryItem) -> Result<(), String> {
-    write_json(
-        &unresolved_folder(root).join(format!("{}.json", item.id)),
-        item,
-    )
+    write_json(&unresolved_file(root, &item.id)?, item)
 }
 
 /// Every item still needing the user, oldest first. An unreadable one is reported as corrupt
@@ -876,14 +873,71 @@ pub fn unresolved(root: &Path) -> Vec<RecoveryItem> {
     items
 }
 
+/// Whether `id` is one of the identifiers this module makes.
+///
+/// Every recovery identifier is built here, from an instance name and an operation number
+/// (`item`) or a record's file stem (`recover`), so the grammar is narrow by construction:
+/// ASCII letters, digits, `_` and `-`, and at most 64 of them. Nothing that is not of that
+/// shape names a recovery item, so nothing else needs to be reasoned about when one is joined
+/// onto a folder -- a drive or stream prefix, a reserved device name, a trailing dot or space
+/// included.
+pub fn is_recovery_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// An identifier of that shape, built from parts that came off disk -- an instance folder's
+/// name, a record's file stem. Anything outside the grammar becomes `_`, so a record with an
+/// unexpected name is still reported to the user instead of being dropped.
+fn recovery_id(parts: [&str; 2]) -> String {
+    let mut id: String = parts
+        .join("-")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    if id.is_empty() {
+        id.push_str("record");
+    }
+    id
+}
+
+/// The file an unresolved item is kept in, for an identifier that really is one.
+///
+/// Two checks, not one: the identifier's grammar, and -- because a join is where a name stops
+/// being a name -- that what came out really is a file directly in `unresolved/`.
+fn unresolved_file(root: &Path, id: &str) -> Result<PathBuf, String> {
+    if !is_recovery_id(id) {
+        return Err(format!("Not a recovery item: {id}"));
+    }
+    let folder = unresolved_folder(root);
+    let path = folder.join(format!("{id}.json"));
+    if path.parent() != Some(folder.as_path()) {
+        return Err(format!("Not a recovery item: {id}"));
+    }
+    Ok(path)
+}
+
 /// Removes the named unresolved items -- the user has dealt with them. Nothing else is ever
 /// removed from `unresolved/`.
 pub fn dismiss(root: &Path, ids: &[String]) -> Result<(), String> {
-    for id in ids {
-        if id.contains(['/', '\\']) || id.contains("..") || id.is_empty() {
-            return Err(format!("Not a recovery item: {id}"));
-        }
-        remove_durably(&unresolved_folder(root).join(format!("{id}.json")))?;
+    // Every identifier is checked before anything is removed: a list with one bad name in it
+    // removes nothing.
+    let files = ids
+        .iter()
+        .map(|id| unresolved_file(root, id))
+        .collect::<Result<Vec<_>, _>>()?;
+    for file in files {
+        remove_durably(&file)?;
     }
     Ok(())
 }
@@ -958,16 +1012,15 @@ fn recover_instance(root: &Path, folder: &Path, report: &mut RecoveryReport) {
                 let kept = backup.unwrap_or(path.clone());
                 let found = RecoveryItem {
                     version: RECORD_VERSION,
-                    id: format!(
-                        "{}-{}",
+                    id: recovery_id([
                         folder
                             .file_name()
                             .and_then(|n| n.to_str())
                             .unwrap_or("unknown"),
                         path.file_stem()
                             .and_then(|s| s.to_str())
-                            .unwrap_or("record")
-                    ),
+                            .unwrap_or("record"),
+                    ]),
                     kind: None,
                     outcome: Outcome::Corrupt,
                     paths: vec![kept.to_string_lossy().into_owned()],
@@ -1542,6 +1595,71 @@ mod tests {
         assert!(dismiss(&root, &["../../etc".into()]).is_err());
         assert!(dismiss(&root, &["a/b".into()]).is_err());
         dismiss(&root, &["not-there".into()]).unwrap();
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// SEC: an identifier is only ever one this module made, and a name that would mean
+    /// something else once it is joined onto the folder is not one.
+    #[test]
+    fn only_an_identifier_this_module_makes_names_an_unresolved_item() {
+        let root = temp("dismiss-shapes");
+        // A real one: instance name and operation number, as `item` builds it.
+        assert!(is_recovery_id("12345-1700000000000-7"));
+        assert!(is_recovery_id("op-7"));
+
+        for refused in [
+            // A drive or stream prefix: a name with a colon in it is not a plain file name.
+            "C:settings",
+            "D:x",
+            "a:b",
+            "a.txt:stream",
+            // Separators and parents, in every spelling.
+            "../../etc",
+            "a/b",
+            "a\\b",
+            "..",
+            ".",
+            // A trailing dot or space, which Windows trims away.
+            "x.",
+            "x ",
+            // Not plain ASCII, and nothing at all.
+            "a\u{0}b",
+            "a\nb",
+            "héllo",
+            "",
+        ] {
+            assert!(!is_recovery_id(refused), "{refused:?} must not be an id");
+            assert!(
+                dismiss(&root, &[refused.to_string()]).is_err(),
+                "dismiss({refused:?}) must be refused"
+            );
+            assert!(unresolved_file(&root, refused).is_err());
+        }
+        // An over-long name, which no instance and operation ever produce.
+        assert!(!is_recovery_id(&"a".repeat(65)));
+
+        // An identifier built from what was found on disk is always one of ours, so a record
+        // with an unexpected name is still reported rather than dropped.
+        for (parts, expected) in [
+            (["12345-1700000000000", "7"], "12345-1700000000000-7"),
+            (["a b", "c:d"], "a_b-c_d"),
+            (["..", ".."], "__-__"),
+        ] {
+            let built = recovery_id(parts);
+            assert_eq!(built, expected);
+            assert!(is_recovery_id(&built), "{built} must be an id");
+        }
+        assert!(is_recovery_id(&recovery_id([&"x".repeat(80), "1"])));
+
+        // A list with one bad name in it removes nothing, not even the good ones before it.
+        let folder = unresolved_folder(&root);
+        fs::create_dir_all(&folder).unwrap();
+        let kept = folder.join("op-7.json");
+        fs::write(&kept, "{}").unwrap();
+        assert!(dismiss(&root, &["op-7".into(), "C:settings".into()]).is_err());
+        assert!(kept.is_file(), "nothing is removed until every id is one");
+        dismiss(&root, &["op-7".into()]).unwrap();
+        assert!(!kept.exists());
         fs::remove_dir_all(&root).ok();
     }
 
