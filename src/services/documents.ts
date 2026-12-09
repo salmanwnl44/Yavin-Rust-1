@@ -476,7 +476,7 @@ export function createDocumentService(io: DocumentIO, options: DocumentServiceOp
    * nothing written, nothing replaced -- if it has. `gone` says the change was a deletion, so
    * a file that cannot be read is missing rather than unreadable.
    */
-  const verify = async (doc: Doc, gone = false): Promise<void> => {
+  const verify = async (doc: Doc, gone: boolean | "if-missing" = false): Promise<void> => {
     if (doc.source.kind === "untitled" || !doc.path) return;
     if (doc.save.kind === "saving") {
       (doc.recheck ??= []).push(undefined);
@@ -507,10 +507,15 @@ export function createDocumentService(io: DocumentIO, options: DocumentServiceOp
       return;
     }
     if (raw === null) {
+      // A rescan does not know what happened to the file, only that something may have
+      // (ED-5). A file a build or a virus scanner holds for a moment cannot be read either,
+      // and calling that "deleted" left the tab dirty and marked deleted until another change
+      // arrived. Only a read that says the file is not there means it is gone.
+      const missing = gone === "if-missing" ? MISSING_FILE.test(failure) : gone;
       // Deleted, the text is held nowhere but here: dirty until it is on disk again, so it is
       // neither closed nor replaced by a new file there without the user choosing.
-      if (gone && doc.source.kind === "disk") doc.persisted = null;
-      setExternal(doc, gone ? { kind: "deleted" } : { kind: "unreadable", message: failure });
+      if (missing && doc.source.kind === "disk") doc.persisted = null;
+      setExternal(doc, missing ? { kind: "deleted" } : { kind: "unreadable", message: failure });
       return;
     }
     if (doc.base && raw === doc.base.raw) {
@@ -525,6 +530,9 @@ export function createDocumentService(io: DocumentIO, options: DocumentServiceOp
     }
     setExternal(doc, { kind: "modified", fingerprint: fingerprint(raw) });
   };
+
+  /** A failed read that says the file is not there, in the words Windows and POSIX use. */
+  const MISSING_FILE = /cannot find|not found|no such file|os error [23](?![0-9])/i;
 
   const remember = (doc: Doc, operation: number | null) => {
     if (operation === null) return;
@@ -785,6 +793,11 @@ export function createDocumentService(io: DocumentIO, options: DocumentServiceOp
       const version = doc.version;
       const text = doc.text;
       const raw = encode(text, doc.encoding, doc.lineEnding);
+      // A read of the file already on its way is of the file before this save (ED-5). Were
+      // it to come back after the save had finished, it would find a clean document whose
+      // base is not what it read, and put the old text back in the editor as "what is on
+      // disk". Its answer is discarded.
+      doc.checking++;
       doc.save = { kind: "saving", version };
       emit({ type: "saving", id: doc.id, version });
       let operation: number | null;
@@ -829,6 +842,7 @@ export function createDocumentService(io: DocumentIO, options: DocumentServiceOp
       const version = doc.version;
       const text = doc.text;
       const raw = encode(text, doc.encoding, doc.lineEnding);
+      doc.checking++;
       doc.save = { kind: "saving", version };
       emit({ type: "saving", id: doc.id, version });
       let operation: number | null;
@@ -1011,7 +1025,7 @@ export function createDocumentService(io: DocumentIO, options: DocumentServiceOp
         const key = resourceId(doc.uri);
         byResource.set(key, [...(byResource.get(key) ?? []), doc]);
       }
-      const work = new Map<Doc, { gone: boolean; ops: (number | undefined)[] }>();
+      const work = new Map<Doc, { gone: boolean | "if-missing"; ops: (number | undefined)[] }>();
       const touch = (path: string, gone: boolean, operation?: number) => {
         let key: string;
         try {
@@ -1035,7 +1049,7 @@ export function createDocumentService(io: DocumentIO, options: DocumentServiceOp
       for (const scope of rescan)
         for (const doc of docs.values())
           if (doc.path && relativePath(scope, doc.path) !== undefined)
-            work.set(doc, { gone: true, ops: [undefined] });
+            work.set(doc, { gone: "if-missing", ops: [undefined] });
 
       const checks: Promise<void>[] = [];
       for (const [doc, { gone, ops }] of work) {
