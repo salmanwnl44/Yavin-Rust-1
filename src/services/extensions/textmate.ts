@@ -168,6 +168,10 @@ function tokenIndexOf(scopes: readonly string[]): number | null {
 export function createTokenizer(
   grammars: readonly GrammarSource[],
   now: () => number = () => Date.now(),
+  // What one line may take inside vscode-textmate, which measures it against real time of its
+  // own. A test that is about the tokens passes its own, so a busy machine cannot cut a line
+  // short and change the answer.
+  lineMs: number = LINE_MS,
 ) {
   const problems: string[] = [];
   const raws = new Map<string, IRawGrammar>();
@@ -208,7 +212,7 @@ export function createTokenizer(
           partial = true;
           continue;
         }
-        const result = grammar.tokenizeLine(line, state, LINE_MS);
+        const result = grammar.tokenizeLine(line, state, lineMs);
         if (result.stoppedEarly) partial = true;
         state = result.ruleStack;
         const tokens: LineTokens = [];

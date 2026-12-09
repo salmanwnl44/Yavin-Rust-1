@@ -19,7 +19,11 @@
  * extension lists them.
  */
 import type { ExtensionRegistry, RegistrySnapshot } from "./registry.ts";
-import { languageConfigurationFrom, type LanguageConfig } from "./languageConfiguration.ts";
+import {
+  CHECK_BUDGET,
+  languageConfigurationFrom,
+  type LanguageConfig,
+} from "./languageConfiguration.ts";
 
 export interface ThemeRule {
   token: string;
@@ -486,12 +490,16 @@ export function createDeclarativeContributions(options: {
     // Languages (EXT-25): the first contribution of an id wins (by extension id); a later one
     // adds only its file associations.
     const languages: LanguageDefinition[] = [];
+    // One measuring budget for every configuration read here: what checking the patterns costs
+    // does not follow how many languages were contributed (`CHECK_BUDGET`).
+    const budget = { left: CHECK_BUDGET };
     for (const entry of registry.languages) {
       let config: LanguageConfig | null = null;
       if (entry.configuration)
         try {
           const read = languageConfigurationFrom(
             parseJsonc(await readerOf(entry.copy)(entry.extensionId, entry.configuration)),
+            budget,
           );
           config = read.config;
           for (const one of read.problems)
