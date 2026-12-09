@@ -176,6 +176,9 @@ import {
 import { APP_VERSION } from "./appVersion";
 import { PREVIEW_AI_ASSISTANT, PREVIEW_LOCAL_HISTORY } from "./services/previewFeatures";
 import { saveAllProblem, saveEach } from "./services/saveAll";
+import type { SaveAllItem, SaveAllOutcome } from "./services/saveAll";
+import { unsavedAction, unsavedQuestion } from "./services/unsavedPrompt";
+import type { UnsavedAction, UnsavedContext } from "./services/unsavedPrompt";
 import { deleteEach, deleteProblem, outermost } from "./services/explorerDelete";
 import { ExtensionError } from "./services/extensions/errors";
 import { registryRefusal, registryTrust } from "./services/extensions/marketplace/registryTrust";
@@ -590,8 +593,12 @@ export default function App() {
     if (isTauri()) {
       import("@tauri-apps/api/window")
         .then(({ getCurrentWindow }) =>
-          getCurrentWindow().onCloseRequested((event) => {
-            if (!window.confirm("Discard unsaved changes and close Yavin?")) event.preventDefault();
+          getCurrentWindow().onCloseRequested(async (event) => {
+            // Asking takes a dialog, and a dialog cannot be answered before this listener
+            // returns: the close is stopped first, and done for real once the answer is in
+            // (ED-1). `destroy` rather than `close`, which would ask again.
+            event.preventDefault();
+            if (await mayClose.current()) await getCurrentWindow().destroy();
           }),
         )
         .then((stop) => {
@@ -1119,6 +1126,69 @@ export default function App() {
         );
     });
 
+  /** Each unsaved document as Save All saves it: a file to its path, an untitled one by asking. */
+  const saveItems = (docs: readonly { key: string; name: string; source: { kind: string } }[]) =>
+    docs.map((doc): SaveAllItem => ({
+      name: doc.name,
+      save: () => (doc.source.kind === "untitled" ? saveAs(doc.key) : documents.save(doc.key)),
+    }));
+
+  /**
+   * Asks about unsaved work before something would throw it away, and saves it when that is
+   * the answer (ED-1). `true` to go on, `false` to stay -- which is also the answer when a
+   * save fails, so nothing is lost by a question the user answered with "Save".
+   */
+  const keepOrDiscard = async (
+    context: UnsavedContext,
+    unsaved: readonly { key: string; name: string; source: { kind: string } }[],
+  ): Promise<boolean> => {
+    const answer = await new Promise<UnsavedAction>((resolve) => {
+      const question = unsavedQuestion(
+        context,
+        unsaved.map((doc) => doc.name),
+      );
+      setDialog({
+        title: question.title,
+        message: question.message,
+        options: question.options.map((option) => ({ ...option })),
+        submit: (value) => resolve(unsavedAction(value)),
+        onCancel: () => resolve("cancel"),
+      });
+    });
+    if (answer === "cancel") return false;
+    if (answer === "discard") return true;
+    const outcome: SaveAllOutcome = await saveEach(saveItems(unsaved));
+    bumpGitRevision();
+    const problem = saveAllProblem(outcome);
+    // Something could not be saved: say so and stay, rather than close over it.
+    if (problem) {
+      reportError(problem);
+      return false;
+    }
+    return true;
+  };
+
+  /** Every open document with unsaved changes, in the order of its tabs. */
+  const dirtyDocs = () =>
+    tabs.flatMap((tab) => {
+      const doc = tab.id === "welcome" ? undefined : documents.get(tab.id);
+      return doc?.dirty ? [doc] : [];
+    });
+
+  /**
+   * Whether the window may close, asked at the moment it is closing (ED-1). Held in a ref so
+   * the close listener is registered once and still sees what is open now.
+   */
+  const mayClose = useRef<() => Promise<boolean>>(async () => true);
+  mayClose.current = async () => {
+    if (documents.anySaving()) {
+      reportError("Wait for file saves to finish before closing Yavin.");
+      return false;
+    }
+    const unsaved = dirtyDocs();
+    return !unsaved.length || keepOrDiscard("close-window", unsaved);
+  };
+
   /** Files closed in this folder, the latest last: what Reopen Closed Editor brings back. */
   const closedFiles = useRef<string[]>([]);
   const rememberClosed = (paths: string[]) => {
@@ -1130,8 +1200,7 @@ export default function App() {
    * Closes several tabs at once (Close Others, Close to the Right, Close Saved), asking once
    * for all the unsaved changes that would be lost. Nothing closes while one of them saves.
    */
-  const closeTabs = (ids: string[]) => {
-    const closing = new Set(ids);
+  const closeTabs = async (ids: string[]) => {
     const docs = ids.flatMap((id) => (id === "welcome" ? [] : (documents.get(id) ?? [])));
     if (docs.some((doc) => doc.save.kind === "saving")) {
       reportError(
@@ -1142,14 +1211,10 @@ export default function App() {
       return;
     }
     const unsaved = docs.filter((doc) => doc.dirty);
-    // "This file" only for the one in front; any other is named.
-    const question =
-      ids.length === 1 && ids[0] === activeTabId
-        ? "Discard unsaved changes in this file?"
-        : unsaved.length === 1
-          ? `Discard unsaved changes in ${unsaved[0].name}?`
-          : `Discard unsaved changes in ${unsaved.length} files?`;
-    if (unsaved.length && !window.confirm(question)) return;
+    if (unsaved.length && !(await keepOrDiscard("close-editors", unsaved))) return;
+    // Read after the answer: an untitled document saved through Save As is keyed by the path
+    // it went to, and its tab with it (`sourceChanged`), so the tab to close is that one.
+    const closing = new Set([...ids, ...docs.map((doc) => doc.key)]);
     rememberClosed(docs.flatMap((doc) => (doc.path ? [doc.path] : [])));
     for (const doc of docs) {
       documents.close(doc.key, { discard: true });
@@ -1176,7 +1241,7 @@ export default function App() {
       setActiveTabId(next?.id ?? "welcome");
     }
   };
-  const handleCloseTab = (id: string) => closeTabs([id]);
+  const handleCloseTab = (id: string) => void closeTabs([id]).catch(reportError);
   /** The tab's neighbours for Close Others and Close to the Right. */
   const otherTabs = (id: string) => tabs.filter((tab) => tab.id !== id).map((tab) => tab.id);
   const tabsRightOf = (id: string) =>
@@ -1268,18 +1333,16 @@ export default function App() {
   };
 
   /** Refuses to leave a folder while saves are in flight, and asks about unsaved edits. */
-  const canLeaveWorkspace = () => {
+  const canLeaveWorkspace = async () => {
     if (documents.anySaving())
       throw new Error("Wait for file saves to finish before changing workspace.");
-    return (
-      !tabs.some((tab) => tab.dirty) ||
-      window.confirm("Discard unsaved changes and open another workspace?")
-    );
+    const unsaved = dirtyDocs();
+    return !unsaved.length || (await keepOrDiscard("switch-workspace", unsaved));
   };
 
   const handleOpenFolderDialog = () =>
     run(async () => {
-      if (!canLeaveWorkspace()) return;
+      if (!(await canLeaveWorkspace())) return;
       const selected = await native("open_folder_dialog");
       if (!selected) return;
       // A folder picked from the dialog restores what it had open just as one picked from
@@ -1290,7 +1353,7 @@ export default function App() {
   /** Opening a folder from the recent list: the same thing, without the dialog. */
   const handleOpenRecentFolder = (folder: string) =>
     run(async () => {
-      if (!canLeaveWorkspace()) return;
+      if (!(await canLeaveWorkspace())) return;
       let root: string;
       try {
         root = await native("open_workspace", { path: folder });
@@ -2247,28 +2310,32 @@ export default function App() {
   const tabMenu = (id: string): MenuItem[] => {
     const path = id === "welcome" ? undefined : documents.get(id)?.path;
     return [
-      { label: "Close", shortcut: shortcutLabel("Mod+w"), onClick: () => closeTabs([id]) },
+      {
+        label: "Close",
+        shortcut: shortcutLabel("Mod+w"),
+        onClick: () => void closeTabs([id]).catch(reportError),
+      },
       {
         label: "Close Others",
         disabled: tabs.length <= 1,
-        onClick: () => closeTabs(otherTabs(id)),
+        onClick: () => void closeTabs(otherTabs(id)).catch(reportError),
       },
       {
         label: "Close to the Left",
         disabled: !tabsLeftOf(id).length,
-        onClick: () => closeTabs(tabsLeftOf(id)),
+        onClick: () => void closeTabs(tabsLeftOf(id)).catch(reportError),
       },
       {
         label: "Close to the Right",
         disabled: !tabsRightOf(id).length,
-        onClick: () => closeTabs(tabsRightOf(id)),
+        onClick: () => void closeTabs(tabsRightOf(id)).catch(reportError),
       },
       {
         label: "Close Saved",
         disabled: !savedTabs().length,
-        onClick: () => closeTabs(savedTabs()),
+        onClick: () => void closeTabs(savedTabs()).catch(reportError),
       },
-      { label: "Close All", onClick: closeAll },
+      { label: "Close All", onClick: () => void closeAll().catch(reportError) },
       { divider: true },
       {
         label: "Copy Path",
@@ -2944,10 +3011,10 @@ export default function App() {
       },
     });
   };
-  const closeAll = () => {
+  const closeAll = async () => {
     if (documents.anySaving()) throw new Error("Wait for saves to finish before closing editors.");
-    if (hasUnsavedChanges && !window.confirm("Discard all unsaved changes and close all editors?"))
-      return;
+    const unsaved = dirtyDocs();
+    if (unsaved.length && !(await keepOrDiscard("close-editors", unsaved))) return;
     rememberClosed(tabs.flatMap((tab) => documents.get(tab.id)?.path ?? []));
     // Untitled and proposed buffers cannot be reopened once everything closes: drop their trail
     // entries. Disk files stay, so Back still reopens them.

@@ -350,11 +350,13 @@ test("closing a dirty editor asks; reopening reads the file afresh", async ({ pa
   await fixture(page, { "/work/a.ts": "saved" });
   await open(page, "a.ts");
   await fillEditor(page, "unsaved");
-  page.once("dialog", (dialog) => void dialog.dismiss());
   await page.getByRole("button", { name: "Close a.ts" }).click();
+  // Save, Don't Save or Cancel (ED-1); dismissed, the editor stays as it was.
+  await expect(page.getByRole("dialog", { name: "Save a.ts?" })).toBeVisible();
+  await page.keyboard.press("Escape");
   await expectText(page, "unsaved");
-  page.once("dialog", (dialog) => void dialog.accept());
   await page.getByRole("button", { name: "Close a.ts" }).click();
+  await page.getByRole("option", { name: /Don't Save/ }).click();
   await expect(page.getByRole("tab", { name: /a\.ts/ })).toHaveCount(0);
   await open(page, "a.ts");
   await expectText(page, "saved");

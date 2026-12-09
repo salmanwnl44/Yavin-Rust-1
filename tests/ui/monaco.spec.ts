@@ -485,14 +485,16 @@ test("a tab's menu closes the others, those to its right, or the saved ones", as
   await menuOn("b\.ts", "Close Saved");
   await expect.poll(tabNames).toEqual(["b.ts"]);
   await open(page, "a.ts");
-  const asked: string[] = [];
-  page.once("dialog", (dialog) => {
-    asked.push(dialog.message());
-    void dialog.dismiss();
-  });
   await menuOn("a\.ts", "Close Others");
-  expect(asked).toEqual(["Discard unsaved changes in b.ts?"]);
+  // Saving is on offer, not only losing the work (ED-1). Dismissed: nothing closes.
+  const ask = page.getByRole("dialog", { name: "Save b.ts?" });
+  await expect(ask).toContainText("lost by closing without saving");
+  await page.keyboard.press("Escape");
   await expect.poll(tabNames).toEqual(["b.ts", "a.ts"]);
+
+  await menuOn("a\.ts", "Close Others");
+  await page.getByRole("option", { name: /Don't Save/ }).click();
+  await expect.poll(tabNames).toEqual(["a.ts"]);
 });
 
 test("closed editors reopen, latest first, and the last tab can be closed too", async ({
@@ -697,19 +699,44 @@ test("closing the window asks before losing unsaved changes, and only then", asy
     );
 
   await page.keyboard.type("x");
-  const asked: string[] = [];
-  page.once("dialog", (dialog) => {
-    asked.push(dialog.message());
-    void dialog.dismiss();
-  });
   await closeWindow();
-  await expect.poll(() => asked).toEqual(["Discard unsaved changes and close Yavin?"]);
+  const ask = page.getByRole("dialog", { name: "Save a.ts?" });
+  await expect(ask).toContainText("lost by closing Yavin without saving");
   // Cancelled: the window stays, with the edit.
+  await page.keyboard.press("Escape");
   expect(await destroyed()).toBe(false);
   await expectText(page, "xa");
 
-  page.once("dialog", (dialog) => void dialog.accept());
   await closeWindow();
+  await page.getByRole("option", { name: /Don't Save/ }).click();
+  await expect.poll(destroyed).toBe(true);
+});
+
+test("ED-1 closing with unsaved work can save it, and that is what closes the window", async ({
+  page,
+}) => {
+  await fixture(page, { "/work/a.ts": "a" });
+  await open(page, "a.ts");
+  const destroyed = () =>
+    page.evaluate(() =>
+      (window as unknown as { __calls: string[] }).__calls.includes("plugin:window|destroy"),
+    );
+  await page.keyboard.type("x");
+  await page.evaluate(() =>
+    (window as unknown as { __emit: (e: string, p: unknown) => void }).__emit(
+      "tauri://close-requested",
+      {},
+    ),
+  );
+  await page.getByRole("option", { name: /^Save\b/ }).click();
+  // The file is written, and the window goes only then.
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () => (window as unknown as { __disk: Record<string, string> }).__disk["/work/a.ts"],
+      ),
+    )
+    .toBe("xa");
   await expect.poll(destroyed).toBe(true);
 });
 
