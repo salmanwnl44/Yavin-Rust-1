@@ -43,6 +43,9 @@ export function capabilityOf(raw: string, owner: string): string | null {
     return raw;
   if (!raw.startsWith(COMMANDS_EXECUTE)) return null;
   const target = canonicalId(raw.slice(COMMANDS_EXECUTE.length));
+  // Nothing under a name of Yavin's own can be asked for: those commands are not an
+  // extension's to run on another's behalf.
+  if (target && reservedName(target)) return null;
   return target && target !== owner ? `${COMMANDS_EXECUTE}${target}` : null;
 }
 
@@ -107,8 +110,43 @@ export type Need =
 const none: Need = { kind: "none" };
 const needs = (capability: string): Need => ({ kind: "capability", capability });
 
-/** The extension that owns command (or view) `id`: `<publisher>.<name>.<rest>`. */
+/**
+ * The names Yavin's own commands, views and menus live under. They are not an extension's to
+ * register, to own, or to be granted; an extension published under one of these names owns
+ * nothing under it either, because the name was the product's first.
+ *
+ * Ownership is otherwise read off an id's own shape -- its first two dot-separated parts -- so
+ * `workbench.view.explorer` would read as a command of an extension called `workbench.view`,
+ * and `commands.execute:workbench.view` would be a capability a manifest could ask for.
+ * Kept in step with `RESERVED` in `extension_permissions.rs`; both are tested against
+ * `permissions.cases.json`.
+ */
+export const RESERVED = [
+  "editor",
+  "workbench",
+  "yavin",
+  "git",
+  "terminal",
+  "debug",
+  "extensions",
+  "vscode",
+  "testing",
+  "tasks",
+  "_",
+];
+
+/** Whether `id` begins with a name that belongs to the product, whatever follows it. */
+export function reservedName(id: string): boolean {
+  const first = (id.split(".")[0] ?? id).toLowerCase();
+  return RESERVED.includes(first) || first.startsWith("_");
+}
+
+/**
+ * The extension that owns command (or view) `id`: `<publisher>.<name>.<rest>`. None for a name
+ * under one of the product's own ({@link RESERVED}), which no extension owns.
+ */
 function ownerOf(id: string): string | null {
+  if (reservedName(id)) return null;
   const first = id.indexOf(".");
   const second = first < 0 ? -1 : id.indexOf(".", first + 1);
   if (second < 0 || second === id.length - 1) return null;
@@ -123,6 +161,13 @@ function owned(
 ): Need {
   const value = params[name];
   if (typeof value !== "string") return { kind: "invalid", reason: `"${name}" must be a string` };
+  // An extension published as `git.tools` registers nothing under `git.`: what is there is
+  // Yavin's own.
+  if (reservedName(value))
+    return {
+      kind: "notOwned",
+      reason: `"${value}" is under a name that belongs to Yavin, not to ${caller}`,
+    };
   return value.startsWith(`${caller}${separator}`)
     ? none
     : { kind: "notOwned", reason: `"${value}" is not ${caller}'s own` };

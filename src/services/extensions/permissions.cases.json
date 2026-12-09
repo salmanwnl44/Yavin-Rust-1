@@ -269,6 +269,36 @@
       "ok": true,
       "legacy": false,
       "requested": ["documents.edit", "documents.read"]
+    },
+    {
+      "about": "a command target under a name of Yavin's own cannot be asked for",
+      "manifest": {
+        "permissions": {
+          "version": 1,
+          "request": ["commands.execute:workbench.view"]
+        }
+      },
+      "ok": false
+    },
+    {
+      "about": "nor one spelled in another case",
+      "manifest": {
+        "permissions": {
+          "version": 1,
+          "request": ["commands.execute:Git.Tools"]
+        }
+      },
+      "ok": false
+    },
+    {
+      "about": "nor one beginning with an underscore",
+      "manifest": {
+        "permissions": {
+          "version": 1,
+          "request": ["commands.execute:_hidden.thing"]
+        }
+      },
+      "ok": false
     }
   ],
   "requests": [
@@ -814,6 +844,38 @@
       "method": "webview.postMessage",
       "params": {
         "id": "acme.hello.x#webview#1"
+      },
+      "need": "notOwned"
+    },
+    {
+      "about": "a command under a name of Yavin's own is not an extension's to register",
+      "method": "commands.register",
+      "params": {
+        "id": "workbench.view.explorer"
+      },
+      "need": "notOwned"
+    },
+    {
+      "about": "nor to execute: it is not an extension's command",
+      "method": "commands.execute",
+      "params": {
+        "id": "workbench.view.explorer"
+      },
+      "need": "invalid"
+    },
+    {
+      "about": "and an extension published under such a name owns nothing under it",
+      "method": "commands.register",
+      "params": {
+        "id": "editor.action.doIt"
+      },
+      "need": "notOwned"
+    },
+    {
+      "about": "a view under a name of Yavin's own, likewise",
+      "method": "views.register",
+      "params": {
+        "id": "terminal.tabs"
       },
       "need": "notOwned"
     }
