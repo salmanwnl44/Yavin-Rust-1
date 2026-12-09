@@ -218,6 +218,99 @@ fn ephemeral_loopback_port() -> Result<u16, String> {
         .map_err(|e| format!("AdapterFailedToStart: {e}"))
 }
 
+/// Which process is listening on `port`, as the system's own table of TCP endpoints says.
+///
+/// The port is chosen by binding it and letting it go, so there is a moment before the adapter
+/// binds it in which something else on this machine could. Asking who holds it, and comparing
+/// that with the process Yavin started, is what makes that moment harmless: the answer is known
+/// before the first byte of a launch configuration (its paths, its environment) is written.
+///
+/// `Ok(None)`: nothing is listening. `Err`: the question could not be answered, which is not
+/// taken for a yes.
+#[cfg(windows)]
+fn listening_pid(port: u16) -> Result<Option<u32>, String> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
+    };
+    use windows_sys::Win32::Networking::WinSock::AF_INET;
+    const LISTENING: u32 = 2; // MIB_TCP_STATE_LISTEN
+    let mut size = 0u32;
+    // Twice, as the API asks: once for the size of the table, once for the table.
+    // Safety: a null buffer with a size of zero is how the call is asked for the size.
+    unsafe {
+        GetExtendedTcpTable(
+            std::ptr::null_mut(),
+            &mut size,
+            0,
+            AF_INET as u32,
+            TCP_TABLE_OWNER_PID_ALL,
+            0,
+        )
+    };
+    if size == 0 {
+        return Err("the system's table of TCP endpoints could not be measured".to_string());
+    }
+    let mut buffer = vec![0u8; size as usize];
+    // Safety: the buffer is `size` bytes, which is what the call was told it is.
+    let code = unsafe {
+        GetExtendedTcpTable(
+            buffer.as_mut_ptr().cast(),
+            &mut size,
+            0,
+            AF_INET as u32,
+            TCP_TABLE_OWNER_PID_ALL,
+            0,
+        )
+    };
+    if code != 0 {
+        return Err(format!(
+            "the system's table of TCP endpoints could not be read (error {code})"
+        ));
+    }
+    // Safety: on success the buffer holds a `MIB_TCPTABLE_OWNER_PID`, whose `dwNumEntries` rows
+    // follow it; the rows are read one at a time and only as many as it reports.
+    let table = unsafe { &*(buffer.as_ptr() as *const MIB_TCPTABLE_OWNER_PID) };
+    let rows = unsafe {
+        std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize)
+            as &[MIB_TCPROW_OWNER_PID]
+    };
+    for row in rows {
+        // The table holds ports in network order, in the low half of a `u32`.
+        if row.dwState == LISTENING && u16::from_be(row.dwLocalPort as u16) == port {
+            return Ok(Some(row.dwOwningPid));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether the socket the bridge just reached belongs to the adapter Yavin started. Windows
+/// answers from the system's table of endpoints; elsewhere -- where Yavin is not supported yet
+/// -- there is nothing to compare, and the connection stands.
+fn adapter_holds_port(port: u16, child: u32) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let refuse = |why: String| {
+            Err(format!(
+                "AdapterFailedToStart: the debug adapter on 127.0.0.1:{port} {why}; \
+                 nothing was sent to it."
+            ))
+        };
+        match listening_pid(port) {
+            Ok(Some(pid)) if pid == child => Ok(()),
+            Ok(Some(pid)) => refuse(format!(
+                "is process {pid}, not the adapter Yavin started (process {child})"
+            )),
+            Ok(None) => refuse("is no longer listening".to_string()),
+            Err(why) => refuse(format!("could not be identified ({why})")),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (port, child);
+        Ok(())
+    }
+}
+
 /// Connect to the adapter's loopback port, retrying until it is listening or the deadline passes.
 fn connect_loopback(port: u16, timeout: Duration) -> Result<TcpStream, String> {
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
@@ -272,7 +365,11 @@ fn start_tcp_node_adapter(
     let mut child = command
         .spawn()
         .map_err(|e| format!("AdapterFailedToStart: {e}"))?;
-    match connect_loopback(port, BRIDGE_CONNECT_TIMEOUT) {
+    let pid = child.id();
+    let connected = connect_loopback(port, BRIDGE_CONNECT_TIMEOUT)
+        .and_then(|stream| adapter_holds_port(port, pid).map(|()| stream));
+    match connected {
+        // `from_tcp` ends the child itself if it cannot use the socket.
         Ok(stream) => ServerProcess::from_tcp(child, stream, events),
         Err(error) => {
             kill_tree(&mut child);
@@ -311,7 +408,17 @@ pub async fn dap_start(
     // (debugpy) runs on the shared process host directly. Either way the result is one
     // `ServerProcess` the session owns identically.
     let process = match spec.node_entry {
-        Some(entry) => start_tcp_node_adapter(&program, &folder.join(entry), &folder, events)?,
+        // Starting the bridge waits for the adapter to listen -- up to `BRIDGE_CONNECT_TIMEOUT`
+        // of blocking -- so it waits on a thread of its own, not on a runtime worker that the
+        // rest of the window's work is queued behind.
+        Some(entry) => {
+            let (node, script, dir) = (program.clone(), folder.join(entry), folder.clone());
+            tauri::async_runtime::spawn_blocking(move || {
+                start_tcp_node_adapter(&node, &script, &dir, events)
+            })
+            .await
+            .map_err(|why| format!("AdapterFailedToStart: {why}"))??
+        }
         None => ServerProcess::spawn(&program, spec.args, &folder, events)
             .map_err(|why| format!("AdapterFailedToStart: {why}"))?,
     };
@@ -603,6 +710,40 @@ mod tests {
             .output()
             .ok()?;
         probe.status.success().then_some((python, args))
+    }
+
+    /// A port Yavin picked is checked against the process that holds it, so that a launch
+    /// configuration can only go to the adapter Yavin started.
+    #[test]
+    fn a_port_held_by_someone_else_is_not_the_adapter() {
+        use std::net::{Ipv4Addr, TcpListener};
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let me = std::process::id();
+
+        // This process holds it, and that is what the system says.
+        #[cfg(windows)]
+        assert_eq!(listening_pid(port).unwrap(), Some(me));
+        assert!(adapter_holds_port(port, me).is_ok());
+
+        // A decoy: the same port, held by something that is not the adapter Yavin started. The
+        // bridge refuses it, and says so without sending anything.
+        #[cfg(windows)]
+        {
+            let why = adapter_holds_port(port, me + 100_000).unwrap_err();
+            assert!(why.starts_with("AdapterFailedToStart:"), "{why}");
+            assert!(why.contains("nothing was sent to it"), "{why}");
+            assert!(why.contains(&me.to_string()), "{why}");
+        }
+
+        // And a port nothing is listening on is not the adapter either.
+        drop(listener);
+        #[cfg(windows)]
+        {
+            assert_eq!(listening_pid(port).unwrap(), None);
+            let why = adapter_holds_port(port, me).unwrap_err();
+            assert!(why.contains("no longer listening"), "{why}");
+        }
     }
 
     struct Recorder(mpsc::Sender<Result<String, Option<String>>>);
