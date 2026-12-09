@@ -176,6 +176,11 @@ struct Subscriber {
     in_flight_bytes: usize,
     /// Its window is full: nothing more until it is back under `subscriber_low`.
     throttled: bool,
+    /// When its window filled, while it is full. Unresponsiveness is timed from here, not
+    /// from the last acknowledgement ever: a terminal left idle for a while and then flooded
+    /// would otherwise be detached by the first chunk that fills the window, before its view
+    /// could possibly acknowledge anything (TERM-1).
+    throttled_since: Option<Instant>,
     /// When it last acknowledged something (or subscribed).
     last_progress: Instant,
     lifecycle_only: bool,
@@ -472,6 +477,7 @@ impl OutputStream {
             in_flight: VecDeque::new(),
             in_flight_bytes: 0,
             throttled: false,
+            throttled_since: None,
             last_progress: Instant::now(),
             lifecycle_only,
             preamble,
@@ -554,6 +560,10 @@ impl OutputStream {
         if subscriber.in_flight_bytes <= limits_low {
             subscriber.throttled = false;
         }
+        // It is taking what it was sent, so the unresponsiveness timer starts again from the
+        // next moment its window is full (TERM-1): a view that keeps up with a long flood is
+        // throttled over and over without ever being unresponsive.
+        subscriber.throttled_since = None;
         subscriber.last_progress = Instant::now();
         self.changed.notify_all();
         Ok(())
@@ -807,6 +817,8 @@ impl OutputStream {
                 if let Some((seq, len)) = entry.output {
                     if subscriber.throttled || subscriber.in_flight_bytes >= high {
                         subscriber.throttled = true;
+                        // From now, not from its last acknowledgement: see `throttled_since`.
+                        subscriber.throttled_since.get_or_insert_with(Instant::now);
                         break;
                     }
                     subscriber.sent_seq = Some(seq);
@@ -903,7 +915,11 @@ impl OutputStream {
             let stuck: Vec<SubscriptionId> = state
                 .subscribers
                 .iter()
-                .filter(|s| s.throttled && s.last_progress.elapsed() >= silent)
+                .filter(|s| {
+                    s.throttled
+                        && s.throttled_since
+                            .is_some_and(|since| since.elapsed() >= silent)
+                })
                 .map(|s| s.id.clone())
                 .collect();
             for id in stuck {

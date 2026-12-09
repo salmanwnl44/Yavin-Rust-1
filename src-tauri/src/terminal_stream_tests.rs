@@ -598,6 +598,68 @@ fn a_generation_with_no_output_ends_with_no_last_chunk() {
 
 // --- I. Overflow ------------------------------------------------------------------------------
 
+/// TERM-1: a terminal left quiet for longer than the unresponsive timeout, then flooded.
+/// Its view is keeping up, and must not be detached for it: unresponsiveness was timed from
+/// the last acknowledgement ever, so the first chunk that filled the window detached a
+/// perfectly healthy view (\`cat big.log\` after a pause, a build that goes quiet then floods).
+#[test]
+fn a_view_is_not_detached_for_a_burst_after_a_quiet_spell() {
+    let limits = small();
+    let (stream, recorder) = open(limits.clone());
+    stream.live(running());
+    // Quiet for longer than the unresponsive timeout: there is nothing to acknowledge.
+    thread::sleep(limits.unresponsive_timeout + Duration::from_millis(100));
+    assert!(!Recorder::ended(&recorder.all()), "{:?}", recorder.all());
+
+    // Then a flood that outruns it: its window fills before it has acknowledged anything.
+    let total = limits.subscriber_high * 4;
+    let pusher = {
+        let stream = stream.clone();
+        thread::spawn(move || {
+            for i in 0..total / 8 {
+                if !stream.push(&pattern(i * 8, 8)) {
+                    return;
+                }
+            }
+        })
+    };
+    assert!(
+        recorder.wait(Duration::from_millis(500), |m| !bytes_of(m).is_empty()),
+        "the burst has started arriving"
+    );
+    thread::sleep(Duration::from_millis(100));
+    // Only now does it start taking it, and it keeps up from here -- which is what being
+    // responsive means. Before TERM-1 it was detached the moment its window filled.
+    let stop = Arc::new(AtomicBool::new(false));
+    let consumer = consume(
+        &stream,
+        &recorder,
+        "a",
+        Duration::from_millis(5),
+        stop.clone(),
+    );
+    assert!(
+        recorder.wait(Duration::from_secs(10), |m| {
+            bytes_of(m).len() >= total || Recorder::ended(m)
+        }),
+        "all of the burst arrives"
+    );
+    stop.store(true, Ordering::SeqCst);
+    consumer.join().unwrap();
+    pusher.join().unwrap();
+
+    let all = recorder.all();
+    assert!(
+        !all.iter()
+            .any(|m| matches!(m, TerminalMessage::Detached(_))),
+        "{all:?}"
+    );
+    let received = recorder.bytes();
+    assert_eq!(received, pattern(0, received.len()));
+    stream.finish(End::Exit(Some(0)));
+    assert!(stream.wait_finished(Duration::from_secs(5)));
+}
+
 #[test]
 fn a_subscriber_that_stops_acknowledging_is_detached_rather_than_holding_its_terminal_forever() {
     let limits = small();

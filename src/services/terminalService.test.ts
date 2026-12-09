@@ -20,6 +20,7 @@ function view(options: { accept?: boolean } = {}) {
   const text: string[] = [];
   const ends: string[] = [];
   const pending: (() => void)[] = [];
+  const reattaches: number[] = [];
   const handlers: TerminalViewHandlers = {
     output: (chunk, accepted) => {
       text.push(Buffer.from(chunk.bytes).toString("utf8"));
@@ -27,8 +28,13 @@ function view(options: { accept?: boolean } = {}) {
       else accepted();
     },
     ended: (message, failed) => ends.push(`${failed ? "failed" : "ended"}: ${message}`),
+    // As a real view does: the replay that follows redraws the screen, so clear it first.
+    reattaching: (attempt) => {
+      reattaches.push(attempt);
+      text.length = 0;
+    },
   };
-  return { handlers, text, ends, pending, shown: () => text.join("") };
+  return { handlers, text, ends, pending, reattaches, shown: () => text.join("") };
 }
 
 async function running(service: TerminalService, title = "Shell") {
@@ -546,4 +552,79 @@ test("a resize while the shell is starting reaches it once it runs", async () =>
   assert.deepEqual(sent, [
     { sessionId: id, generation: service.get(id)!.generation, dimensions: { cols: 132, rows: 40 } },
   ]);
+});
+
+// --- K. Re-attach (TERM-1) --------------------------------------------------------------------
+
+/** Waits for a backoff of `ms` to fire, whatever the loop does in between. */
+const after = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test("TERM-1 a view the stream detaches is subscribed again, and shown the replay", async () => {
+  const fake = new FakeNative();
+  const service = createTerminalService(A, fake, { reattachDelays: [5, 5, 5] });
+  const { id, generation } = await running(service);
+  const v = view();
+  const attachment = service.attach(id, v.handlers);
+  await settle();
+  fake.output(id, generation, "hello");
+  await settle();
+  assert.equal(v.shown(), "hello");
+
+  const first = attachment.subscriptionId;
+  assert.ok(fake.detach(id, generation, first), "the stream detaches that view");
+  await settle();
+  // Not an ending: its session is still running, so the view is told it is coming back.
+  assert.deepEqual(v.ends, []);
+  assert.deepEqual(v.reattaches, [1]);
+
+  await after(20);
+  await settle();
+  assert.notEqual(attachment.subscriptionId, first, "a fresh subscription");
+  assert.equal(v.shown(), "hello", "the replay redraws what was on the screen");
+  assert.deepEqual(v.ends, []);
+  // And it is live again: the next output arrives without another re-attach.
+  fake.output(id, generation, " again");
+  await settle();
+  assert.equal(v.shown(), "hello again");
+  assert.deepEqual(v.reattaches, [1]);
+});
+
+test("TERM-1 a view that cannot keep a subscription is told it ended, once the tries run out", async () => {
+  const fake = new FakeNative();
+  const service = createTerminalService(A, fake, { reattachDelays: [5, 5] });
+  const { id, generation } = await running(service);
+  const v = view();
+  const attachment = service.attach(id, v.handlers);
+  await settle();
+  for (const attempt of [1, 2]) {
+    assert.ok(fake.detach(id, generation, attachment.subscriptionId), `detach ${attempt}`);
+    await settle();
+    assert.deepEqual(v.ends, [], `still coming back after ${attempt}`);
+    await after(20);
+    await settle();
+  }
+  assert.deepEqual(v.reattaches, [1, 2]);
+  // The third time there is nothing left to try: the view says so rather than sit silent.
+  assert.ok(fake.detach(id, generation, attachment.subscriptionId));
+  await settle();
+  assert.deepEqual(v.ends, [
+    "failed: This view stopped taking the terminal's output and was detached.",
+  ]);
+  assert.deepEqual(v.reattaches, [1, 2]);
+});
+
+test("TERM-1 a detach of a session that has ended is the end of the view, not a re-attach", async () => {
+  const fake = new FakeNative();
+  const service = createTerminalService(A, fake, { reattachDelays: [5] });
+  const { id, generation } = await running(service);
+  const v = view();
+  const attachment = service.attach(id, v.handlers);
+  await settle();
+  const subscription = attachment.subscriptionId;
+  fake.end(id, generation, 0);
+  await settle();
+  assert.deepEqual(v.ends, ["ended: The shell exited."]);
+  // Nothing to come back to, and the view already knows how it ended.
+  assert.equal(fake.detach(id, generation, subscription), false);
+  assert.deepEqual(v.reattaches, []);
 });

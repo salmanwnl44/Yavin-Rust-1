@@ -50,6 +50,7 @@ import {
   openStream,
   parseTerminalMessage,
   type Generation,
+  type StreamRejection,
   type SubscriptionId,
   type TerminalAckRequest,
   type TerminalCloseRequest,
@@ -155,6 +156,12 @@ export interface TerminalViewHandlers {
    * (or for this view being detached), not for an exit.
    */
   ended(message: string, failed: boolean): void;
+  /**
+   * The stream detached this view and the service is subscribing again (TERM-1). The replay
+   * that follows redraws the screen from the terminal's recent output, so the view clears
+   * itself here; `attempt` counts from 1.
+   */
+  reattaching?(attempt: number): void;
 }
 
 export interface TerminalAttachment {
@@ -195,14 +202,35 @@ export interface TerminalService {
 
 const DEFAULT_DIMENSIONS: TerminalDimensions = { cols: 80, rows: 24 };
 
+/**
+ * How long a detached view waits before subscribing again, attempt by attempt (TERM-1). Three
+ * tries: a view that cannot hold a subscription is a broken view, and asking for ever would
+ * keep its terminal's reader waiting on it.
+ */
+export const REATTACH_DELAYS = [250, 1000, 5000] as const;
+
+/**
+ * A message the protocol would not let through. Dropped silently before TERM-1, which left a
+ * stream problem -- a gap, a duplicate, a step the state machine does not allow -- with no
+ * trace at all. Not shown to the user: there is nothing for them to do about it.
+ */
+const rejected = (session: TerminalId, kind: string, reason: StreamRejection) => {
+  console.warn(`[terminal ${session}] ${kind} message rejected: ${reason}`);
+};
+
 interface Attachment {
-  readonly subscriptionId: SubscriptionId;
+  /** Its current subscription: a re-attach takes a fresh one (TERM-1). */
+  subscriptionId: SubscriptionId;
   readonly generation: Generation;
   readonly handlers: TerminalViewHandlers;
   stream: TerminalStream;
   subscribed: boolean;
   detached: boolean;
   ended: boolean;
+  /** Re-attaches already used, so a view that cannot hold a subscription stops asking. */
+  attempts: number;
+  /** The next re-attach, while it is waiting. */
+  retry: ReturnType<typeof setTimeout> | null;
 }
 
 interface SessionRecord {
@@ -225,6 +253,8 @@ export function createTerminalService(
   options: {
     /** Whether `id` is a session of another workspace (for an exact error). */
     isForeign?: (id: TerminalId) => boolean;
+    /** The re-attach backoff (TERM-1), for tests that cannot wait seconds. */
+    reattachDelays?: readonly number[];
   } = {},
 ): TerminalService {
   const sessions = new Map<TerminalId, SessionRecord>();
@@ -284,13 +314,21 @@ export function createTerminalService(
 
   const unsubscribe = (attachment: Attachment) => {
     attachment.detached = true;
+    if (attachment.retry !== null) clearTimeout(attachment.retry);
+    attachment.retry = null;
     if (attachment.subscribed)
       void native.unsubscribe({ subscriptionId: attachment.subscriptionId }).catch(() => undefined);
   };
 
   /** One view's channel: validated against its own stream, then handed to the view. */
-  const receive = (record: SessionRecord, attachment: Attachment, message: unknown) => {
-    if (attachment.detached || disposed) return;
+  const receive = (
+    record: SessionRecord,
+    attachment: Attachment,
+    message: unknown,
+    subscription: SubscriptionId,
+  ) => {
+    // Not from the subscription this view holds now: a superseded one's last words.
+    if (attachment.detached || disposed || attachment.subscriptionId !== subscription) return;
     const event = parseTerminalMessage(message);
     if (
       !event ||
@@ -299,7 +337,14 @@ export function createTerminalService(
     )
       return;
     const verdict = applyProtocol(attachment.stream, event);
-    if (!verdict.accepted) return;
+    if (!verdict.accepted) {
+      // Dropped, as the protocol says, and now said out loud: a message out of order, or one
+      // for a stream that has ended, left no trace at all before TERM-1. A re-attach is not
+      // the answer to one -- a single stray chunk with a sequence too high would then tear
+      // down a view that is working.
+      rejected(record.view.sessionId, event.kind, verdict.reason);
+      return;
+    }
     attachment.stream = verdict.stream;
     try {
       if (event.kind === "output") {
@@ -318,8 +363,11 @@ export function createTerminalService(
             .catch(() => undefined);
         });
       } else if (event.kind === "exit") report(attachment, describeExit(event.exitCode), false);
-      else if (event.kind === "error" || event.kind === "detached")
-        report(attachment, event.error.message, true);
+      else if (event.kind === "detached") {
+        // Its session runs on, so the view does too: subscribe again rather than leave a
+        // pane that shows nothing of a live shell (TERM-1).
+        if (!reattach(record, attachment)) report(attachment, event.error.message, true);
+      } else if (event.kind === "error") report(attachment, event.error.message, true);
     } catch {
       /* A view's failure is not the stream's. */
     }
@@ -335,11 +383,12 @@ export function createTerminalService(
       return;
     }
     attachment.subscribed = true;
-    const events = native.channel((message) => receive(record, attachment, message));
+    const subscription = attachment.subscriptionId;
+    const events = native.channel((message) => receive(record, attachment, message, subscription));
     native
       .subscribe({
         request: {
-          subscriptionId: attachment.subscriptionId,
+          subscriptionId: subscription,
           sessionId: record.view.sessionId,
           generation: attachment.generation,
         },
@@ -350,6 +399,45 @@ export function createTerminalService(
         if (record.view.state === "Exited" || record.view.state === "Failed")
           report(attachment, ...endOf(record.view));
       });
+  };
+
+  /**
+   * Subscribes a detached view again, with a short backoff (TERM-1).
+   *
+   * The stream detaches a view that falls too far behind or stops acknowledging; its session
+   * keeps running, and before this the view was left showing stale output while keystrokes
+   * still reached the shell. A re-attach replays the terminal's recent output, so the view
+   * clears first. `false` when there is nothing to re-attach to -- the generation ended or was
+   * replaced, the session is closed -- or when the attempts are used up, and then the view is
+   * told it has ended, as it was before.
+   */
+  const reattach = (record: SessionRecord, attachment: Attachment): boolean => {
+    if (disposed || record.closed || attachment.detached || attachment.ended) return false;
+    if (record.view.generation !== attachment.generation) return false;
+    if (record.view.state !== "Running" && record.view.state !== "Spawning") return false;
+    const delay = (options.reattachDelays ?? REATTACH_DELAYS)[attachment.attempts];
+    if (delay === undefined) return false;
+    attachment.attempts += 1;
+    if (attachment.subscribed)
+      void native.unsubscribe({ subscriptionId: attachment.subscriptionId }).catch(() => undefined);
+    attachment.subscribed = false;
+    // A fresh subscription and a fresh stream: the one it had is retired natively, and the
+    // replay it is about to be sent starts the sequence again.
+    attachment.subscriptionId = createSubscriptionId(record.view.sessionId);
+    attachment.stream = openStream(record.view.sessionId, attachment.generation, {
+      joined: true,
+    });
+    try {
+      attachment.handlers.reattaching?.(attachment.attempts);
+    } catch {
+      /* A view's failure is not the stream's. */
+    }
+    if (attachment.retry !== null) clearTimeout(attachment.retry);
+    attachment.retry = setTimeout(() => {
+      attachment.retry = null;
+      begin(record, attachment);
+    }, delay);
+    return true;
   };
 
   /** Starts generation after generation of one session. */
@@ -435,7 +523,10 @@ export function createTerminalService(
     // The service's subscription is a lifecycle one: output never belongs here.
     if (event.kind === "output" || event.kind === "detached") return false;
     const verdict = applyProtocol(record.lifecycle, event);
-    if (!verdict.accepted) return false;
+    if (!verdict.accepted) {
+      rejected(event.sessionId as TerminalId, event.kind, verdict.reason);
+      return false;
+    }
     record.lifecycle = verdict.stream;
     if (event.kind === "shell") {
       const shell = reduceShell(record.view.shell, event);
@@ -533,13 +624,18 @@ export function createTerminalService(
         subscribed: false,
         detached: false,
         ended: false,
+        attempts: 0,
+        retry: null,
       };
       record.attachments.add(attachment);
       update(record, { attached: record.attachments.size });
       // While its generation is starting, the open's own completion begins it (see `launch`).
       if (!record.opening) begin(record, attachment);
       return {
-        subscriptionId: attachment.subscriptionId,
+        // Its current one: a re-attach replaces it (TERM-1).
+        get subscriptionId() {
+          return attachment.subscriptionId;
+        },
         detach() {
           if (attachment.detached) return;
           unsubscribe(attachment);
