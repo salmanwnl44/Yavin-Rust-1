@@ -418,8 +418,8 @@ pub fn atomic_write_file_via(path: &Path, temp_path: &Path, content: &str) -> Re
 
     // A file with other names is written where it is: a rename, or a replace, would leave
     // those names pointing at the file as it was (WS-2).
-    if has_other_names(path) {
-        return write_in_place(path, content.as_bytes());
+    if let Some(mut file) = open_if_hard_linked(path) {
+        return write_in_place(&mut file, content.as_bytes());
     }
 
     let mut temp_file = fs::OpenOptions::new()
@@ -446,17 +446,17 @@ pub fn atomic_write_file_via(path: &Path, temp_path: &Path, content: &str) -> Re
     Ok(())
 }
 
-/// Writes `bytes` into `path` itself, keeping the file: every name it has, and everything the
-/// filesystem records about it, still describes the file the user saved (WS-2).
+/// Writes `bytes` into an already-open file, keeping the file itself: every name it has, and
+/// everything the filesystem records about it, still describes the file the user saved (WS-2).
 ///
 /// Not atomic -- an interrupted write leaves the file half-written, which the save's crash
 /// recovery record is there to settle. Used only where a rename would do worse: break the
-/// file's other names.
-fn write_in_place(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .truncate(true)
-        .open(path)
+/// file's other names. The caller passes the handle it has already vetted, so nothing can be
+/// put in the file's place between the vetting and the write.
+fn write_in_place(file: &mut fs::File, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Seek;
+    file.set_len(0)
+        .and_then(|()| file.rewind())
         .map_err(|e| format!("Failed to write the saved file: {e}"))?;
     file.write_all(bytes)
         .and_then(|()| file.flush())
@@ -488,17 +488,39 @@ fn put_in_place(temp_path: &Path, path: &Path) -> Result<(), String> {
     rename()
 }
 
-/// Whether `path` is one of several names for the same file (hard links). `false` whenever
-/// that cannot be told: the answer only ever chooses the gentler way to save.
-fn has_other_names(path: &Path) -> bool {
+/// The file at `path`, open for writing, when it has other names (hard links) and is itself a
+/// file -- not a link to one somewhere else. `None` otherwise, and whenever that cannot be
+/// told: the answer only ever chooses the gentler way to save.
+///
+/// One handle answers both questions and then takes the write, so nothing can be put in the
+/// file's place in between. Writing through a reparse point (a symbolic link, a junction)
+/// would write wherever it leads, which is not the path the command validated, so a reparse
+/// point is left to the replace -- which replaces the link, as the rename always did.
+fn open_if_hard_linked(path: &Path) -> Option<fs::File> {
     #[cfg(windows)]
     {
-        windows_link_count(path).is_some_and(|links| links > 1)
+        use std::os::windows::fs::OpenOptionsExt;
+        /// `FILE_FLAG_OPEN_REPARSE_POINT`: open the link, never what it points at.
+        const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(OPEN_REPARSE_POINT)
+            .open(path)
+            .ok()?;
+        if file.metadata().ok()?.file_type().is_symlink() {
+            return None;
+        }
+        (windows_link_count(&file)? > 1).then_some(file)
     }
     #[cfg(not(windows))]
     {
         use std::os::unix::fs::MetadataExt;
-        fs::metadata(path).is_ok_and(|data| data.nlink() > 1)
+        // The link itself, not its target: a symbolic link has one name of its own, so a
+        // path that is a link is never written through.
+        if fs::symlink_metadata(path).ok()?.nlink() <= 1 {
+            return None;
+        }
+        fs::OpenOptions::new().write(true).open(path).ok()
     }
 }
 
@@ -566,16 +588,14 @@ fn announce(path: &Path) {
     }
 }
 
-/// How many names the file has, if it can be asked.
+/// How many names this open file has, if it can be asked.
 #[cfg(windows)]
-fn windows_link_count(path: &Path) -> Option<u32> {
+fn windows_link_count(file: &fs::File) -> Option<u32> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
     };
-    // Shared: asking about a file must never stop anything else using it.
-    let file = fs::File::open(path).ok()?;
     let mut information = unsafe { std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>() };
     let asked = unsafe {
         GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut information) != 0
@@ -1163,7 +1183,10 @@ mod tests {
         let two = dir.join("two.txt");
         fs::write(&one, "before").unwrap();
         fs::hard_link(&one, &two).unwrap();
-        assert!(has_other_names(&one), "two names for one file");
+        assert!(
+            open_if_hard_linked(&one).is_some(),
+            "two names for one file"
+        );
 
         atomic_write_file(&one, "after").unwrap();
 
@@ -1173,11 +1196,44 @@ mod tests {
             "after",
             "the other name is still the same file"
         );
-        assert!(has_other_names(&two));
+        assert!(open_if_hard_linked(&two).is_some());
         assert_eq!(
             fs::read_dir(&dir).unwrap().count(),
             2,
             "no temporary file left behind"
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// WS-2: a path that is a link is not the file it names. Writing through it would write
+    /// wherever it leads, outside the folder the command validated; the replace leaves the
+    /// link exactly as a rename did.
+    #[cfg(windows)]
+    #[test]
+    fn a_link_is_never_written_through() {
+        let dir = unique_temp_dir("save-link-target");
+        let target = dir.join("target.txt");
+        let other = dir.join("other-name.txt");
+        fs::write(&target, "before").unwrap();
+        // Two names, so the only thing keeping the link from the in-place write is that it
+        // is a link.
+        fs::hard_link(&target, &other).unwrap();
+        let link = dir.join("link.txt");
+        if std::os::windows::fs::symlink_file(&target, &link).is_err() {
+            // Making one needs the privilege or developer mode; nothing to test without it.
+            fs::remove_dir_all(&dir).ok();
+            return;
+        }
+        assert!(
+            open_if_hard_linked(&link).is_none(),
+            "a link is left to the replace"
+        );
+        atomic_write_file(&link, "after").unwrap();
+        assert_eq!(fs::read_to_string(&link).unwrap(), "after");
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "before",
+            "what the link pointed at is untouched"
         );
         fs::remove_dir_all(&dir).ok();
     }
@@ -1189,7 +1245,10 @@ mod tests {
         let file = dir.join("made/new.txt");
         atomic_write_file(&file, "fresh").unwrap();
         assert_eq!(fs::read_to_string(&file).unwrap(), "fresh");
-        assert!(!has_other_names(&file));
+        assert!(
+            open_if_hard_linked(&file).is_none(),
+            "one name: nothing to write around"
+        );
         fs::remove_dir_all(&dir).ok();
     }
 
