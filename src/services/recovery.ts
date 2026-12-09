@@ -79,6 +79,37 @@ export function asRecoveryReport(value: unknown): RecoveryReport {
     : { actions: [], unresolved: [] };
 }
 
+/** Whether this session's file operations are being recorded for crash recovery (WS-3). */
+export interface RecoveryHealth {
+  readonly available: boolean;
+  /** Why not, in the words of the failure, when `available` is false. */
+  readonly reason: string | null;
+}
+
+export function asRecoveryHealth(value: unknown): RecoveryHealth {
+  if (!isRecord(value) || typeof value.available !== "boolean")
+    return { available: true, reason: null };
+  return {
+    available: value.available,
+    reason: typeof value.reason === "string" && value.reason ? value.reason : null,
+  };
+}
+
+/**
+ * What to tell the user when crash recovery is not recording, or null when it is. Their file
+ * operations still work -- that is the point of saying this rather than refusing them -- so
+ * this says what is lost, not that something failed.
+ */
+export function describeRecoveryHealth(health: RecoveryHealth): string | null {
+  if (health.available) return null;
+  const why = health.reason ? ` (${health.reason})` : "";
+  return (
+    `Crash recovery is not recording file operations${why}. Saving, renaming and deleting ` +
+    "still work, but an operation interrupted by a crash or a power cut cannot be settled " +
+    "for you afterwards."
+  );
+}
+
 /**
  * The lines to log and the one-line banner to show, if any. What was settled quietly is
  * logged at info; what needs the user is logged as a warning, once, and summarised in the

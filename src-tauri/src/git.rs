@@ -574,7 +574,9 @@ pub async fn git_clone_repo(
             .map_err(|e| e.to_string())
             .and_then(|cloned| cloned);
     operation.finish(&toplevel);
-    intent.close();
+    if let Some(intent) = intent {
+        intent.close();
+    }
     register_repo(&state, toplevel?)
 }
 
@@ -1472,9 +1474,10 @@ pub async fn git_exec(
         operation.expect(clean_path_str(&repo.root), Expectation::GitClean);
         operation
     });
-    // Recorded for crash recovery before Git runs; if it cannot be, Git does not run.
+    // Recorded for crash recovery before Git runs; when it cannot be recorded at all, Git
+    // still runs and recovery is reported as degraded (WS-3).
     let intent = match &operation {
-        Some(operation) => Some(crate::record_intent(
+        Some(operation) => crate::record_intent(
             &watch,
             operation.id(),
             OperationKind::Git,
@@ -1483,7 +1486,7 @@ pub async fn git_exec(
                 DiskState::Unknown,
                 DiskState::Unknown,
             )],
-        )?),
+        )?,
         None => None,
     };
     let result = tauri::async_runtime::spawn_blocking(move || {

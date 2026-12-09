@@ -49,6 +49,58 @@ const MAX_TREE_ENTRIES: u64 = 100_000;
 pub const STALE_TEMP_AGE: Duration = Duration::from_secs(60 * 60);
 /// Past this many unresolved items a warning is logged. They are never deleted for it.
 const UNRESOLVED_WARNING: usize = 1000;
+/// How long `IntentLog::open` waits for its own instance lock, and between attempts (WS-3).
+const LOCK_WAIT: Duration = Duration::from_millis(1000);
+const LOCK_RETRY: Duration = Duration::from_millis(50);
+
+/// Why an operation's intent was not recorded.
+///
+/// The two cases are not the same for the caller. Back-pressure says "not now"; anything else
+/// says crash recovery cannot record this operation at all, and the operation itself -- a
+/// delete the user asked for, a save of their work -- is worth more than the record of it.
+#[derive(Debug, Clone)]
+pub enum RecordError {
+    /// Too many operations are already in flight. The caller should not start another.
+    Busy(String),
+    /// The record could not be written (no space, no permission, the folder gone). The
+    /// operation may go ahead; crash recovery is degraded until the cause clears.
+    NotWritten(String),
+}
+
+impl RecordError {
+    pub fn message(&self) -> &str {
+        match self {
+            RecordError::Busy(message) | RecordError::NotWritten(message) => message,
+        }
+    }
+}
+
+/// Takes `file`'s lock, waiting up to `LOCK_WAIT` for a holder that is about to let go (WS-3).
+///
+/// Another Yavin's start-up recovery holds an instance lock while it scans that folder, which
+/// it may have taken for a dead instance's in the moment between this process creating the
+/// folder and locking it. That scan is short; losing the race once left this process with no
+/// intent log at all, and so -- before WS-3 -- refused every file operation until it was
+/// restarted. Bounded, so a lock nobody lets go of does not hold up start-up either.
+fn lock_waiting(file: &File) -> Result<(), String> {
+    let mut waited = Duration::ZERO;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(error) if waited >= LOCK_WAIT => return Err(error.to_string()),
+            Err(_) => {
+                std::thread::sleep(LOCK_RETRY);
+                waited += LOCK_RETRY;
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for RecordError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
 
 /// A stable content identity for persisted records.
 pub fn stable_hash(bytes: &[u8]) -> String {
@@ -353,7 +405,7 @@ impl IntentLog {
                 Err(_) => continue,
             }
         };
-        owner.try_lock().map_err(|e| e.to_string())?;
+        lock_waiting(&owner)?;
         Ok(IntentLog {
             root: root.to_path_buf(),
             instance,
@@ -371,20 +423,25 @@ impl IntentLog {
         &self.root
     }
 
-    /// Durably records an operation's intent. Must succeed before the operation touches the
-    /// disk; if it fails, the operation must not run.
+    /// Durably records an operation's intent, before the operation touches the disk.
+    ///
+    /// `RecordError::Busy` means the caller should not start the operation; `NotWritten` means
+    /// it may go ahead without a record (WS-3).
     pub fn record(
         &self,
         operation: u64,
         kind: IntentKind,
         effects: Vec<Effect>,
-    ) -> Result<Intent<'_>, String> {
+    ) -> Result<Intent<'_>, RecordError> {
         {
-            let mut live = self.live.lock().map_err(|e| e.to_string())?;
+            let mut live = self
+                .live
+                .lock()
+                .map_err(|e| RecordError::NotWritten(e.to_string()))?;
             if *live >= MAX_LIVE_RECORDS {
-                return Err(format!(
+                return Err(RecordError::Busy(format!(
                     "{MAX_LIVE_RECORDS} operations are already in progress"
-                ));
+                )));
             }
             *live += 1;
         }
@@ -400,7 +457,7 @@ impl IntentLog {
         let path = self.folder.join(format!("op-{operation}.json"));
         if let Err(error) = write_json(&path, &record) {
             self.release();
-            return Err(error);
+            return Err(RecordError::NotWritten(error));
         }
         Ok(Intent {
             log: self,
@@ -1316,6 +1373,74 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
+    /// WS-3: a record that cannot be written says so in a way its caller can act on -- the
+    /// operation goes ahead unrecorded -- while back-pressure still means "not now".
+    #[test]
+    fn a_record_that_cannot_be_written_is_told_apart_from_back_pressure() {
+        let root = temp("unwritable");
+        let log = IntentLog::open(&root).unwrap();
+        // Something else already occupies the record's own path, as a full disk or a lost
+        // folder would stop the write: a directory cannot be replaced by a file.
+        let folder = root.join("instances").join(log.instance());
+        fs::create_dir_all(folder.join("op-7.json")).unwrap();
+        let failed = log
+            .record(7, IntentKind::Delete, vec![])
+            .map(|_| ())
+            .expect_err("the record cannot be written");
+        assert!(matches!(failed, RecordError::NotWritten(_)), "{failed:?}");
+        assert!(!failed.message().is_empty());
+        // The slot it took is given back, so a failure does not use up the live budget.
+        let next = log
+            .record(8, IntentKind::Delete, vec![])
+            .map_err(|error| error.to_string())
+            .expect("a record that can be written still is");
+        next.close();
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// WS-3: an instance lock held for a moment by another Yavin's start-up recovery is
+    /// waited for, not given up on -- giving up left this process with no intent log, and so
+    /// with no file operations at all until it was restarted.
+    #[test]
+    fn an_instance_lock_held_for_a_moment_is_waited_for() {
+        let root = temp("contended");
+        let path = root.join("owner.lock");
+        let open = || {
+            File::options()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap()
+        };
+        let held = open();
+        held.try_lock().unwrap();
+        // A second handle cannot take it while the first holds it.
+        assert!(open().try_lock().is_err());
+
+        std::thread::spawn(move || {
+            std::thread::sleep(LOCK_RETRY * 2);
+            drop(held);
+        });
+        let waiting = std::time::Instant::now();
+        let ours = open();
+        assert!(lock_waiting(&ours).is_ok(), "taken once its holder let go");
+        assert!(waiting.elapsed() >= LOCK_RETRY, "it did wait");
+
+        // A lock nobody lets go of is refused, and only after the bounded wait.
+        let other = open();
+        let refusing = std::time::Instant::now();
+        assert!(lock_waiting(&other).is_err());
+        assert!(refusing.elapsed() >= LOCK_WAIT);
+        assert!(
+            LOCK_WAIT <= Duration::from_secs(2),
+            "start-up is not held up"
+        );
+        drop(ours);
+        fs::remove_dir_all(&root).ok();
+    }
+
     #[test]
     fn records_are_bounded_and_every_operation_has_its_own() {
         let root = temp("bounded");
@@ -1324,7 +1449,10 @@ mod tests {
         for id in 0..MAX_LIVE_RECORDS as u64 {
             open.push(log.record(id, IntentKind::Delete, vec![]).unwrap());
         }
-        assert!(log.record(9999, IntentKind::Delete, vec![]).is_err());
+        assert!(matches!(
+            log.record(9999, IntentKind::Delete, vec![]),
+            Err(RecordError::Busy(_))
+        ));
         let records = fs::read_dir(root.join("instances").join(log.instance()))
             .unwrap()
             .filter(|e| {

@@ -2,7 +2,7 @@ use file_tree::WorkspaceManager;
 use ide_workspace::durable::{prune_backups, sweep_stale_temps};
 use ide_workspace::file_tree::{self, FileNode};
 use ide_workspace::recovery::{
-    self, DiskState, Effect, Intent, IntentLog, RecoveryReport, Role, STALE_TEMP_AGE,
+    self, DiskState, Effect, Intent, IntentLog, RecordError, RecoveryReport, Role, STALE_TEMP_AGE,
 };
 use ide_workspace::resource_events::{
     self, Expectation, ExpectedWrites, OperationKind, ResourceWatch, WatchOutput, WatcherState,
@@ -111,8 +111,29 @@ pub(crate) struct Watch {
     current: Mutex<Option<ResourceWatch>>,
     expected: Arc<ExpectedWrites>,
     /// This process's crash-recovery intent log, opened at startup (see `recover_at_startup`).
-    /// An error here means no operation can be recorded, and so none is performed.
+    /// An error here means operations are performed without being recorded (WS-3).
     intents: OnceLock<Result<IntentLog, String>>,
+    /// Why the last operation went unrecorded, if one did. Reported by `recovery_health`.
+    degraded: Mutex<Option<String>>,
+}
+
+impl Watch {
+    /// Remembers that an operation went ahead without a crash-recovery record.
+    fn degraded(&self, reason: &str) {
+        eprintln!("Crash recovery is unavailable: {reason}");
+        if let Ok(mut held) = self.degraded.lock() {
+            *held = Some(reason.to_string());
+        }
+    }
+}
+
+/// Whether this session's file operations are being recorded for crash recovery.
+#[derive(serde::Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RecoveryHealth {
+    available: bool,
+    /// Why not, in the words of the failure, when `available` is false.
+    reason: Option<String>,
 }
 
 /// What startup recovery found, for the UI to show (`recovery_report`).
@@ -196,24 +217,41 @@ impl Planned {
     }
 }
 
-/// Durably records an operation's intent, before it touches the disk. Fails closed: if the
-/// intent cannot be recorded, the caller must not perform the operation.
+/// Durably records an operation's intent, before it touches the disk.
+///
+/// `None` means the operation goes ahead unrecorded (WS-3). Crash recovery is a safety net,
+/// not a precondition: when the intent log could not be opened at all, or a record cannot be
+/// written because the disk is full, refusing every save, rename and delete for the rest of
+/// the session costs the user far more than an interrupted operation that cannot be settled
+/// afterwards. The reason is kept, and `recovery_health` reports it.
+///
+/// It still refuses in the two cases where waiting is the right answer: recovery has not
+/// finished starting, and too many operations are already in flight.
 pub(crate) fn record_intent<'a>(
     watch: &'a Watch,
     operation: u64,
     kind: OperationKind,
     effects: Vec<Effect>,
-) -> Result<Intent<'a>, String> {
-    let log = watch
+) -> Result<Option<Intent<'a>>, String> {
+    let log = match watch
         .intents
         .get()
         .ok_or("Crash recovery has not started yet; try again in a moment.")?
-        .as_ref()
-        .map_err(|error| {
-            format!("Crash recovery is unavailable ({error}), so this was not done.")
-        })?;
-    log.record(operation, kind.into(), effects)
-        .map_err(|error| format!("Cannot record this operation for crash recovery: {error}"))
+    {
+        Ok(log) => log,
+        Err(error) => {
+            watch.degraded(error);
+            return Ok(None);
+        }
+    };
+    match log.record(operation, kind.into(), effects) {
+        Ok(intent) => Ok(Some(intent)),
+        Err(RecordError::Busy(message)) => Err(format!("Yavin is busy: {message}.")),
+        Err(RecordError::NotWritten(reason)) => {
+            watch.degraded(&reason);
+            Ok(None)
+        }
+    }
 }
 
 /// Runs one file operation as Module 03 describes it, with its crash-recovery intent recorded
@@ -224,8 +262,8 @@ pub(crate) fn record_intent<'a>(
 /// ```
 ///
 /// The watcher credits the changes it causes to it (`operations`); a crash between recording
-/// and closing leaves the record for the next start to settle (`recovery`). If the intent
-/// cannot be recorded, nothing is done and the error says why.
+/// and closing leaves the record for the next start to settle (`recovery`). When the intent
+/// cannot be recorded at all, the operation still runs, unrecorded (see `record_intent`).
 pub(crate) fn expecting<T>(
     watch: &Watch,
     kind: OperationKind,
@@ -261,7 +299,9 @@ pub(crate) fn expecting_operation<T>(
     let intent = record_intent(watch, operation.id(), kind, effects)?;
     let result = run();
     operation.finish(&result);
-    intent.close();
+    if let Some(intent) = intent {
+        intent.close();
+    }
     result.map(|value| (id, value))
 }
 
@@ -684,6 +724,22 @@ fn recover_at_startup(app: &AppHandle) {
     }
 }
 
+/// Whether crash recovery is recording this session's operations, and why not if it is not.
+/// Operations are never held back for it (WS-3); this is how the window says so.
+#[tauri::command]
+fn recovery_health(watch: State<'_, Watch>) -> RecoveryHealth {
+    let reason = watch
+        .intents
+        .get()
+        .and_then(|opened| opened.as_ref().err())
+        .cloned()
+        .or_else(|| watch.degraded.lock().ok().and_then(|held| held.clone()));
+    RecoveryHealth {
+        available: reason.is_none(),
+        reason,
+    }
+}
+
 /// What startup recovery did, and everything still waiting for the user.
 #[tauri::command]
 fn recovery_report(state: State<'_, Recovery>) -> Result<RecoveryReport, String> {
@@ -862,6 +918,7 @@ pub fn run() {
             localgit_ai_commit,
             localgit_ai_undo,
             recovery_report,
+            recovery_health,
             recovery_dismiss,
             get_default_workspace,
             list_workspace_files,
@@ -1180,9 +1237,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// WS-3: crash recovery is a safety net, not a precondition. An operation whose intent
+    /// cannot be recorded happens anyway -- refusing it meant a full disk, or a recovery
+    /// folder that could not be opened, refused every save, rename and delete instead.
     #[test]
-    fn an_operation_whose_intent_cannot_be_recorded_is_not_performed() {
-        let dir = temp_folder("refused");
+    fn an_operation_whose_intent_cannot_be_recorded_still_happens() {
+        let dir = temp_folder("unrecorded");
         let target = dir.join("new.ts");
         let watch = Watch::default();
         watch
@@ -1199,11 +1259,14 @@ mod tests {
             ran = true;
             std::fs::write(&target, "").map_err(|e| e.to_string())
         });
-        assert!(result
-            .unwrap_err()
-            .contains("Crash recovery is unavailable"));
-        assert!(!ran, "nothing touched the disk");
-        assert!(!target.exists());
+        assert!(result.is_ok(), "{result:?}");
+        assert!(ran, "the operation the user asked for ran");
+        assert!(target.exists());
+        // And the reason is kept, for `recovery_health` to tell the window.
+        assert_eq!(
+            watch.degraded.lock().unwrap().as_deref(),
+            Some("the recovery folder cannot be created")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -53,3 +53,22 @@ test("settled work is logged quietly, and what needs the user is warned about on
     null,
   );
 });
+
+test("WS-3 a session whose operations are not recorded says so, and a healthy one says nothing", async () => {
+  const { asRecoveryHealth, describeRecoveryHealth } = await import("./recovery.ts");
+  assert.deepEqual(asRecoveryHealth({ available: true, reason: null }), {
+    available: true,
+    reason: null,
+  });
+  assert.equal(describeRecoveryHealth(asRecoveryHealth({ available: true, reason: null })), null);
+
+  const degraded = asRecoveryHealth({ available: false, reason: "No space left on device" });
+  const message = describeRecoveryHealth(degraded);
+  assert.match(message!, /^Crash recovery is not recording file operations \(No space left/);
+  assert.match(message!, /still work/, "the user is told their files still work");
+
+  // Without a reason, and from anything malformed (which must not read as a failure).
+  assert.match(describeRecoveryHealth({ available: false, reason: null })!, /operations\. Saving/);
+  for (const bad of [undefined, null, "yes", { reason: "x" }, { available: "no" }])
+    assert.deepEqual(asRecoveryHealth(bad), { available: true, reason: null }, String(bad));
+});
