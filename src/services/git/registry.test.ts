@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { chooseActiveWorktree, GitRegistry } from "./registry.ts";
 import type { RepoEntry, RepositoryEntry } from "./registry.ts";
@@ -460,6 +460,38 @@ test("a repository still opening when its workspace goes is closed, not added", 
     assert.equal(await opening, null);
     assert.deepEqual(registry.getSnapshot().repos, []);
   } finally {
+    r.dispose();
+  }
+});
+
+test("GIT-1 opening a repository a second way keeps the handle the first one is using", async () => {
+  const storage = withStorage();
+  const r = realRepo();
+  try {
+    const registry = new GitRegistry();
+    const first = await registry.open(r.root, { makeActive: true });
+    assert.ok(first);
+    // Through a subfolder: the native open runs and answers with the same top level, so the
+    // registry finds the entry it already has -- and gives back the hold that open took.
+    mkdirSync(join(r.root, "sub"), { recursive: true });
+    const counts = () => ({
+      opens: nativeCalls.filter((call) => call.command === "git_open_repo").length,
+      closes: nativeCalls.filter((call) => call.command === "git_close_repo").length,
+    });
+    const before = counts();
+    assert.equal(await registry.open(join(r.root, "sub")), first, "the same entry");
+    const after = counts();
+    assert.equal(after.opens, before.opens + 1, "native was asked");
+    assert.equal(after.closes, before.closes + 1, "and exactly that hold was given back");
+
+    // The handle the first open is using is still live: it used to be closed out from under
+    // it, with every job against the repository cancelled.
+    await first.store.refresh();
+    await settle();
+    assert.equal(first.status, "ready");
+    assert.equal(registry.getSnapshot().repos.length, 1);
+  } finally {
+    storage.restore();
     r.dispose();
   }
 });
