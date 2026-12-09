@@ -465,6 +465,10 @@ pub struct HostCopy {
     /// A VS Code extension's code (EXT-25): its generated manifest's `vsix.runtime` -- what the
     /// compatibility layer maps (commands, settings, views); none for a Yavin extension.
     pub runtime: Option<serde_json::Value>,
+    /// The digest its files were bound to when it was installed (`Copy::files_sha256`), which
+    /// the host checks again over the bytes it actually reads before any of them is code. None
+    /// for a development copy, whose files are meant to change.
+    pub files_sha256: Option<String>,
 }
 
 /// A profile switch (EXT-13): the profiles now, and which enabled extensions it leaves unable
@@ -2648,6 +2652,11 @@ impl ExtensionService {
             ("installed", None) => "unknown".into(),
             _ => "development".into(),
         };
+        let files_sha256 = inner
+            .inventory
+            .as_ref()
+            .and_then(|inv| inv.extensions.get(&id))
+            .and_then(|record| record.active.files_sha256.clone());
         Ok(HostCopy {
             id,
             folder: chosen.folder,
@@ -2659,6 +2668,7 @@ impl ExtensionService {
             origin,
             requires,
             runtime,
+            files_sha256,
         })
     }
 

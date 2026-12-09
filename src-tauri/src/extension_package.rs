@@ -91,6 +91,10 @@ pub struct Unpacked {
     /// A VS Code package built for one platform (EXT-30): its `extension.vsixmanifest`'s
     /// `TargetPlatform` -- always this Yavin's (`HOST_PLATFORM`). `None`: built for every one.
     pub platform: Option<String>,
+    /// The SHA-256 of the bytes this unpacked, hex, lower case. The caller verified a hash
+    /// before unpacking; comparing it with this one is what says the bytes verified and the
+    /// bytes unpacked are the same bytes, whatever happened to the file in between.
+    pub sha256: String,
 }
 
 /// The platforms VS Code packages are built for: Open VSX's `targetPlatform` values (its OpenAPI
@@ -379,18 +383,96 @@ pub fn tree_digest(folder: &Path) -> Result<String, String> {
 /// times (not contents) -- to know when `tree_digest` must be computed again.
 pub fn tree_fingerprint(folder: &Path) -> Result<String, String> {
     let mut hasher = Sha256::new();
-    for (path, _, meta) in tree_files(folder)? {
-        let modified = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_nanos());
+    for (path, file, meta) in tree_files(folder)? {
+        let time = |t: std::io::Result<std::time::SystemTime>| {
+            t.ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos())
+        };
         hasher.update(path.as_bytes());
         hasher.update([0]);
         hasher.update(meta.len().to_le_bytes());
-        hasher.update(modified.to_le_bytes());
+        hasher.update(time(meta.modified()).to_le_bytes());
+        // When the file came into being, as well as when it was last written.
+        hasher.update(time(meta.created()).to_le_bytes());
+        // And, on Windows, the time the file record itself last changed. Last-write and
+        // creation times are both a program's to set (`SetFileTime`), so a file rewritten with
+        // content of the same length and its times put back would otherwise look untouched
+        // here; change time is the file system's own and cannot be set that way.
+        hasher.update(change_time(&file).to_le_bytes());
     }
     Ok(hex(&hasher.finalize()))
+}
+
+/// The digest of `folder`'s files as {@link tree_digest} computes it, except that for a path in
+/// `read` it is the bytes in `read` that are measured, not the file.
+///
+/// This is how what is about to run is checked: the host reads an extension's code, and these
+/// are the bytes it read. Hashing the files again instead would say only that the folder is in
+/// order now -- not that the bytes in hand came from it. A file replaced after the folder was
+/// checked and before it was read gives a digest that is not the one the copy is bound to.
+pub fn digest_of_read(
+    folder: &Path,
+    read: &std::collections::BTreeMap<String, Vec<u8>>,
+) -> Result<String, String> {
+    let mut hasher = Sha256::new();
+    for (path, file, meta) in tree_files(folder)? {
+        let (len, digest) = match read.get(&path) {
+            Some(bytes) => {
+                let mut one = Sha256::new();
+                one.update(bytes);
+                (bytes.len() as u64, hex(&one.finalize()))
+            }
+            None => (meta.len(), sha256_file(&file)?),
+        };
+        hasher.update(path.as_bytes());
+        hasher.update([0]);
+        hasher.update(len.to_le_bytes());
+        hasher.update(digest.as_bytes());
+        hasher.update(b"\n");
+    }
+    Ok(hex(&hasher.finalize()))
+}
+
+/// When the file's record last changed, as the file system keeps it: 0 where that is not
+/// available. Unlike the last-write and creation times, which `SetFileTime` sets to whatever is
+/// asked, this one follows the write itself.
+#[cfg(windows)]
+fn change_time(path: &Path) -> i64 {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileBasicInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO,
+    };
+    let Ok(file) = fs::File::open(path) else {
+        return 0;
+    };
+    let mut info = FILE_BASIC_INFO {
+        CreationTime: 0,
+        LastAccessTime: 0,
+        LastWriteTime: 0,
+        ChangeTime: 0,
+        FileAttributes: 0,
+    };
+    // Safety: the handle is open for the call, and the buffer is a `FILE_BASIC_INFO` of exactly
+    // the size passed, which is what `FileBasicInfo` asks for.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle() as _,
+            FileBasicInfo,
+            (&raw mut info).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        0
+    } else {
+        info.ChangeTime
+    }
+}
+
+#[cfg(not(windows))]
+fn change_time(_path: &Path) -> i64 {
+    0
 }
 
 /// Validates `package` and unpacks it into `destination`, which must not exist yet. On any
@@ -413,6 +495,23 @@ fn unpack_inner(package: &Path, destination: &Path, limits: &Limits) -> Result<U
             limits.package
         )));
     }
+    // Read once, hash what was read, and unpack from that -- never from the path again. A
+    // package is at most `limits.package`, so this is bounded memory, and it is what makes the
+    // bytes unpacked the bytes hashed: a file swapped after the caller verified it cannot be
+    // what comes out, because nothing reads the file a second time.
+    let bytes = fs::read(package).map_err(|e| format!("PackageUnreadable: {e}"))?;
+    if bytes.len() as u64 > limits.package {
+        return Err(refuse(format!(
+            "the package is {} bytes (the limit is {})",
+            bytes.len(),
+            limits.package
+        )));
+    }
+    let sha256 = {
+        let mut hasher = Sha256::new();
+        hasher.update(&bytes);
+        hex(&hasher.finalize())
+    };
     let started = std::time::Instant::now();
     let in_time = || {
         if started.elapsed() > limits.time {
@@ -424,8 +523,7 @@ fn unpack_inner(package: &Path, destination: &Path, limits: &Limits) -> Result<U
             Ok(())
         }
     };
-    let file = fs::File::open(package).map_err(|e| format!("PackageUnreadable: {e}"))?;
-    let mut archive = zip::ZipArchive::new(file)
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes[..]))
         .map_err(|e| format!("MalformedPackage: not a valid zip archive ({e})"))?;
     if archive.len() > limits.entries {
         return Err(refuse(format!(
@@ -625,6 +723,7 @@ fn unpack_inner(package: &Path, destination: &Path, limits: &Limits) -> Result<U
         files: count,
         bytes: total,
         platform,
+        sha256,
     })
 }
 
@@ -1104,5 +1203,114 @@ pub mod tests {
         let (error, left) = read(&padded(2100 * 1024), "hugejson");
         assert!(error.unwrap_err().contains("larger than 2048 KiB"));
         assert!(!left);
+    }
+}
+
+#[cfg(test)]
+mod verified_bytes_tests {
+    use super::tests::{package, temp, MANIFEST};
+    use super::*;
+    use std::collections::BTreeMap;
+
+    /// The bytes unpacked are the bytes hashed: a package swapped for another after its hash was
+    /// taken cannot be installed under that hash, because unpacking reports the hash of what it
+    /// actually read.
+    #[test]
+    fn unpacking_reports_the_hash_of_what_it_read() {
+        let dir = temp("unpack-hash");
+        let path = package(
+            &dir,
+            &[
+                ("yavin-extension.json", MANIFEST.as_bytes()),
+                ("extension.js", b"one"),
+            ],
+        );
+        let before = sha256_file(&path).unwrap();
+        let unpacked = unpack(&path, &dir.join("out"), &LIMITS).unwrap();
+        assert!(unpacked.sha256.eq_ignore_ascii_case(&before));
+
+        // Another package at the same path: a caller comparing what it verified with what was
+        // unpacked sees two different hashes and installs neither.
+        let other = temp("unpack-hash-other");
+        let swapped = package(
+            &other,
+            &[
+                ("yavin-extension.json", MANIFEST.as_bytes()),
+                ("extension.js", b"two"),
+            ],
+        );
+        fs::copy(&swapped, &path).unwrap();
+        let after = unpack(&path, &dir.join("out2"), &LIMITS).unwrap();
+        assert!(
+            !after.sha256.eq_ignore_ascii_case(&before),
+            "the hash follows the bytes, not the path"
+        );
+        assert_eq!(after.sha256, sha256_file(&path).unwrap());
+    }
+
+    /// The digest of what was read: for the paths read it measures the bytes in hand, and for
+    /// the rest the files. A file replaced after it was read does not change the answer; one
+    /// replaced before it was read does.
+    #[test]
+    fn the_digest_of_a_read_follows_the_bytes_in_hand() {
+        let dir = temp("digest-of-read");
+        let folder = dir.join("copy");
+        fs::create_dir_all(folder.join("extension")).unwrap();
+        fs::write(folder.join("yavin-extension.json"), MANIFEST).unwrap();
+        fs::write(folder.join("extension/main.js"), "one").unwrap();
+        let installed = tree_digest(&folder).unwrap();
+
+        // Read as installed: the same digest.
+        let mut read = BTreeMap::new();
+        read.insert("extension/main.js".to_string(), b"one".to_vec());
+        assert_eq!(digest_of_read(&folder, &read).unwrap(), installed);
+
+        // The file is replaced after the read. The bytes in hand are still the installed ones,
+        // and the digest still says so -- what runs is what was read.
+        fs::write(folder.join("extension/main.js"), "two").unwrap();
+        assert_eq!(digest_of_read(&folder, &read).unwrap(), installed);
+        assert_ne!(tree_digest(&folder).unwrap(), installed);
+
+        // Bytes that are not the installed ones: refused by the comparison.
+        let mut swapped = BTreeMap::new();
+        swapped.insert("extension/main.js".to_string(), b"two".to_vec());
+        assert_ne!(digest_of_read(&folder, &swapped).unwrap(), installed);
+
+        // A file added to the folder is part of the answer too.
+        fs::write(folder.join("extension/extra.js"), "three").unwrap();
+        assert_ne!(digest_of_read(&folder, &read).unwrap(), installed);
+    }
+
+    /// Replacing a file with content of the same length and putting its last-write time back
+    /// does not make the copy look untouched.
+    #[test]
+    fn a_file_rewritten_with_its_time_restored_is_still_a_change() {
+        let dir = temp("fingerprint");
+        let folder = dir.join("copy");
+        fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("extension.js");
+        fs::write(&file, "one").unwrap();
+        let before = tree_fingerprint(&folder).unwrap();
+        let modified = fs::metadata(&file).unwrap().modified().unwrap();
+
+        // Same length, and the time it was last written put back where it was.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&file, "two").unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert_eq!(
+            fs::metadata(&file).unwrap().modified().unwrap(),
+            modified,
+            "the test put the time back"
+        );
+        assert_ne!(
+            tree_fingerprint(&folder).unwrap(),
+            before,
+            "the fingerprint notices anyway"
+        );
     }
 }
