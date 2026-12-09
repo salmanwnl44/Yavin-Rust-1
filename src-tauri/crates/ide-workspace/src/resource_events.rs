@@ -1289,6 +1289,9 @@ mod tests {
             .iter()
             .filter(|c| c.path == clean_path_str(&file))
             .collect();
+        // The save is reported as a change to the file, not only to the folder it is in:
+        // Windows reports a replace (WS-2) as a change to the folder alone, so the save says
+        // so for itself -- without this, nothing watching would hear of it.
         assert!(!saved.is_empty(), "{changes:?}");
         assert!(
             changes.iter().all(|c| c.operation == Some(id)),

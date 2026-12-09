@@ -416,6 +416,12 @@ pub fn atomic_write_file_via(path: &Path, temp_path: &Path, content: &str) -> Re
     }
     let temp_path = temp_path.to_path_buf();
 
+    // A file with other names is written where it is: a rename, or a replace, would leave
+    // those names pointing at the file as it was (WS-2).
+    if has_other_names(path) {
+        return write_in_place(path, content.as_bytes());
+    }
+
     let mut temp_file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -433,12 +439,148 @@ pub fn atomic_write_file_via(path: &Path, temp_path: &Path, content: &str) -> Re
         return Err(format!("Failed to write the saved file: {error}"));
     }
 
-    fs::rename(&temp_path, path).map_err(|e| {
+    put_in_place(&temp_path, path).inspect_err(|_| {
         let _ = fs::remove_file(&temp_path);
-        format!("Failed atomic write: {}", e)
     })?;
 
     Ok(())
+}
+
+/// Writes `bytes` into `path` itself, keeping the file: every name it has, and everything the
+/// filesystem records about it, still describes the file the user saved (WS-2).
+///
+/// Not atomic -- an interrupted write leaves the file half-written, which the save's crash
+/// recovery record is there to settle. Used only where a rename would do worse: break the
+/// file's other names.
+fn write_in_place(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(path)
+        .map_err(|e| format!("Failed to write the saved file: {e}"))?;
+    file.write_all(bytes)
+        .and_then(|()| file.flush())
+        .and_then(|()| file.sync_all())
+        .map_err(|e| format!("Failed to write the saved file: {e}"))
+}
+
+/// Puts the temporary file's bytes in `path`'s place.
+///
+/// A plain rename gives the saved file the temporary one's identity, and so loses what the
+/// filesystem knew about the file the user was editing: on Windows its hidden and read-only
+/// attributes, its explicit permissions, its alternate data streams and the time it was
+/// created. `ReplaceFileW` keeps all of that, and is as atomic as the rename (WS-2). Where
+/// there is nothing to keep -- a file being created -- the rename is the whole job.
+fn put_in_place(temp_path: &Path, path: &Path) -> Result<(), String> {
+    let rename = || fs::rename(temp_path, path).map_err(|e| format!("Failed atomic write: {}", e));
+    if !path.exists() {
+        return rename();
+    }
+    #[cfg(windows)]
+    {
+        // It cannot replace across volumes, and a filesystem may not support it at all; the
+        // rename is still a correct save, only without what the old file knew about itself.
+        if windows_replace(temp_path, path) {
+            announce(path);
+            return Ok(());
+        }
+    }
+    rename()
+}
+
+/// Whether `path` is one of several names for the same file (hard links). `false` whenever
+/// that cannot be told: the answer only ever chooses the gentler way to save.
+fn has_other_names(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        windows_link_count(path).is_some_and(|links| links > 1)
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(path).is_ok_and(|data| data.nlink() > 1)
+    }
+}
+
+#[cfg(windows)]
+fn wide(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    path.as_os_str().encode_wide().chain(Some(0)).collect()
+}
+
+/// `ReplaceFileW`: the destination's content becomes the source's, and everything else about
+/// the destination stays as it was. `false` if it could not be done.
+#[cfg(windows)]
+fn windows_replace(source: &Path, destination: &Path) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::{ReplaceFileW, REPLACEFILE_IGNORE_MERGE_ERRORS};
+    let (source, destination) = (wide(source), wide(destination));
+    // No backup file is kept: the editor's own temporary file is the only copy it needs.
+    unsafe {
+        ReplaceFileW(
+            destination.as_ptr(),
+            source.as_ptr(),
+            std::ptr::null(),
+            REPLACEFILE_IGNORE_MERGE_ERRORS,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        ) != 0
+    }
+}
+
+/// Says, to anything watching, that this file has just changed.
+///
+/// `ReplaceFileW` is reported as a change to the folder and never to the file:
+/// `ReadDirectoryChangesW` names the directory alone. Without this, another window, the
+/// local-history scanner and this window's own open documents would never hear that the file
+/// they are showing was written. Setting the last-write time -- which the save has made new
+/// anyway -- is the plainest way to say it, and every watcher already understands it.
+#[cfg(windows)]
+fn announce(path: &Path) {
+    use std::os::windows::io::AsRawHandle;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use windows_sys::Win32::Foundation::{FILETIME, HANDLE};
+    use windows_sys::Win32::Storage::FileSystem::SetFileTime;
+    let Ok(file) = fs::OpenOptions::new().write(true).open(path) else {
+        return;
+    };
+    let Ok(since_epoch) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+        return;
+    };
+    // A file time counts 100-nanosecond intervals from 1601-01-01, 11644473600 seconds before
+    // the Unix epoch.
+    let ticks = (since_epoch.as_secs() + 11_644_473_600) * 10_000_000
+        + u64::from(since_epoch.subsec_nanos() / 100);
+    let written = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    // Creation and access times are left alone; nothing is done if this fails -- the file is
+    // saved either way.
+    unsafe {
+        SetFileTime(
+            file.as_raw_handle() as HANDLE,
+            std::ptr::null(),
+            std::ptr::null(),
+            &written,
+        );
+    }
+}
+
+/// How many names the file has, if it can be asked.
+#[cfg(windows)]
+fn windows_link_count(path: &Path) -> Option<u32> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    // Shared: asking about a file must never stop anything else using it.
+    let file = fs::File::open(path).ok()?;
+    let mut information = unsafe { std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>() };
+    let asked = unsafe {
+        GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut information) != 0
+    };
+    asked.then_some(information.nNumberOfLinks)
 }
 
 /// On case-insensitive filesystems `Foo` and `foo` name the same entry. Allow renaming to
@@ -964,6 +1106,91 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// WS-2: a save replaces a file's content and nothing else about it. The saved file used
+    /// to be the editor's temporary file renamed into its place, and so arrived with none of
+    /// what the filesystem knew about the file being edited.
+    #[cfg(windows)]
+    #[test]
+    fn a_save_keeps_what_the_filesystem_knows_about_the_file() {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
+        let dir = unique_temp_dir("save-keeps");
+        let file = dir.join("notes.txt");
+        let mut opened = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .attributes(FILE_ATTRIBUTE_HIDDEN)
+            .open(&file)
+            .unwrap();
+        opened.write_all(b"before").unwrap();
+        drop(opened);
+        // An alternate data stream: a downloaded file's zone, another tool's bookmarks.
+        let stream = format!("{}:zone", file.display());
+        fs::write(&stream, b"keep me").unwrap();
+        let created = fs::metadata(&file).unwrap().created().unwrap();
+
+        atomic_write_file(&file, "after").unwrap();
+
+        assert_eq!(fs::read_to_string(&file).unwrap(), "after");
+        let after = fs::metadata(&file).unwrap();
+        assert_ne!(
+            after.file_attributes() & FILE_ATTRIBUTE_HIDDEN,
+            0,
+            "the file is still hidden"
+        );
+        assert_eq!(
+            fs::read(&stream).unwrap(),
+            b"keep me",
+            "its stream is still there"
+        );
+        assert_eq!(after.created().unwrap(), created, "and it is the same file");
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            1,
+            "no temporary file left behind"
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// WS-2: a file the user has given a second name to (a hard link). Replacing it would
+    /// leave that other name on the file as it was before the save.
+    #[test]
+    fn a_save_of_a_file_with_another_name_keeps_both_names() {
+        let dir = unique_temp_dir("save-links");
+        let one = dir.join("one.txt");
+        let two = dir.join("two.txt");
+        fs::write(&one, "before").unwrap();
+        fs::hard_link(&one, &two).unwrap();
+        assert!(has_other_names(&one), "two names for one file");
+
+        atomic_write_file(&one, "after").unwrap();
+
+        assert_eq!(fs::read_to_string(&one).unwrap(), "after");
+        assert_eq!(
+            fs::read_to_string(&two).unwrap(),
+            "after",
+            "the other name is still the same file"
+        );
+        assert!(has_other_names(&two));
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            2,
+            "no temporary file left behind"
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A file being created has nothing to keep: the temporary file becomes it.
+    #[test]
+    fn a_save_that_creates_a_file_still_arrives_whole() {
+        let dir = unique_temp_dir("save-new");
+        let file = dir.join("made/new.txt");
+        atomic_write_file(&file, "fresh").unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "fresh");
+        assert!(!has_other_names(&file));
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
