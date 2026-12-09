@@ -838,7 +838,18 @@ fn stage_package(
             files,
             bytes,
             platform,
+            sha256: unpacked_sha256,
         } = unpack(&archive, &files_dir, &LIMITS)?;
+        // The bytes verified above and the bytes unpacked are one read of one file, and this is
+        // what says so. Staging belongs to this user, but "belongs to this user" is not "nothing
+        // else writes here": another process of theirs could put a different package in its
+        // place between the two, and that package would otherwise be installed and sealed under
+        // the hash and signature of the one that was checked.
+        if !unpacked_sha256.eq_ignore_ascii_case(&sha256) {
+            return Err(format!(
+                "IntegrityFailed: the package unpacked has SHA-256 {unpacked_sha256}, but the one verified has {sha256}; it changed while it was being installed."
+            ));
+        }
         if expected == Some(Format::Vsix) && chosen != platform {
             return Err(format!(
                 "ManifestMismatch: {expected_id} {expected_version} was chosen as the {} package, but the package says it is built for {}.",

@@ -304,6 +304,7 @@ mod tests {
             origin: "development".into(),
             requires: Vec::new(),
             runtime: None,
+            files_sha256: None,
         }
     }
 

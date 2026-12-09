@@ -70,6 +70,7 @@ use ide_workspace::lsp_process::{ServerEvents, ServerProcess};
 use ide_workspace::sandbox::{cpu_rate_for, SandboxPolicy};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -325,6 +326,33 @@ pub trait HostAuthority: Send + Sync + 'static {
     fn revision(&self) -> u64 {
         0
     }
+}
+
+/// Whether the bytes just read from `folder` are the bytes `copy` is bound to (EXT-17).
+///
+/// The check that a copy's files are the installed ones is made where a copy is handed out, and
+/// what runs is read after that. Between the two, a file can be replaced -- by another process
+/// of this same user, which is a user who has not therefore agreed to run its code. So the
+/// bytes in hand are measured where they are in hand: `digest_of_read` takes them for the paths
+/// they came from and the files for the rest, and the result must be the digest the copy was
+/// installed with. A development copy is bound to nothing and is left alone, by design.
+fn verify_read(
+    copy: &HostCopy,
+    folder: &Path,
+    read: &BTreeMap<String, Vec<u8>>,
+) -> Result<(), String> {
+    let Some(expected) = copy.files_sha256.as_deref() else {
+        return Ok(());
+    };
+    let actual = crate::extension_package::digest_of_read(folder, read)
+        .map_err(|why| format!("IntegrityFailed: {} could not be checked: {why}", copy.id))?;
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Err(format!(
+            "IntegrityFailed: {}'s files are not the ones it was installed with, so its code does not run. Reinstall it.",
+            copy.id
+        ));
+    }
+    Ok(())
 }
 
 /// One host's permission state: its authority, and what each extension it loaded is.
@@ -1352,22 +1380,34 @@ fn prepare(shared: &Shared, message: &str) -> Result<String, String> {
                 }
             }
             let folder = Path::new(&copy.folder);
-            let object = value.as_object_mut().ok_or("MalformedMessage")?;
-            if let Some(runtime) = &copy.runtime {
+            // What is read here is what runs, so it is what is checked (EXT-17). The copy's
+            // folder was checked a moment ago, by whoever answered `copy_of`; these are the
+            // bytes in hand, and they are measured as they stand before any of them is code.
+            let mut read: std::collections::BTreeMap<String, Vec<u8>> =
+                std::collections::BTreeMap::new();
+            let (code, modules, main) = if copy.runtime.is_some() {
                 // A VS Code extension (EXT-25): its entry point and the modules it may
-                // `require`, all from its verified copy, and what the compatibility layer maps.
+                // `require`, all from its verified copy.
                 let main = copy.main.replace('\\', "/");
                 let mut modules = read_modules(folder)?;
                 modules.remove(&main); // sent once, as the code
-                object.insert(
-                    "code".into(),
-                    Value::String(read_vscode_main(folder, &copy.main)?),
-                );
+                let code = read_vscode_main(folder, &copy.main)?;
+                for (path, text) in std::iter::once((&main, &code)).chain(modules.iter()) {
+                    read.insert(path.clone(), text.as_bytes().to_vec());
+                }
+                (code, Some(modules), Some(main))
+            } else {
+                let code = read_main(folder, &copy.main)?;
+                read.insert(copy.main.replace('\\', "/"), code.as_bytes().to_vec());
+                (code, None, None)
+            };
+            verify_read(&copy, folder, &read)?;
+            let object = value.as_object_mut().ok_or("MalformedMessage")?;
+            object.insert("code".into(), Value::String(code));
+            if let (Some(runtime), Some(modules), Some(main)) = (&copy.runtime, modules, main) {
                 object.insert("modules".into(), json!(modules));
                 object.insert("main".into(), Value::String(main));
                 object.insert("vscode".into(), runtime.clone());
-            } else {
-                object.insert("code".into(), Value::String(read_main(folder, &copy.main)?));
             }
             object.insert("extensionPath".into(), Value::String(copy.folder.clone()));
             // What it is once the host says it loaded it (`Shared::screen`): a load that fails
@@ -1787,6 +1827,58 @@ impl HostAuthority for ServiceAuthority {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn copy_at(folder: &Path, files_sha256: Option<String>) -> HostCopy {
+        HostCopy {
+            id: "acme.hello".into(),
+            folder: folder.to_string_lossy().into_owned(),
+            main: "extension.js".into(),
+            version: "1.0.0".into(),
+            sha256: None,
+            stored: None,
+            requested: Default::default(),
+            origin: "installed".into(),
+            requires: Vec::new(),
+            runtime: None,
+            files_sha256,
+        }
+    }
+
+    /// The code that runs is checked as it was read (EXT-17): a file replaced between the
+    /// folder's check and the read is not loaded, and a development copy is left alone.
+    #[test]
+    fn code_read_from_a_changed_copy_does_not_load() {
+        let dir = std::env::temp_dir().join(format!("yavin-verify-read-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("extension.js"), "installed").unwrap();
+        let installed = crate::extension_package::tree_digest(&dir).unwrap();
+
+        // Read as installed: it loads.
+        let mut read = BTreeMap::new();
+        read.insert("extension.js".to_string(), b"installed".to_vec());
+        let copy = copy_at(&dir, Some(installed.clone()));
+        assert!(verify_read(&copy, &dir, &read).is_ok());
+
+        // Someone else's bytes, from the same folder: refused, and the reason says so.
+        let mut swapped = BTreeMap::new();
+        swapped.insert("extension.js".to_string(), b"swapped!!".to_vec());
+        let why = verify_read(&copy, &dir, &swapped).unwrap_err();
+        assert!(why.starts_with("IntegrityFailed:"), "{why}");
+        assert!(why.contains("acme.hello"), "{why}");
+
+        // The installed bytes still load after the file itself has been replaced: what was read
+        // is what is checked, and what is checked is what runs.
+        std::fs::write(dir.join("extension.js"), b"swapped!!").unwrap();
+        assert!(verify_read(&copy, &dir, &read).is_ok());
+        assert!(verify_read(&copy, &dir, &swapped).is_err());
+
+        // A development copy is bound to nothing: its files are meant to change.
+        let development = copy_at(&dir, None);
+        assert!(verify_read(&development, &dir, &swapped).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A host's stderr reaches the window, bounded: at most `MAX_LOG_LINES` lines, each cut to
     /// `MAX_LOG_LINE` characters, then one notice -- never more (EXT-05).
