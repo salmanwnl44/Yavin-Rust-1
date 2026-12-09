@@ -74,34 +74,6 @@ fn write(out: &mut impl Write, message: &Value) {
     let _ = out.flush();
 }
 
-/// The kinds of message an extension's own code sends: it asks, it answers, it tells Yavin
-/// something happened, it logs. What an extension *is* -- loaded, unloaded, in error, the host
-/// ready -- is the host's to say, and only the host says it.
-///
-/// The host stamped an extension's messages with its identity but let the kind through as
-/// written, and the glue that writes them (`JSON.stringify`, `Object.assign`) is reachable from
-/// extension code. So a lifecycle frame could be made up by the extension it is about. Yavin's
-/// own side screens those too, which held the damage to that one extension; this is the other
-/// half of the same rule, said where the frames are made.
-const EXTENSION_TYPES: [&str; 4] = ["request", "response", "event", "log"];
-
-/// An extension's own message, or a log saying it was not sent.
-fn from_extension(message: Value) -> Value {
-    let kind = message
-        .get("type")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    if EXTENSION_TYPES.contains(&kind.as_str()) {
-        return message;
-    }
-    json!({
-        "type": "log",
-        "level": "error",
-        "text": format!("A message of type \"{kind}\" was not sent: an extension sends requests, responses, events and logs."),
-    })
-}
-
 /// Stamps what an extension sent with its identity, as every message from the host is.
 fn stamped(mut message: Value, extension_id: &str, host: &Identity) -> Value {
     if let Some(object) = message.as_object_mut() {
@@ -151,7 +123,7 @@ fn pump(
             worked = true;
             steps += 1;
             for outgoing in sent {
-                write(output, &stamped(from_extension(outgoing), id, host));
+                write(output, &stamped(outgoing, id, host));
             }
             if steps >= MAX_WORKER_STEPS || started.elapsed() >= MAX_WORKER_TURN {
                 return;
@@ -343,7 +315,7 @@ pub fn run(mut input: impl Read + Send + 'static, mut output: impl Write) -> i32
                             match created {
                                 Ok((runtime, sent)) => {
                                     for outgoing in sent {
-                                        write(&mut output, &stamp(from_extension(outgoing)));
+                                        write(&mut output, &stamp(outgoing));
                                     }
                                     extensions.insert(extension_id.clone(), runtime);
                                     write(&mut output, &stamp(json!({"type": "loaded"})));
@@ -374,7 +346,7 @@ pub fn run(mut input: impl Read + Send + 'static, mut output: impl Write) -> i32
                             let sent = runtime.deliver(&message, &host.limits);
                             watchdog.leave();
                             for outgoing in sent {
-                                write(&mut output, &stamp(from_extension(outgoing)));
+                                write(&mut output, &stamp(outgoing));
                             }
                         }
                     }
@@ -384,34 +356,6 @@ pub fn run(mut input: impl Read + Send + 'static, mut output: impl Write) -> i32
         // What the messages set going in workers.
         if let Some(host) = identity.as_ref() {
             pump(&mut extensions, host, &watchdog, &mut output);
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Only the host says what an extension is. An extension's own frames are the four it may
-    /// send; anything else becomes a log saying it was not sent.
-    #[test]
-    fn only_the_host_says_what_an_extension_is() {
-        for kind in EXTENSION_TYPES {
-            let message = json!({"type": kind, "requestId": "r1"});
-            assert_eq!(
-                from_extension(message.clone()),
-                message,
-                "{kind} is an extension's own"
-            );
-        }
-        for kind in ["loaded", "unloaded", "error", "ready", "", "anything"] {
-            let turned = from_extension(json!({"type": kind, "error": {"code": "Forged"}}));
-            assert_eq!(turned["type"], "log", "{kind} is not sent as itself");
-            assert_eq!(turned["level"], "error");
-            let text = turned["text"].as_str().unwrap_or_default();
-            assert!(text.contains("was not sent"), "{text}");
-            assert!(text.contains(kind), "it says which: {text}");
-            assert_eq!(turned.get("error"), None, "and nothing of it is kept");
         }
     }
 }

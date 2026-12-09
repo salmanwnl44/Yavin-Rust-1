@@ -655,6 +655,24 @@ fn what_an_extension_sends_is_bounded_in_bytes() {
     assert_eq!(e.ok("return 1 + 1;"), json!(2));
 }
 
+/// The host's own frames are not screened by that rule: a step that runs past its time is still
+/// reported as an error, not softened into a log.
+#[test]
+fn the_hosts_own_error_still_comes_through() {
+    let mut e = Ext::start(json!({}));
+    let failed = e
+        .step("for (;;) {}")
+        .expect_err("a loop with no end runs out of time");
+    assert_eq!(failed["code"], "Timeout", "{failed}");
+    assert!(
+        failed["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("time limit"),
+        "{failed}"
+    );
+}
+
 /// What an extension *is* -- loaded, unloaded, in error, the host ready -- is the host's to say.
 /// The glue that writes messages used `JSON.stringify` and `Object.assign` as extension code
 /// could leave them, so a lifecycle frame could be made up by the extension it is about.

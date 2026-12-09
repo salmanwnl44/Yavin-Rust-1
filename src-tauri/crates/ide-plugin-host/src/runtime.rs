@@ -5,7 +5,7 @@
 //! `MAX_TIMERS` per extension, an interval at least `MIN_INTERVAL_MS` -- and fire as entries of
 //! their own (`fire_due`), under the same deadline as any message. Nothing waits in the script.
 
-use crate::protocol::HostLimits;
+use crate::protocol::{from_extension, HostLimits};
 use crate::worker::{FromWorker, Worker, WorkerRequest, WorkerRequests};
 use rquickjs::{Context, Ctx, Function, Persistent, Runtime};
 use serde_json::{json, Value};
@@ -219,7 +219,10 @@ impl ExtensionRuntime {
                 }
                 if let Ok(value) = serde_json::from_str::<Value>(&text) {
                     waiting.set(waiting.get() + text.len());
-                    queue.push(value);
+                    // Screened here, where what is written is certainly the extension's own: the
+                    // host's own frames go into the same outbox and are not an extension's to
+                    // make, nor to be judged by this rule.
+                    queue.push(from_extension(value));
                 }
             })
             .map_err(|e| error("HostFailed", e.to_string()))?;
