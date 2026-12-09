@@ -37,7 +37,12 @@
     workspaceId: init.workspaceId,
     hostGeneration: init.hostGeneration,
   };
-  const post = (message) => send(JSON.stringify(Object.assign({}, message, ids)));
+  // Taken now, before any of the extension's code runs: what the glue uses to write a message
+  // is not what the extension can leave in their place later. A message's `type` says what it
+  // is, and what an extension is -- loaded, unloaded, in error -- is the host's to say.
+  const stringify = JSON.stringify;
+  const assign = Object.assign;
+  const post = (message) => send(stringify(assign({}, message, ids)));
   let nextRequest = 1;
   const pending = new Map();
   /** Yavin is asked something; the answer resolves the promise (or rejects with its error). */

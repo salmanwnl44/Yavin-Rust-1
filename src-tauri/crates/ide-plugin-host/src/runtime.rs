@@ -40,6 +40,12 @@ struct Timer {
 }
 /// Messages one extension may send in answer to one entry: a loop that sends forever is cut off.
 const MAX_OUTGOING: usize = 1000;
+/// Bytes one extension may have waiting to be sent in answer to one entry.
+///
+/// A thousand messages is a thousand of whatever size they are, and these are Rust's bytes,
+/// outside the memory the JavaScript runtime accounts for. What is kept is the text as it
+/// arrived, so what is counted here is what will be written.
+const MAX_OUTGOING_BYTES: usize = 16 * 1024 * 1024;
 
 /// Fields drop in order: what lives in the runtime (the saved function, the context) before
 /// the runtime itself -- QuickJS refuses to free a runtime with objects still held.
@@ -49,6 +55,8 @@ pub struct ExtensionRuntime {
     runtime: Runtime,
     deadline: Rc<Cell<Option<Instant>>>,
     outbox: Rc<RefCell<Vec<Value>>>,
+    /// Bytes waiting in `outbox`, as they arrived (`MAX_OUTGOING_BYTES`).
+    outgoing: Rc<Cell<usize>>,
     timers: Rc<RefCell<BTreeMap<u32, Timer>>>,
     /// Promises rejected with no handler yet (EXT-28), and why: said after the entry's jobs.
     rejected: Rejected,
@@ -144,21 +152,45 @@ impl ExtensionRuntime {
         let tracked = rejected.clone();
         runtime.set_host_promise_rejection_tracker(Some(Box::new(
             move |ctx, promise, reason, handled| {
-                let mut list = tracked.borrow_mut();
                 if handled {
-                    list.retain(|(saved, _)| {
-                        saved
-                            .clone()
-                            .restore(&ctx)
-                            .map(|p| p != promise)
-                            .unwrap_or(false)
-                    });
-                } else if list.len() <= MAX_REJECTIONS * 10 {
-                    list.push((Persistent::save(&ctx, promise), describe(&reason)));
+                    // Restoring a saved promise is Rust's own work: no extension code runs, so
+                    // the list can be held while it happens.
+                    if let Ok(mut list) = tracked.try_borrow_mut() {
+                        list.retain(|(saved, _)| {
+                            saved
+                                .clone()
+                                .restore(&ctx)
+                                .map(|p| p != promise)
+                                .unwrap_or(false)
+                        });
+                    }
+                    return;
+                }
+                // Reading what a promise was rejected with runs the extension's own getters,
+                // and those can reject another promise -- which brings the tracker back in
+                // here. So nothing is held while it happens: there is room, then the reason is
+                // read, then the list is taken again to add to it. A list that cannot be taken
+                // means the tracker is somehow inside itself, and then the rejection is let go
+                // rather than the whole host brought down with it.
+                let room = tracked
+                    .try_borrow()
+                    .is_ok_and(|list| list.len() <= MAX_REJECTIONS * 10);
+                if !room {
+                    return;
+                }
+                let said = describe(&reason);
+                let saved = Persistent::save(&ctx, promise);
+                if let Ok(mut list) = tracked.try_borrow_mut() {
+                    if list.len() <= MAX_REJECTIONS * 10 {
+                        list.push((saved, said));
+                    }
                 }
             },
         )));
         let outbox: Rc<RefCell<Vec<Value>>> = Rc::new(RefCell::new(Vec::new()));
+        // What the outbox holds, in bytes of the text it came as, kept as it goes in: putting a
+        // message there costs the same whether the queue is empty or nearly full.
+        let outgoing: Rc<Cell<usize>> = Rc::new(Cell::new(0));
         let init = json!({
             "extensionId": extension_id,
             "workspaceId": workspace_id,
@@ -177,12 +209,17 @@ impl ExtensionRuntime {
         deadline.set(Some(Instant::now() + Duration::from_millis(limits.load_ms)));
         let loaded = context.with(|ctx| -> Result<Persistent<Function<'static>>, Value> {
             let sink = outbox.clone();
+            let waiting = outgoing.clone();
             let send = Function::new(ctx.clone(), move |text: String| {
                 let mut queue = sink.borrow_mut();
-                if queue.len() < MAX_OUTGOING {
-                    if let Ok(value) = serde_json::from_str::<Value>(&text) {
-                        queue.push(value);
-                    }
+                // Measured before anything is parsed: a message over the budget costs its own
+                // length and no more, never a parsed copy of itself.
+                if queue.len() >= MAX_OUTGOING || waiting.get() + text.len() > MAX_OUTGOING_BYTES {
+                    return;
+                }
+                if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                    waiting.set(waiting.get() + text.len());
+                    queue.push(value);
                 }
             })
             .map_err(|e| error("HostFailed", e.to_string()))?;
@@ -309,6 +346,7 @@ impl ExtensionRuntime {
             runtime,
             deadline,
             outbox,
+            outgoing,
             timers,
             rejected,
             requests,
@@ -567,6 +605,7 @@ impl ExtensionRuntime {
             .map(|(_, reason)| reason)
             .collect();
         let mut outbox = self.outbox.borrow_mut();
+        self.outgoing.set(0);
         for reason in unhandled.iter().take(MAX_REJECTIONS) {
             outbox.push(json!({"type": "log", "level": "error", "text": format!("An unhandled promise rejection: {reason}")}));
         }
