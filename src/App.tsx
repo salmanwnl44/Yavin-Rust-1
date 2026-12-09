@@ -201,6 +201,8 @@ import { TaskError } from "./services/tasks/errors";
 import { isFinal, type TaskRun } from "./services/tasks/service";
 import { createOverlayTracker } from "./services/localgit/overlays";
 import { fileUri, formatUri, resourceId } from "./services/resource";
+import { createBackupKeeper } from "./services/backups";
+import type { BackupIO, BackupKeeper } from "./services/backups";
 import { loadMinimapPreferences, saveMinimapPreferences } from "./services/minimapPreferences";
 import type { MinimapPreferences } from "./services/minimapPreferences";
 
@@ -213,6 +215,17 @@ const documentIO: DocumentIO = {
   write: (path, expected, content) => native("write_file_guarded", { path, expected, content }),
   create: (path, content) => native("create_file_with_content", { path, content }),
   readOnly: (path) => native("is_read_only", { path }),
+};
+
+/**
+ * Hot exit's store: the unsaved text of every open document, kept natively beside the session
+ * (ED-1). Never on the path a save takes -- a backup that cannot be written is reported, and
+ * the editor carries on.
+ */
+const backupIO: BackupIO = {
+  write: (record) => native("backup_write", { backup: record }),
+  list: (workspace) => native("backup_list", { workspace }),
+  clear: (workspace, key) => native("backup_clear", { workspace, key }),
 };
 
 const WELCOME_TAB: OpenTab = { id: "welcome", name: "Welcome", path: "welcome" };
@@ -362,6 +375,11 @@ export default function App() {
     "files" | "commands" | "symbols" | "workspaceSymbols"
   >("files");
   const [workspacePath, setWorkspacePath] = useState("");
+  /** The open folder, readable outside render (what a backup is filed under: ED-1). */
+  const workspacePathRef = useRef("");
+  workspacePathRef.current = workspacePath;
+  /** Whether the startup restore has settled: hot exit waits for it (ED-1). */
+  const [started, setStarted] = useState(false);
   /**
    * The Explorer Provider (`services/explorerProvider.ts`): what the Explorer shows, as a
    * projection of the filesystem -- listings, per-folder state, watcher changes applied where
@@ -388,6 +406,14 @@ export default function App() {
     base: () => (explorerProviderRef.current?.projection() ? rootPath() : null),
   });
   const documents = documentsRef.current;
+  // Hot exit (ED-1): what is typed and not saved is kept outside the file, a second behind,
+  // and offered back when the folder is opened again.
+  const backupsRef = useRef<BackupKeeper>(undefined);
+  backupsRef.current ??= createBackupKeeper(documents, backupIO, {
+    workspace: () => workspacePathRef.current ?? "",
+    report: (error) => console.warn("A backup of unsaved work could not be kept:", error),
+  });
+  const backups = backupsRef.current;
   // The window redraws when what it shows about documents changes -- a tab's dirty marker, a
   // status, a document opened or closed -- not for every keystroke: the editor showing the
   // document subscribes to its text on its own (`CodeEditor`).
@@ -687,6 +713,33 @@ export default function App() {
    * that reported four errors for four files someone deleted on purpose would be worse than
    * one that quietly opens what is still there.
    */
+  /**
+   * Hot exit (ED-1): whatever the last session never saved comes back as unsaved documents,
+   * once per folder -- after the session's own tabs, so a file that is both is one tab.
+   */
+  const restoredFor = useRef<string | null>(null);
+  useEffect(() => {
+    if (!isTauri() || !started) return;
+    const folder = workspacePath ?? "";
+    if (restoredFor.current === folder) return;
+    restoredFor.current = folder;
+    const revision = workspaceRevision.current;
+    void (async () => {
+      const brought = await backups.restore().catch(() => []);
+      if (!brought.length || revision !== workspaceRevision.current) return;
+      const tabsFor = brought.map((one) => ({
+        id: one.document.key,
+        path: one.document.key,
+        name: one.document.name,
+      }));
+      setTabs((previous) => [
+        ...previous,
+        ...tabsFor.filter((tab) => !previous.some((existing) => existing.id === tab.id)),
+      ]);
+      setActiveTabId(tabsFor[0]!.id);
+    })();
+  }, [backups, started, workspacePath]);
+
   const restoreTabs = useCallback(
     async (state: WorkspaceSession, live: () => boolean = () => true) => {
       const revision = workspaceRevision.current;
@@ -929,7 +982,10 @@ export default function App() {
       } catch (reason) {
         reportError(reason);
       }
-    })();
+    })().finally(() => {
+      // Settled, whichever way it went -- with a folder, or on the welcome page with none.
+      if (!cancelled) setStarted(true);
+    });
     return () => {
       cancelled = true;
     };
@@ -1291,6 +1347,9 @@ export default function App() {
    * was chosen. `restore` reopens what that folder had open last time.
    */
   const enterWorkspace = async (selected: string, restore?: WorkspaceSession) => {
+    // The documents of the folder being left are about to go (`reset`, below): their unsaved
+    // text is kept first, under the folder they belong to (ED-1).
+    await backups.flush();
     workspaceRevision.current++;
     // The session left is saved as it is now -- before anything of it is cleared -- and ended;
     // the new one restores, and is saved only once it has (IDE-06, `workspaceSession.ts`).
@@ -2053,10 +2112,15 @@ export default function App() {
   );
   // Leaving the window shuts the servers down (and the native side ends whatever is left).
   useEffect(() => {
-    const leave = () => void lsp.dispose();
+    const leave = () => {
+      // Whatever is still waiting for its timer is kept now, before anything else: this is the
+      // last moment unsaved text can be copied anywhere (ED-1).
+      void backups.flush();
+      void lsp.dispose();
+    };
     window.addEventListener("pagehide", leave, { once: true });
     return () => window.removeEventListener("pagehide", leave);
-  }, [lsp]);
+  }, [backups, lsp]);
 
   /** A place to go once its file is in front: set by navigation, taken by the effect below. */
   const [pendingLocation, setPendingLocation] = useState<{
