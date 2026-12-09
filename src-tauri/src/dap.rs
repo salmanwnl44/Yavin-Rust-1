@@ -218,6 +218,142 @@ fn ephemeral_loopback_port() -> Result<u16, String> {
         .map_err(|e| format!("AdapterFailedToStart: {e}"))
 }
 
+/// The system's table of TCP endpoints, each with the process that owns it.
+#[cfg(windows)]
+fn tcp_endpoints(
+) -> Result<Vec<windows_sys::Win32::NetworkManagement::IpHelper::MIB_TCPROW_OWNER_PID>, String> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
+    };
+    use windows_sys::Win32::Networking::WinSock::AF_INET;
+    let unreadable = |what: &str| format!("the system's table of TCP endpoints {what}");
+    let mut size = 0u32;
+    // Twice, as the API asks: once for the size of the table, once for the table.
+    // Safety: a null buffer with a size of zero is how the call is asked for the size.
+    unsafe {
+        GetExtendedTcpTable(
+            std::ptr::null_mut(),
+            &mut size,
+            0,
+            AF_INET as u32,
+            TCP_TABLE_OWNER_PID_ALL,
+            0,
+        )
+    };
+    if size == 0 {
+        return Err(unreadable("could not be measured"));
+    }
+    let mut buffer = vec![0u8; size as usize];
+    // Safety: the buffer is `size` bytes, which is what the call is told it is.
+    let code = unsafe {
+        GetExtendedTcpTable(
+            buffer.as_mut_ptr().cast(),
+            &mut size,
+            0,
+            AF_INET as u32,
+            TCP_TABLE_OWNER_PID_ALL,
+            0,
+        )
+    };
+    if code != 0 {
+        return Err(unreadable(&format!("could not be read (error {code})")));
+    }
+    // Safety: on success the buffer holds a `MIB_TCPTABLE_OWNER_PID` whose `dwNumEntries` rows
+    // follow it, and only that many are read.
+    let table = unsafe { &*buffer.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>() };
+    let rows: &[MIB_TCPROW_OWNER_PID] =
+        unsafe { std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize) };
+    Ok(rows.to_vec())
+}
+
+#[cfg(windows)]
+const LOOPBACK: u32 = u32::from_le_bytes([127, 0, 0, 1]);
+
+/// The table holds ports in network order, in the low half of a `u32`.
+#[cfg(windows)]
+fn port_of(raw: u32) -> u16 {
+    u16::from_be(raw as u16)
+}
+
+/// Which process owns the far end of the established loopback connection from `client` to
+/// `adapter`: the socket this bridge is actually holding, rather than whoever happens to be
+/// listening on the port by the time the question is asked.
+#[cfg(windows)]
+fn connection_owner(adapter: u16, client: u16) -> Result<Option<u32>, String> {
+    const ESTABLISHED: u32 = 5; // MIB_TCP_STATE_ESTAB
+    Ok(tcp_endpoints()?
+        .into_iter()
+        .find(|row| {
+            row.dwState == ESTABLISHED
+                && row.dwLocalAddr == LOOPBACK
+                && row.dwRemoteAddr == LOOPBACK
+                && port_of(row.dwLocalPort) == adapter
+                && port_of(row.dwRemotePort) == client
+        })
+        .map(|row| row.dwOwningPid))
+}
+
+/// Every process listening on `port`, whatever address it listens on.
+#[cfg(windows)]
+fn listeners(port: u16) -> Result<Vec<u32>, String> {
+    const LISTENING: u32 = 2; // MIB_TCP_STATE_LISTEN
+    Ok(tcp_endpoints()?
+        .into_iter()
+        .filter(|row| row.dwState == LISTENING && port_of(row.dwLocalPort) == port)
+        .map(|row| row.dwOwningPid)
+        .collect())
+}
+
+/// Whether the socket the bridge is holding belongs to the adapter Yavin started.
+///
+/// The port is chosen by binding it and letting it go, so there is a moment before the adapter
+/// binds it in which something else on this machine could -- and what goes over the socket first
+/// is a launch configuration, with its paths and its environment. So the connection is
+/// identified before anything is written to it: the far end of this very connection must be the
+/// process Yavin started, and nothing but that process may be listening on the port. Asking only
+/// who is listening would not do, because by then a listener can be the adapter while the
+/// connection in hand is someone else's.
+///
+/// Windows answers from the system's table of endpoints. Elsewhere -- where Yavin is not
+/// supported yet -- there is nothing to compare, and the connection stands.
+fn adapter_owns_connection(stream: &TcpStream, port: u16, child: u32) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let refuse = |why: String| {
+            Err(format!(
+                "AdapterFailedToStart: the socket on 127.0.0.1:{port} {why}; \
+                 nothing was sent to it."
+            ))
+        };
+        let client = match stream.local_addr() {
+            Ok(address) => address.port(),
+            Err(why) => return refuse(format!("could not be identified ({why})")),
+        };
+        match connection_owner(port, client) {
+            Ok(Some(pid)) if pid == child => {}
+            Ok(Some(pid)) => {
+                return refuse(format!(
+                    "belongs to process {pid}, not the adapter Yavin started (process {child})"
+                ))
+            }
+            Ok(None) => return refuse("is not an established connection on this machine".into()),
+            Err(why) => return refuse(format!("could not be identified ({why})")),
+        }
+        match listeners(port) {
+            Ok(pids) if pids.iter().all(|pid| *pid == child) => Ok(()),
+            Ok(pids) => refuse(format!(
+                "is listened on by {pids:?}, not only the adapter Yavin started (process {child})"
+            )),
+            Err(why) => refuse(format!("could not be identified ({why})")),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (stream, port, child);
+        Ok(())
+    }
+}
+
 /// Connect to the adapter's loopback port, retrying until it is listening or the deadline passes.
 fn connect_loopback(port: u16, timeout: Duration) -> Result<TcpStream, String> {
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
@@ -272,7 +408,11 @@ fn start_tcp_node_adapter(
     let mut child = command
         .spawn()
         .map_err(|e| format!("AdapterFailedToStart: {e}"))?;
-    match connect_loopback(port, BRIDGE_CONNECT_TIMEOUT) {
+    let pid = child.id();
+    let connected = connect_loopback(port, BRIDGE_CONNECT_TIMEOUT)
+        .and_then(|stream| adapter_owns_connection(&stream, port, pid).map(|()| stream));
+    match connected {
+        // `from_tcp` ends the child itself if it cannot use the socket.
         Ok(stream) => ServerProcess::from_tcp(child, stream, events),
         Err(error) => {
             kill_tree(&mut child);
@@ -311,7 +451,17 @@ pub async fn dap_start(
     // (debugpy) runs on the shared process host directly. Either way the result is one
     // `ServerProcess` the session owns identically.
     let process = match spec.node_entry {
-        Some(entry) => start_tcp_node_adapter(&program, &folder.join(entry), &folder, events)?,
+        // Starting the bridge waits for the adapter to listen -- up to `BRIDGE_CONNECT_TIMEOUT`
+        // of blocking -- so it waits on a thread of its own, not on a runtime worker that the
+        // rest of the window's work is queued behind.
+        Some(entry) => {
+            let (node, script, dir) = (program.clone(), folder.join(entry), folder.clone());
+            tauri::async_runtime::spawn_blocking(move || {
+                start_tcp_node_adapter(&node, &script, &dir, events)
+            })
+            .await
+            .map_err(|why| format!("AdapterFailedToStart: {why}"))??
+        }
         None => ServerProcess::spawn(&program, spec.args, &folder, events)
             .map_err(|why| format!("AdapterFailedToStart: {why}"))?,
     };
@@ -603,6 +753,53 @@ mod tests {
             .output()
             .ok()?;
         probe.status.success().then_some((python, args))
+    }
+
+    /// The connection the bridge holds is identified before anything is written to it: its far
+    /// end must be the process Yavin started.
+    #[test]
+    fn a_connection_to_someone_else_is_not_the_adapter() {
+        use std::net::{Ipv4Addr, TcpListener};
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let me = std::process::id();
+        let client = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        let _accepted = listener.accept().unwrap();
+
+        // This process holds both ends, and that is what the system says of this connection.
+        #[cfg(windows)]
+        assert_eq!(
+            connection_owner(port, client.local_addr().unwrap().port()).unwrap(),
+            Some(me)
+        );
+        assert!(adapter_owns_connection(&client, port, me).is_ok());
+
+        // The same connection, measured against a process that is not the one on the other end:
+        // refused, and nothing is written to it.
+        #[cfg(windows)]
+        {
+            let why = adapter_owns_connection(&client, port, me + 100_000).unwrap_err();
+            assert!(why.starts_with("AdapterFailedToStart:"), "{why}");
+            assert!(why.contains("nothing was sent to it"), "{why}");
+            assert!(why.contains(&me.to_string()), "{why}");
+
+            // A listener on the port that is not the adapter is refused as well -- a connection
+            // whose far end has since stopped listening cannot stand in for one that is.
+            assert_eq!(listeners(port).unwrap(), vec![me]);
+            let why = adapter_owns_connection(&client, port, me + 1).unwrap_err();
+            assert!(why.contains("not the adapter Yavin started"), "{why}");
+        }
+
+        // And a connection the system does not know is not the adapter either.
+        drop(_accepted);
+        drop(client);
+        drop(listener);
+        let gone = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let other = gone.local_addr().unwrap().port();
+        let unconnected = TcpStream::connect((Ipv4Addr::LOCALHOST, other)).unwrap();
+        #[cfg(windows)]
+        assert!(adapter_owns_connection(&unconnected, other + 1, me).is_err());
+        drop(unconnected);
     }
 
     struct Recorder(mpsc::Sender<Result<String, Option<String>>>);

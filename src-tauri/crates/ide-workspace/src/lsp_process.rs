@@ -374,9 +374,17 @@ impl ServerProcess {
             None => Box::new(std::io::empty()),
         };
         // One half reads the framed messages, the other writes them; `stop`/EOF closes both.
-        let reader = stream
-            .try_clone()
-            .map_err(|error| format!("The debug adapter socket could not be used: {error}"))?;
+        // Nothing is left running if that fails: the child is ended here, not left behind.
+        let reader = match stream.try_clone() {
+            Ok(reader) => reader,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "The debug adapter socket could not be used: {error}"
+                ));
+            }
+        };
         Ok(Self::run(
             Process::Plain(child),
             Some(Box::new(stream)),
