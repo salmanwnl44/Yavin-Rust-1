@@ -83,7 +83,12 @@ import type { DocumentIO, DocumentService, TextDocument } from "./services/docum
 import { languageLabel } from "./services/language";
 import { native, onResourceChanges, onWatcherStatus } from "./services/native";
 import { createWatchTracker } from "./services/resourceEvents";
-import { asRecoveryReport, describeRecovery } from "./services/recovery";
+import {
+  asRecoveryHealth,
+  asRecoveryReport,
+  describeRecovery,
+  describeRecoveryHealth,
+} from "./services/recovery";
 import { createOutputChannel } from "./services/panel/output";
 import { isWithin, remapPath, validateEntryName } from "./services/workspace";
 import { createFileSystemExplorerProvider } from "./services/explorerProvider";
@@ -931,14 +936,19 @@ export default function App() {
   useEffect(() => {
     if (!isTauri()) return;
     let cancelled = false;
-    native("recovery_report")
-      .then((payload) => {
+    Promise.all([native("recovery_report"), native("recovery_health")])
+      .then(([payload, health]) => {
         if (cancelled) return;
         const { lines, banner } = describeRecovery(asRecoveryReport(payload));
-        if (!lines.length) return;
+        // WS-3: operations are never held back for crash recovery, so when it is not
+        // recording the window says so once instead of failing them.
+        const degraded = describeRecoveryHealth(asRecoveryHealth(health));
+        if (!lines.length && !degraded) return;
         const log = createOutputChannel("Recovery");
         for (const line of lines) log.appendLine(line.text, line.level);
+        if (degraded) log.appendLine(degraded, "warn");
         if (banner) reportError(banner);
+        else if (degraded) reportError(degraded);
       })
       .catch(reportError);
     return () => {

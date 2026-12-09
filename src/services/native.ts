@@ -385,6 +385,8 @@ interface Commands {
   // Read through `asRecoveryReport` (services/recovery.ts), never trusted as typed.
   recovery_report: { args: undefined; result: unknown };
   recovery_dismiss: { args: { ids: string[] }; result: unknown };
+  // Read through `asRecoveryHealth` (services/recovery.ts), never trusted as typed.
+  recovery_health: { args: undefined; result: unknown };
   stop_listening_process: { args: { port: number; pid: number }; result: void };
   git_exec: {
     args: { repoId: string; args: string[]; id: string; input?: string };
