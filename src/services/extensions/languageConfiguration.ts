@@ -50,19 +50,33 @@ const MAX_LIST = 100;
  */
 const MAX_LINE = 1_000;
 /**
- * How long all of one pattern's probes may take together, in milliseconds. A linear pattern
- * finishes them in well under one; a pattern that backtracks exponentially passes this before
- * the probes are through, and is refused.
+ * How long one match may take, in milliseconds. This is the thing that matters: the editor runs
+ * these patterns once per keystroke, so a single match of four milliseconds is a visible stall
+ * and a pattern that costs it is refused. What the probes take in total is not the measure --
+ * a hundred cheap matches add up to nothing a user would feel.
  */
-const PROBE_BUDGET = 10;
+const MATCH_ALLOWANCE = 4;
 /**
- * The probe lengths, in order. The first is short enough that even a pattern which doubles per
- * character costs about 2^20 steps; the last is the longest line the pattern will ever be given,
- * so a cost that shows only on a long line is measured rather than reasoned about. Escalating,
- * with the budget checked after every single match, is what stops the short measurements paying
- * for the long ones: a pattern that is already slow at twenty characters never reaches a thousand.
+ * How long one pattern may be measured for, in milliseconds. The whole ladder below costs about
+ * a millisecond for a pattern of the kind real language configurations use, so reaching a
+ * hundred is itself the answer: the cost is in the pattern, and it is refused.
  */
-const PROBE_LENGTHS = [20, 120, MAX_LINE];
+const PROBE_BUDGET = 100;
+/**
+ * The probe lengths, each twice the one before it up to the longest line a pattern will ever be
+ * given. The first is short enough that even a pattern which doubles per character costs about
+ * 2^20 steps; doubling from there is what keeps a long match from ever being started, because a
+ * length is only reached when half of it matched in comfortably less than one match's allowance.
+ * A cost that shows only on a long line is then measured rather than reasoned about.
+ */
+const PROBE_LENGTHS = [20, 40, 80, 160, 320, 640, MAX_LINE];
+/**
+ * The most a path's counted repeats may multiply out to. `.{1,100}` four times over is no
+ * nested repetition and holds no unbounded quantifier, and costs what four stars cost with a
+ * hundred as the constant. Real language configurations count repeats in single digits when
+ * they count them at all.
+ */
+const MAX_BOUNDED_PRODUCT = 1_000;
 /**
  * The most unbounded quantifiers one path through a pattern may hold. Each one on the same path
  * multiplies the ways the engine can split a line between them, which is how a pattern that no
@@ -130,7 +144,9 @@ export function unsafeConstruct(source: string): string | null {
   let inClass = false;
   // One frame per open group: how many unbounded repetitions this branch holds, and the most any
   // branch of the group has held. A group contributes its worst branch to the branch holding it.
-  const branches: { here: number; worst: number }[] = [{ here: 0, worst: 0 }];
+  const branches: { here: number; worst: number; counted: number; worstCounted: number }[] = [
+    { here: 0, worst: 0, counted: 1, worstCounted: 1 },
+  ];
   const frame = () => branches[branches.length - 1]!;
   for (let i = 0; i < source.length; i++) {
     const c = source[i];
@@ -148,15 +164,18 @@ export function unsafeConstruct(source: string): string | null {
     if (c === "[") inClass = true;
     else if (c === "(" && source.startsWith("(?<", i) && /[=!]/.test(source[i + 3] ?? ""))
       return "a lookbehind";
-    else if (c === "(") branches.push({ here: 0, worst: 0 });
+    else if (c === "(") branches.push({ here: 0, worst: 0, counted: 1, worstCounted: 1 });
     else if (c === "|") {
       const open = frame();
       open.worst = Math.max(open.worst, open.here);
+      open.worstCounted = Math.max(open.worstCounted, open.counted);
       open.here = 0;
+      open.counted = 1;
     } else if (c === ")") {
       if (branches.length > 1) {
         const closed = branches.pop()!;
         frame().here += Math.max(closed.worst, closed.here);
+        frame().counted *= Math.max(closed.worstCounted, closed.counted);
       }
     } else if (c === "*" || c === "+") frame().here++;
     else if (c === "{") {
@@ -165,11 +184,20 @@ export function unsafeConstruct(source: string): string | null {
       if (Math.max(Number(m[1] || 0), Number(m[3] || 0)) > 100)
         return "a repeat counted in the hundreds";
       if (m[2] === "," && m[3] === "") frame().here++;
+      else {
+        // `{n}` or `{n,m}`: it repeats what precedes it up to that many times, and repeats on
+        // one path multiply.
+        const most = Math.max(Number(m[3] || 0), Number(m[1] || 0));
+        if (most >= 2) frame().counted *= most;
+      }
     }
   }
   const root = branches[0]!;
-  const most = Math.max(root.worst, root.here);
-  if (most > MAX_UNBOUNDED) return `${most} unbounded repetitions on one path through it`;
+  const unbounded = Math.max(root.worst, root.here);
+  if (unbounded > MAX_UNBOUNDED) return `${unbounded} unbounded repetitions on one path through it`;
+  const counted = Math.max(root.worstCounted, root.counted);
+  if (counted > MAX_BOUNDED_PRODUCT)
+    return `counted repeats that multiply out to ${counted} on one path through it`;
   return null;
 }
 
@@ -183,13 +211,30 @@ export function unsafeConstruct(source: string): string | null {
  * Bounded by construction: the longest probe is 20 characters, so even a pattern that doubles
  * per character costs about a million steps, and the walk stops as soon as the budget is gone.
  */
+/**
+ * How long one match takes, in milliseconds -- the least of `rounds` tries. A measurement can
+ * carry a pause that belongs to the machine and not to the pattern, and such a pause only ever
+ * makes a match look slower, so the smallest of a few tries is the honest reading. One try is
+ * enough while the answer is comfortable; the suspicious text is measured again.
+ */
+function timed(regex: RegExp, text: string, rounds = 1): number {
+  let least = Infinity;
+  for (let round = 0; round < rounds; round++) {
+    const before = performance.now();
+    regex.test(text);
+    least = Math.min(least, performance.now() - before);
+  }
+  return least;
+}
+
 export function probeFailure(regex: RegExp): string | null {
   const literals = new Set<string>();
   for (const c of regex.source) if (/[A-Za-z0-9_ \t.,;:(){}[\]<>/\\*+-]/.test(c)) literals.add(c);
   for (const c of "a0 _\t") literals.add(c);
-  const alphabet = [...literals].slice(0, 6);
+  const alphabet = [...literals].slice(0, 4);
   const probe = new RegExp(regex.source, regex.flags.replace(/[gy]/g, ""));
   const started = performance.now();
+  let slowest = 0;
   for (const length of PROBE_LENGTHS) {
     for (const [index, char] of alphabet.entries()) {
       const other = alphabet[(index + 1) % alphabet.length] ?? char;
@@ -201,12 +246,26 @@ export function probeFailure(regex: RegExp): string | null {
         // A character the pattern is unlikely to take, so a match must fail -- and a pattern
         // that backtracks has to prove it the long way.
         for (const text of [run, `${run}\u0000`]) {
-          probe.test(text);
+          let took = timed(probe, text);
+          // Only a cost that repeats counts: the text that looked slow is measured again, and
+          // the least of those tries is what it is judged by.
+          if (took > MATCH_ALLOWANCE / 2) took = Math.min(took, timed(probe, text, 3));
+          slowest = Math.max(slowest, took);
+          if (slowest > MATCH_ALLOWANCE)
+            return "it takes too long on ordinary text (it could hang the editor)";
+          // A real pattern's whole ladder costs about a millisecond. Spending this much of it
+          // on one means the cost is in the pattern, not in the measuring.
           if (performance.now() - started > PROBE_BUDGET)
             return "it takes too long on ordinary text (it could hang the editor)";
         }
       }
     }
+    // Whether to try twice the length. Half of one match's allowance keeps the next length's
+    // worst match near that allowance, for the shapes the readings above let through. Past it
+    // the pattern is refused rather than measured further: the longer lines are the ones it
+    // would be slow on, and what cannot be measured safely is not accepted.
+    if (slowest > MATCH_ALLOWANCE / 2)
+      return "it takes too long on ordinary text (it could hang the editor)";
   }
   return null;
 }

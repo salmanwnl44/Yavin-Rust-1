@@ -32,15 +32,18 @@ const tokensOf = (line: number[]) => {
 };
 
 test("a grammar's tokens are the editor's tokens for their scopes", () => {
-  const tokenizer = createTokenizer([
-    { scopeName: "source.demo", path: "demo.tmLanguage.json", text: GRAMMAR },
-  ]);
-  assert.deepEqual(tokenizer.problems, []);
-  const { lines, partial } = tokenizer.tokenize(
-    "source.demo",
-    'fun main() // hi\nval x = "a\nb" + 42',
+  // A clock that does not move: what this test is about is the tokens, and the tokenizer's time
+  // budget would otherwise make the answer depend on how busy the machine is.
+  const tokenizer = createTokenizer(
+    [{ scopeName: "source.demo", path: "demo.tmLanguage.json", text: GRAMMAR }],
+    () => 0,
+    60_000,
   );
-  assert.equal(partial, false);
+  assert.deepEqual(tokenizer.problems, []);
+  const { lines } = tokenizer.tokenize("source.demo", 'fun main() // hi\nval x = "a\nb" + 42');
+  // The budgets are out of the way (a clock that does not move, a minute for a line), because
+  // what this test is about is the tokens. What the budgets do is covered by "tokenizing is
+  // bounded", which drives both with values of its own.
   assert.deepEqual(tokensOf(lines[0]), [
     [0, 3, "keyword"],
     [4, 4, "function"],
@@ -188,6 +191,21 @@ test("a pattern that can hang the editor is refused, by shape or by measurement"
   assert.match(patternOf("a{500}") as string, /counted in the hundreds/);
 });
 
+test("a cost that only shows on a long line is refused too", () => {
+  // No repetition inside a repetition, four unbounded repetitions and no counted ones, so every
+  // reading of the shape lets these through -- and they cost a tenth of a second to a second on
+  // a line of a thousand characters, which is what a keystroke would cost.
+  for (const slow of ["^.*.*.*x$", "^.*.*.*.*x$"]) {
+    assert.match(patternOf(slow) as string, /hang the editor/, slow);
+  }
+  // Counted repeats multiply along a path as well, with their counts as the factors.
+  assert.match(patternOf("^.{1,100}.{1,100}.{1,100}.{1,100}x$") as string, /multiply out to/);
+  assert.match(patternOf("^a{50}b{50}c{50}$") as string, /multiply out to/);
+  // A count of one, or a single counted repeat, is no multiplication.
+  assert.equal(unsafeConstruct("^a{1}b{1}c{1}d{1}e{1}f{1}$"), null);
+  assert.equal(unsafeConstruct("^\\s*\\w{1,20}:$"), null);
+});
+
 test("repetitions that multiply along one path are refused; alternatives are not", () => {
   // No nested repetition here, and each one is cheap on twenty characters -- but on a line they
   // multiply, which is the cost the line limit alone does not bound.
@@ -204,6 +222,8 @@ test("repetitions that multiply along one path are refused; alternatives are not
 });
 
 test("the patterns real language configurations use are still accepted", () => {
+  // Measured, so a slow machine does not change the answer: every one of these matches in
+  // hundredths of a millisecond, three orders of magnitude inside the allowance.
   // The word patterns, indentation rules and on-Enter rules of the languages Yavin ships with
   // or has been pointed at: TypeScript, Python, Markdown, Ruby, YAML, C, CSS, Lua, Rust.
   const real = [
@@ -217,6 +237,8 @@ test("the patterns real language configurations use are still accepted", () => {
     "^\\s*.*(:|-) ?(&amp;\\w+)?$",
     "^\\s*\\*(?!\\/)",
     "^\\s*(local\\s+)?function\\b.*$",
+    "^\\s*[\\*\\+\\-]\\s+.*$",
+    "^(.*\\*/)?\\s*\\}.*$",
     "^.*\\{[^}\"']*$",
     "^\\s*(pub\\s+)?(fn|impl|mod|struct|enum|union|trait|match|if|else|while|for|loop)\\b.*\\{\\s*$",
     "[a-zA-Z_][a-zA-Z0-9_]*",
