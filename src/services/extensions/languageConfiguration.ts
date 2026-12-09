@@ -41,16 +41,37 @@ const MAX_LIST = 100;
  * indentation rules and the on-Enter rules on the line the cursor is on, as it is typed; past
  * this length the rule does not apply, so a minified or generated line is not scanned on every
  * keystroke however cheap the pattern looks.
+ *
+ * A thousand, not ten thousand: what these rules read is the shape of a line of code -- its
+ * leading whitespace, its last brace -- and the limit is also what bounds a pattern whose cost
+ * grows with the square or the cube of the line's length. A thousand characters of quadratic
+ * matching is about a million steps; ten thousand would be a hundred million, which is a stall
+ * on every keystroke from a pattern that no reading of its shape refuses.
  */
-const MAX_LINE = 10_000;
+const MAX_LINE = 1_000;
 /**
  * How long all of one pattern's probes may take together, in milliseconds. A linear pattern
  * finishes them in well under one; a pattern that backtracks exponentially passes this before
  * the probes are through, and is refused.
  */
 const PROBE_BUDGET = 10;
-/** The probe lengths. Short enough that even a doubling pattern costs about 2^20 steps, not more. */
-const PROBE_LENGTHS = [10, 20];
+/**
+ * The probe lengths, in order. The first is short enough that even a pattern which doubles per
+ * character costs about 2^20 steps; the last is the longest line the pattern will ever be given,
+ * so a cost that shows only on a long line is measured rather than reasoned about. Escalating,
+ * with the budget checked after every single match, is what stops the short measurements paying
+ * for the long ones: a pattern that is already slow at twenty characters never reaches a thousand.
+ */
+const PROBE_LENGTHS = [20, 120, MAX_LINE];
+/**
+ * The most unbounded quantifiers one path through a pattern may hold. Each one on the same path
+ * multiplies the ways the engine can split a line between them, which is how a pattern that no
+ * nested-repetition reading refuses -- `^.*.*.*.*=.*$` -- comes to cost the line's length raised
+ * to a power. Counted per alternation branch, because branches are alternatives: the real CSS
+ * word pattern holds five such repetitions and never two on one path. Four is above every real
+ * language configuration measured here and well below where the cost begins to matter.
+ */
+const MAX_UNBOUNDED = 4;
 const short = (value: unknown, max = 20): value is string =>
   typeof value === "string" && value.length > 0 && value.length <= max;
 
@@ -107,6 +128,10 @@ export function nestedQuantifier(source: string): boolean {
  */
 export function unsafeConstruct(source: string): string | null {
   let inClass = false;
+  // One frame per open group: how many unbounded repetitions this branch holds, and the most any
+  // branch of the group has held. A group contributes its worst branch to the branch holding it.
+  const branches: { here: number; worst: number }[] = [{ here: 0, worst: 0 }];
+  const frame = () => branches[branches.length - 1]!;
   for (let i = 0; i < source.length; i++) {
     const c = source[i];
     if (c === "\\") {
@@ -123,12 +148,28 @@ export function unsafeConstruct(source: string): string | null {
     if (c === "[") inClass = true;
     else if (c === "(" && source.startsWith("(?<", i) && /[=!]/.test(source[i + 3] ?? ""))
       return "a lookbehind";
+    else if (c === "(") branches.push({ here: 0, worst: 0 });
+    else if (c === "|") {
+      const open = frame();
+      open.worst = Math.max(open.worst, open.here);
+      open.here = 0;
+    } else if (c === ")") {
+      if (branches.length > 1) {
+        const closed = branches.pop()!;
+        frame().here += Math.max(closed.worst, closed.here);
+      }
+    } else if (c === "*" || c === "+") frame().here++;
     else if (c === "{") {
       const m = /^\{(\d*)(,?)(\d*)\}/.exec(source.slice(i));
-      if (m && Math.max(Number(m[1] || 0), Number(m[3] || 0)) > 100)
+      if (!m) continue;
+      if (Math.max(Number(m[1] || 0), Number(m[3] || 0)) > 100)
         return "a repeat counted in the hundreds";
+      if (m[2] === "," && m[3] === "") frame().here++;
     }
   }
+  const root = branches[0]!;
+  const most = Math.max(root.worst, root.here);
+  if (most > MAX_UNBOUNDED) return `${most} unbounded repetitions on one path through it`;
   return null;
 }
 

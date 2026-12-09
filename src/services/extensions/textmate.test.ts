@@ -6,7 +6,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createTokenizer, parsePlist, SCOPE_TOKENS, DOCUMENT_MS } from "./textmate.ts";
-import { languageConfigurationFrom, nestedQuantifier, patternOf } from "./languageConfiguration.ts";
+import {
+  languageConfigurationFrom,
+  nestedQuantifier,
+  patternOf,
+  unsafeConstruct,
+} from "./languageConfiguration.ts";
 
 const GRAMMAR = JSON.stringify({
   scopeName: "source.demo",
@@ -183,6 +188,21 @@ test("a pattern that can hang the editor is refused, by shape or by measurement"
   assert.match(patternOf("a{500}") as string, /counted in the hundreds/);
 });
 
+test("repetitions that multiply along one path are refused; alternatives are not", () => {
+  // No nested repetition here, and each one is cheap on twenty characters -- but on a line they
+  // multiply, which is the cost the line limit alone does not bound.
+  for (const many of ["^.*.*.*.*=.*$", "^\\s*\\s*\\s*\\s*\\s*x$", "(a*)(b*)(c*)(d*)(e*)$"]) {
+    assert.match(patternOf(many) as string, /on one path/, many);
+  }
+  // Alternation branches are alternatives, not a path: the real CSS word pattern holds five such
+  // repetitions and never two in one branch.
+  assert.equal(unsafeConstruct("(a*)|(b*)|(c*)|(d*)|(e*)|(f*)"), null);
+  assert.equal(
+    unsafeConstruct("(#?-?\\d*\\.\\d\\w*%?)|(::?[\\w-]*(?=[^,{;]*[,{]))|(([@#.!])?[\\w-?]+%?)"),
+    null,
+  );
+});
+
 test("the patterns real language configurations use are still accepted", () => {
   // The word patterns, indentation rules and on-Enter rules of the languages Yavin ships with
   // or has been pointed at: TypeScript, Python, Markdown, Ruby, YAML, C, CSS, Lua, Rust.
@@ -212,9 +232,9 @@ test("a pattern is not applied to a line too long to be worth matching", () => {
   const word = patternOf("\\w+") as RegExp;
   assert.ok(word.test("a line of ordinary length"));
   // Past the cap the rule simply does not apply: the editor keeps typing.
-  assert.equal(word.test("a".repeat(10_001)), false);
-  assert.equal(word.exec("a".repeat(10_001)), null);
-  assert.ok(word.exec("a".repeat(9_999)));
+  assert.equal(word.test("a".repeat(1_001)), false);
+  assert.equal(word.exec("a".repeat(1_001)), null);
+  assert.ok(word.exec("a".repeat(999)));
 });
 
 test("a refused pattern costs one rule, not the configuration", () => {
