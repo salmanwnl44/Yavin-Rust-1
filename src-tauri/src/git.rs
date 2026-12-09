@@ -8,7 +8,7 @@
 //! mechanics in Rust and leaves everything else to xterm.js.
 use ide_workspace::{
     file_tree::clean_path_str,
-    process::{capture, capture_within, ToolOutput},
+    process::{capture_until_cancelled, capture_within, ToolOutput, DEFAULT_TIMEOUT},
     recovery::{DiskState, Effect},
     resource_events::{Expectation, OperationKind},
     watcher,
@@ -189,6 +189,28 @@ enum Scope {
     Network,
 }
 
+/// A ceiling for work over the network, where no fixed deadline fits: a fetch of a large
+/// repository on a slow link is minutes of real work, while a connection that has hung must
+/// not hold a repository's lock for the rest of the session (GIT-3).
+const NETWORK_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// How long an operation may run, by what it does (GIT-3). `None` for no deadline at all.
+///
+/// Every Git operation used to be killed after two minutes. That is generous for a read and
+/// far too short for the rest: a push over a slow link, a commit whose hooks run a test suite,
+/// a checkout of a huge tree. Killing one of those half-way through is worse than letting it
+/// run -- it can leave the working tree or the index part-way through a change -- and the user
+/// can already cancel it, which is the control that belongs to them rather than to a clock.
+fn deadline_for(scope: Scope) -> Option<Duration> {
+    match scope {
+        // A read is quick, or something is wrong with it. The old default is already generous.
+        Scope::Read => Some(DEFAULT_TIMEOUT),
+        // As long as it takes, and stoppable at any moment.
+        Scope::WorktreeLocal | Scope::Stash => None,
+        Scope::Network => Some(NETWORK_TIMEOUT),
+    }
+}
+
 fn operation_scope(subcommand: &str, rest: &[String]) -> Scope {
     match subcommand {
         "stash" => match rest.first().map(String::as_str) {
@@ -238,6 +260,7 @@ fn run(root: &Path, args: &[&str]) -> Result<ToolOutput, String> {
         Arc::new(AtomicBool::new(false)),
         false,
         true,
+        Some(DEFAULT_TIMEOUT),
     )
 }
 
@@ -277,6 +300,7 @@ fn driver_overrides(root: &Path) -> Result<Vec<String>, String> {
         Arc::new(AtomicBool::new(false)),
         true,
         false,
+        Some(DEFAULT_TIMEOUT),
     )?;
     // `--get-regexp` exits 1 when nothing matches; anything else is a configuration Git could
     // not read, so nothing is assumed about its drivers.
@@ -299,6 +323,7 @@ pub(crate) fn run_read_only(root: &Path, args: &[&str]) -> Result<ToolOutput, St
         Arc::new(AtomicBool::new(false)),
         true,
         true,
+        Some(DEFAULT_TIMEOUT),
     )
 }
 
@@ -341,6 +366,7 @@ fn run_command(
     cancel: Arc<AtomicBool>,
     read_only: bool,
     harden: bool,
+    deadline: Option<Duration>,
 ) -> Result<ToolOutput, String> {
     // Read before the command is built: the drivers' names come from the configuration itself.
     let drivers = if harden {
@@ -372,7 +398,10 @@ fn run_command(
     if read_only {
         command.env("GIT_OPTIONAL_LOCKS", "0");
     }
-    let result = capture(command, input, cancel)?;
+    let result = match deadline {
+        Some(limit) => capture_within(command, input, cancel, limit)?,
+        None => capture_until_cancelled(command, input, cancel)?,
+    };
     if result.truncated {
         return Err("Git output exceeded 16 MB; narrow the operation".into());
     }
@@ -1394,7 +1423,8 @@ fn exec_on(
         .as_ref()
         .map(|lock| acquire_cancellable(lock, &cancel))
         .transpose()?;
-    let read_only = matches!(operation_scope(subcommand, &args[1..]), Scope::Read);
+    let scope = operation_scope(subcommand, &args[1..]);
+    let read_only = matches!(scope, Scope::Read);
     let _worktree_guard = if read_only {
         None
     } else {
@@ -1402,7 +1432,16 @@ fn exec_on(
     };
 
     let args_ref: Vec<&str> = args.iter().map(String::as_str).collect();
-    run_command(&repo.root, &args_ref, input, cancel, read_only, !trusted)
+    // The deadline follows what the operation does, not one clock for all of them (GIT-3).
+    run_command(
+        &repo.root,
+        &args_ref,
+        input,
+        cancel,
+        read_only,
+        !trusted,
+        deadline_for(scope),
+    )
 }
 
 /// EXT-33 E0.1: the message for a Git operation refused because the workspace is not trusted.
@@ -2266,6 +2305,92 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// GIT-3: every Git operation used to be killed after two minutes, whatever it was. A
+    /// push over a slow link, a commit whose hooks run a test suite and a checkout of a huge
+    /// tree are all legitimate work that takes longer than that, and killing one part-way
+    /// through a change to the working tree is the worst of the options.
+    #[test]
+    fn how_long_an_operation_may_run_follows_what_it_does() {
+        let deadline = |args: &[&str]| {
+            let owned: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            let (first, rest) = owned.split_first().unwrap();
+            deadline_for(operation_scope(first, rest))
+        };
+        // A read is quick or something is wrong with it: the old limit is already generous.
+        for read in [
+            &["status", "--porcelain=v2"][..],
+            &["log", "-n", "50"],
+            &["blame", "--porcelain", "a.txt"],
+            &["diff", "--cached"],
+            &["stash", "list"],
+        ] {
+            assert_eq!(deadline(read), Some(DEFAULT_TIMEOUT), "{read:?}");
+        }
+        // Changing the working tree or the index takes as long as it takes.
+        for change in [
+            &["commit", "-m", "with hooks that run a test suite"][..],
+            &["switch", "other"],
+            &["merge", "other"],
+            &["rebase", "--continue"],
+            &["stash", "push"],
+            &["apply", "-"],
+            &["reset", "--hard"],
+        ] {
+            assert_eq!(deadline(change), None, "{change:?}");
+        }
+        // The network gets a ceiling instead: a hung connection must not hold the
+        // repository's lock for the rest of the session.
+        for network in [&["fetch", "--prune"][..], &["pull", "--ff-only"], &["push"]] {
+            assert_eq!(deadline(network), Some(NETWORK_TIMEOUT), "{network:?}");
+        }
+        assert!(
+            NETWORK_TIMEOUT > DEFAULT_TIMEOUT,
+            "the ceiling is for work that really can take minutes"
+        );
+    }
+
+    /// GIT-3: what makes a deadline-free operation safe is that the user can stop it. A commit
+    /// whose hook never ends is cancelled through the job registry, promptly.
+    #[test]
+    fn an_operation_with_no_deadline_is_still_stopped_the_moment_it_is_cancelled() {
+        let (dir, git) = fixture();
+        let hooks = dir.join(".git/hooks");
+        fs::create_dir_all(&hooks).unwrap();
+        // A pre-commit hook that does not end on its own.
+        fs::write(
+            hooks.join("pre-commit"),
+            "#!/bin/sh\nping -n 60 127.0.0.1 > /dev/null\nexit 0\n",
+        )
+        .unwrap();
+        fs::write(dir.join("a.txt"), "changed\n").unwrap();
+        assert!(git(&["add", "a.txt"]));
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            flag.store(true, Ordering::Relaxed);
+        });
+        let started = Instant::now();
+        let result = run_command(
+            &dir,
+            &["commit", "-m", "waits on its hook"],
+            None,
+            cancel,
+            false,
+            false,
+            deadline_for(Scope::WorktreeLocal),
+        );
+        let elapsed = started.elapsed();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(result.unwrap_err(), "Cancelled");
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "took {elapsed:?}: no deadline must not mean no way out"
+        );
+    }
+
     #[test]
     fn a_git_operation_cancelled_through_the_real_job_registry_is_actually_stopped() {
         let (dir, _git) = fixture();
@@ -2295,7 +2420,7 @@ mod tests {
         let mut sleepy = Command::new("cmd");
         sleepy.args(["/C", "ping", "-n", "30", "127.0.0.1"]);
         let started = Instant::now();
-        let result = capture(sleepy, None, flag);
+        let result = capture_within(sleepy, None, flag, DEFAULT_TIMEOUT);
         let elapsed = started.elapsed();
 
         let _ = fs::remove_dir_all(&dir);
@@ -3862,6 +3987,7 @@ mod tests {
                 Arc::new(AtomicBool::new(false)),
                 false,
                 false,
+                Some(DEFAULT_TIMEOUT),
             )
             .map(|o| o.stdout.trim().to_string())
         };
@@ -3879,6 +4005,7 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             false,
             true,
+            Some(DEFAULT_TIMEOUT),
         )
         .unwrap();
         assert!(
@@ -3976,6 +4103,7 @@ mod tests {
                 Arc::new(AtomicBool::new(false)),
                 false,
                 false,
+                Some(DEFAULT_TIMEOUT),
             )
         };
 
