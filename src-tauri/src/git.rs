@@ -1163,6 +1163,57 @@ fn looks_like_refspec_or_url(arg: &str) -> bool {
     arg.starts_with('+') || arg.contains(':') || arg.contains("://")
 }
 
+/// Whether a positional is a path inside the repository, decided lexically before Git starts.
+///
+/// Every path this app passes to Git is relative to the work tree's top level
+/// (`relativeToRoot`), and that is what the allow-list should accept: an absolute path, a
+/// drive letter, a UNC or extended-length prefix, a `..` component and any pathspec magic
+/// (`:(icase)`, `:!`) are refused, so what a path outside the work tree would mean to Git is
+/// never something this boundary has to reason about. `.` -- the whole work tree, which
+/// `status` asks for -- is a path inside it.
+fn is_path_inside(arg: &str) -> bool {
+    use std::path::Component;
+    if arg.is_empty() || arg.chars().any(char::is_control) {
+        return false;
+    }
+    // Rooted (`/x`), a UNC or extended-length prefix (`\\server\share`, `\\?\C:\x`), or a
+    // drive-relative path (`\x`).
+    if arg.starts_with('/') || arg.starts_with('\\') {
+        return false;
+    }
+    // A drive letter (`C:/x`), a pathspec magic prefix, or an index spec -- a path Yavin
+    // passes never holds a colon, on Windows least of all.
+    if arg.contains(':') {
+        return false;
+    }
+    !Path::new(arg)
+        .components()
+        .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
+}
+
+/// Refuses the whole operation unless every positional is a path inside the repository.
+fn paths_inside(subcommand: &str, positionals: &[&str]) -> Result<(), String> {
+    match positionals.iter().find(|arg| !is_path_inside(arg)) {
+        None => Ok(()),
+        Some(outside) => Err(format!(
+            "'git {subcommand}' takes paths inside the repository; '{outside}' is not one"
+        )),
+    }
+}
+
+/// Whether a positional names a remote the repository has configured. Git also takes a place
+/// to fetch from or push to here -- a path on this machine, a share, a URL -- and the app only
+/// ever names a remote, so only a name is accepted: no separator, no colon, and no leading
+/// dash or dot.
+fn is_remote_name(arg: &str) -> bool {
+    !arg.is_empty()
+        && !arg.starts_with('-')
+        && !arg.starts_with('.')
+        && arg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
 /// A bare object name: lowercase hex, long enough to be unambiguous in practice. Used where
 /// the app means "this one commit" and a revision *expression* (`HEAD~3`, `a..b`, `main^`)
 /// would silently mean something much broader.
@@ -1241,11 +1292,14 @@ fn validate_shape(subcommand: &str, flags: &[&str], positionals: &[&str]) -> Res
         "pull" => match positionals {
             [] => Ok(()),
             [remote, branch]
-                if !looks_like_refspec_or_url(remote) && !looks_like_refspec_or_url(branch) =>
+                if is_remote_name(remote) && !looks_like_refspec_or_url(branch) =>
             {
                 Ok(())
             }
-            _ => refuse("only a plain pull, or pull <remote> <branch>, is allowed"),
+            _ => refuse(
+                "only a plain pull, or pull <remote> <branch> naming a configured remote, \
+                 is allowed",
+            ),
         },
         // push: bare (optionally --tags), --set-upstream <remote> <branch> (publish),
         // --delete <remote> <ref> (Delete Remote Branch/Tag), or a plain <remote> <branch>
@@ -1254,21 +1308,21 @@ fn validate_shape(subcommand: &str, flags: &[&str], positionals: &[&str]) -> Res
             [] => Ok(()),
             [remote, branch]
                 if flags.contains(&"--set-upstream")
-                    && !looks_like_refspec_or_url(remote)
+                    && is_remote_name(remote)
                     && !looks_like_refspec_or_url(branch) =>
             {
                 Ok(())
             }
             [remote, ref_name]
                 if flags.contains(&"--delete")
-                    && !looks_like_refspec_or_url(remote)
+                    && is_remote_name(remote)
                     && !looks_like_refspec_or_url(ref_name) =>
             {
                 Ok(())
             }
             [remote, branch]
                 if flags.is_empty()
-                    && !looks_like_refspec_or_url(remote)
+                    && is_remote_name(remote)
                     && !looks_like_refspec_or_url(branch) =>
             {
                 Ok(())
@@ -1334,22 +1388,36 @@ fn validate_shape(subcommand: &str, flags: &[&str], positionals: &[&str]) -> Res
                 refuse("only push, list, clear, show, pop, apply and drop of a stash@{n} entry are allowed")
             }
         },
-        // Without the flag these would delete files / discard working-tree edits, bypassing
-        // the confirm-and-keep-a-recovery-copy flow the UI puts in front of discarding.
-        "rm" if !flags.contains(&"--cached") => refuse("only --cached (unstaging) is allowed"),
-        "restore" if !flags.contains(&"--staged") => refuse("only --staged (unstaging) is allowed"),
+
         // WS9: blame reads exactly one file's working-tree history. Pinning it to a single path
         // positional forbids a revision/range positional (`blame <rev> -- <path>`, `blame a..b`),
         // so it can never be steered to blame arbitrary history the UI never asks for.
         "blame" => match positionals {
-            [path] if !path.is_empty() => Ok(()),
-            _ => refuse("blame takes exactly one file path after --"),
+            [path] if is_path_inside(path) => Ok(()),
+            _ => refuse("blame takes exactly one file path inside the repository, after --"),
         },
         // WS10: ls-files is a read; it lists the whole index or exactly one path's unmerged stages.
         "ls-files" => match positionals {
             [] => Ok(()),
-            [path] if !path.is_empty() => Ok(()),
-            _ => refuse("ls-files takes at most one file path after --"),
+            [path] if is_path_inside(path) => Ok(()),
+            _ => refuse("ls-files takes at most one file path inside the repository, after --"),
+        },
+        // Every positional of these is a path, and each one has to be inside the repository.
+        "diff" | "add" | "status" => paths_inside(subcommand, positionals),
+        "rm" if !flags.contains(&"--cached") => refuse("only --cached (unstaging) is allowed"),
+        "rm" => paths_inside(subcommand, positionals),
+        "restore" if !flags.contains(&"--staged") => refuse("only --staged (unstaging) is allowed"),
+        "restore" => paths_inside(subcommand, positionals),
+        // One commit, and the paths of it to show.
+        "show" => match positionals {
+            [commit, paths @ ..] if is_commit_hash(commit) => paths_inside(subcommand, paths),
+            _ => refuse("only `show <commit>` with paths inside the repository is allowed"),
+        },
+        // The index, by stage and path: `:<path>` or `:<stage>:<path>`, which is how a
+        // conflicted file's sides are read. Never an object name, and never a path of its own.
+        "cat-file" => match positionals {
+            [spec] if index_spec_inside(spec) => Ok(()),
+            _ => refuse("only an index entry (`:<path>` or `:<stage>:<path>`) is allowed"),
         },
         // merge/rebase additionally allow starting one against a plain, unambiguous branch
         // name ("Merge…"/"Rebase Branch…") -- never a refspec, and never combined with
@@ -1385,6 +1453,20 @@ fn validate_shape(subcommand: &str, flags: &[&str], positionals: &[&str]) -> Res
         },
         _ => Ok(()),
     }
+}
+
+/// Whether `spec` reads one path out of the index: `:<path>`, or `:<stage>:<path>` with a
+/// stage of 1, 2 or 3. The path itself must be inside the repository like any other.
+fn index_spec_inside(spec: &str) -> bool {
+    let Some(rest) = spec.strip_prefix(':') else {
+        return false;
+    };
+    let path = match rest.split_once(':') {
+        Some(("1" | "2" | "3", path)) => path,
+        Some(_) => return false,
+        None => rest,
+    };
+    is_path_inside(path)
 }
 
 /// `stash@{0}`, `stash@{12}` -- the only stash entry syntax `Repository` produces.
@@ -3509,7 +3591,7 @@ mod tests {
                 "-z",
                 "-M",
                 "--pretty=format:%H",
-                "abc123",
+                "0123456789abcdef0123456789abcdef01234567",
             ],
             &[
                 "show",
@@ -3518,7 +3600,7 @@ mod tests {
                 "--no-color",
                 "-M",
                 "--pretty=format:",
-                "abc123",
+                "0123456789abcdef0123456789abcdef01234567",
                 "--",
                 "old.txt",
                 "new.txt",
@@ -3530,7 +3612,7 @@ mod tests {
                 "--no-color",
                 "-M",
                 "--pretty=format:",
-                "abc123",
+                "0123456789abcdef0123456789abcdef01234567",
                 "--",
                 "a.txt",
             ],
@@ -3629,6 +3711,128 @@ mod tests {
             let a = args(shape);
             let result = validate_args(&a[0], &a[1..]);
             assert!(result.is_ok(), "{shape:?} must validate, got {result:?}");
+        }
+    }
+
+    /// Every path this app hands Git is relative to the work tree's top level, and the
+    /// allow-list accepts only that. The shapes below reached Git before as ordinary
+    /// positionals, whatever they named.
+    #[test]
+    fn a_path_outside_the_repository_is_refused_wherever_a_path_is_taken() {
+        let outside: &[&str] = &[
+            "C:/Windows/win.ini",
+            "C:\\Windows\\win.ini",
+            "c:/users/someone/.ssh/id_rsa",
+            "/etc/passwd",
+            "\\\\?\\C:\\Windows\\win.ini",
+            "\\\\server\\share\\secret.txt",
+            "\\Windows\\win.ini",
+            "../outside.txt",
+            "sub/../../outside.txt",
+            // Pathspec magic, which could reinterpret the rest of the argument.
+            ":(icase)A.TXT",
+            ":!a.txt",
+            "",
+        ];
+        for path in outside {
+            for shape in [
+                vec!["diff", "--", path],
+                vec!["diff", "--cached", "--", "a.txt", path],
+                vec!["add", "--", path],
+                vec!["rm", "--cached", "--", path],
+                vec!["restore", "--staged", "--", path],
+                vec!["status", "--porcelain=v1", "--", path],
+                vec!["blame", "--porcelain", "--", path],
+                vec!["ls-files", "-u", "-z", "--", path],
+                vec![
+                    "show",
+                    "0123456789abcdef0123456789abcdef01234567",
+                    "--",
+                    path,
+                ],
+            ] {
+                let a = args(&shape);
+                assert!(
+                    validate_args(&a[0], &a[1..]).is_err(),
+                    "{shape:?} must be refused"
+                );
+            }
+        }
+
+        // The real shapes still work, including the whole work tree (`.`) that status asks
+        // for and the two paths a rename's diff needs.
+        for allowed in [
+            vec!["diff", "--", "a.txt"],
+            vec!["diff", "--cached", "-M", "--", "old.txt", "new.txt"],
+            vec!["status", "--porcelain=v1", "-z", "-uall", "--", "."],
+            vec!["blame", "--porcelain", "--", "sub/dir/a.txt"],
+            vec!["add", "--", "sub/dir/a.txt"],
+            vec!["ls-files", "-u", "-z", "--", "a.txt"],
+        ] {
+            let a = args(&allowed);
+            let result = validate_args(&a[0], &a[1..]);
+            assert!(result.is_ok(), "{allowed:?} must validate, got {result:?}");
+        }
+    }
+
+    /// The index is read by stage and path (`:2:a.txt`), which is how a conflicted file's
+    /// sides are shown. Anything else -- an object name, or a path of its own -- is refused.
+    #[test]
+    fn reading_the_index_is_confined_to_a_path_inside_the_repository() {
+        for refused in [
+            ":C:/Windows/win.ini",
+            ":2:C:/Windows/win.ini",
+            ":1:../outside.txt",
+            ":4:a.txt",
+            ":0:a.txt",
+            "a.txt",
+            "HEAD:a.txt",
+            "0123456789abcdef0123456789abcdef01234567",
+        ] {
+            let a = args(&["cat-file", "--filters", refused]);
+            assert!(
+                validate_args(&a[0], &a[1..]).is_err(),
+                "cat-file {refused} must be refused"
+            );
+        }
+        for allowed in [":a.txt", ":1:a.txt", ":2:sub/a.txt", ":3:a.txt"] {
+            let a = args(&["cat-file", "--filters", allowed]);
+            assert!(
+                validate_args(&a[0], &a[1..]).is_ok(),
+                "cat-file {allowed} must validate"
+            );
+        }
+    }
+
+    /// Pulling and pushing go to a remote the repository has configured, by name -- never to a
+    /// path on this machine or a network share, which Git accepts as a repository to pull from.
+    #[test]
+    fn a_pull_or_push_names_a_remote_and_never_a_path() {
+        for refused in [
+            vec!["pull", "--ff-only", "C:/other/repo", "main"],
+            vec!["pull", "--ff-only", "../sibling", "main"],
+            vec!["pull", "--ff-only", "/srv/repo", "main"],
+            vec!["pull", "--ff-only", "\\\\server\\share\\repo", "main"],
+            vec!["pull", "--ff-only", ".", "main"],
+            vec!["push", "C:/other/repo", "main"],
+            vec!["push", "--set-upstream", "../sibling", "main"],
+            vec!["push", "/srv/repo", "--delete", "feature"],
+        ] {
+            let a = args(&refused);
+            assert!(
+                validate_args(&a[0], &a[1..]).is_err(),
+                "{refused:?} must be refused"
+            );
+        }
+        for allowed in [
+            vec!["pull", "--ff-only", "--no-autostash", "origin", "main"],
+            vec!["push", "origin", "main"],
+            vec!["push", "--set-upstream", "my-fork", "feature/x"],
+            vec!["push", "origin", "--delete", "feature/x"],
+        ] {
+            let a = args(&allowed);
+            let result = validate_args(&a[0], &a[1..]);
+            assert!(result.is_ok(), "{allowed:?} must validate, got {result:?}");
         }
     }
 
@@ -3888,6 +4092,45 @@ mod tests {
             started.elapsed() < Duration::from_secs(5),
             "a read must not queue behind whoever holds the worktree lock"
         );
+    }
+
+    /// End to end, trusted and untrusted: a path outside the work tree is refused before Git
+    /// is started, and nothing of what it named comes back.
+    #[test]
+    fn a_path_outside_the_repository_is_refused_before_git_runs() {
+        let (dir, _git) = fixture();
+        let repo = Arc::new(open(&dir));
+        let outside =
+            std::env::temp_dir().join(format!("yavin-outside-{}.txt", std::process::id()));
+        fs::write(&outside, "what this file holds stays its own\n").unwrap();
+        let other =
+            std::env::temp_dir().join(format!("yavin-outside-b-{}.txt", std::process::id()));
+        fs::write(&other, "anything\n").unwrap();
+
+        let spelled = clean_path_str(&outside);
+        for trusted in [true, false] {
+            let result = exec_on(
+                &repo,
+                None,
+                &args(&["diff", "--", &spelled, &clean_path_str(&other)]),
+                None,
+                Arc::new(AtomicBool::new(false)),
+                trusted,
+            );
+            let message = result.map(|out| out.stdout).unwrap_err();
+            assert!(
+                message.contains("inside the repository"),
+                "refused for the right reason, got {message}"
+            );
+            assert!(
+                !message.contains("stays its own"),
+                "nothing of the file itself came back: {message}"
+            );
+        }
+
+        let _ = fs::remove_file(&outside);
+        let _ = fs::remove_file(&other);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
