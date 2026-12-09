@@ -133,15 +133,25 @@ test("language configuration: the editor's shape; risky or broken patterns are l
   assert.match(problems.join("; "), /repetition of a repetition/);
 });
 
-test("nested unbounded repetition is refused; bounded and simple ones are not", () => {
-  for (const risky of ["(a+)+", "(\\w*\\s?)*", "((ab)*c)+", "(x{2,})*", "(?:a|b+)+"])
+test("nested repetition is refused; bounded and simple ones are not", () => {
+  for (const risky of [
+    "(a+)+",
+    "(\\w*\\s?)*",
+    "((ab)*c)+",
+    "(x{2,})*",
+    "(?:a|b+)+",
+    // A counted repeat of more than one is a repetition as well: this one takes a third of a
+    // second on 24 characters, and `(.*a){25}` seconds.
+    "(a{1,3})+",
+    "(.*a){25}",
+  ])
     assert.ok(nestedQuantifier(risky), risky);
   for (const fine of [
     "(a+)?",
     "(ab)+",
     "[(+]+",
     "\\(a+\\)+",
-    "(a{1,3})+",
+    "(a{1})+",
     "^\\s*\\}",
     "(-?\\d*\\.\\d\\w*)|([^\\s]+)",
   ])
@@ -149,4 +159,73 @@ test("nested unbounded repetition is refused; bounded and simple ones are not", 
   assert.equal(typeof patternOf("("), "string");
   assert.equal(typeof patternOf("x".repeat(1001)), "string");
   assert.ok(patternOf({ pattern: "a", flags: "ig" }) instanceof RegExp);
+});
+
+test("a pattern that can hang the editor is refused, by shape or by measurement", () => {
+  // Every one of these takes from a tenth of a second to seconds on two dozen characters, which
+  // is what a keystroke would cost on a line of that text.
+  for (const dangerous of [
+    "^(a|a)*$",
+    "(.*a){25}",
+    "(a+)+$",
+    "(x+x+)+y",
+    "(\\w+\\s?)*$",
+    "^(\\s*\\w+)+:$",
+    "(a{1,3})+b",
+  ]) {
+    const refused = patternOf(dangerous);
+    assert.equal(typeof refused, "string", `${dangerous} should be refused`);
+    assert.match(refused as string, /hang the editor/);
+  }
+  // A construct whose cost cannot be read off the pattern is refused by name.
+  assert.match(patternOf("(a)\\1+") as string, /backreference/);
+  assert.match(patternOf("(?<=foo)bar") as string, /lookbehind/);
+  assert.match(patternOf("a{500}") as string, /counted in the hundreds/);
+});
+
+test("the patterns real language configurations use are still accepted", () => {
+  // The word patterns, indentation rules and on-Enter rules of the languages Yavin ships with
+  // or has been pointed at: TypeScript, Python, Markdown, Ruby, YAML, C, CSS, Lua, Rust.
+  const real = [
+    "(-?\\d*\\.\\d\\w*)|([^\\`\\~\\!\\@\\#\\%\\^\\&\\*\\(\\)\\-\\=\\+\\[\\{\\]\\}\\\\\\|\;\\:\\'\\\"\\,\\.\\<\\>\\/\\?\\s]+)",
+    "^\\s*(class|def|elif|else|except|finally|for|if|try|while|with|async\\s+def)\\b.*:\\s*$",
+    "^\\s*#?\\s*(region|endregion)\\b",
+    "^\\s*[\\*\\+\\-]\\s+.*$",
+    "^(.*\\*/)?\\s*\\}.*$",
+    "^((?!\\/\\/).)*(\\{[^}\"'`]*|\\([^)\"'`]*|\\[[^\\]\"'`]*)$",
+    "^\\s*((begin|class|def|else|elsif|ensure|for|if|module|rescue|unless|until|when|while)|(.*\\sdo\\b))\\b[^\\{;]*$",
+    "^\\s*.*(:|-) ?(&amp;\\w+)?$",
+    "^\\s*\\*(?!\\/)",
+    "^\\s*(local\\s+)?function\\b.*$",
+    "^.*\\{[^}\"']*$",
+    "^\\s*(pub\\s+)?(fn|impl|mod|struct|enum|union|trait|match|if|else|while|for|loop)\\b.*\\{\\s*$",
+    "[a-zA-Z_][a-zA-Z0-9_]*",
+    "(#?-?\\d*\\.\\d\\w*%?)|(::?[\\w-]*(?=[^,{;]*[,{]))|(([@#.!])?[\\w-?]+%?)|([@#!.])",
+  ];
+  for (const source of real) {
+    const made = patternOf(source);
+    assert.ok(made instanceof RegExp, `${source} should be accepted, got ${String(made)}`);
+  }
+});
+
+test("a pattern is not applied to a line too long to be worth matching", () => {
+  const word = patternOf("\\w+") as RegExp;
+  assert.ok(word.test("a line of ordinary length"));
+  // Past the cap the rule simply does not apply: the editor keeps typing.
+  assert.equal(word.test("a".repeat(10_001)), false);
+  assert.equal(word.exec("a".repeat(10_001)), null);
+  assert.ok(word.exec("a".repeat(9_999)));
+});
+
+test("a refused pattern costs one rule, not the configuration", () => {
+  const { config, problems } = languageConfigurationFrom({
+    comments: { lineComment: "//" },
+    wordPattern: "^(a|a)*$",
+    indentationRules: { increaseIndentPattern: "\\{$", decreaseIndentPattern: "^\\s*\\}" },
+  });
+  assert.equal(config.wordPattern, undefined, "the one bad rule is left out");
+  assert.equal(config.comments?.lineComment, "//");
+  assert.ok(config.indentationRules?.increaseIndentPattern.test("if (x) {"));
+  assert.equal(problems.length, 1, problems.join("; "));
+  assert.match(problems[0]!, /wordPattern/);
 });

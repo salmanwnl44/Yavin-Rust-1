@@ -36,13 +36,29 @@ export interface LanguageConfig {
 
 const MAX_PATTERN = 1000;
 const MAX_LIST = 100;
+/**
+ * The longest line one of these patterns is applied to. Monaco runs the word pattern, the
+ * indentation rules and the on-Enter rules on the line the cursor is on, as it is typed; past
+ * this length the rule does not apply, so a minified or generated line is not scanned on every
+ * keystroke however cheap the pattern looks.
+ */
+const MAX_LINE = 10_000;
+/**
+ * How long all of one pattern's probes may take together, in milliseconds. A linear pattern
+ * finishes them in well under one; a pattern that backtracks exponentially passes this before
+ * the probes are through, and is refused.
+ */
+const PROBE_BUDGET = 10;
+/** The probe lengths. Short enough that even a doubling pattern costs about 2^20 steps, not more. */
+const PROBE_LENGTHS = [10, 20];
 const short = (value: unknown, max = 20): value is string =>
   typeof value === "string" && value.length > 0 && value.length <= max;
 
 /**
- * Whether `source` repeats a group without bound when that group can itself repeat without
- * bound -- the nested-quantifier shape that backtracks exponentially. Conservative: it may
- * refuse a harmless pattern, never accept such a one.
+ * Whether `source` repeats a group when that group can itself repeat -- the nested-quantifier
+ * shape that backtracks exponentially. A counted repeat of two or more counts as a repetition
+ * too: `(.*a){25}` costs what twenty-five nested stars cost, and only the `{n,}` form was
+ * caught before. Conservative: it may refuse a harmless pattern, never accept such a one.
  */
 export function nestedQuantifier(source: string): boolean {
   // For each open group: whether it contains an unbounded quantifier.
@@ -53,7 +69,12 @@ export function nestedQuantifier(source: string): boolean {
     if (c === "*" || c === "+") return true;
     if (c === "{") {
       const m = /^\{(\d*)(,?)(\d*)\}/.exec(source.slice(i));
-      return !!m && m[2] === "," && m[3] === "";
+      if (!m) return false;
+      // `{n,}` repeats without bound; `{n}` and `{n,m}` repeat n (or up to m) times, which is a
+      // repetition as soon as it is more than one.
+      if (m[2] === "," && m[3] === "") return true;
+      const most = Number(m[3] || m[1] || "0");
+      return most >= 2;
     }
     return false;
   };
@@ -78,6 +99,92 @@ export function nestedQuantifier(source: string): boolean {
   return false;
 }
 
+/**
+ * A construct whose cost this module cannot reason about, or `null` for a pattern made only of
+ * the ones it can. A backreference turns matching into a search that no linear engine performs;
+ * a lookbehind is scanned backwards from every position; a repeat counted in the hundreds
+ * multiplies whatever it repeats. None of the three belongs in a rule that runs on a keystroke.
+ */
+export function unsafeConstruct(source: string): string | null {
+  let inClass = false;
+  for (let i = 0; i < source.length; i++) {
+    const c = source[i];
+    if (c === "\\") {
+      const next = source[i + 1] ?? "";
+      if (!inClass && /[1-9]/.test(next)) return "a backreference";
+      if (!inClass && next === "k" && source[i + 2] === "<") return "a named backreference";
+      i++;
+      continue;
+    }
+    if (inClass) {
+      if (c === "]") inClass = false;
+      continue;
+    }
+    if (c === "[") inClass = true;
+    else if (c === "(" && source.startsWith("(?<", i) && /[=!]/.test(source[i + 3] ?? ""))
+      return "a lookbehind";
+    else if (c === "{") {
+      const m = /^\{(\d*)(,?)(\d*)\}/.exec(source.slice(i));
+      if (m && Math.max(Number(m[1] || 0), Number(m[3] || 0)) > 100)
+        return "a repeat counted in the hundreds";
+    }
+  }
+  return null;
+}
+
+/**
+ * What a pattern costs on text made of its own characters, measured. The static reading above
+ * knows the shapes it knows; this asks the engine itself, with strings of the kind that make a
+ * backtracking pattern expensive -- a run of one character, two alternating, and the same with a
+ * character the pattern will not accept at the end, which is what forces the engine to try every
+ * way of splitting what came before.
+ *
+ * Bounded by construction: the longest probe is 20 characters, so even a pattern that doubles
+ * per character costs about a million steps, and the walk stops as soon as the budget is gone.
+ */
+export function probeFailure(regex: RegExp): string | null {
+  const literals = new Set<string>();
+  for (const c of regex.source) if (/[A-Za-z0-9_ \t.,;:(){}[\]<>/\\*+-]/.test(c)) literals.add(c);
+  for (const c of "a0 _\t") literals.add(c);
+  const alphabet = [...literals].slice(0, 6);
+  const probe = new RegExp(regex.source, regex.flags.replace(/[gy]/g, ""));
+  const started = performance.now();
+  for (const length of PROBE_LENGTHS) {
+    for (const [index, char] of alphabet.entries()) {
+      const other = alphabet[(index + 1) % alphabet.length] ?? char;
+      const runs = [
+        char.repeat(length),
+        (char + other).repeat(Math.ceil(length / 2)).slice(0, length),
+      ];
+      for (const run of runs) {
+        // A character the pattern is unlikely to take, so a match must fail -- and a pattern
+        // that backtracks has to prove it the long way.
+        for (const text of [run, `${run}\u0000`]) {
+          probe.test(text);
+          if (performance.now() - started > PROBE_BUDGET)
+            return "it takes too long on ordinary text (it could hang the editor)";
+        }
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * A pattern that is not applied to a line longer than {@link MAX_LINE}. Monaco holds these
+ * patterns and runs them itself, on every keystroke, so the limit travels with the pattern
+ * rather than with a caller: `exec` and `test` answer "no match" for a line past the limit,
+ * which is what an editor does with a line too long to indent-match anyway.
+ */
+export class LinePattern extends RegExp {
+  override exec(text: string): RegExpExecArray | null {
+    return text.length > MAX_LINE ? null : super.exec(text);
+  }
+  override test(text: string): boolean {
+    return text.length > MAX_LINE ? false : super.test(text);
+  }
+}
+
 /** A VS Code pattern (a string, or `{pattern, flags}`) as a RegExp, or why it is not used. */
 export function patternOf(value: unknown): RegExp | string {
   const raw = value as { pattern?: unknown; flags?: unknown } | string | null;
@@ -86,15 +193,20 @@ export function patternOf(value: unknown): RegExp | string {
   if (source === null) return "not a pattern";
   if (source.length > MAX_PATTERN) return `longer than ${MAX_PATTERN} characters`;
   if (nestedQuantifier(source)) return "a repetition of a repetition (it could hang the editor)";
+  const construct = unsafeConstruct(source);
+  if (construct) return `${construct} (it could hang the editor)`;
   const flags =
     typeof raw === "object" && raw && typeof raw.flags === "string"
       ? [...new Set(raw.flags.split(""))].filter((f) => "imsu".includes(f)).join("")
       : "";
+  let regex: RegExp;
   try {
-    return new RegExp(source, flags);
+    regex = new LinePattern(source, flags);
   } catch (error) {
     return `it does not compile (${(error as Error).message})`;
   }
+  // Last, the engine's own answer: what the shapes above do not cover, a measurement does.
+  return probeFailure(regex) ?? regex;
 }
 
 const pair = (value: unknown): [string, string] | null =>
@@ -174,7 +286,8 @@ export function languageConfigurationFrom(json: unknown): {
     const word = regex(raw.wordPattern, "wordPattern");
     // Monaco needs it global to find every word.
     if (word)
-      config.wordPattern = new RegExp(
+      // Still a `LinePattern`: made global, the line limit travels with it.
+      config.wordPattern = new LinePattern(
         word.source,
         word.flags.includes("g") ? word.flags : word.flags + "g",
       );
