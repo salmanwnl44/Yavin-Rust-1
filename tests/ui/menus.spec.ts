@@ -125,11 +125,15 @@ test("go to line validates input and selects the requested line", async ({ page 
 test("closing a dirty file can be cancelled", async ({ page }) => {
   const editor = await newEditor(page);
   await fillEditor(page, "keep this");
-  page.once("dialog", (dialog) => dialog.dismiss());
+  // Closing unsaved work asks what to do with it (ED-1). Cancelled -- by Escape -- the work
+  // and its editor stay.
   await menu(page, "File", "Close Editor");
+  await expect(page.getByRole("dialog", { name: "Save Untitled.ts?" })).toBeVisible();
+  await page.keyboard.press("Escape");
   await expectText(page, "keep this");
-  page.once("dialog", (dialog) => dialog.accept());
+  // Answered "Don't Save", it goes -- the old confirm's only outcome, now one of three.
   await menu(page, "File", "Close Editor");
+  await page.getByRole("option", { name: /Don't Save/ }).click();
   await expect(editor).not.toBeVisible();
 });
 
