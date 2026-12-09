@@ -718,7 +718,7 @@ export default function App() {
     restoredFor.current = folder;
     const revision = workspaceRevision.current;
     void (async () => {
-      const brought = await backups.restore();
+      const brought = await backups.restore().catch(() => []);
       if (!brought.length || revision !== workspaceRevision.current) return;
       const tabsFor = brought.map((one) => ({
         id: one.document.key,

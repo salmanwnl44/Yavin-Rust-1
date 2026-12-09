@@ -173,9 +173,12 @@ export function createBackupKeeper(
      */
     async restore(): Promise<Restored[]> {
       const workspace = options.workspace();
-      let records: readonly BackupRecord[];
+      let records: readonly BackupRecord[] = [];
       try {
-        records = await io.list(workspace);
+        const listed = await io.list(workspace);
+        // Whatever comes back is data, not a promise of a list: a store that answers with
+        // anything else has nothing to bring back.
+        if (Array.isArray(listed)) records = listed;
       } catch (error) {
         failed(error);
         return [];
