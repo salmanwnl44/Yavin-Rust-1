@@ -121,6 +121,8 @@ async function desktop(
     workspaceFiles?: Record<string, string>;
     /** The marketplace (IDE-09): unreachable, slow to answer its index. */
     marketplace?: { down?: boolean; indexDelayMs?: number };
+    /** Documents the marketplace serves, by path, over the fixtures' own. */
+    documents?: Record<string, string>;
     /** EXT-07: what a marketplace package's manifest requests, by extension id. */
     packagePermissions?: Record<string, string[]>;
     /** EXT-07: the native side refuses to change grants (`Code: message`). */
@@ -1259,7 +1261,14 @@ async function desktop(
         __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener: () => {} },
       });
     },
-    { ...options, host: { ...EXTENSION_HOST, sampleFolder: SAMPLE_FOLDER }, market: MARKET },
+    {
+      ...options,
+      host: { ...EXTENSION_HOST, sampleFolder: SAMPLE_FOLDER },
+      market: {
+        ...MARKET,
+        documents: { ...MARKET.documents, ...(options.documents ?? {}) },
+      },
+    },
   );
   await page.goto("/");
 }
@@ -5463,6 +5472,57 @@ test("EXT-31 a webview panel is a tab with the extension's page in a sandboxed f
       () => Object.keys((window as unknown as { __webviews?: object }).__webviews ?? {}).length,
     ),
   ).toBe(0);
+});
+
+test("an extension's documentation is rendered as a document and nothing else", async ({
+  page,
+}) => {
+  // Somebody else's Markdown, shown inside the app's own window. Markdown allows raw HTML, and
+  // the app's stylesheet is in the same window, so what it may contain is the whole question:
+  // markup that paints itself like one of the app's own surfaces, answers to the app's own
+  // test ids and roles, or offers controls of its own is not documentation.
+  const markup = [
+    "# Python Tools",
+    "",
+    '<div class="fixed inset-0 z-50 bg-black" id="overlay" data-testid="extension-state">',
+    '<form action="https://example.test/send"><label for="field">A field</label>',
+    '<input id="field" name="field" type="text" /><button type="submit">A button</button></form>',
+    "</div>",
+    '<p style="position:fixed;top:0;left:0" role="dialog" tabindex="0" contenteditable="true">',
+    "Painted over the window</p>",
+    "",
+    "Ordinary paragraph, with a [link](https://example.test/docs).",
+  ].join("\n");
+  await desktop(page, { documents: { "docs/acme.python-tools/README.md": markup } });
+  const view = await extensionsView(page);
+  await card(view.getByRole("region", { name: "Recommended extensions" }), "Python Tools").click();
+  const details = page.getByRole("region", { name: "Extension: Python Tools" });
+  const overview = details.getByRole("document", { name: "Overview" });
+  await expect(overview).toContainText("Ordinary paragraph");
+
+  // The text itself: no controls, no form, and nothing that says how it is painted.
+  for (const tag of ["form", "input", "button", "select", "textarea", "label", "dialog"]) {
+    await expect(overview.locator(tag)).toHaveCount(0);
+  }
+  expect(
+    await overview.evaluate((node) =>
+      [...node.querySelectorAll("*")].flatMap((element) =>
+        [...element.attributes].map((attribute) => attribute.name),
+      ),
+    ),
+  ).toEqual(["href"]);
+  // The app's own surfaces are found by their test ids and described by their roles: a
+  // document cannot claim either.
+  await expect(details.getByTestId("extension-state")).toHaveCount(0);
+  await expect(overview.getByRole("dialog")).toHaveCount(0);
+
+  // And it is painted inside its own box: the window around it still works.
+  const box = (await overview.boundingBox())!;
+  const pane = (await details.boundingBox())!;
+  expect(box.width).toBeLessThanOrEqual(pane.width + 1);
+  expect(box.height).toBeLessThanOrEqual(pane.height + 1);
+  await page.getByRole("button", { name: "Back to Extensions" }).first().click();
+  await expect(details).toHaveCount(0);
 });
 
 test("an incompatible extension says why and cannot be installed", async ({ page }) => {
