@@ -17,6 +17,8 @@ interface Invoker {
 }
 
 const roots = new Map<string, string>();
+/** Open handles per worktree, as the native registry counts them (GIT-1). */
+const holds = new Map<string, number>();
 let installed = false;
 
 /**
@@ -86,6 +88,9 @@ function install() {
           if (top.status !== 0) throw new Error(`Not a Git repository: ${path}`);
           const root = top.stdout.trim();
           roots.set(root, root);
+          // As the Rust command does (GIT-1): opening a worktree that is already open hands
+          // back the same handle and holds it too.
+          holds.set(root, (holds.get(root) ?? 0) + 1);
           return { repoId: root, root };
         }
         case "git_repo_state":
@@ -124,8 +129,17 @@ function install() {
           };
         }
         case "git_cancel_repo":
-        case "git_close_repo":
           return undefined;
+        case "git_close_repo": {
+          // One hold back, and the entry only with the last of them (GIT-1).
+          const left = (holds.get(repoId) ?? 0) - 1;
+          if (left > 0) holds.set(repoId, left);
+          else {
+            holds.delete(repoId);
+            roots.delete(repoId);
+          }
+          return undefined;
+        }
         default:
           throw new Error(`realGit harness does not implement ${command}`);
       }
@@ -169,6 +183,7 @@ export function realRepo(): RealRepo {
     git: (...args) => git(root, ...args),
     dispose: () => {
       roots.delete(repoId);
+      holds.delete(repoId);
       rmSync(root, { recursive: true, force: true });
     },
   };

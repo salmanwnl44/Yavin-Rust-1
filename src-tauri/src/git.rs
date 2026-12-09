@@ -19,7 +19,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex, MutexGuard, OnceLock, TryLockError,
     },
     time::Duration,
@@ -41,6 +41,14 @@ pub struct Repo {
     /// never changes for an open worktree) instead of spawning a process per
     /// `repo_state()` call -- one of the six processes every refresh used to launch.
     git_dir: OnceLock<PathBuf>,
+    /// How many open handles the windows hold on this worktree (GIT-1).
+    ///
+    /// Opening a worktree that is already open hands back the same entry and adds one hold;
+    /// closing takes one away, and the entry goes only with the last of them. Before this,
+    /// one editor closing its handle removed the entry and cancelled every job running
+    /// against the repository -- including another editor's, which was left with a handle
+    /// that no longer named anything.
+    holds: AtomicUsize,
 }
 
 #[derive(Default)]
@@ -483,7 +491,11 @@ fn register_repo(repos: &Repos, toplevel: PathBuf) -> Result<RepoInfo, String> {
             repository_id,
             lock: Mutex::new(()),
             git_dir: OnceLock::new(),
+            holds: AtomicUsize::new(1),
         }));
+    } else if let Some(open) = guard.get(&repo_id) {
+        // Already open: the caller gets the handle that exists, and holds it too.
+        open.holds.fetch_add(1, Ordering::Relaxed);
     }
     drop(guard);
     Ok(RepoInfo {
@@ -624,10 +636,24 @@ pub fn git_close_repo(
     jobs: State<'_, GitJobs>,
     repo_id: String,
 ) -> Result<(), String> {
-    state.0.lock().map_err(|e| e.to_string())?.remove(&repo_id);
+    release_repo(&state, &jobs, &repo_id)
+}
+
+/// Gives up one hold on a worktree (GIT-1). The entry, its jobs and its watcher go with the
+/// last hold; while anything else still holds it, nothing of it is touched.
+fn release_repo(repos: &Repos, jobs: &GitJobs, repo_id: &str) -> Result<(), String> {
+    let mut guard = repos.0.lock().map_err(|e| e.to_string())?;
+    let Some(open) = guard.get(repo_id) else {
+        return Ok(()); // Already gone: closing twice is not an error.
+    };
+    if open.holds.fetch_sub(1, Ordering::AcqRel) > 1 {
+        return Ok(());
+    }
+    guard.remove(repo_id);
+    drop(guard);
     // A running (or lock-queued) operation against this worktree should not keep a
     // `git` process alive once Yavin no longer considers the repository open.
-    cancel_jobs_for_repo(&jobs, &repo_id)?;
+    cancel_jobs_for_repo(jobs, repo_id)?;
     Ok(())
 }
 
@@ -1617,7 +1643,42 @@ mod tests {
             repository_id,
             lock: Mutex::new(()),
             git_dir: OnceLock::new(),
+            holds: AtomicUsize::new(1),
         }
+    }
+
+    /// GIT-1: two editors open on one repository. Closing one of them used to remove the
+    /// entry outright and cancel every job running against the repository -- including the
+    /// other editor's, which kept a handle that no longer named anything.
+    #[test]
+    fn a_worktree_stays_open_while_anything_still_holds_it() {
+        let (dir, _git) = fixture();
+        let repos = Repos::default();
+        let jobs = GitJobs::default();
+        let first = register_repo(&repos, dir.clone()).unwrap();
+        let second = register_repo(&repos, dir.clone()).unwrap();
+        assert_eq!(
+            first.repo_id, second.repo_id,
+            "the second open is the same handle"
+        );
+        assert_eq!(repos.0.lock().unwrap().len(), 1, "one entry, not two");
+
+        // One editor closes. The other's handle still names the repository.
+        release_repo(&repos, &jobs, &first.repo_id).unwrap();
+        assert!(
+            repos.0.lock().unwrap().contains_key(&second.repo_id),
+            "still open for whoever still holds it"
+        );
+
+        // The last hold takes it away.
+        release_repo(&repos, &jobs, &second.repo_id).unwrap();
+        assert!(
+            repos.0.lock().unwrap().is_empty(),
+            "the last hold closed it"
+        );
+        // Closing what is already closed is not an error, and takes nothing else with it.
+        release_repo(&repos, &jobs, &second.repo_id).unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn args(items: &[&str]) -> Vec<String> {
@@ -2448,6 +2509,7 @@ mod tests {
                     repository_id: repo.repository_id.clone(),
                     lock: Mutex::new(()),
                     git_dir: OnceLock::new(),
+                    holds: AtomicUsize::new(1),
                 }),
             );
         }
@@ -2521,6 +2583,7 @@ mod tests {
             repository_id: repository_id.clone(),
             lock: Mutex::new(()),
             git_dir: OnceLock::new(),
+            holds: AtomicUsize::new(1),
         };
         let repos = repos_for(&[&repo]);
         let watches = GitWatches::default();
