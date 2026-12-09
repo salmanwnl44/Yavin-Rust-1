@@ -8,6 +8,7 @@ use ide_workspace::resource_events::{
     self, Expectation, ExpectedWrites, OperationKind, ResourceWatch, WatchOutput, WatcherState,
     WatcherStatus,
 };
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::{env, path::Path, sync::Mutex};
@@ -103,6 +104,111 @@ use trust::{forget_trusted_folder, set_workspace_trust, trusted_folders, workspa
 use workbench::{cancel_search, search_captures, search_project, write_file_guarded};
 
 struct Workspace(Mutex<Option<WorkspaceManager>>);
+
+/// Files outside the workspace that the user chose in a native dialog, and so may be opened
+/// and saved (ED-2).
+///
+/// Before this, a window with no folder open could not save a new file anywhere -- the only
+/// way out of an untitled document was to throw the text away -- and with a folder open,
+/// nothing outside it could be opened or saved to at all.
+///
+/// A grant is created only from a path the OS dialog returned, never from one the window
+/// asked for: choosing the file in the dialog is the user's permission, and the window cannot
+/// grant itself anything by naming a path. Each grant is for that one file -- reading it,
+/// writing it, asking whether it is read-only. Listing, renaming, deleting, copying and every
+/// recursive operation stay inside the workspace. Grants last as long as the process and are
+/// never written down.
+#[derive(Default)]
+pub(crate) struct ExternalFiles(Mutex<HashSet<String>>);
+
+impl ExternalFiles {
+    /// Records the user's choice and answers with the path to use for it.
+    ///
+    /// Canonical, so one file cannot be granted under two spellings, and so a link cannot be
+    /// pointed somewhere else afterwards: a chosen file is resolved as it is, and a Save As
+    /// target that does not exist yet is resolved through its folder, which must.
+    fn grant(&self, chosen: &Path) -> Result<String, String> {
+        let canonical = match chosen.canonicalize() {
+            Ok(path) => path,
+            Err(_) => {
+                let name = chosen.file_name().ok_or("That is not a file name")?;
+                let folder = chosen.parent().ok_or("That file has no folder")?;
+                folder
+                    .canonicalize()
+                    .map_err(|error| format!("That folder cannot be used: {error}"))?
+                    .join(name)
+            }
+        };
+        let path = file_tree::clean_path_str(&canonical);
+        self.0
+            .lock()
+            .map_err(|error| error.to_string())?
+            .insert(key_of(&path));
+        Ok(path)
+    }
+
+    /// A manager for `path` when it is a granted external file: rooted at the file's own
+    /// folder, so the file goes through exactly the checks a workspace file goes through --
+    /// and nothing else is reachable through it, because only this one path is granted.
+    fn manager(&self, path: &str) -> Result<Option<WorkspaceManager>, String> {
+        let cleaned = file_tree::clean_path_str(Path::new(path));
+        if !self
+            .0
+            .lock()
+            .map_err(|error| error.to_string())?
+            .contains(&key_of(&cleaned))
+        {
+            return Ok(None);
+        }
+        let folder = Path::new(&cleaned)
+            .parent()
+            .ok_or("That file has no folder")?;
+        WorkspaceManager::new(folder).map(Some)
+    }
+}
+
+/// How a granted path is compared: two spellings of one Windows path differ in case without
+/// being different files, and the window may send either.
+fn key_of(path: &str) -> String {
+    if cfg!(windows) {
+        path.to_lowercase()
+    } else {
+        path.to_string()
+    }
+}
+
+/// The manager one file operation runs under: the workspace's, or -- for a file outside it
+/// that the user picked in a dialog -- one rooted at that file's own folder (ED-2).
+pub(crate) fn with_file<T>(
+    state: &Workspace,
+    external: &ExternalFiles,
+    path: &str,
+    action: impl FnOnce(&WorkspaceManager) -> Result<T, String>,
+) -> Result<T, String> {
+    match external.manager(path)? {
+        Some(manager) => action(&manager),
+        None => with_workspace(state, action),
+    }
+}
+
+/// The path to work with for a file the user picked in a native dialog: inside the workspace
+/// it is validated against the root as ever, and outside it is granted (ED-2).
+fn chosen_file(
+    state: &Workspace,
+    external: &ExternalFiles,
+    chosen: &Path,
+) -> Result<String, String> {
+    let inside = state
+        .0
+        .lock()
+        .map_err(|error| error.to_string())?
+        .as_ref()
+        .and_then(|manager| manager.validate_path(chosen).ok());
+    match inside {
+        Some(path) => Ok(file_tree::clean_path_str(&path)),
+        None => external.grant(chosen),
+    }
+}
 
 /// The live filesystem watch, and what Yavin's own file operations expect it to see.
 /// Replacing the watch stops the previous one before anything else can be emitted from it.
@@ -362,8 +468,12 @@ fn list_workspace_files(
 }
 
 #[tauri::command(async)]
-fn read_file_content(state: State<'_, Workspace>, path: String) -> Result<String, String> {
-    with_workspace(&state, |manager| manager.read_file(&path))
+fn read_file_content(
+    state: State<'_, Workspace>,
+    external: State<'_, ExternalFiles>,
+    path: String,
+) -> Result<String, String> {
+    with_file(&state, &external, &path, |manager| manager.read_file(&path))
 }
 
 /// An image for a Markdown preview, as raw bytes (not JSON numbers): see `read_image`.
@@ -376,8 +486,14 @@ fn read_image_file(
 }
 
 #[tauri::command(async)]
-fn is_read_only(state: State<'_, Workspace>, path: String) -> Result<bool, String> {
-    with_workspace(&state, |manager| manager.is_read_only(&path))
+fn is_read_only(
+    state: State<'_, Workspace>,
+    external: State<'_, ExternalFiles>,
+    path: String,
+) -> Result<bool, String> {
+    with_file(&state, &external, &path, |manager| {
+        manager.is_read_only(&path)
+    })
 }
 
 #[tauri::command(async)]
@@ -406,11 +522,12 @@ fn create_file(
 #[tauri::command(async)]
 fn create_file_with_content(
     state: State<'_, Workspace>,
+    external: State<'_, ExternalFiles>,
     watch: State<'_, Watch>,
     path: String,
     content: String,
 ) -> Result<u64, String> {
-    with_workspace(&state, |manager| {
+    with_file(&state, &external, &path, |manager| {
         create_with_content(manager, &watch, &path, &content)
     })
 }
@@ -629,14 +746,12 @@ fn pick_folder_dialog() -> Result<Option<String>, String> {
 }
 
 #[tauri::command]
-fn open_file_dialog(state: State<'_, Workspace>) -> Result<Option<String>, String> {
-    let selected = file_tree::pick_file()?;
-    selected
-        .map(|path| {
-            with_workspace(&state, |manager| {
-                manager.validate_path(path).map(file_tree::clean_path_str)
-            })
-        })
+fn open_file_dialog(
+    state: State<'_, Workspace>,
+    external: State<'_, ExternalFiles>,
+) -> Result<Option<String>, String> {
+    file_tree::pick_file()?
+        .map(|path| chosen_file(&state, &external, Path::new(&path)))
         .transpose()
 }
 
@@ -645,6 +760,7 @@ fn open_file_dialog(state: State<'_, Workspace>) -> Result<Option<String>, Strin
 #[tauri::command]
 fn save_file_dialog(
     state: State<'_, Workspace>,
+    external: State<'_, ExternalFiles>,
     default_name: Option<String>,
 ) -> Result<Option<String>, String> {
     let root = state
@@ -653,13 +769,8 @@ fn save_file_dialog(
         .map_err(|e| e.to_string())?
         .as_ref()
         .map(|manager| manager.root().to_path_buf());
-    let selected = file_tree::pick_save_file(default_name, root.as_deref())?;
-    selected
-        .map(|path| {
-            with_workspace(&state, |manager| {
-                manager.validate_path(path).map(file_tree::clean_path_str)
-            })
-        })
+    file_tree::pick_save_file(default_name, root.as_deref())?
+        .map(|path| chosen_file(&state, &external, Path::new(&path)))
         .transpose()
 }
 
@@ -765,6 +876,7 @@ fn recovery_dismiss(
 pub fn run() {
     if let Err(error) = tauri::Builder::default()
         .manage(Workspace(Mutex::new(None)))
+        .manage(ExternalFiles::default())
         .manage(Watch::default())
         .manage(workbench::Jobs::default())
         .manage(Repos::default())
@@ -1125,6 +1237,107 @@ mod tests {
         // extended-length prefix, `/` separators.
         assert!(!canonical.starts_with("//?/") && !canonical.contains('\\'));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// How the window spells a path: what every file command receives.
+    fn spelled(path: &Path) -> String {
+        file_tree::clean_path_str(path)
+    }
+
+    /// ED-2: a file the user picked in a native dialog can be read and written wherever it
+    /// is -- including with no folder open at all, which used to leave an untitled document
+    /// no way to reach the disk but to be thrown away.
+    #[test]
+    fn a_file_the_user_picked_is_reachable_with_no_workspace_open() {
+        let outside = temp_folder("ed2-outside");
+        let chosen = outside.join("notes.txt");
+        std::fs::write(&chosen, "picked\n").unwrap();
+        let neighbour = outside.join("private.txt");
+        std::fs::write(&neighbour, "not picked\n").unwrap();
+
+        let nothing_open = Workspace(Mutex::new(None));
+        let external = ExternalFiles::default();
+        // Before anything is chosen, no path is reachable: that is the old refusal, and it
+        // still stands for everything the window merely names.
+        assert!(external.manager(&spelled(&chosen)).unwrap().is_none());
+        assert_eq!(
+            with_file(&nothing_open, &external, &spelled(&chosen), |manager| {
+                manager.read_file(spelled(&chosen))
+            })
+            .unwrap_err(),
+            "Open a workspace first"
+        );
+
+        // What the dialog returned.
+        let granted = chosen_file(&nothing_open, &external, &chosen).unwrap();
+        assert_eq!(
+            with_file(&nothing_open, &external, &granted, |manager| {
+                manager.read_file(&granted)
+            })
+            .unwrap(),
+            "picked\n"
+        );
+
+        // The file next to it was not chosen, so naming it still gets nowhere -- a grant is
+        // for one file, not for the folder it happens to sit in.
+        assert!(external.manager(&spelled(&neighbour)).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    /// ED-2: Save As names a file that is not there yet, so a grant cannot require it to
+    /// exist -- and the window may spell the granted path either way.
+    #[test]
+    fn a_file_chosen_in_save_as_is_granted_before_it_exists() {
+        let outside = temp_folder("ed2-save-as");
+        let target = outside.join("untitled.txt");
+        let nothing_open = Workspace(Mutex::new(None));
+        let external = ExternalFiles::default();
+
+        let granted = chosen_file(&nothing_open, &external, &target).unwrap();
+        with_file(&nothing_open, &external, &granted, |manager| {
+            manager.create_file_with(&granted, "rescued\n")
+        })
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "rescued\n");
+
+        // The same file by another spelling is the same grant, not a second one.
+        assert!(external
+            .manager(&granted.replace('/', "\\"))
+            .unwrap()
+            .is_some());
+        if cfg!(windows) {
+            assert!(external.manager(&granted.to_uppercase()).unwrap().is_some());
+        }
+        // A folder that is not there cannot be saved into, and nothing is granted for it.
+        assert!(chosen_file(
+            &nothing_open,
+            &external,
+            &outside.join("no-such-folder").join("a.txt")
+        )
+        .is_err());
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    /// ED-2: a file inside the workspace is validated against the root exactly as before and
+    /// is granted nothing -- the grant table stays empty in ordinary use.
+    #[test]
+    fn a_file_chosen_inside_the_workspace_is_not_granted() {
+        let root = temp_folder("ed2-inside");
+        let inside = root.join("src").join("a.txt");
+        std::fs::write(&inside, "inside\n").unwrap();
+        let state = Workspace(Mutex::new(Some(WorkspaceManager::new(&root).unwrap())));
+        let external = ExternalFiles::default();
+
+        let path = chosen_file(&state, &external, &inside).unwrap();
+        assert!(
+            external.0.lock().unwrap().is_empty(),
+            "a file in the workspace needs no grant"
+        );
+        assert_eq!(
+            with_file(&state, &external, &path, |manager| manager.read_file(&path)).unwrap(),
+            "inside\n"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn records_in(root: &Path) -> usize {

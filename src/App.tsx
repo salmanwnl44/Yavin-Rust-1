@@ -3147,8 +3147,8 @@ export default function App() {
       menu: "File",
       label: "Open File…",
       shortcut: "Mod+o",
-      disabled: !desktop || !workspacePath,
-      reason: "Choose a file inside the current workspace",
+      // Any file the user picks, wherever it is, with or without a folder open (ED-2).
+      disabled: !desktop,
       run: async () => {
         const selected = await native("open_file_dialog");
         if (selected) await handleOpenFile(selected);
