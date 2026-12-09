@@ -14,6 +14,7 @@ use crate::{with_workspace, Workspace};
 use ide_workspace::file_tree::clean_path_str;
 use ide_workspace::lsp_process::{resolve_program, ServerEvents, ServerProcess};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -36,6 +37,11 @@ struct ProjectServerChoice {
     choice: String,
     program: Option<String>,
     sha256: Option<String>,
+    /// What the package looked like when it was chosen -- paths, sizes and times, no hashing.
+    /// While it still looks like this the hashes are not recomputed; when it does not, they are,
+    /// and they are what decides. A record from an older Yavin has none, and is hashed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fingerprint: Option<String>,
 }
 
 /// The choices, kept in the app's config folder (`project-servers.json`), read on first use.
@@ -101,8 +107,173 @@ fn project_artifact(
     if within_workspace(workspace, resolved) {
         return Some(resolved.to_path_buf());
     }
-    let delegate = folder.join(spec.delegate?);
-    delegate.is_file().then_some(delegate)
+    // Where Node would find it, which is not only the LSP root: a dependency installed once for
+    // several packages sits in a parent folder's `node_modules`, and the server loads that copy.
+    // The search stops at the workspace, because past it the file is not the project's.
+    let relative = spec.delegate?;
+    let mut here = folder;
+    loop {
+        let candidate = here.join(relative);
+        if candidate.is_file() && within_workspace(workspace, &candidate) {
+            return Some(candidate);
+        }
+        if clean_path_str(here) == clean_path_str(workspace) {
+            return None;
+        }
+        here = here.parent()?;
+        if !within_workspace(workspace, here) {
+            return None;
+        }
+    }
+}
+
+/// The most a package's code may be before it is hashed whole: beyond this the identity falls
+/// back to the entry file alone, as it was before, rather than keeping the user waiting.
+const MAX_PACKAGE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// The npm package a file belongs to: the directory under `node_modules` that holds it, scopes
+/// included (`node_modules/@scope/name`). `None` for a file that is not inside a package, and
+/// for `node_modules/.bin`, which holds launchers rather than code.
+fn package_of(file: &Path) -> Option<PathBuf> {
+    let mut here = file.parent()?;
+    loop {
+        let parent = here.parent()?;
+        if parent
+            .file_name()
+            .is_some_and(|name| name == "node_modules")
+        {
+            let name = here.file_name()?.to_string_lossy().into_owned();
+            if name == ".bin" {
+                return None;
+            }
+            // A scope is not a package: `@scope/name` is, so the child of the scope is wanted.
+            if name.starts_with('@') {
+                let child = file.strip_prefix(here).ok()?.components().next()?;
+                return Some(here.join(child.as_os_str()));
+            }
+            return Some(here.to_path_buf());
+        }
+        here = parent;
+    }
+}
+
+/// What a launcher in `node_modules/.bin` launches. npm's shims -- `.cmd`, `.ps1` and the shell
+/// one -- all name the file they run as a path relative to the launcher, and what runs is that
+/// file's package, not the shim's fixed text.
+fn launched_by(shim: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(shim).ok()?;
+    if text.len() > 64 * 1024 {
+        return None;
+    }
+    let dir = shim.parent()?;
+    for word in text.split(|c: char| c.is_whitespace() || c == '"' || c == '\'') {
+        // Every shim npm writes -- `.cmd`, `.ps1`, the shell one -- names the file it runs
+        // relative to the launcher, so the path begins where it climbs out of `.bin`.
+        let forward = word.replace('\\', "/");
+        let Some(at) = forward.find("../") else {
+            continue;
+        };
+        let mut candidate = dir.to_path_buf();
+        for part in forward[at..].split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    candidate.pop();
+                }
+                name => candidate.push(name),
+            }
+        }
+        if candidate.is_file() && package_of(&candidate).is_some() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// The package an artifact's code comes from, if it is in one: a launcher's is the package it
+/// launches, a file's is the package holding it.
+fn package_for(artifact: &Path) -> Option<PathBuf> {
+    let entry = if artifact
+        .parent()
+        .is_some_and(|dir| dir.file_name().is_some_and(|name| name == ".bin"))
+    {
+        launched_by(artifact)?
+    } else {
+        artifact.to_path_buf()
+    };
+    package_of(&entry)
+}
+
+/// The artifact read, and its package only looked at: what makes the cheap path cheap.
+///
+/// The entry file is hashed every time -- it is one file, and it is the one the server is
+/// started from. What is not read every time is the rest of the package, which is where the 22
+/// MiB and the 300 ms are; for that, paths, sizes and times stand in, and a package that does
+/// not look exactly as it did is hashed in full before anything runs. Times alone would be a
+/// poor guard on their own, since a program may set them, which is why they guard only the
+/// decision to re-hash and never the decision to run.
+fn artifact_fingerprint(artifact: &Path) -> Result<String, String> {
+    let mut hasher = Sha256::new();
+    hasher.update(crate::extension_package::sha256_file(artifact)?.as_bytes());
+    hasher.update([0]);
+    if let Some(package) = package_for(artifact) {
+        hasher.update(clean_path_str(&package).as_bytes());
+        hasher.update([0]);
+        hasher.update(crate::extension_package::tree_fingerprint(&package)?.as_bytes());
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// Whether the project code behind `artifact` is still the code the choice was made about.
+///
+/// The entry file's own bytes are read either way; what the cheap look decides is whether the
+/// package around it has to be read too. When it does not match, the full identity does decide.
+fn still_the_chosen_code(choice: &ProjectServerChoice, artifact: &Path) -> bool {
+    if let (Some(stored), Ok(now)) = (
+        choice.fingerprint.as_deref(),
+        artifact_fingerprint(artifact),
+    ) {
+        if stored == now {
+            return true;
+        }
+    }
+    choice.sha256.as_deref() == artifact_identity(artifact).ok().as_deref()
+}
+
+/// The identity of the project code that starting a server would run: the entry file, and the
+/// whole package it comes from.
+///
+/// Hashing the entry file alone said less than it looked like it did. A launcher in
+/// `node_modules/.bin` is fixed text that runs the package's JavaScript, and a loader like
+/// `tsserver.js` is a few lines that load their siblings -- so the code that actually runs could
+/// be replaced from end to end without the hash moving, and "this changed since you chose it"
+/// would never be shown. The identity now covers every file of the package, so it does.
+///
+/// A package too large to hash (`MAX_PACKAGE_BYTES`), or a file in no package at all, keeps the
+/// entry file's own hash: less than the whole, never more than before.
+fn artifact_identity(artifact: &Path) -> Result<String, String> {
+    let own = crate::extension_package::sha256_file(artifact)?;
+    let Some(package) = package_for(artifact) else {
+        return Ok(own);
+    };
+    let size = crate::extension_package::tree_size(&package).unwrap_or(u64::MAX);
+    if size > MAX_PACKAGE_BYTES {
+        return Ok(own);
+    }
+    match crate::extension_package::tree_digest(&package) {
+        Ok(digest) => {
+            let mut hasher = Sha256::new();
+            hasher.update(own.as_bytes());
+            hasher.update([0]);
+            hasher.update(clean_path_str(&package).as_bytes());
+            hasher.update([0]);
+            hasher.update(digest.as_bytes());
+            Ok(format!("{:x}", hasher.finalize()))
+        }
+        // A package that cannot be read whole (a link inside it, a file that disappeared): the
+        // entry file's hash stands, as it did before.
+        Err(_) => Ok(own),
+    }
 }
 
 /// The program to run for `spec` in `folder`. A server whose code is entirely installed runs as
@@ -150,8 +321,7 @@ fn chosen_program(
         Some(c)
             if c.choice == "project"
                 && c.program.as_deref() == Some(identity.as_str())
-                && c.sha256.as_deref()
-                    == crate::extension_package::sha256_file(&artifact).ok().as_deref() =>
+                && still_the_chosen_code(c, &artifact) =>
         {
             Ok(resolved)
         }
@@ -484,7 +654,8 @@ pub async fn lsp_choose_program(
             .ok_or("The project's language server is no longer there.")?;
             // EXT-33 E0.3: the identity binds to the project artifact -- the code that actually
             // runs (the server program, or a workspace file it loads such as TypeScript's
-            // `tsserver.js`) -- re-derived and hashed here, never named by the window.
+            // `tsserver.js`), and to the package it comes from -- re-derived and hashed here,
+            // never named by the window.
             let artifact = project_artifact(spec, &workspace, &folder, &resolved)
                 .ok_or("This project does not provide its own language server.")?;
             ProjectServerChoice {
@@ -492,7 +663,8 @@ pub async fn lsp_choose_program(
                 server: spec.id.into(),
                 choice: "project".into(),
                 program: Some(clean_path_str(&artifact)),
-                sha256: Some(crate::extension_package::sha256_file(&artifact)?),
+                sha256: Some(artifact_identity(&artifact)?),
+                fingerprint: artifact_fingerprint(&artifact).ok(),
             }
         }
         "installed" => ProjectServerChoice {
@@ -501,6 +673,7 @@ pub async fn lsp_choose_program(
             choice: "installed".into(),
             program: None,
             sha256: None,
+            fingerprint: None,
         },
         other => {
             return Err(format!(
@@ -625,6 +798,116 @@ mod project_server_tests {
         delegate: Some("node_modules/probe/lib/server.js"),
     };
 
+    /// What a launcher launches is what runs: the identity of a `.bin` shim covers the package
+    /// whose code it starts, so replacing that code is a change the user is asked about.
+    #[test]
+    fn a_launchers_identity_is_the_package_it_launches() {
+        let root = std::env::temp_dir().join(format!("yavin-identity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let modules = root.join("node_modules");
+        let package = modules.join("probe-server");
+        std::fs::create_dir_all(package.join("lib")).unwrap();
+        std::fs::create_dir_all(modules.join(".bin")).unwrap();
+        std::fs::write(package.join("lib/cli.js"), "// the code that runs\n").unwrap();
+        std::fs::write(package.join("package.json"), r#"{"version":"1.0.0"}"#).unwrap();
+        let shim = modules.join(".bin/probe-server.cmd");
+        // What npm writes: fixed text naming the file it runs.
+        std::fs::write(
+            &shim,
+            "@IF EXIST \"%~dp0\\node.exe\" (\r\n  \"%~dp0\\node.exe\"  \"%~dp0\\..\\probe-server\\lib\\cli.js\" %*\r\n)\r\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            launched_by(&shim).as_deref(),
+            Some(package.join("lib/cli.js").as_path()),
+            "the shim names the file it runs"
+        );
+        assert_eq!(
+            package_of(&package.join("lib/cli.js")),
+            Some(package.clone())
+        );
+        assert_eq!(package_of(&shim), None, "`.bin` holds launchers, not code");
+
+        let before = artifact_identity(&shim).unwrap();
+        // The shim is untouched; the code it launches is replaced. The identity moves.
+        std::fs::write(package.join("lib/cli.js"), "// someone else's code\n").unwrap();
+        assert_ne!(artifact_identity(&shim).unwrap(), before);
+
+        // So does a file added beside it, which the code could load.
+        std::fs::write(package.join("lib/cli.js"), "// the code that runs\n").unwrap();
+        assert_eq!(artifact_identity(&shim).unwrap(), before, "and back again");
+        std::fs::write(package.join("lib/extra.js"), "// new\n").unwrap();
+        assert_ne!(artifact_identity(&shim).unwrap(), before);
+
+        // A scoped package is a package, and its scope is not.
+        let scoped = modules.join("@scope").join("name");
+        std::fs::create_dir_all(scoped.join("lib")).unwrap();
+        std::fs::write(scoped.join("lib/index.js"), "// scoped\n").unwrap();
+        assert_eq!(package_of(&scoped.join("lib/index.js")), Some(scoped));
+
+        // A file in no package keeps its own hash, which is what it had before.
+        let loose = root.join("loose.js");
+        std::fs::write(&loose, "// not in a package\n").unwrap();
+        assert_eq!(
+            artifact_identity(&loose).unwrap(),
+            crate::extension_package::sha256_file(&loose).unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A dependency installed once for several packages sits in a parent folder's
+    /// `node_modules`, and that is the copy the server loads -- so that is the copy the choice is
+    /// about. Nothing outside the workspace counts as the project's.
+    #[test]
+    fn a_hoisted_copy_is_the_project_code_too() {
+        let root = std::env::temp_dir().join(format!("yavin-hoist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let inner = root.join("packages").join("app");
+        std::fs::create_dir_all(&inner).unwrap();
+        let hoisted = root.join("node_modules").join("probe").join("lib");
+        std::fs::create_dir_all(&hoisted).unwrap();
+        std::fs::write(hoisted.join("server.js"), "// hoisted\n").unwrap();
+
+        // Started in the inner folder, the delegate is found where Node would find it.
+        assert_eq!(
+            project_artifact(
+                &DELEGATING,
+                &root,
+                &inner,
+                Path::new("C:/elsewhere/server.cmd")
+            ),
+            Some(hoisted.join("server.js"))
+        );
+        // The copy in the folder itself wins, as it does for Node.
+        let near = inner.join("node_modules").join("probe").join("lib");
+        std::fs::create_dir_all(&near).unwrap();
+        std::fs::write(near.join("server.js"), "// nearer\n").unwrap();
+        assert_eq!(
+            project_artifact(
+                &DELEGATING,
+                &root,
+                &inner,
+                Path::new("C:/elsewhere/server.cmd")
+            ),
+            Some(near.join("server.js"))
+        );
+        // And a workspace with no copy of its own has no project artifact, whatever sits above
+        // it: the search stops at the workspace.
+        let bare = root.join("packages").join("bare");
+        std::fs::create_dir_all(&bare).unwrap();
+        assert_eq!(
+            project_artifact(
+                &DELEGATING,
+                &bare,
+                &bare,
+                Path::new("C:/elsewhere/server.cmd")
+            ),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     fn workspace(name: &str) -> (PathBuf, PathBuf) {
         let root = std::env::temp_dir().join(format!("yavin-e01-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -643,7 +926,8 @@ mod project_server_tests {
             server: "probe".into(),
             choice: kind.into(),
             program: program.map(clean_path_str),
-            sha256: program.map(|p| crate::extension_package::sha256_file(p).unwrap()),
+            sha256: program.map(|p| artifact_identity(p).unwrap()),
+            fingerprint: None,
         }
     }
 
@@ -749,7 +1033,8 @@ mod project_server_tests {
             server: "probe-ts".into(),
             choice: "project".into(),
             program: Some(clean_path_str(&tsserver)),
-            sha256: Some(crate::extension_package::sha256_file(&tsserver).unwrap()),
+            sha256: Some(artifact_identity(&tsserver).unwrap()),
+            fingerprint: None,
         };
         let ran = chosen_program(
             std::slice::from_ref(&chosen),
@@ -766,6 +1051,59 @@ mod project_server_tests {
         );
 
         // The `.js` changes after the choice: asked again.
+        // The cheap look says "untouched" only while it is: a chosen record carries one, and
+        // the hashes decide whenever it does not match.
+        let fingerprinted = ProjectServerChoice {
+            fingerprint: artifact_fingerprint(&tsserver).ok(),
+            ..chosen.clone()
+        };
+        assert!(still_the_chosen_code(&fingerprinted, &tsserver));
+        std::fs::write(lib.join("later.js"), "// added\n").unwrap();
+        assert!(
+            !still_the_chosen_code(&fingerprinted, &tsserver),
+            "a file added to the package is not the chosen code"
+        );
+        std::fs::remove_file(lib.join("later.js")).unwrap();
+        // A record from an older Yavin has no cheap look at all, and is hashed.
+        assert!(still_the_chosen_code(&chosen, &tsserver));
+
+        // The cheap look reads the entry file every time, so its bytes changing is caught even
+        // when its length and times are put back exactly as they were.
+        let was = std::fs::metadata(&tsserver).unwrap().modified().unwrap();
+        let before = std::fs::read(&tsserver).unwrap();
+        let same_length: Vec<u8> = before.iter().map(|_| b'x').collect();
+        std::fs::write(&tsserver, &same_length).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&tsserver)
+            .unwrap()
+            .set_modified(was)
+            .unwrap();
+        assert!(
+            !still_the_chosen_code(&fingerprinted, &tsserver),
+            "the entry file's bytes are read, not just its size and time"
+        );
+        std::fs::write(&tsserver, &before).unwrap();
+
+        // A file beside it changes -- the loader is untouched, the code it loads is not. The
+        // identity covers the package, so this is asked about too.
+        std::fs::write(lib.join("beside.js"), "// added later\n").unwrap();
+        let beside = chosen_program(
+            std::slice::from_ref(&chosen),
+            &DELEGATING,
+            &root,
+            &root,
+            installed.clone(),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            beside.starts_with(NEEDS_APPROVAL) && beside.contains("changed"),
+            "{beside}"
+        );
+        std::fs::remove_file(lib.join("beside.js")).unwrap();
+
+        // And the artifact itself changing is asked about, as before.
         std::fs::write(&tsserver, "// swapped\n").unwrap();
         let changed = chosen_program(
             std::slice::from_ref(&chosen),
@@ -789,6 +1127,7 @@ mod project_server_tests {
             choice: "installed".into(),
             program: None,
             sha256: None,
+            fingerprint: None,
         }];
         let still = chosen_program(
             &prefer,
@@ -870,5 +1209,41 @@ mod project_server_tests {
         assert!(!within_workspace(&root, &outside));
         assert_eq!(project_artifact(&SPEC, &root, &root, &outside), None);
         let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[cfg(test)]
+mod identity_cost_tests {
+    use super::*;
+
+    /// Checking a real package's identity costs a fraction of a server's start-up. Run against
+    /// this repository's own `typescript` (about 23 MiB), which is as large as these get.
+    #[test]
+    #[ignore = "measures a real node_modules; run with --ignored"]
+    fn checking_a_real_package_is_quick() {
+        let package = Path::new("../node_modules/typescript");
+        if !package.is_dir() {
+            eprintln!("skipped: node_modules/typescript is not there");
+            return;
+        }
+        let file = package.join("lib/tsserver.js");
+        let started = std::time::Instant::now();
+        let identity = artifact_identity(&file).unwrap();
+        let took = started.elapsed();
+        assert_eq!(identity.len(), 64);
+        assert_ne!(
+            identity,
+            crate::extension_package::sha256_file(&file).unwrap(),
+            "the package, not the loader"
+        );
+        let cheap = std::time::Instant::now();
+        artifact_fingerprint(&file).unwrap();
+        let looked = cheap.elapsed();
+        eprintln!(
+            "{} MiB: {took:?} to hash, {looked:?} to look at",
+            crate::extension_package::tree_size(package).unwrap() >> 20
+        );
+        assert!(looked * 5 < took, "the cheap look is the cheap one");
+        assert!(took < std::time::Duration::from_secs(5), "took {took:?}");
     }
 }

@@ -379,6 +379,15 @@ pub fn tree_digest(folder: &Path) -> Result<String, String> {
     Ok(hex(&hasher.finalize()))
 }
 
+/// How many bytes of files `folder` holds, all the way down. For deciding whether hashing it is
+/// worth it before the hashing starts.
+pub fn tree_size(folder: &Path) -> Result<u64, String> {
+    Ok(tree_files(folder)?
+        .iter()
+        .map(|(_, _, meta)| meta.len())
+        .sum())
+}
+
 /// What changes when any file under `folder` changes, cheaply: paths, sizes and modification
 /// times (not contents) -- to know when `tree_digest` must be computed again.
 pub fn tree_fingerprint(folder: &Path) -> Result<String, String> {
