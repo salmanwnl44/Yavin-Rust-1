@@ -17,6 +17,7 @@
  */
 import { DEBUG_ADAPTERS } from "../debug/adapters.ts";
 import type { ResolvedDebugConfiguration } from "../debug/config.ts";
+import { exactly, literally } from "./patterns.ts";
 
 /** The information needed to identify and launch a single test under the debugger. */
 export interface TestDebugRequest {
@@ -220,13 +221,15 @@ function buildNodeTestConfiguration(
       return {
         ...base,
         program: "node_modules/jest/bin/jest.js",
-        args: ["--runInBand", request.file, "-t", request.fullName],
+        // `--testNamePattern=<pattern>`: joined, so a name beginning with a dash is still a
+        // name, and escaped, so a name full of punctuation still matches its own test.
+        args: ["--runInBand", request.file, `--testNamePattern=${exactly(request.fullName)}`],
       };
     case "vitest":
       return {
         ...base,
         program: "node_modules/vitest/vitest.mjs",
-        args: ["run", request.file, "-t", request.fullName],
+        args: ["run", request.file, `--testNamePattern=${exactly(request.fullName)}`],
       };
     case "playwright": {
       // A Playwright full name may carry a `[project]` suffix; split it into a grep + a project.
@@ -239,10 +242,9 @@ function buildNodeTestConfiguration(
         args: [
           "test",
           request.file,
-          "-g",
-          grep,
+          `--grep=${literally(grep)}`,
           "--workers=1",
-          ...(project ? ["--project", project] : []),
+          ...(project ? [`--project=${project}`] : []),
         ],
       };
     }

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { literally } from "./patterns.ts";
 import test from "node:test";
 import {
   jestAdapter,
@@ -61,6 +62,7 @@ test("playwright builds a minimal selector encoding, splitting the project out o
     {
       program: "playwright",
       args: ["--file", "e2e/a.spec.ts", "-g", "forms submits", "--project", "chromium"],
+      // A title with no regular-expression characters is its own pattern.
     },
   );
   // A case with no project suffix greps the whole name.
@@ -102,7 +104,7 @@ test("vitest command builds safe argv for all / file / case", () => {
   ]);
   assert.deepEqual(
     vitestAdapter.command({ kind: "case", file: "/w/a.test.ts", fullName: "math adds" }).args,
-    ["run", "--reporter=json", "-t", "math adds", "/w/a.test.ts"],
+    ["run", "--reporter=json", "-t", "^math adds$", "/w/a.test.ts"],
   );
 });
 
@@ -110,8 +112,31 @@ test("jest command builds safe argv", () => {
   assert.deepEqual(jestAdapter.command({ kind: "all" }).args, ["--json", "--silent"]);
   assert.deepEqual(
     jestAdapter.command({ kind: "case", file: "/w/a.test.ts", fullName: "x" }).args,
-    ["--json", "--silent", "-t", "x", "/w/a.test.ts"],
+    ["--json", "--silent", "-t", "^x$", "/w/a.test.ts"],
   );
+});
+
+test("a test's name is sent as the pattern that matches exactly that test", () => {
+  // These runners read their name selector as a regular expression, and a name is prose: the
+  // pattern that goes out has to mean the name, not whatever the name says as a pattern.
+  const name = "adds (1+1) · costs $1";
+  for (const adapter of [vitestAdapter, jestAdapter]) {
+    const { args } = adapter.command({ kind: "case", file: "/w/a.test.ts", fullName: name });
+    const pattern = args[args.indexOf("-t") + 1]!;
+    assert.match(name, new RegExp(pattern), `${adapter.id}: the name matches its own pattern`);
+    assert.doesNotMatch("adds 111 · costs x1", new RegExp(pattern));
+    assert.doesNotMatch(`${name} slowly`, new RegExp(pattern), "and nothing longer");
+  }
+  const { args } = playwrightAdapter.command({
+    kind: "case",
+    file: "e2e/a.spec.ts",
+    fullName: "forms submit (twice)",
+  });
+  const grep = args[args.indexOf("-g") + 1]!;
+  // Playwright matches its grep against the whole title path, so the pattern is unanchored --
+  // but still the title as text.
+  assert.match("e2e/a.spec.ts > forms submit (twice)", new RegExp(grep));
+  assert.doesNotMatch("forms submit twice", new RegExp(grep));
 });
 
 test("SECURITY: a test name with shell metacharacters stays a single argument", () => {
@@ -125,12 +150,15 @@ test("SECURITY: a test name with shell metacharacters stays a single argument", 
     // The dangerous name is carried inside exactly ONE argv element (never split, never built
     // into a command line). Some adapters compose it into a node id ("file::name"), so it is
     // *contained* in one element rather than equal to it — still a single argument either way.
-    const holders = args.filter((a) => a.includes(evil));
+    const holders = args.filter((a) => a.includes(evil) || a.includes(literally(evil)));
     assert.equal(holders.length, 1, `${adapter.id}: the name is in exactly one argument`);
     // No *other* argument is a joined shell string.
     assert.ok(
       !args.some(
-        (a) => !a.includes(evil) && (a.includes(";") || a.includes("&&") || a.includes("|")),
+        (a) =>
+          !a.includes(evil) &&
+          !a.includes(literally(evil)) &&
+          (a.includes(";") || a.includes("&&") || a.includes("|")),
       ),
       `${adapter.id}: no other argument is a shell string`,
     );

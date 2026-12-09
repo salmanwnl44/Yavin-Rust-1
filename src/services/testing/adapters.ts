@@ -13,6 +13,7 @@ import { parseJestJson } from "./jestJson.ts";
 import { parseCargoJson } from "./cargoJson.ts";
 import { parsePlaywrightJson } from "./playwrightJson.ts";
 import { parsePytestJson } from "./pytestJson.ts";
+import { exactly, literally } from "./patterns.ts";
 import type { TestReport } from "./model.ts";
 
 /** A program and its argument vector. The runner spawns it as argv; nothing is shell-expanded. */
@@ -42,6 +43,8 @@ const hasConfig = (names: readonly string[], base: string) =>
   names.some((n) => new RegExp(`^${base}\\.(c|m)?[jt]s$`).test(n));
 
 /** Vitest: `vitest run --reporter=json [-t <name>] [<file>]`. */
+// A name selector is a pattern to these runners, so a name goes out as the pattern that means
+// exactly that name (`patterns.ts`); the native side passes it on as one value.
 export const vitestAdapter: TestAdapter = {
   id: "vitest",
   label: "Vitest",
@@ -49,7 +52,7 @@ export const vitestAdapter: TestAdapter = {
   command: (selector) => {
     const args = ["run", "--reporter=json"];
     if (selector.kind === "file") args.push(selector.file);
-    else if (selector.kind === "case") args.push("-t", selector.fullName, selector.file);
+    else if (selector.kind === "case") args.push("-t", exactly(selector.fullName), selector.file);
     return { program: "vitest", args };
   },
   parse: parseJestJson,
@@ -63,7 +66,7 @@ export const jestAdapter: TestAdapter = {
   command: (selector) => {
     const args = ["--json", "--silent"];
     if (selector.kind === "file") args.push(selector.file);
-    else if (selector.kind === "case") args.push("-t", selector.fullName, selector.file);
+    else if (selector.kind === "case") args.push("-t", exactly(selector.fullName), selector.file);
     return { program: "jest", args };
   },
   parse: parseJestJson,
@@ -113,7 +116,9 @@ export const playwrightAdapter: TestAdapter = {
       const match = selector.fullName.match(/^(.*) \[([^\]]+)\]$/);
       const grep = match ? match[1]! : selector.fullName;
       const project = match ? match[2]! : null;
-      const args = ["--file", selector.file, "-g", grep];
+      // Playwright matches `--grep` against a test's whole title path (its file and describes
+      // included), so the pattern is the title as text, unanchored.
+      const args = ["--file", selector.file, "-g", literally(grep)];
       if (project) args.push("--project", project);
       return { program: "playwright", args };
     }

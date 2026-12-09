@@ -129,7 +129,7 @@ test("runNode on a case runs that case by its full name through the controller",
   platform.toggle(suite);
   const badCase = platform.getViewState().rows.find((r) => r.node.label === "bad")!.node;
   await platform.runNode(badCase);
-  assert.deepEqual(commands.at(-1), ["run", "--reporter=json", "-t", "g bad", "/w/a.test.ts"]);
+  assert.deepEqual(commands.at(-1), ["run", "--reporter=json", "-t", "^g bad$", "/w/a.test.ts"]);
 });
 
 test("each completed run is recorded in the result store for history", async () => {

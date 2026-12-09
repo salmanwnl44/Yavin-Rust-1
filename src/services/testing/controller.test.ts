@@ -94,7 +94,7 @@ test("runFile and runCase pass the right selector through to the adapter argv", 
   await controller.runFile("/w/a.test.ts");
   await controller.runCase("/w/a.test.ts", "math adds");
   assert.deepEqual(calls[0]!.args, ["run", "--reporter=json", "/w/a.test.ts"]);
-  assert.deepEqual(calls[1]!.args, ["run", "--reporter=json", "-t", "math adds", "/w/a.test.ts"]);
+  assert.deepEqual(calls[1]!.args, ["run", "--reporter=json", "-t", "^math adds$", "/w/a.test.ts"]);
 });
 
 test("cancel aborts the in-flight run and the state becomes cancelled", async () => {
@@ -168,7 +168,7 @@ test("rerunFailed targets a single failed case, a single failed file, or all", a
   await c1.rerunFailed();
   assert.deepEqual(
     oneCase.calls.at(-1)!.args,
-    ["run", "--reporter=json", "-t", "suite bad", "/w/a.test.ts"],
+    ["run", "--reporter=json", "-t", "^suite bad$", "/w/a.test.ts"],
     "a lone failure reruns by case full name",
   );
 

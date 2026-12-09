@@ -225,6 +225,18 @@ pub fn cancel_all_runs(runs: &TestRuns) {
     runs.cancel_all();
 }
 
+/// A selector in the one form the tool it is handed to cannot read as anything but a value:
+/// `--flag=value`, one argv element.
+///
+/// A selector is somebody else's text -- a test's name, a title, a pattern -- and a name may
+/// begin with a dash as legitimately as with a letter. Passed as its own element after a flag,
+/// such a name is read by every one of these runners as a flag of its own, so a value and a
+/// flag were not told apart here. Joined to the flag, a value is a value whatever it says, and
+/// a test whose name starts with a dash becomes runnable rather than a parse error.
+fn opaque(flag: &str, value: &str) -> String {
+    format!("{flag}={value}")
+}
+
 /// Re-parse a renderer-provided argv against an adapter's grammar and rebuild it natively, so the
 /// executed command is constructed here, not trusted from the wire. Accepts exactly:
 ///   `base`                         -> run everything
@@ -232,8 +244,8 @@ pub fn cancel_all_runs(runs: &TestRuns) {
 ///   `base -t <fullName> <file>`    -> one test case by full name
 /// and rejects anything else: an altered base, an unknown flag, extra arguments. `validate`
 /// enforces workspace containment for a file path (and returns its validated form). The test name
-/// is opaque -- it is copied through as a single argv element and never inspected or split, so a
-/// name full of shell metacharacters is still just one argument.
+/// is opaque -- one argv element, joined to its flag (`opaque`) so it is never read as a flag,
+/// and never inspected or split, so a name full of shell metacharacters is still one argument.
 fn authorize_args(
     base: &[&str],
     args: &[String],
@@ -250,8 +262,9 @@ fn authorize_args(
         [] => {}
         [file] => argv.push(validate(file)?),
         [flag, name, file] if flag == "-t" => {
-            argv.push("-t".to_string());
-            argv.push(name.clone());
+            // `--testNamePattern=<name>`: the long form both Vitest and Jest take, with the
+            // name joined to it.
+            argv.push(opaque("--testNamePattern", name));
             argv.push(validate(file)?);
         }
         _ => {
@@ -288,6 +301,18 @@ fn is_cargo_ident(name: &str) -> bool {
 /// so Cargo has no path-traversal surface. The rebuilt command is the nightly libtest-JSON run:
 /// `cargo test (--workspace|-p <pkg>) --no-fail-fast --message-format json [<filter>] -- \
 ///  -Z unstable-options --format json --report-time [--exact]`.
+/// A Cargo test filter, which is a positional and so has no `--flag=value` form to be
+/// unambiguous in: one that begins with a dash would be read as a flag, by Cargo or by the
+/// test binary, so it is refused with a reason rather than quietly meaning something else.
+fn dashless(value: &str) -> Result<&str, String> {
+    if value.starts_with('-') {
+        return Err(format!(
+            "Cargo cannot be asked for a test by a name that begins with a dash: {value:?}."
+        ));
+    }
+    Ok(value)
+}
+
 fn authorize_cargo(args: &[String]) -> Result<Vec<String>, String> {
     let mut rest = args;
     let mut package: Option<&str> = None;
@@ -305,9 +330,9 @@ fn authorize_cargo(args: &[String]) -> Result<Vec<String>, String> {
     let mut exact = false;
     match rest {
         [] => {}
-        [flag, value] if flag == "--filter" => filter = Some(value),
+        [flag, value] if flag == "--filter" => filter = Some(dashless(value)?),
         [flag, value] if flag == "--exact" => {
-            filter = Some(value);
+            filter = Some(dashless(value)?);
             exact = true;
         }
         _ => {
@@ -593,12 +618,10 @@ fn authorize_playwright(
         argv.push(file); // the containment-validated spec file (a positional filter)
     }
     if let Some(grep) = grep {
-        argv.push("-g".to_string());
-        argv.push(grep.to_string()); // the test title: one opaque argv element
+        argv.push(opaque("--grep", grep)); // the test title: one opaque argv element
     }
     if let Some(project) = project {
-        argv.push("--project".to_string());
-        argv.push(project.to_string());
+        argv.push(opaque("--project", project));
     }
     Ok(argv)
 }
@@ -760,7 +783,12 @@ pub async fn run_test(
                 argv.push(report.to_string_lossy().into_owned());
                 argv.push("-p".to_string());
                 argv.push("no:cacheprovider".to_string());
-                argv.extend(authorize_pytest(&args, validate)?);
+                // `--` first: every selector after it is a selector, whatever it looks like.
+                let selectors = authorize_pytest(&args, validate)?;
+                if !selectors.is_empty() {
+                    argv.push("--".to_string());
+                    argv.extend(selectors);
+                }
                 (argv, Some(report))
             }
         };
@@ -919,8 +947,7 @@ mod tests {
             args(&[
                 "run",
                 "--reporter=json",
-                "-t",
-                "math adds",
+                "--testNamePattern=math adds",
                 "<validated>/w/a.test.ts"
             ])
         );
@@ -995,15 +1022,57 @@ mod tests {
             ok_validate,
         )
         .unwrap();
-        // The dangerous name is present verbatim as one element, right after `-t`, and no element
-        // is a joined shell string.
-        assert_eq!(argv.iter().filter(|a| a.as_str() == evil).count(), 1);
-        let t = argv.iter().position(|a| a == "-t").unwrap();
-        assert_eq!(argv[t + 1], evil);
-        assert!(!argv.iter().any(|a| a.contains("; rm") && a != evil));
+        // The dangerous name is present verbatim, as the value of one element, and no element is
+        // a joined shell string.
+        let selector = format!("--testNamePattern={evil}");
+        assert_eq!(argv.iter().filter(|a| *a == &selector).count(), 1);
+        assert!(!argv.iter().any(|a| a.contains("; rm") && a != &selector));
     }
 
     // --- Cargo argument authorization ------------------------------------------------------
+
+    #[test]
+    fn a_selector_that_looks_like_a_flag_is_still_a_selector() {
+        // A test's name is the user's text, and a name may begin with a dash. Every runner here
+        // must receive such a name as a value: either joined to its flag, or after `--`, or --
+        // where the runner's grammar has no such form -- refused with a reason.
+        let dashed = "--config=elsewhere.json";
+
+        // Vitest and Jest: the name is the tail of one `--testNamePattern=` element.
+        let node = authorize_args(
+            VITEST_BASE,
+            &args(&["run", "--reporter=json", "-t", dashed, "/w/a.test.ts"]),
+            ok_validate,
+        )
+        .unwrap();
+        assert!(node.contains(&format!("--testNamePattern={dashed}")));
+        assert!(!node.iter().any(|a| a == dashed));
+
+        // Playwright: the same, for a title and for a project name (which is checked besides).
+        let playwright =
+            authorize_playwright(&args(&["--file", "a.spec.ts", "-g", dashed]), ok_validate)
+                .unwrap();
+        assert!(playwright.contains(&format!("--grep={dashed}")));
+        assert!(!playwright.iter().any(|a| a == dashed));
+        assert!(authorize_playwright(&args(&["--project", dashed]), ok_validate).is_err());
+
+        // Cargo: a filter is a positional, with no unambiguous form -- so it is refused, and the
+        // message says why rather than leaving Cargo to read it as a flag.
+        for flag in ["--filter", "--exact"] {
+            let refused = authorize_cargo(&args(&[flag, dashed])).unwrap_err();
+            assert!(
+                refused.contains("begins with a dash"),
+                "unexpected message: {refused}"
+            );
+        }
+        // An ordinary filter is still accepted.
+        assert!(authorize_cargo(&args(&["--filter", "adds"])).is_ok());
+
+        // pytest: selectors follow `--`, so one is read as a selector whatever it looks like.
+        let selectors = authorize_pytest(&args(&["--file", "tests/test_a.py"]), ok_validate)
+            .expect("a file selector");
+        assert_eq!(selectors, args(&["<validated>tests/test_a.py"]));
+    }
 
     #[test]
     fn authorize_cargo_builds_the_nightly_json_run_for_all_filter_and_exact() {
@@ -1245,10 +1314,8 @@ mod tests {
                 "test",
                 "--reporter=json",
                 "<validated>e2e/a.spec.ts",
-                "-g",
-                "forms submits",
-                "--project",
-                "Mobile Chrome",
+                "--grep=forms submits",
+                "--project=Mobile Chrome",
             ])
         );
     }
@@ -1275,8 +1342,9 @@ mod tests {
         let evil = r#"title"; rm -rf / #`$(id)"#;
         let argv =
             authorize_playwright(&args(&["--file", "a.spec.ts", "-g", evil]), ok_validate).unwrap();
-        assert_eq!(argv.iter().filter(|a| a.as_str() == evil).count(), 1);
-        assert!(!argv.iter().any(|a| a.contains("rm -rf") && a != evil));
+        let selector = format!("--grep={evil}");
+        assert_eq!(argv.iter().filter(|a| *a == &selector).count(), 1);
+        assert!(!argv.iter().any(|a| a.contains("rm -rf") && a != &selector));
     }
 
     #[test]

@@ -171,10 +171,16 @@ export function parseNpmScripts(source: TaskSource): ResolvedTask[] {
   for (const name of Object.keys(scripts)) {
     const script = (scripts as Record<string, unknown>)[name];
     if (typeof script !== "string") continue;
-    // A script name is only used in `<pm> run <name>`, which the manager itself validates; reject
-    // control characters defensively so nothing odd reaches the shell line.
-    if (/[\u0000-\u001f\u007f]/.test(name) || !name.trim()) continue;
-    const command = `${pm} run ${name}`;
+    // A script name is somebody else's text, and the shell reads the line before the package
+    // manager ever sees the name: spliced into `<pm> run <name>`, a key like `build web` runs
+    // `build` with an argument, and one with `&&` or `;` in it runs something else entirely --
+    // so the task shown would not be the task run. The name is a separate argument instead,
+    // quoted for whichever shell runs it (`shell.ts`); only control characters are refused.
+    // A name beginning with a dash is refused outright: `run` takes the script name as a
+    // positional, so there is no form in which the package manager would read such a name as a
+    // name rather than as one of its own options.
+    if (/[\u0000-\u001f\u007f]/.test(name) || !name.trim() || name.startsWith("-")) continue;
+    const command = `${pm} run`;
     const group: TaskGroup | null =
       name === "build" ? "build" : /(^|[:_-])(test|tests)([:_-]|$)/.test(name) ? "test" : null;
     out.push(
@@ -182,6 +188,7 @@ export function parseNpmScripts(source: TaskSource): ResolvedTask[] {
         id: idFor(source, "npm", name),
         label: source.multiRoot ? `${pm}: ${labelPrefix(source)}/${name}` : `${pm}: ${name}`,
         command,
+        args: [name],
         cwd: cwdFor(source),
         group,
         problemMatcher: matchersFor(script),
