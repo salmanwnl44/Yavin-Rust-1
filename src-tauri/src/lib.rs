@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::{env, path::Path, sync::Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
+mod backups;
 mod c2_capability;
 mod checkers;
 mod config;
@@ -48,6 +49,7 @@ mod trust;
 mod vsix;
 mod window_focus;
 mod workbench;
+use backups::{backup_clear, backup_list, backup_write};
 use checkers::{available_checkers, cancel_checker, run_checker, Checks};
 use dap::{dap_available_adapters, dap_send, dap_start, dap_stop, dap_stop_all, DapSessions};
 use extension_host::{
@@ -957,6 +959,9 @@ pub fn run() {
             trusted_folders,
             forget_trusted_folder,
             read_session,
+            backup_write,
+            backup_list,
+            backup_clear,
             save_workspace_session,
             forget_workspace,
             run_checker,

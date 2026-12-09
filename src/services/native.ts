@@ -14,6 +14,7 @@ import type {
   TerminalSession,
   TerminalWriteRequest,
 } from "./terminalProtocol.ts";
+import type { BackupRecord } from "./backups";
 import type { Session, WorkspaceSession } from "./session";
 import type { TrustState } from "./trust";
 import type {
@@ -303,6 +304,10 @@ interface Commands {
   open_folder_dialog: { args: undefined; result: string | null };
   pick_folder_dialog: { args: undefined; result: string | null };
   open_file_dialog: { args: undefined; result: string | null };
+  /** Hot exit (ED-1): the unsaved text of one document, kept beside the session. */
+  backup_write: { args: { backup: BackupRecord }; result: void };
+  backup_list: { args: { workspace: string }; result: BackupRecord[] };
+  backup_clear: { args: { workspace: string; key: string }; result: void };
   save_file_dialog: { args: { defaultName?: string }; result: string | null };
   /** Resolves to the operation's id, which the watcher credits the write to (Module 03). */
   write_file_guarded: {
