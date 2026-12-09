@@ -106,11 +106,18 @@ fn content_hash(bytes: &[u8]) -> u64 {
     hasher.finish()
 }
 
+/// The same identity, for a file, without holding it whole (WS-4). The hasher is fed the
+/// file's bytes in order, which is the same byte stream `content_hash` is given.
+fn file_content_hash(path: &Path) -> Option<u64> {
+    let mut hasher = DefaultHasher::new();
+    crate::content::read_in_chunks(path, |chunk| hasher.write(chunk)).then(|| hasher.finish())
+}
+
 /// Whether the file at `path` holds exactly `size` bytes hashing to `hash`. Reads the file
 /// only when the size already matches.
 fn has_content(path: &Path, size: u64, hash: u64) -> bool {
     std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() == size)
-        && std::fs::read(path).is_ok_and(|bytes| content_hash(&bytes) == hash)
+        && file_content_hash(path) == Some(hash)
 }
 
 fn is_absent(path: &Path) -> bool {
@@ -122,12 +129,10 @@ fn is_absent(path: &Path) -> bool {
 fn same_as(path: &Path, source: &Path) -> bool {
     match (std::fs::metadata(path), std::fs::metadata(source)) {
         (Ok(ours), Ok(theirs)) if ours.is_dir() && theirs.is_dir() => true,
+        // Compared a chunk at a time: a 3 GB duplicate used to ask this thread for both
+        // files at once, and a machine without the memory ended the process (WS-4).
         (Ok(ours), Ok(theirs)) if ours.is_file() && theirs.is_file() => {
-            ours.len() == theirs.len()
-                && matches!(
-                    (std::fs::read(path), std::fs::read(source)),
-                    (Ok(a), Ok(b)) if content_hash(&a) == content_hash(&b)
-                )
+            crate::content::same_file_bytes(path, source)
         }
         _ => false,
     }
@@ -580,6 +585,40 @@ mod tests {
     use crate::file_tree::clean_path_str;
     use std::fs;
     use std::path::PathBuf;
+
+    /// Several chunks of a file, to be read as more than one.
+    fn long_body() -> Vec<u8> {
+        (0..crate::content::CHUNK * 2 + 9)
+            .map(|i| (i % 251) as u8)
+            .collect()
+    }
+
+    /// WS-4: a file hashed in chunks is the file hashed whole, so an identity recorded from
+    /// bytes in memory still matches the file those bytes were written to.
+    #[test]
+    fn a_file_hashed_in_chunks_has_the_same_identity_as_the_bytes() {
+        let dir = temp("hash");
+        let bytes = long_body();
+        let path = dir.join("a.bin");
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(file_content_hash(&path), Some(content_hash(&bytes)));
+        assert!(has_content(&path, bytes.len() as u64, content_hash(&bytes)));
+        // One byte different, same length: not the same content.
+        let mut other = bytes.clone();
+        *other.last_mut().unwrap() ^= 0xff;
+        assert!(!has_content(
+            &path,
+            other.len() as u64,
+            content_hash(&other)
+        ));
+        // Empty, missing and a folder.
+        let empty = dir.join("empty.bin");
+        fs::write(&empty, b"").unwrap();
+        assert_eq!(file_content_hash(&empty), Some(content_hash(b"")));
+        assert_eq!(file_content_hash(&dir.join("missing.bin")), None);
+        assert!(!has_content(&dir, 0, content_hash(b"")));
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn temp(label: &str) -> PathBuf {
         static NEXT: AtomicU64 = AtomicU64::new(0);
