@@ -176,7 +176,10 @@ export function parseNpmScripts(source: TaskSource): ResolvedTask[] {
     // `build` with an argument, and one with `&&` or `;` in it runs something else entirely --
     // so the task shown would not be the task run. The name is a separate argument instead,
     // quoted for whichever shell runs it (`shell.ts`); only control characters are refused.
-    if (/[\u0000-\u001f\u007f]/.test(name) || !name.trim()) continue;
+    // A name beginning with a dash is refused outright: `run` takes the script name as a
+    // positional, so there is no form in which the package manager would read such a name as a
+    // name rather than as one of its own options.
+    if (/[\u0000-\u001f\u007f]/.test(name) || !name.trim() || name.startsWith("-")) continue;
     const command = `${pm} run`;
     const group: TaskGroup | null =
       name === "build" ? "build" : /(^|[:_-])(test|tests)([:_-]|$)/.test(name) ? "test" : null;

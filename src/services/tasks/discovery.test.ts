@@ -395,3 +395,27 @@ test("a script name is run as a name, whatever the name is", () => {
     "npm run build",
   ]);
 });
+
+test("every character a shell reads as a quote is quoted; a dash-leading name is not offered", () => {
+  // PowerShell reads four more characters as a single quote, and any of them ends a quoted
+  // string: a name carrying one is quoted so the line still says what it says.
+  for (const quote of ["'", "\u2018", "\u2019", "\u201a", "\u201b"]) {
+    const [, , line] = taskShellArgs("pwsh", "pwsh", "npm run", [`a${quote}b`]);
+    assert.equal(line, `npm run 'a${quote}${quote}b'`, `U+${quote.charCodeAt(0).toString(16)}`);
+  }
+  // A POSIX shell reads only the ASCII one.
+  assert.deepEqual(taskShellArgs("bash", "bash", "npm run", ["a\u2019b"]), [
+    "-c",
+    "npm run 'a\u2019b'",
+  ]);
+
+  // `run` takes the script name as a positional, so a name beginning with a dash would be read
+  // as an option by the package manager itself: such a script is not offered as a task.
+  const tasks = parseNpmScripts(
+    source({ packageJson: JSON.stringify({ scripts: { "-x": "echo hi", ok: "echo hi" } }) }),
+  );
+  assert.deepEqual(
+    tasks.map((t) => t.id),
+    ["npm:ok"],
+  );
+});

@@ -23,7 +23,13 @@ import { TaskError } from "./errors.ts";
 
 const posix = (arg: string) => `'${arg.replace(/'/g, "'\\''")}'`;
 const fish = (arg: string) => `'${arg.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
-const powershell = (arg: string) => `'${arg.replace(/'/g, "''")}'`;
+/**
+ * PowerShell reads four more characters as a single quote besides the ASCII one: the two
+ * typographic quotes and the two low ones (U+2018, U+2019, U+201A, U+201B). Any of them ends a
+ * single-quoted string, whichever quote opened it -- verified against both PowerShell editions --
+ * so each is doubled too, which is how PowerShell spells a literal quote inside such a string.
+ */
+const powershell = (arg: string) => `'${arg.replace(/['\u2018\u2019\u201a\u201b]/g, "$&$&")}'`;
 /** What cmd reads as one plain word: no spaces, quotes or operators. */
 const CMD_TOKEN = /^[A-Za-z0-9_\-.\\/:=@,+]+$/;
 
