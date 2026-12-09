@@ -63,6 +63,15 @@ const MATCH_ALLOWANCE = 4;
  */
 const PROBE_BUDGET = 100;
 /**
+ * How long every pattern of one read may be measured for, together. Each pattern on its own is
+ * bounded by {@link PROBE_BUDGET}, which bounds nothing about a hundred languages each
+ * contributing ten patterns: that is where a start-up measured in seconds would come from. One
+ * budget for the whole read, drawn down pattern by pattern; once it is spent the rest are
+ * refused rather than measured, so the cost of checking never follows how much was contributed.
+ * Every real configuration measured here draws about a millisecond.
+ */
+export const CHECK_BUDGET = 300;
+/**
  * The probe lengths, each twice the one before it up to the longest line a pattern will ever be
  * given. The first is short enough that even a pattern which doubles per character costs about
  * 2^20 steps; doubling from there is what keeps a long match from ever being started, because a
@@ -227,7 +236,21 @@ function timed(regex: RegExp, text: string, rounds = 1): number {
   return least;
 }
 
-export function probeFailure(regex: RegExp): string | null {
+/** What is left of a read's measuring time, shared by its patterns. */
+export interface Budget {
+  left: number;
+}
+
+export function probeFailure(regex: RegExp, budget?: Budget): string | null {
+  if (budget && budget.left <= 0)
+    return "the patterns of this read have taken too long to check (it could hang the editor)";
+  const before = performance.now();
+  const failure = probeOnce(regex);
+  if (budget) budget.left -= performance.now() - before;
+  return failure;
+}
+
+function probeOnce(regex: RegExp): string | null {
   const literals = new Set<string>();
   for (const c of regex.source) if (/[A-Za-z0-9_ \t.,;:(){}[\]<>/\\*+-]/.test(c)) literals.add(c);
   for (const c of "a0 _\t") literals.add(c);
@@ -286,7 +309,7 @@ export class LinePattern extends RegExp {
 }
 
 /** A VS Code pattern (a string, or `{pattern, flags}`) as a RegExp, or why it is not used. */
-export function patternOf(value: unknown): RegExp | string {
+export function patternOf(value: unknown, budget?: Budget): RegExp | string {
   const raw = value as { pattern?: unknown; flags?: unknown } | string | null;
   const source =
     typeof raw === "string" ? raw : raw && typeof raw.pattern === "string" ? raw.pattern : null;
@@ -306,7 +329,7 @@ export function patternOf(value: unknown): RegExp | string {
     return `it does not compile (${(error as Error).message})`;
   }
   // Last, the engine's own answer: what the shapes above do not cover, a measurement does.
-  return probeFailure(regex) ?? regex;
+  return probeFailure(regex, budget) ?? regex;
 }
 
 const pair = (value: unknown): [string, string] | null =>
@@ -317,7 +340,10 @@ const pair = (value: unknown): [string, string] | null =>
 const INDENT: Record<string, IndentAction> = { none: 0, indent: 1, indentOutdent: 2, outdent: 3 };
 
 /** A configuration file's JSON as the editor's configuration, with what was left out. */
-export function languageConfigurationFrom(json: unknown): {
+export function languageConfigurationFrom(
+  json: unknown,
+  budget: Budget = { left: CHECK_BUDGET },
+): {
   config: LanguageConfig;
   problems: string[];
 } {
@@ -327,7 +353,7 @@ export function languageConfigurationFrom(json: unknown): {
     return { config, problems: ["The language configuration is not a JSON object."] };
   const raw = json as Record<string, unknown>;
   const regex = (value: unknown, what: string): RegExp | undefined => {
-    const result = patternOf(value);
+    const result = patternOf(value, budget);
     if (typeof result === "string") {
       problems.push(`${what}: ${result}`);
       return undefined;

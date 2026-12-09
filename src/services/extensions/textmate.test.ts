@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createTokenizer, parsePlist, SCOPE_TOKENS, DOCUMENT_MS } from "./textmate.ts";
 import {
+  CHECK_BUDGET,
   languageConfigurationFrom,
   nestedQuantifier,
   patternOf,
@@ -270,4 +271,35 @@ test("a refused pattern costs one rule, not the configuration", () => {
   assert.ok(config.indentationRules?.increaseIndentPattern.test("if (x) {"));
   assert.equal(problems.length, 1, problems.join("; "));
   assert.match(problems[0]!, /wordPattern/);
+});
+
+test("checking patterns costs the same whatever is contributed", () => {
+  // One hostile language configuration is bounded by its own measurement. A hundred of them, or
+  // one with a hundred rules, would not be -- so the read has one budget, and once it is spent
+  // the rest are refused instead of measured.
+  const budget = { left: CHECK_BUDGET };
+  const started = performance.now();
+  let refused = 0;
+  for (let language = 0; language < 50; language++) {
+    const read = languageConfigurationFrom(
+      {
+        wordPattern: "^(a|a)*$",
+        indentationRules: {
+          increaseIndentPattern: "^(b|b)*$",
+          decreaseIndentPattern: "^(c|c)*$",
+        },
+      },
+      budget,
+    );
+    assert.equal(read.config.wordPattern, undefined);
+    refused += read.problems.length;
+  }
+  const took = performance.now() - started;
+  assert.equal(refused, 150, "every rule of every configuration was refused");
+  assert.ok(took < CHECK_BUDGET * 4, `checking 150 rules took ${took.toFixed(0)}ms`);
+
+  // A real configuration read on its own still gets the whole budget.
+  const own = languageConfigurationFrom({ wordPattern: "[a-zA-Z_][a-zA-Z0-9_]*" });
+  assert.ok(own.config.wordPattern instanceof RegExp);
+  assert.deepEqual(own.problems, []);
 });
