@@ -111,12 +111,21 @@ function asFileView(value: unknown, files: readonly string[]): FileView | null {
   return view;
 }
 
+/** A built-in view (`explorer`, `source-control`), or an extension's (`ext:publisher.name-view`). */
+const SIDEBAR_VIEW = /^(?:[a-z-]{1,32}|ext:[A-Za-z0-9._-]{1,96})$/;
+
 function asLayout(value: unknown): WindowLayout | null {
   const raw = value as Partial<Record<keyof WindowLayout, unknown>> | null | undefined;
   if (!raw || typeof raw !== "object") return null;
-  if (typeof raw.sidebarView !== "string" || !/^[a-z-]{1,32}$/.test(raw.sidebarView)) return null;
+  // Each field on its own (ED-10). An extension's own view is `ext:<container id>`, which the
+  // pattern for built-in views refused -- and with it the whole layout, so a window closed on
+  // an extension's view also forgot whether its sidebar and panel were open.
+  const sidebarView =
+    typeof raw.sidebarView === "string" && SIDEBAR_VIEW.test(raw.sidebarView)
+      ? raw.sidebarView
+      : "explorer";
   return {
-    sidebarView: raw.sidebarView,
+    sidebarView,
     sidebarOpen: raw.sidebarOpen !== false,
     panelOpen: raw.panelOpen === true,
   };

@@ -364,3 +364,42 @@ test("large working sets are bounded: at most 50 files are remembered", () => {
   );
   assert.equal(record.files.length, 50);
 });
+
+test("ED-10 a change made while a save is on its way is saved when that save ends", async () => {
+  const ui = window();
+  const written: WorkspaceSession[] = [];
+  let release: (() => void) | null = null;
+  const sessions = createSessionCoordinator({
+    // The first write is held open; later ones finish at once.
+    write: (state) =>
+      new Promise<void>((resolve) => {
+        const done = () => {
+          written.push(state);
+          resolve();
+        };
+        if (written.length === 0 && !release) release = done;
+        else done();
+      }),
+    snapshot: (owner) => snapshotSession(owner, ui.parts()),
+    delay: 5,
+  });
+  const a = sessions.begin({ folder: "C:/work/a", workspaceId: A, saved: null });
+  await a.restore(async () => {});
+
+  a.markDirty();
+  await wait(15);
+  assert.equal(a.state(), "saving");
+
+  // Changed during the save: the timer for it fires while the save is still out.
+  ui.now.layout = { sidebarView: "search", sidebarOpen: true, panelOpen: true };
+  a.markDirty();
+  await wait(20);
+  assert.equal(written.length, 0);
+
+  release!();
+  await wait(30);
+  // Before, this change stayed unwritten until something else changed.
+  assert.equal(written.length, 2);
+  assert.equal(written[1].layout?.sidebarView, "search");
+  assert.equal(a.state(), "active");
+});
