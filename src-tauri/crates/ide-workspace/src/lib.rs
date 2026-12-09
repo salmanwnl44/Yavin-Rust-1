@@ -1,5 +1,6 @@
 pub mod broker;
 pub mod c2;
+pub mod content;
 pub mod durable;
 pub mod extension_id;
 pub mod file_tree;

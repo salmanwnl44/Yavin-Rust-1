@@ -33,7 +33,7 @@ use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
-use xxhash_rust::xxh3::xxh3_128;
+use xxhash_rust::xxh3::{xxh3_128, Xxh3};
 
 /// The record format written now. Older versions are migrated in `parse_record`.
 pub const RECORD_VERSION: u32 = 1;
@@ -53,6 +53,14 @@ const UNRESOLVED_WARNING: usize = 1000;
 /// A stable content identity for persisted records.
 pub fn stable_hash(bytes: &[u8]) -> String {
     format!("{:032x}", xxh3_128(bytes))
+}
+
+/// The same identity for a file on disk, without holding it whole (WS-4): the hasher is fed
+/// the file's bytes in order, which is the byte stream `stable_hash` is given.
+fn stable_file_hash(path: &Path) -> Option<String> {
+    let mut hasher = Xxh3::new();
+    crate::content::read_in_chunks(path, |chunk| hasher.update(chunk))
+        .then(|| format!("{:032x}", hasher.digest128()))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -151,7 +159,7 @@ impl DiskState {
             DiskState::Absent => is_absent(path),
             DiskState::File { size, hash } => {
                 fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == *size)
-                    && fs::read(path).is_ok_and(|bytes| stable_hash(&bytes) == *hash)
+                    && stable_file_hash(path).as_ref() == Some(hash)
             }
             DiskState::Directory => path.is_dir(),
             DiskState::Present => !is_absent(path),
@@ -194,8 +202,7 @@ fn same_tree(copy: &Path, source: &Path) -> bool {
         return false;
     };
     if a.is_file() && b.is_file() {
-        return a.len() == b.len()
-            && matches!((fs::read(copy), fs::read(source)), (Ok(x), Ok(y)) if x == y);
+        return crate::content::same_file_bytes(copy, source);
     }
     if !(a.is_dir() && b.is_dir()) {
         return false;
@@ -227,9 +234,7 @@ fn same_tree(copy: &Path, source: &Path) -> bool {
             match (fs::metadata(&x), fs::metadata(&y)) {
                 (Ok(m), Ok(n)) if m.is_dir() && n.is_dir() => pending.push((x, y)),
                 (Ok(m), Ok(n)) if m.is_file() && n.is_file() => {
-                    if m.len() != n.len()
-                        || !matches!((fs::read(&x), fs::read(&y)), (Ok(p), Ok(q)) if p == q)
-                    {
+                    if !crate::content::same_file_bytes(&x, &y) {
                         return false;
                     }
                 }
@@ -956,6 +961,36 @@ mod tests {
 
     fn clean(path: &Path) -> String {
         crate::file_tree::clean_path_str(path)
+    }
+
+    /// WS-4: the recorded identity of a file is the same whether its bytes were hashed in
+    /// memory at the time or read back from disk in chunks afterwards.
+    #[test]
+    fn a_file_hashed_in_chunks_has_the_same_recorded_identity() {
+        let dir = temp("hash");
+        let bytes: Vec<u8> = (0..crate::content::CHUNK * 2 + 9)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let path = dir.join("a.bin");
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(stable_file_hash(&path), Some(stable_hash(&bytes)));
+        // And the state recorded from those bytes is still held by the file.
+        let state = DiskState::File {
+            size: bytes.len() as u64,
+            hash: stable_hash(&bytes),
+        };
+        assert!(state.holds(&path));
+        fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+        assert!(!state.holds(&path), "a shorter file is not it");
+        let mut other = bytes.clone();
+        *other.last_mut().unwrap() ^= 0xff;
+        fs::write(&path, &other).unwrap();
+        assert!(
+            !state.holds(&path),
+            "the same length, other bytes, is not it"
+        );
+        assert_eq!(stable_file_hash(&dir.join("missing.bin")), None);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A process that recorded `effects` and then died: its log dropped without closing the

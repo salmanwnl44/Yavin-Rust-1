@@ -650,7 +650,8 @@ fn copy_path(
 
 /// Opens this process's intent log and settles whatever a previous Yavin left in progress,
 /// before any window can start a new operation. Cost follows the number of interrupted
-/// operations, never the size of a project.
+/// operations and, for an interrupted copy, the size of what it had copied -- which is read
+/// in bounded memory, but still read (WS-4).
 fn recover_at_startup(app: &AppHandle) {
     let watch = app.state::<Watch>();
     let state = app.state::<Recovery>();
