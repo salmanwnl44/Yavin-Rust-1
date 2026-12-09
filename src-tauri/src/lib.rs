@@ -1236,9 +1236,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// WS-3: crash recovery is a safety net, not a precondition. An operation whose intent
+    /// cannot be recorded happens anyway -- refusing it meant a full disk, or a recovery
+    /// folder that could not be opened, refused every save, rename and delete instead.
     #[test]
-    fn an_operation_whose_intent_cannot_be_recorded_is_not_performed() {
-        let dir = temp_folder("refused");
+    fn an_operation_whose_intent_cannot_be_recorded_still_happens() {
+        let dir = temp_folder("unrecorded");
         let target = dir.join("new.ts");
         let watch = Watch::default();
         watch
@@ -1255,11 +1258,14 @@ mod tests {
             ran = true;
             std::fs::write(&target, "").map_err(|e| e.to_string())
         });
-        assert!(result
-            .unwrap_err()
-            .contains("Crash recovery is unavailable"));
-        assert!(!ran, "nothing touched the disk");
-        assert!(!target.exists());
+        assert!(result.is_ok(), "{result:?}");
+        assert!(ran, "the operation the user asked for ran");
+        assert!(target.exists());
+        // And the reason is kept, for `recovery_health` to tell the window.
+        assert_eq!(
+            watch.degraded.lock().unwrap().as_deref(),
+            Some("the recovery folder cannot be created")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
