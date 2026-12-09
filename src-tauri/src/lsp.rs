@@ -204,21 +204,18 @@ fn package_for(artifact: &Path) -> Option<PathBuf> {
     package_of(&entry)
 }
 
-/// What the artifact and its package look like without reading a byte of them: enough to say
-/// "nothing here has been touched" cheaply, and never enough to say anything else. A package of
-/// 22 MiB is about 300 ms to hash and a few milliseconds to look at, and a language server
-/// starts often enough for the difference to be the user's.
+/// The artifact read, and its package only looked at: what makes the cheap path cheap.
+///
+/// The entry file is hashed every time -- it is one file, and it is the one the server is
+/// started from. What is not read every time is the rest of the package, which is where the 22
+/// MiB and the 300 ms are; for that, paths, sizes and times stand in, and a package that does
+/// not look exactly as it did is hashed in full before anything runs. Times alone would be a
+/// poor guard on their own, since a program may set them, which is why they guard only the
+/// decision to re-hash and never the decision to run.
 fn artifact_fingerprint(artifact: &Path) -> Result<String, String> {
     let mut hasher = Sha256::new();
-    let meta = std::fs::metadata(artifact).map_err(|error| error.to_string())?;
-    hasher.update(meta.len().to_le_bytes());
-    if let Some(since) = meta
-        .modified()
-        .ok()
-        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
-    {
-        hasher.update(since.as_nanos().to_le_bytes());
-    }
+    hasher.update(crate::extension_package::sha256_file(artifact)?.as_bytes());
+    hasher.update([0]);
     if let Some(package) = package_for(artifact) {
         hasher.update(clean_path_str(&package).as_bytes());
         hasher.update([0]);
@@ -227,8 +224,10 @@ fn artifact_fingerprint(artifact: &Path) -> Result<String, String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-/// Whether the project code behind `artifact` is still the code the choice was made about. The
-/// cheap look comes first; the hashes decide whenever it does not match.
+/// Whether the project code behind `artifact` is still the code the choice was made about.
+///
+/// The entry file's own bytes are read either way; what the cheap look decides is whether the
+/// package around it has to be read too. When it does not match, the full identity does decide.
 fn still_the_chosen_code(choice: &ProjectServerChoice, artifact: &Path) -> bool {
     if let (Some(stored), Ok(now)) = (
         choice.fingerprint.as_deref(),
@@ -1067,6 +1066,24 @@ mod project_server_tests {
         std::fs::remove_file(lib.join("later.js")).unwrap();
         // A record from an older Yavin has no cheap look at all, and is hashed.
         assert!(still_the_chosen_code(&chosen, &tsserver));
+
+        // The cheap look reads the entry file every time, so its bytes changing is caught even
+        // when its length and times are put back exactly as they were.
+        let was = std::fs::metadata(&tsserver).unwrap().modified().unwrap();
+        let before = std::fs::read(&tsserver).unwrap();
+        let same_length: Vec<u8> = before.iter().map(|_| b'x').collect();
+        std::fs::write(&tsserver, &same_length).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&tsserver)
+            .unwrap()
+            .set_modified(was)
+            .unwrap();
+        assert!(
+            !still_the_chosen_code(&fingerprinted, &tsserver),
+            "the entry file's bytes are read, not just its size and time"
+        );
+        std::fs::write(&tsserver, &before).unwrap();
 
         // A file beside it changes -- the loader is untouched, the code it loads is not. The
         // identity covers the package, so this is asked about too.
