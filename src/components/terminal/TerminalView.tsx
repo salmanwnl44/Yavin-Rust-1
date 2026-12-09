@@ -296,6 +296,12 @@ export function TerminalView({
         output: (chunk, accepted) => term.write(chunk.bytes, accepted),
         ended: (message, failed) =>
           term.writeln(`\r\n\x1b[38;5;${failed ? 203 : 244}m[${message}]\x1b[0m`),
+        // TERM-1: the service is subscribing again and the replay that follows redraws this
+        // screen from the terminal's recent output, so it starts from a clean one.
+        reattaching: () => {
+          term.reset();
+          term.writeln("\x1b[38;5;244m[Attaching to this terminal again…]\x1b[0m");
+        },
       });
     } catch {
       // The session was closed between rendering and attaching: nothing to show.

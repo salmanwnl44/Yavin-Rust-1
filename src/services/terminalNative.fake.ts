@@ -123,6 +123,28 @@ export class FakeNative implements TerminalNative {
     session?.lifecycle(message);
     for (const view of session?.views.values() ?? []) view(message);
   }
+  /**
+   * The stream detaching one view, as `terminal_stream.rs` does when a view stops taking
+   * output or falls too far behind: that view alone is told, its subscription is gone, and
+   * the session goes on running (TERM-1).
+   */
+  detach(sessionId: string, generation: number, subscriptionId: string) {
+    const session = this.sessions.get(this.key(sessionId, generation));
+    const view = session?.views.get(subscriptionId);
+    if (!session || !view) return false;
+    session.views.delete(subscriptionId);
+    this.toView(view, {
+      kind: "detached",
+      sessionId,
+      generation,
+      error: {
+        code: "SubscriberFailed",
+        message: "This view stopped taking the terminal's output and was detached.",
+      },
+      lastSeq: session.seq ? session.seq - 1 : null,
+    });
+    return true;
+  }
   output(sessionId: string, generation: number, text: string) {
     const session = this.sessions.get(this.key(sessionId, generation))!;
     const message = {
