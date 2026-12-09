@@ -140,13 +140,28 @@ test("a test name with shell metacharacters stays inside one argument", () => {
   // The dangerous name is carried inside exactly one argv element (the node id), never split.
   assert.equal(config.args.filter((a) => a.includes(evil)).length, 1);
   assert.ok(!config.args.some((a) => !a.includes(evil) && (a.includes(";") || a.includes("|"))));
+  // A name that begins with a dash is a name: it reaches the runner as a value, never as a flag.
+  const dashed = buildTestDebugConfiguration(
+    request({ adapterId: "vitest", fullName: "--inspect-brk" }),
+  );
+  assert.ok(
+    dashed.args.some((a) => a.startsWith("--testNamePattern=") && a.includes("--inspect-brk")),
+    "the name is the value of one argument",
+  );
+  assert.ok(!dashed.args.includes("--inspect-brk"), "and never an argument of its own");
 });
 
 test("the node (JS) debug config launches the runner with the test as opaque arguments", () => {
   const jest = buildTestDebugConfiguration(request({ adapterId: "jest", fullName: "math adds" }));
   assert.equal(jest.adapter, "node");
   assert.equal(jest.program, "node_modules/jest/bin/jest.js");
-  assert.deepEqual(jest.args, ["--runInBand", "tests/test_math.py", "-t", "math adds"]);
+  // The name is joined to its flag (so a name starting with a dash is still a name) and
+  // escaped (so a name full of punctuation matches its own test).
+  assert.deepEqual(jest.args, [
+    "--runInBand",
+    "tests/test_math.py",
+    "--testNamePattern=^math adds$",
+  ]);
 
   const pw = buildTestDebugConfiguration(
     request({ adapterId: "playwright", fullName: "loads [chromium]", file: "e2e/a.spec.ts" }),
@@ -156,11 +171,9 @@ test("the node (JS) debug config launches the runner with the test as opaque arg
   assert.deepEqual(pw.args, [
     "test",
     "e2e/a.spec.ts",
-    "-g",
-    "loads",
+    "--grep=loads",
     "--workers=1",
-    "--project",
-    "chromium",
+    "--project=chromium",
   ]);
 });
 

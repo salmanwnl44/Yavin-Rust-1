@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { taskShellArgs } from "./shell.ts";
 import {
   DISCOVERY_FILES,
   detectPackageManager,
@@ -31,10 +32,10 @@ test("npm scripts become discovered tasks with stable ids and inferred groups", 
     "ids are deterministic and script-ordered",
   );
   const build = tasks.find((t) => t.id === "npm:build")!;
-  assert.equal(build.command, "npm run build");
+  assert.equal(build.command, "npm run");
+  assert.deepEqual(build.args, ["build"], "the script name is an argument, not part of the line");
   assert.equal(build.scope, "discovered");
   assert.equal(build.group, "build");
-  assert.deepEqual(build.args, [], "a discovered task has no separate args to interpolate");
   assert.deepEqual(build.problemMatcher, ["tsc"], "tsc inferred from the script command");
   assert.equal(tasks.find((t) => t.id === "npm:test")!.group, "test");
   assert.equal(tasks.find((t) => t.id === "npm:start")!.group, null);
@@ -260,7 +261,8 @@ test("duplicate script names within one package.json: last definition wins (JSON
     tasks.map((t) => t.id),
     ["npm:t"],
   );
-  assert.equal(tasks[0]!.command, "npm run t");
+  assert.equal(tasks[0]!.command, "npm run");
+  assert.deepEqual(tasks[0]!.args, ["t"]);
 });
 
 // --- WS7 Part 3: package-manager detection -----------------------------------------------------
@@ -279,7 +281,8 @@ test("package-manager precedence: packageManager field wins over lockfiles", () 
   assert.equal(choice.from, "packageManager");
   // The command reflects the manager; the id stays stable (`npm:build`).
   const build = parseNpmScripts(s).find((t) => t.id === "npm:build")!;
-  assert.equal(build.command, "pnpm run build");
+  assert.equal(build.command, "pnpm run");
+  assert.deepEqual(build.args, ["build"]);
   assert.equal(build.label, "pnpm: build");
   assert.equal(build.id, "npm:build", "id is independent of the package manager");
 });
@@ -289,10 +292,9 @@ test("package-manager from a single lockfile", () => {
   assert.equal(detectPackageManager(source({ yarnLock: true })).manager, "yarn");
   assert.equal(detectPackageManager(source({ packageLock: true })).manager, "npm");
   assert.equal(detectPackageManager(source({ packageLock: true })).from, "lockfile");
-  assert.equal(
-    parseNpmScripts(source({ packageJson: pkg({ dev: "vite" }), yarnLock: true }))[0]!.command,
-    "yarn run dev",
-  );
+  const dev = parseNpmScripts(source({ packageJson: pkg({ dev: "vite" }), yarnLock: true }))[0]!;
+  assert.equal(dev.command, "yarn run");
+  assert.deepEqual(dev.args, ["dev"]);
 });
 
 test("no signal defaults to npm; conflicting lockfiles are ambiguous (npm fallback, no guess)", () => {
@@ -318,8 +320,9 @@ test("task ids are stable across a package-manager change (only the command chan
     pnpm.map((t) => t.id),
     "ids identical across managers",
   );
-  assert.equal(npm[0]!.command, "npm run build");
-  assert.equal(pnpm[0]!.command, "pnpm run build");
+  assert.equal(npm[0]!.command, "npm run");
+  assert.equal(pnpm[0]!.command, "pnpm run");
+  assert.deepEqual(npm[0]!.args, ["build"]);
 });
 
 test("isDiscoveryFile recognises manifests, Makefile variants and lockfiles by basename", () => {
@@ -343,4 +346,52 @@ test("Makefile variant precedence: GNUmakefile, then makefile, then Makefile", a
     ["make:gnu"],
     "GNUmakefile wins, as make itself chooses",
   );
+});
+
+test("a script name is run as a name, whatever the name is", () => {
+  // A script key can be any string, and the shell reads the task's line before the package
+  // manager sees the name -- so a name carrying a space or an operator belongs in an argument,
+  // not in the line.
+  const tasks = parseNpmScripts(
+    source({
+      packageJson: JSON.stringify({
+        scripts: { "build web": "vite build", "a && b": "echo hi", "x; y": "echo hi" },
+      }),
+    }),
+  );
+  assert.deepEqual(
+    tasks.map((t) => [t.command, t.args]),
+    [
+      ["npm run", ["build web"]],
+      ["npm run", ["a && b"]],
+      ["npm run", ["x; y"]],
+    ],
+    "the name is one argument; the command line names no script",
+  );
+
+  // Through the shells: the name arrives as one word, so `npm run` is asked for that script.
+  assert.deepEqual(taskShellArgs("bash", "bash", "npm run", ["a && b"]), [
+    "-c",
+    "npm run 'a && b'",
+  ]);
+  assert.deepEqual(taskShellArgs("pwsh", "pwsh", "npm run", ["x; y"]), [
+    "-NoLogo",
+    "-Command",
+    "npm run 'x; y'",
+  ]);
+  assert.deepEqual(taskShellArgs("bash", "bash", "npm run", ["build web"]), [
+    "-c",
+    "npm run 'build web'",
+  ]);
+  // The Command Prompt cannot be given such a word safely, and says so rather than running it.
+  assert.throws(() => taskShellArgs("cmd", "cmd.exe", "npm run", ["a && b"]), {
+    code: "UnsupportedShell",
+  });
+  // An ordinary name is a plain word there.
+  assert.deepEqual(taskShellArgs("cmd", "cmd.exe", "npm run", ["build"]), [
+    "/d",
+    "/s",
+    "/c",
+    "npm run build",
+  ]);
 });

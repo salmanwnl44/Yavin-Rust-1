@@ -126,14 +126,16 @@ test("npm workspaces: each sub-package's scripts become path-qualified tasks tha
   const byId = new Map(tasks.map((t) => [t.id, t]));
 
   // The root's own script stays unqualified.
-  assert.equal(byId.get("npm:build")?.command, "npm run build");
+  assert.equal(byId.get("npm:build")?.command, "npm run");
+  assert.deepEqual(byId.get("npm:build")?.args, ["build"]);
   assert.equal(byId.get("npm:build")?.cwd, null);
 
   // Each package's `build` is a distinct id — no collision between two `build` scripts.
   const web = byId.get("npm:packages.web:build");
   const api = byId.get("npm:packages.api:build");
   assert.ok(web && api, "both packages' build tasks exist");
-  assert.equal(web!.command, "npm run build", "no package name interpolated into the command");
+  assert.equal(web!.command, "npm run", "no package name interpolated into the command");
+  assert.deepEqual(web!.args, ["build"], "the script name is an argument");
   assert.equal(web!.cwd, "/w/packages/web", "runs in its own package directory");
   assert.equal(api!.cwd, "/w/packages/api");
   assert.equal(web!.label, "npm: @acme/web/build", "label shows the declared package name");
@@ -153,7 +155,8 @@ test("pnpm workspace: members inherit pnpm as their package manager", async () =
   const tasks = await discoverWorkspaceTasks(["/w"], read, listDir);
   const ui = tasks.find((t) => t.id === "npm:packages.ui:build");
   assert.ok(ui, "the pnpm member was discovered");
-  assert.equal(ui!.command, "pnpm run build", "a package in a pnpm workspace runs via pnpm");
+  assert.equal(ui!.command, "pnpm run", "a package in a pnpm workspace runs via pnpm");
+  assert.deepEqual(ui!.args, ["build"]);
   assert.equal(ui!.label, "pnpm: ui/build");
 });
 
@@ -169,7 +172,7 @@ test("yarn workspace: members inherit yarn from the root's lockfile", async () =
   const tasks = await discoverWorkspaceTasks(["/w"], read, listDir);
   assert.equal(
     tasks.find((t) => t.id === "npm:pkgs.core:lint")?.command,
-    "yarn run lint",
+    "yarn run",
     "members follow the root's yarn lockfile",
   );
 });
@@ -189,7 +192,7 @@ test("a member may pin its own package manager, overriding the inherited one", a
   const tasks = await discoverWorkspaceTasks(["/w"], read, listDir);
   assert.equal(
     tasks.find((t) => t.id === "npm:packages.legacy:build")?.command,
-    "yarn run build",
+    "yarn run",
     "the member's own packageManager field wins over the inherited pnpm",
   );
 });
