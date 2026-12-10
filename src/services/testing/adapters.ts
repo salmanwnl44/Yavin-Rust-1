@@ -11,6 +11,7 @@
  */
 import { parseJestJson } from "./jestJson.ts";
 import { parseCargoJson } from "./cargoJson.ts";
+import { parseCargoText } from "./cargoText.ts";
 import { parsePlaywrightJson } from "./playwrightJson.ts";
 import { parsePytestJson } from "./pytestJson.ts";
 import { exactly, literally } from "./patterns.ts";
@@ -35,8 +36,12 @@ export interface TestAdapter {
   detect(markerNames: readonly string[]): boolean;
   /** The safe argv to run a selector. */
   command(selector: TestSelector): TestCommand;
-  /** Parse a completed run's stdout into a report. */
-  parse(output: string, durationMs?: number): TestReport;
+  /**
+   * Parse a completed run's stdout into a report. `strategy` is what the native side says it
+   * asked the runner for, when it had a choice of output format (Cargo's depends on the
+   * toolchain the workspace has); adapters with one format ignore it.
+   */
+  parse(output: string, durationMs?: number, strategy?: string): TestReport;
 }
 
 const hasConfig = (names: readonly string[], base: string) =>
@@ -74,14 +79,19 @@ export const jestAdapter: TestAdapter = {
 
 /**
  * Cargo: Rust's own test runner. The argv the renderer sends is a **minimal selector encoding**,
- * not a cargo command line — the native side re-authorizes it and builds the real cargo argv (the
- * nightly libtest-JSON invocation), resolving and running `cargo` itself. Here:
+ * not a cargo command line — the native side re-authorizes it and builds the real cargo argv,
+ * resolving and running `cargo` itself. Here:
  *   all        -> `[]`
  *   file (mod) -> `["--filter", <module>]`     (a test-name substring, how Cargo narrows a run)
  *   case       -> `["--exact", <full path>]`   (one test by its exact `module::name`)
  * The module / test path is opaque and travels as a single element, never a shell string.
- * Cargo reports two interleaved JSON protocols, so it uses {@link parseCargoJson}, not the shared
- * Jest/Vitest parser.
+ *
+ * Cargo is the one runner whose **output format is not fixed**: libtest's JSON events need
+ * `-Z unstable-options`, which only a nightly toolchain accepts, so on everything else the
+ * results arrive as libtest's human text. The native side probes the toolchain the workspace
+ * really has, builds the matching argv and says which it chose; that choice picks the parser
+ * here. A strategy this build does not know is reported as unreadable rather than handed to a
+ * parser that would quietly find no tests in it.
  */
 export const cargoAdapter: TestAdapter = {
   id: "cargo",
@@ -92,8 +102,33 @@ export const cargoAdapter: TestAdapter = {
     if (selector.kind === "case") return { program: "cargo", args: ["--exact", selector.fullName] };
     return { program: "cargo", args: [] };
   },
-  parse: parseCargoJson,
+  parse: (output, durationMs, strategy) => {
+    switch (strategy) {
+      case "stableText":
+        return parseCargoText(output, durationMs);
+      // A native side that names no strategy is one that only ever built the JSON run.
+      case "nightlyJson":
+      case undefined:
+        return parseCargoJson(output, durationMs);
+      default:
+        return unreadableStrategy(strategy, durationMs);
+    }
+  },
 };
+
+/** A run reported in a format this build has no parser for: said plainly, never guessed at. */
+function unreadableStrategy(strategy: string, durationMs?: number): TestReport {
+  return {
+    files: [],
+    summary: { passed: 0, failed: 0, skipped: 0, total: 0, durationMs },
+    diagnostics: [
+      {
+        message: `This Cargo run reported its results as "${strategy}", which this version of Yavin cannot read. No test results were recorded.`,
+      },
+    ],
+    compiled: false,
+  };
+}
 
 /**
  * Playwright: an end-to-end runner with its own JSON reporter and its own parser. The renderer

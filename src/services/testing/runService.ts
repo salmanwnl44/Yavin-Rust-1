@@ -25,6 +25,14 @@ export interface TestRunAnswer {
   readonly code: number;
   /** The directory the run executed in, for resolving relative paths in output. */
   readonly root: string;
+  /**
+   * How the runner was asked to report, when it had a choice: Cargo's results are libtest JSON
+   * on a nightly toolchain and libtest's human text on every other, and the native side picks
+   * from the toolchain the workspace actually has. It travels with the run so the adapter reads
+   * it rather than guessing from the text — a strategy nothing here knows is reported as such
+   * instead of being parsed by the wrong parser. Absent for runners with one output format.
+   */
+  readonly strategy?: string;
 }
 
 /** The native process seam, as the service needs it — the same shape as the checker seam. */
@@ -50,7 +58,10 @@ function parseAnswer(value: unknown): TestRunAnswer | null {
     return null;
   if (typeof v.output !== "string" || typeof v.code !== "number" || typeof v.root !== "string")
     return null;
-  return v as TestRunAnswer;
+  // A missing or unreadable strategy is simply no strategy: the answer still carries the run's
+  // output, and the adapter decides what to make of being told nothing.
+  const strategy = typeof v.strategy === "string" ? v.strategy : undefined;
+  return { ...(v as TestRunAnswer), strategy };
 }
 
 /**
@@ -60,7 +71,7 @@ function parseAnswer(value: unknown): TestRunAnswer | null {
  * - translates a `cancelled` outcome into an `AbortError`, which the controller reads as the
  *   `cancelled` phase;
  * - throws {@link TestRunTimeoutError} on a timeout, which the controller reports as `failed`;
- * - otherwise returns the run's `{ output, code }` for the adapter to parse.
+ * - otherwise returns the run's `{ output, code, strategy }` for the adapter to parse.
  */
 export function createTestRunner(native: TestRunNative): TestRunner {
   return async (command: TestCommand, signal: AbortSignal) => {
@@ -72,7 +83,7 @@ export function createTestRunner(native: TestRunNative): TestRunner {
       if (!answer) throw new Error("The test runner returned an answer Yavin cannot read.");
       if (answer.outcome === "cancelled") throw new DOMException("Aborted", "AbortError");
       if (answer.outcome === "timedOut") throw new TestRunTimeoutError();
-      return { output: answer.output, code: answer.code };
+      return { output: answer.output, code: answer.code, strategy: answer.strategy };
     } finally {
       signal.removeEventListener("abort", onAbort);
     }

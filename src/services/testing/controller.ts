@@ -10,12 +10,15 @@ import { selectAdapter } from "./adapters.ts";
 import type { TestAdapter, TestCommand, TestSelector } from "./adapters.ts";
 import type { TestReport } from "./model.ts";
 
-/** Runs a command as argv, captures stdout, returns it with the exit code. The host injects the
- * authorized, allow-listed runner; the controller never spawns anything itself. */
+/** Runs a command as argv, captures stdout, returns it with the exit code, and — for a runner
+ * whose output format the native side had to choose (Cargo's, from the installed toolchain) —
+ * the strategy it chose, so the adapter parses what was actually produced rather than guessing.
+ * The host injects the authorized, allow-listed runner; the controller never spawns anything
+ * itself. */
 export type TestRunner = (
   command: TestCommand,
   signal: AbortSignal,
-) => Promise<{ output: string; code: number }>;
+) => Promise<{ output: string; code: number; strategy?: string }>;
 
 export type TestPhase = "idle" | "running" | "done" | "failed" | "cancelled";
 
@@ -95,9 +98,14 @@ export function createTestController(options: {
     emit({ phase: "running", error: null, generation: myGen });
     const started = now();
     try {
-      const { output, code } = await options.run(adapter.command(selector), controller.signal);
+      const { output, code, strategy } = await options.run(
+        adapter.command(selector),
+        controller.signal,
+      );
       if (myGen !== state.generation) return; // a newer run/reset superseded this one
-      const report = adapter.parse(output, now() - started);
+      // `strategy` is only ever carried, never interpreted here: it says which of a runner's
+      // output formats the native side asked for, and only the adapter knows what to do with it.
+      const report = adapter.parse(output, now() - started, strategy);
       // The runner never started the tests: it exited unhappily and said nothing a report could
       // be made of. That is a failed run, and the output is the only explanation there is -- a
       // toolchain that refused the arguments, a runner that is not installed, a configuration it

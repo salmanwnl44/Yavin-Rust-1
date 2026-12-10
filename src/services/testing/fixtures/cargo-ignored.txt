@@ -1,0 +1,35 @@
+
+running 4 tests
+test tests::networked ... ignored, needs a network
+test tests::slow ... ignored
+test math::tests::adds ... ok
+test math::tests::divides ... FAILED
+
+failures:
+
+---- math::tests::divides stdout ----
+about to divide
+
+thread 'math::tests::divides' (29984) panicked at alpha\src\lib.rs:30:13:
+assertion `left == right` failed: arithmetic is broken
+  left: 5
+ right: 6
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    math::tests::divides
+
+test result: FAILED. 1 passed; 1 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.01s
+     Running unittests src\lib.rs (target\debug\build\alpha/842c20262a6d1ef6\out\alpha-842c20262a6d1ef6.exe)
+error: test failed, to rerun pass `-p alpha --lib`
+     Running tests\cli.rs (target\debug\build\alpha/74924d42ce6685ee\out\cli-74924d42ce6685ee.exe)
+error: 1 target failed:
+    `-p alpha --lib`

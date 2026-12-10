@@ -43,8 +43,22 @@ test("a completed run returns its output and exit code and forwards the exact ar
   const { native, commands } = fakeNative(PASS);
   const run = createTestRunner(native);
   const result = await run(CMD, new AbortController().signal);
-  assert.deepEqual(result, { output: PASS.output, code: 0 });
+  assert.deepEqual(result, { output: PASS.output, code: 0, strategy: undefined });
   assert.deepEqual(commands[0], CMD, "the program + args cross the seam structurally, unjoined");
+});
+
+test("the strategy the native side chose travels with the run, when it reports one", async () => {
+  // Cargo's output format depends on the toolchain the workspace has, so the native side names
+  // the one it used; the adapter reads that instead of guessing from the text.
+  const { native } = fakeNative({ ...PASS, output: "running 0 tests", strategy: "stableText" });
+  const result = await createTestRunner(native)(CMD, new AbortController().signal);
+  assert.equal(result.strategy, "stableText");
+
+  // Anything that is not a string is no answer at all, and is dropped rather than passed on.
+  const odd = fakeNative({ ...PASS, strategy: 7 as unknown as string });
+  const dropped = await createTestRunner(odd.native)(CMD, new AbortController().signal);
+  assert.equal(dropped.strategy, undefined);
+  assert.equal(dropped.output, PASS.output, "the run's own output is still returned");
 });
 
 test("a cancelled outcome surfaces as an AbortError", async () => {

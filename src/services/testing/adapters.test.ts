@@ -84,6 +84,41 @@ test("cargo builds a minimal selector encoding (the native side rebuilds the rea
   );
 });
 
+test("the cargo strategy the native side reports chooses the parser", () => {
+  // The same two tests, as each toolchain reports them. Either strategy must produce the run's
+  // real result; parsing one with the other parser silently finds no tests at all.
+  const json = [
+    `{"reason":"build-finished","success":true}`,
+    `{ "type": "test", "name": "math::tests::adds", "event": "ok" }`,
+    `{ "type": "test", "name": "math::tests::divides", "event": "failed", "stdout": "panicked at src/math.rs:42:9" }`,
+  ].join("\n");
+  const text = [
+    "",
+    "running 2 tests",
+    "test math::tests::adds ... ok",
+    "test math::tests::divides ... FAILED",
+    "",
+    "test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+  ].join("\n");
+
+  for (const [strategy, output] of [
+    ["nightlyJson", json],
+    ["stableText", text],
+  ] as const) {
+    const report = cargoAdapter.parse(output, 10, strategy);
+    assert.equal(report.summary.passed, 1, strategy);
+    assert.equal(report.summary.failed, 1, strategy);
+  }
+  // No strategy at all is an older native side, which only ever built the JSON run.
+  assert.equal(cargoAdapter.parse(json, 10).summary.total, 2);
+
+  // A strategy this build has no parser for says so, rather than reporting an empty suite.
+  const unknown = cargoAdapter.parse(text, 10, "somethingNewer");
+  assert.equal(unknown.summary.total, 0);
+  assert.equal(unknown.compiled, false, "no results, and plainly not a passing run");
+  assert.match(unknown.diagnostics?.[0]?.message ?? "", /somethingNewer/);
+});
+
 test("selectAdapter returns the first matching adapter, or null", () => {
   assert.equal(selectAdapter(["jest.config.js"])?.id, "jest");
   assert.equal(selectAdapter(["vitest.config.ts"])?.id, "vitest");

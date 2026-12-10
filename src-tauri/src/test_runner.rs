@@ -19,6 +19,12 @@
 //!    arbitrary executable even by naming one: a path it sends is never used.
 //! 6. The run goes through the existing `capture_classified` (bounded output, deadline, cancel
 //!    flag, process-tree kill), and a native run registry (`TestRuns`) owns cancellation.
+//!
+//! One runner's *output* format is not fixed either. libtest will report in JSON, but only
+//! behind a nightly-only flag, so which flags a Cargo run may carry is a fact about the
+//! toolchain the workspace pins -- read here, once, from that workspace's own `cargo`
+//! (`cargo_strategy`), never assumed. The run tells the renderer which format it asked for
+//! (`TestStrategy`), so the parser is chosen rather than guessed at.
 
 use crate::trust::{require_trust, Trust};
 use crate::{with_workspace, Workspace};
@@ -36,7 +42,7 @@ use tauri::{AppHandle, State};
 
 /// How an adapter's renderer argv is authorized. Node runners (Vitest/Jest) share one grammar
 /// (fixed base flags + an optional file / `-t <name>`); Cargo has its own (package + test-name
-/// filter, rebuilt into the nightly libtest-JSON invocation).
+/// filter, rebuilt into the `cargo test` run the workspace's own toolchain can actually report).
 #[derive(PartialEq, Eq)]
 enum Grammar {
     Node,
@@ -121,6 +127,12 @@ pub struct TestRunOutput {
     pub output: String,
     pub code: i32,
     pub root: String,
+    /// Which of a runner's output formats this run was asked for, where there was a choice --
+    /// Cargo's, because libtest's JSON needs a nightly toolchain. The renderer reads it to pick a
+    /// parser instead of guessing from the text, so adding a format later cannot make an older
+    /// renderer silently misread one. Absent for every runner with a single format.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strategy: Option<TestStrategy>,
 }
 
 #[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +141,36 @@ pub enum TestOutcome {
     Completed,
     Cancelled,
     TimedOut,
+}
+
+/// How a Cargo run is asked to report its results, chosen from the toolchain the workspace
+/// actually has.
+///
+/// libtest can emit machine-readable JSON, but only behind `-Z unstable-options`, which a stable
+/// or beta toolchain refuses outright -- the whole run then ends with `the option 'Z' is only
+/// accepted on the nightly compiler` and not one test result. Stable is what this repository
+/// pins, what its CI installs and what nearly every user has, so the human output every
+/// toolchain prints is the ordinary path here and the JSON is the special case.
+#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum TestStrategy {
+    /// `-- -Z unstable-options --format json --report-time`: libtest's JSON events, nightly only.
+    NightlyJson,
+    /// libtest's ordinary human output, which every toolchain prints.
+    StableText,
+}
+
+impl TestStrategy {
+    /// Which of the run's streams the renderer's parser needs. libtest's JSON is a stream of its
+    /// own on standard output, but its human output arrives split: the results on standard
+    /// output, Cargo's own `Running` / `Doc-tests` target headers and its compiler errors on
+    /// standard error, and a text report is wrong without both.
+    fn collected(self) -> Collected<'static> {
+        match self {
+            TestStrategy::NightlyJson => Collected::Stream,
+            TestStrategy::StableText => Collected::BothStreams,
+        }
+    }
 }
 
 /// One in-flight run, owned by the workspace that started it.
@@ -298,9 +340,12 @@ fn is_cargo_ident(name: &str) -> bool {
 ///   `[--exact <full name>]`  -> exactly one test by its `module::name` path
 /// A `-p` package may precede a filter. Everything else is rejected. The filter/test name is
 /// **opaque** -- one argv element, never inspected or split -- and no file path is ever accepted,
-/// so Cargo has no path-traversal surface. The rebuilt command is the nightly libtest-JSON run:
-/// `cargo test (--workspace|-p <pkg>) --no-fail-fast --message-format json [<filter>] -- \
-///  -Z unstable-options --format json --report-time [--exact]`.
+/// so Cargo has no path-traversal surface. The rebuilt command depends on the `strategy` the
+/// workspace's own toolchain permits (`cargo_strategy`):
+/// - `StableText`: `cargo test (--workspace|-p <pkg>) --no-fail-fast [<filter>] [-- --exact]`
+/// - `NightlyJson`: the same with `--message-format json` and
+///   `-- -Z unstable-options --format json --report-time [--exact]`
+///
 /// A Cargo test filter, which is a positional and so has no `--flag=value` form to be
 /// unambiguous in: one that begins with a dash would be read as a flag, by Cargo or by the
 /// test binary, so it is refused with a reason rather than quietly meaning something else.
@@ -313,7 +358,7 @@ fn dashless(value: &str) -> Result<&str, String> {
     Ok(value)
 }
 
-fn authorize_cargo(args: &[String]) -> Result<Vec<String>, String> {
+fn authorize_cargo(args: &[String], strategy: TestStrategy) -> Result<Vec<String>, String> {
     let mut rest = args;
     let mut package: Option<&str> = None;
     if let [flag, pkg, tail @ ..] = rest {
@@ -353,30 +398,119 @@ fn authorize_cargo(args: &[String]) -> Result<Vec<String>, String> {
         None => argv.push("--workspace".to_string()),
     }
     argv.push("--no-fail-fast".to_string());
-    argv.push("--message-format".to_string());
-    argv.push("json".to_string());
+    if strategy == TestStrategy::NightlyJson {
+        // Build messages as JSON, so a compile error arrives as a diagnostic with its own span
+        // rather than as rendered text. The text run leaves them human, which is what the stable
+        // parser reads.
+        argv.push("--message-format".to_string());
+        argv.push("json".to_string());
+    }
     if let Some(value) = filter {
         argv.push(value.to_string()); // the test-name filter: one opaque argv element
     }
     // Everything after `--` is handed to the test binary (libtest). The JSON formatter and
-    // per-test timing are nightly-only (`-Z unstable-options`); on a stable toolchain Cargo
-    // rejects the flag, which surfaces as a clear run error rather than wrong results.
-    argv.extend(
-        [
-            "--",
-            "-Z",
-            "unstable-options",
-            "--format",
-            "json",
-            "--report-time",
-        ]
-        .iter()
-        .map(|s| s.to_string()),
-    );
-    if exact {
-        argv.push("--exact".to_string());
+    // per-test timing are nightly-only (`-Z unstable-options`): a stable or beta libtest refuses
+    // the flag and the whole run ends without a single result, so they are asked for only where
+    // they are accepted.
+    match strategy {
+        TestStrategy::NightlyJson => {
+            argv.extend(
+                [
+                    "--",
+                    "-Z",
+                    "unstable-options",
+                    "--format",
+                    "json",
+                    "--report-time",
+                ]
+                .iter()
+                .map(|s| s.to_string()),
+            );
+            if exact {
+                argv.push("--exact".to_string());
+            }
+        }
+        TestStrategy::StableText => {
+            // `--exact` is libtest's, not Cargo's, so it still needs the `--` in front of it.
+            if exact {
+                argv.push("--".to_string());
+                argv.push("--exact".to_string());
+            }
+        }
     }
     Ok(argv)
+}
+
+/// How long the one-off `cargo -V` probe may take. Generous: it is one short process, but the
+/// first `cargo` of a session on Windows can be slow, and a rustup shim may have a toolchain to
+/// download before it can answer.
+const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The strategy settled on for each workspace root, worked out once per root and kept. Probing is
+/// a process start, and the Test Explorer would otherwise pay for one on every run; a toolchain
+/// does not change under a workspace while the window is open. Small and bounded, because a
+/// session can open many folders.
+static CARGO_STRATEGIES: Mutex<Vec<(PathBuf, TestStrategy)>> = Mutex::new(Vec::new());
+
+/// The most roots remembered at once; past it the oldest answer is dropped and re-probed if that
+/// folder is used again.
+const MAX_REMEMBERED_STRATEGIES: usize = 16;
+
+fn strategies() -> std::sync::MutexGuard<'static, Vec<(PathBuf, TestStrategy)>> {
+    CARGO_STRATEGIES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Which output strategy `root`'s own Cargo can actually produce, asked once and remembered.
+fn cargo_strategy(program: &Path, root: &Path) -> TestStrategy {
+    if let Some((_, strategy)) = strategies().iter().find(|(known, _)| known == root) {
+        return *strategy;
+    }
+    let strategy = probe_cargo_strategy(program, root);
+    let mut known = strategies();
+    if !known.iter().any(|(path, _)| path == root) {
+        if known.len() >= MAX_REMEMBERED_STRATEGIES {
+            known.remove(0);
+        }
+        known.push((root.to_path_buf(), strategy));
+    }
+    strategy
+}
+
+/// Ask Cargo what it is. Run **in the workspace**, so rustup's shim honours the
+/// `rust-toolchain.toml` the project pins: the toolchain a run will really use is that one, not
+/// whichever the machine defaults to. Through the same bounded, lock-taking capture every other
+/// process here goes through.
+fn probe_cargo_strategy(program: &Path, root: &Path) -> TestStrategy {
+    let mut command = Command::new(program);
+    command.current_dir(root).arg("-V");
+    let Ok(out) = capture_classified(
+        command,
+        None,
+        Arc::new(AtomicBool::new(false)),
+        VERSION_PROBE_TIMEOUT,
+    ) else {
+        // A probe that could not run tells us nothing, and the format that works everywhere is
+        // the right thing not to know.
+        return TestStrategy::StableText;
+    };
+    let said = if out.stdout.trim().is_empty() {
+        out.stderr
+    } else {
+        out.stdout
+    };
+    strategy_for_version(&said)
+}
+
+/// Read `cargo -V`: `cargo 1.102.0-nightly (c07ac2c4d 2026-11-06)` accepts `-Z`, `cargo 1.100.0
+/// (3acc79c0c 2026-11-05)` does not. A `-dev` build is a compiler built from its own source tree
+/// and accepts it too. Beta, stable, and anything unreadable do not.
+fn strategy_for_version(version: &str) -> TestStrategy {
+    let line = version.lines().next().unwrap_or_default();
+    if line.contains("-nightly") || line.contains("-dev") {
+        TestStrategy::NightlyJson
+    } else {
+        TestStrategy::StableText
+    }
 }
 
 // --- Cargo test-executable resolution (WS6 Part 3, for Rust debugging) ---------------------------
@@ -717,9 +851,37 @@ fn report_in(folder: PathBuf) -> Option<PathBuf> {
     Some(folder.join("report.json"))
 }
 
+/// Where a run's report is, which is not the same for every runner.
+#[derive(Clone, Copy)]
+enum Collected<'a> {
+    /// Standard output when it has anything, else standard error -- so a run that printed only a
+    /// reason still surfaces it. Every JSON reporter.
+    Stream,
+    /// A file the runner writes its report to (pytest's `json-report` plugin).
+    File(&'a Path),
+    /// Both streams, standard output first. Cargo's human test output is on standard output while
+    /// its own `Running` / `Doc-tests` headers and its compiler errors are on standard error, and
+    /// a report built from either alone is missing something: the targets, or the build failure.
+    /// Cargo runs test binaries one at a time and neither stream reorders itself, so the parser
+    /// can still pair the k-th header with the k-th suite.
+    BothStreams,
+}
+
+/// Cargo's two streams as one document: standard output, then standard error. Not interleaved --
+/// they were captured apart -- but each in its own order, which is all the parser needs.
+fn join_streams(stdout: &str, stderr: &str) -> String {
+    if stdout.trim().is_empty() {
+        return stderr.to_string();
+    }
+    if stderr.trim().is_empty() {
+        return stdout.to_string();
+    }
+    let head = stdout.trim_end_matches(['\n', '\r']);
+    format!("{head}\n{stderr}")
+}
+
 /// Run a resolved program with an authorized argv in `root`, honouring the cancel flag and the
-/// deadline. The JSON report is on stdout for most runners (stdout returned when non-empty, else
-/// stderr so a failed run still surfaces its reason); pytest instead writes it to `result_file`.
+/// deadline. Where the run's report is depends on the runner, which `collected` says.
 fn execute(
     program: &Path,
     root: &Path,
@@ -727,7 +889,7 @@ fn execute(
     cancel: Arc<AtomicBool>,
     timeout: Duration,
     adapter_id: &str,
-    result_file: Option<&Path>,
+    collected: Collected<'_>,
 ) -> Result<TestRunOutput, String> {
     let mut command = Command::new(program);
     command.current_dir(root).args(argv);
@@ -737,6 +899,10 @@ fn execute(
     // run's output when present. A clean-up removes it whatever the outcome. When it is absent
     // (the plugin is missing, the run was cancelled), the process's own stdout/stderr is used, so
     // the reason — e.g. "unrecognized arguments: --json-report" — still reaches the parser.
+    let result_file = match collected {
+        Collected::File(path) => Some(path),
+        Collected::Stream | Collected::BothStreams => None,
+    };
     let from_file = result_file.and_then(|path| {
         let contents = std::fs::read_to_string(path).ok();
         let _ = std::fs::remove_file(path);
@@ -748,11 +914,14 @@ fn execute(
     });
     match answer {
         Ok(out) => {
-            let output = from_file.unwrap_or_else(|| {
-                if out.stdout.trim().is_empty() {
-                    out.stderr
-                } else {
-                    out.stdout
+            let output = from_file.unwrap_or_else(|| match collected {
+                Collected::BothStreams => join_streams(&out.stdout, &out.stderr),
+                Collected::Stream | Collected::File(_) => {
+                    if out.stdout.trim().is_empty() {
+                        out.stderr
+                    } else {
+                        out.stdout
+                    }
                 }
             });
             Ok(TestRunOutput {
@@ -760,6 +929,7 @@ fn execute(
                 output,
                 code: out.code,
                 root: root_str,
+                strategy: None,
             })
         }
         Err(CaptureError::Cancelled) => Ok(TestRunOutput {
@@ -767,12 +937,14 @@ fn execute(
             output: String::new(),
             code: -1,
             root: root_str,
+            strategy: None,
         }),
         Err(CaptureError::TimedOut) => Ok(TestRunOutput {
             outcome: TestOutcome::TimedOut,
             output: String::new(),
             code: -1,
             root: root_str,
+            strategy: None,
         }),
         Err(CaptureError::Failed(error)) => Err(format!("Could not run {adapter_id}: {error}")),
     }
@@ -796,14 +968,20 @@ pub async fn run_test(
 
     // Resolve the workspace root and authorize+rebuild the argv in one borrow of the manager. Node
     // runners validate a file selector for containment against the very root the run will use;
-    // Cargo's grammar takes no path, so it needs no containment step.
-    let (root, argv, result_file) = with_workspace(&state, |manager| {
+    // Cargo's grammar takes no path, so it needs no containment step -- and its argv depends on
+    // which toolchain the workspace has, which cannot be asked until `cargo` itself is resolved,
+    // so Cargo alone is authorized below instead of here.
+    let (root, prepared, result_file) = with_workspace(&state, |manager| {
         let root = manager.root().to_path_buf();
         let validate = |file: &str| manager.validate_path(file).map(plain_selector);
-        let (argv, result_file): (Vec<String>, Option<PathBuf>) = match adapter_def.grammar {
-            Grammar::Node => (authorize_args(adapter_def.base, &args, validate)?, None),
-            Grammar::Cargo => (authorize_cargo(&args)?, None),
-            Grammar::Playwright => (authorize_playwright(&args, validate)?, None),
+        let (argv, result_file): (Option<Vec<String>>, Option<PathBuf>) = match adapter_def.grammar
+        {
+            Grammar::Node => (
+                Some(authorize_args(adapter_def.base, &args, validate)?),
+                None,
+            ),
+            Grammar::Cargo => (None, None),
+            Grammar::Playwright => (Some(authorize_playwright(&args, validate)?), None),
             Grammar::Pytest => {
                 // Fixed JSON-report base; the plugin writes to a native temp file we read back.
                 // No folder of its own: the run goes ahead and its output is read from the
@@ -823,7 +1001,7 @@ pub async fn run_test(
                     argv.push("--".to_string());
                     argv.extend(selectors);
                 }
-                (argv, report)
+                (Some(argv), report)
             }
         };
         Ok((root, argv, result_file))
@@ -852,6 +1030,19 @@ pub async fn run_test(
         })?,
     };
 
+    // Cargo's argv is built now: which flags libtest will accept is a fact about the toolchain
+    // this workspace pins, and finding that out means running the very `cargo` just resolved.
+    let (argv, strategy) = match adapter_def.grammar {
+        Grammar::Cargo => {
+            let strategy = cargo_strategy(&program, &root);
+            (authorize_cargo(&args, strategy)?, Some(strategy))
+        }
+        _ => (
+            prepared.expect("every grammar but Cargo authorizes its argv above"),
+            None,
+        ),
+    };
+
     // Register (bounds concurrency; supersedes any run this workspace already has going).
     let admission = runs.register(&root);
     if !admission.admitted {
@@ -865,6 +1056,11 @@ pub async fn run_test(
     let adapter_id = adapter.clone();
     let run_root = root.clone();
     let finished = tauri::async_runtime::spawn_blocking(move || {
+        let collected = match (result_file.as_deref(), strategy) {
+            (Some(path), _) => Collected::File(path),
+            (None, Some(strategy)) => strategy.collected(),
+            (None, None) => Collected::Stream,
+        };
         execute(
             &program,
             &run_root,
@@ -872,7 +1068,7 @@ pub async fn run_test(
             cancel,
             TEST_TIMEOUT,
             &adapter_id,
-            result_file.as_deref(),
+            collected,
         )
     })
     .await
@@ -881,7 +1077,11 @@ pub async fn run_test(
     // Deregister this run by its own id, whatever the outcome, so it can no longer be cancelled;
     // a newer run that superseded it keeps its own registration.
     runs.deregister(id);
-    finished?
+    // The strategy goes back with the run: the renderer picks its parser from it rather than
+    // guessing at the text, so a format added here later cannot be misread as an older one.
+    let mut output = finished??;
+    output.strategy = strategy;
+    Ok(output)
 }
 
 /// Stop the calling workspace's test run(s). Idempotent, ownership-scoped, and harmless when none
@@ -954,6 +1154,13 @@ mod tests {
 
     fn args(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// `authorize_cargo` for the tests about its **grammar**, which the chosen strategy cannot
+    /// change: a selector is accepted or refused on its own terms, and only the argv built from
+    /// an accepted one differs. The ordinary toolchain's strategy stands in.
+    fn cargo_argv(parts: &[&str]) -> Result<Vec<String>, String> {
+        authorize_cargo(&args(parts), TestStrategy::StableText)
     }
 
     #[test]
@@ -1093,14 +1300,14 @@ mod tests {
         // Cargo: a filter is a positional, with no unambiguous form -- so it is refused, and the
         // message says why rather than leaving Cargo to read it as a flag.
         for flag in ["--filter", "--exact"] {
-            let refused = authorize_cargo(&args(&[flag, dashed])).unwrap_err();
+            let refused = cargo_argv(&[flag, dashed]).unwrap_err();
             assert!(
                 refused.contains("begins with a dash"),
                 "unexpected message: {refused}"
             );
         }
         // An ordinary filter is still accepted.
-        assert!(authorize_cargo(&args(&["--filter", "adds"])).is_ok());
+        assert!(cargo_argv(&["--filter", "adds"]).is_ok());
 
         // pytest: selectors follow `--`, so one is read as a selector whatever it looks like.
         let selectors = authorize_pytest(&args(&["--file", "tests/test_a.py"]), ok_validate)
@@ -1110,8 +1317,10 @@ mod tests {
 
     #[test]
     fn authorize_cargo_builds_the_nightly_json_run_for_all_filter_and_exact() {
+        let nightly =
+            |parts: &[&str]| authorize_cargo(&args(parts), TestStrategy::NightlyJson).unwrap();
         // Whole workspace.
-        let all = authorize_cargo(&[]).unwrap();
+        let all = nightly(&[]);
         assert_eq!(all[0], "test");
         assert!(all.contains(&"--workspace".to_string()));
         assert!(all.contains(&"--message-format".to_string()) && all.contains(&"json".to_string()));
@@ -1130,15 +1339,155 @@ mod tests {
         );
 
         // A module filter is one positional argument before `--`.
-        let filtered = authorize_cargo(&args(&["--filter", "math::tests"])).unwrap();
+        let filtered = nightly(&["--filter", "math::tests"]);
         let dashes = filtered.iter().position(|a| a == "--").unwrap();
         assert_eq!(filtered[dashes - 1], "math::tests");
         assert!(!filtered.contains(&"--exact".to_string()));
 
         // An exact case adds `--exact` after the libtest tail.
-        let exact = authorize_cargo(&args(&["--exact", "math::tests::adds"])).unwrap();
+        let exact = nightly(&["--exact", "math::tests::adds"]);
         assert_eq!(exact.last().unwrap(), "--exact");
         assert!(exact.contains(&"math::tests::adds".to_string()));
+    }
+
+    #[test]
+    fn authorize_cargo_asks_a_stable_toolchain_for_nothing_it_would_refuse() {
+        // The whole point: `-Z unstable-options` is what a stable or beta libtest throws the run
+        // out over, and `--format json` goes with it. Neither may appear anywhere in a stable
+        // argv -- not the flag, not the word.
+        let all = authorize_cargo(&[], TestStrategy::StableText).unwrap();
+        assert_eq!(all, args(&["test", "--workspace", "--no-fail-fast"]));
+
+        let filtered = authorize_cargo(
+            &args(&["-p", "ide_core", "--filter", "math::tests"]),
+            TestStrategy::StableText,
+        )
+        .unwrap();
+        assert_eq!(
+            filtered,
+            args(&["test", "-p", "ide_core", "--no-fail-fast", "math::tests"])
+        );
+
+        // One exact case: `--exact` is libtest's flag, so it still needs its `--`.
+        let exact = authorize_cargo(
+            &args(&["--exact", "math::tests::adds"]),
+            TestStrategy::StableText,
+        )
+        .unwrap();
+        assert_eq!(
+            exact,
+            args(&[
+                "test",
+                "--workspace",
+                "--no-fail-fast",
+                "math::tests::adds",
+                "--",
+                "--exact"
+            ])
+        );
+
+        for argv in [all, filtered, exact] {
+            assert!(
+                !argv
+                    .iter()
+                    .any(|a| a == "-Z" || a == "unstable-options" || a == "--format"),
+                "a stable run must not carry a nightly-only flag: {argv:?}"
+            );
+            // Human build errors, not JSON ones: the text parser reads rustc's rendered blocks.
+            assert!(
+                !argv.contains(&"--message-format".to_string()),
+                "a stable run leaves Cargo's messages human: {argv:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_strategy_follows_what_cargo_says_it_is() {
+        // Real `cargo -V` lines. Only a nightly (or a compiler built from source) accepts `-Z`.
+        for (version, want) in [
+            (
+                "cargo 1.102.0-nightly (c07ac2c4d 2026-11-06)\n",
+                TestStrategy::NightlyJson,
+            ),
+            ("cargo 1.101.0-dev\n", TestStrategy::NightlyJson),
+            (
+                "cargo 1.100.0 (3acc79c0c 2026-11-05)\n",
+                TestStrategy::StableText,
+            ),
+            (
+                "cargo 1.101.0-beta.3 (deadbeef 2026-11-20)\n",
+                TestStrategy::StableText,
+            ),
+            ("", TestStrategy::StableText),
+            ("not a version at all", TestStrategy::StableText),
+        ] {
+            assert_eq!(
+                strategy_for_version(version),
+                want,
+                "cargo -V said {version:?}"
+            );
+        }
+        // A `-nightly` further down the output (a warning quoting it, say) is not the answer.
+        assert_eq!(
+            strategy_for_version("cargo 1.100.0 (3acc79c0c 2026-11-05)\nwarning: try -nightly\n"),
+            TestStrategy::StableText
+        );
+    }
+
+    #[test]
+    fn a_run_carries_its_strategy_to_the_renderer_under_the_name_the_parser_switches_on() {
+        // The renderer picks its parser from this word rather than sniffing the text, so the
+        // word itself is the contract (`adapters.ts`).
+        let out = |strategy| TestRunOutput {
+            outcome: TestOutcome::Completed,
+            output: String::new(),
+            code: 0,
+            root: "/w".to_string(),
+            strategy,
+        };
+        let text = serde_json::to_value(out(Some(TestStrategy::StableText))).unwrap();
+        assert_eq!(text["strategy"], "stableText");
+        let json = serde_json::to_value(out(Some(TestStrategy::NightlyJson))).unwrap();
+        assert_eq!(json["strategy"], "nightlyJson");
+        // A runner with one output format says nothing, rather than naming a strategy that would
+        // mean something to the parser.
+        let silent = serde_json::to_value(out(None)).unwrap();
+        assert!(
+            silent.get("strategy").is_none(),
+            "no strategy at all: {silent}"
+        );
+    }
+
+    #[test]
+    fn each_strategy_collects_the_streams_its_parser_needs() {
+        // libtest's JSON is one stream; its human output is split across both, and a text report
+        // without standard error has no target headers and no build errors at all.
+        assert!(matches!(
+            TestStrategy::NightlyJson.collected(),
+            Collected::Stream
+        ));
+        assert!(matches!(
+            TestStrategy::StableText.collected(),
+            Collected::BothStreams
+        ));
+        // Joined in each stream's own order, standard output first, with one break between.
+        assert_eq!(
+            join_streams(
+                "running 1 test\ntest a ... ok\n",
+                "     Running unittests src/lib.rs\n"
+            ),
+            "running 1 test\ntest a ... ok\n     Running unittests src/lib.rs\n"
+        );
+        // A build failure prints nothing on standard output, and must not come back as a blank
+        // run with the reason thrown away.
+        assert_eq!(
+            join_streams("", "error[E0425]: cannot find value `x`\n"),
+            "error[E0425]: cannot find value `x`\n"
+        );
+        assert_eq!(
+            join_streams("running 0 tests\n", "   "),
+            "running 0 tests\n"
+        );
     }
 
     #[cfg(windows)]
@@ -1167,20 +1516,20 @@ mod tests {
 
     #[test]
     fn authorize_cargo_accepts_a_validated_package_and_rejects_a_bad_one() {
-        let ok = authorize_cargo(&args(&["-p", "ide-workspace"])).unwrap();
+        let ok = cargo_argv(&["-p", "ide-workspace"]).unwrap();
         assert!(ok.windows(2).any(|w| w == ["-p", "ide-workspace"]));
         assert!(
             !ok.contains(&"--workspace".to_string()),
             "a package replaces --workspace"
         );
         // A package may precede a filter.
-        let combined = authorize_cargo(&args(&["-p", "ide_core", "--exact", "m::t"])).unwrap();
+        let combined = cargo_argv(&["-p", "ide_core", "--exact", "m::t"]).unwrap();
         assert!(combined.windows(2).any(|w| w == ["-p", "ide_core"]));
         assert!(combined.contains(&"m::t".to_string()));
         // Path traversal, shell metacharacters and spaces are not valid package names.
         for bad in ["../evil", "a/b", "a;b", "a b", "a&b", ".."] {
             assert!(
-                authorize_cargo(&args(&["-p", bad])).is_err(),
+                cargo_argv(&["-p", bad]).is_err(),
                 "package {bad:?} must be rejected"
             );
         }
@@ -1188,18 +1537,18 @@ mod tests {
 
     #[test]
     fn authorize_cargo_rejects_unknown_tokens_and_extra_arguments() {
-        assert!(authorize_cargo(&args(&["--nocapture"])).is_err());
+        assert!(cargo_argv(&["--nocapture"]).is_err());
         assert!(
-            authorize_cargo(&args(&["--filter"])).is_err(),
+            cargo_argv(&["--filter"]).is_err(),
             "a bare flag with no value"
         );
         assert!(
-            authorize_cargo(&args(&["--filter", "a", "b"])).is_err(),
+            cargo_argv(&["--filter", "a", "b"]).is_err(),
             "trailing junk"
         );
-        assert!(authorize_cargo(&args(&["-p", "pkg", "-p", "other"])).is_err());
+        assert!(cargo_argv(&["-p", "pkg", "-p", "other"]).is_err());
         assert!(
-            authorize_cargo(&args(&["--", "-Z", "unstable-options"])).is_err(),
+            cargo_argv(&["--", "-Z", "unstable-options"]).is_err(),
             "no raw passthrough"
         );
     }
@@ -1207,7 +1556,7 @@ mod tests {
     #[test]
     fn a_cargo_test_filter_with_shell_metacharacters_stays_one_argv_element() {
         let evil = r#"mod::"; rm -rf / #`$(id)"#;
-        let argv = authorize_cargo(&args(&["--exact", evil])).unwrap();
+        let argv = cargo_argv(&["--exact", evil]).unwrap();
         assert_eq!(argv.iter().filter(|a| a.as_str() == evil).count(), 1);
         assert!(!argv.iter().any(|a| a.contains("rm -rf") && a != evil));
     }
@@ -1643,7 +1992,7 @@ mod real_tests {
             cancel,
             timeout,
             "vitest",
-            None,
+            Collected::Stream,
         )
         .expect("fixture runs")
     }
@@ -1753,7 +2102,7 @@ mod real_tests {
             Arc::new(AtomicBool::new(false)),
             Duration::from_secs(5),
             "vitest",
-            None,
+            Collected::Stream,
         )
         .unwrap_err();
         assert!(error.contains("Could not run vitest"), "{error}");
@@ -1803,7 +2152,7 @@ mod real_tests {
             Arc::new(AtomicBool::new(false)),
             TEST_TIMEOUT,
             "pytest",
-            Some(&report),
+            Collected::File(&report),
         )
         .expect("runs");
         assert_eq!(out.outcome, TestOutcome::Completed);
@@ -1831,6 +2180,7 @@ mod real_tests {
             2,
             0,
         );
+        let absent = dir.join("does-not-exist.json");
         let out = execute(
             &program,
             &dir,
@@ -1838,7 +2188,7 @@ mod real_tests {
             Arc::new(AtomicBool::new(false)),
             TEST_TIMEOUT,
             "pytest",
-            Some(&dir.join("does-not-exist.json")),
+            Collected::File(&absent),
         )
         .expect("runs");
         assert_eq!(out.outcome, TestOutcome::Completed);
@@ -1867,32 +2217,64 @@ mod real_tests {
         }
     }
 
-    /// Whether a nightly Cargo toolchain is present (libtest JSON is nightly-only). Probed with a
-    /// short `cargo +nightly --version`; absence is the expected case on a stable CI.
-    fn nightly_cargo_available() -> bool {
-        Command::new("cargo")
-            .args(["+nightly", "--version"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+    #[test]
+    fn the_toolchain_probe_reads_a_real_cargo_version_and_is_asked_only_once() {
+        // A fixture script standing in for `cargo`, printing a version of our choosing: the
+        // nightly branch is testable on a machine with no nightly installed, and the stable one
+        // on a machine that has one.
+        for (name, version, want) in [
+            (
+                "cargonightly",
+                "cargo 1.102.0-nightly (c07ac2c4d 2026-11-06)",
+                TestStrategy::NightlyJson,
+            ),
+            (
+                "cargostable",
+                "cargo 1.100.0 (3acc79c0c 2026-11-05)",
+                TestStrategy::StableText,
+            ),
+        ] {
+            let (program, dir) = fixture(name, version, "", 0, 0);
+            assert_eq!(
+                probe_cargo_strategy(&program, &dir),
+                want,
+                "the probe read {version:?}"
+            );
+            // Asked once per workspace and remembered: the answer survives the program going
+            // away, so the Test Explorer does not start a process on every run.
+            let first = cargo_strategy(&program, &dir);
+            assert_eq!(first, want);
+            std::fs::remove_file(&program).unwrap();
+            assert_eq!(cargo_strategy(&program, &dir), first, "cached per root");
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[test]
-    fn level_c_real_cargo_runs_a_fixture_crate_when_nightly_is_available() {
-        // Level C for Cargo: a tiny crate with one passing and one failing test, compiled and run
-        // through the real authorized argv and parsed natively-equivalently. libtest JSON needs a
-        // nightly toolchain; when none is installed (the stable default here) this reports the skip
-        // rather than passing silently. No download: the crate has no dependencies.
-        if !nightly_cargo_available() {
-            eprintln!(
-                "LEVEL C (cargo) SKIPPED: no nightly Cargo toolchain; libtest JSON is \
-                 nightly-only. The Cargo path is verified by the libtest-JSON parser tests \
-                 (cargoJson.test.ts) and Level A authorization (authorize_cargo)."
-            );
+    fn a_cargo_that_cannot_be_asked_its_version_is_treated_as_stable() {
+        // The one safe answer when nothing is known: the output format every toolchain prints.
+        let (program, dir) = fixture("cargobroken", "", "not a cargo at all", 9, 0);
+        assert_eq!(
+            probe_cargo_strategy(&program, &dir),
+            TestStrategy::StableText
+        );
+        let gone = dir.join("no-such-cargo");
+        assert_eq!(probe_cargo_strategy(&gone, &dir), TestStrategy::StableText);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn level_c_real_cargo_runs_a_fixture_crate_on_the_installed_toolchain() {
+        // Level C for Cargo, and the test this issue turns on: a tiny crate with one passing, one
+        // failing and one ignored test, compiled and run through the **real** authorized argv for
+        // whichever toolchain this machine has. The fixture lives under the repository's own
+        // `target/`, so rustup honours the repository's `rust-toolchain.toml` and this exercises
+        // the stable path here and in CI alike. No download: the crate has no dependencies.
+        let Some(cargo) = resolve_program("cargo", false, Path::new("."), std::env::var_os("PATH"))
+        else {
+            eprintln!("LEVEL C (cargo) SKIPPED: cargo is not installed.");
             return;
-        }
+        };
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("target")
             .join(format!("testrun-cargo-{}", std::process::id()));
@@ -1912,26 +2294,54 @@ mod real_tests {
              #[test]\n#[ignore]\nfn skipped() {}\n",
         )
         .unwrap();
-        // The real authorized argv, but pinned to +nightly so libtest accepts `--format json`.
-        let mut argv = vec!["+nightly".to_string()];
-        argv.extend(authorize_cargo(&[]).unwrap());
+        let strategy = cargo_strategy(&cargo, &dir);
+        let argv = authorize_cargo(&[], strategy).unwrap();
         let out = execute(
-            Path::new("cargo"),
+            &cargo,
             &dir,
             &argv,
             Arc::new(AtomicBool::new(false)),
             Duration::from_secs(300),
             "cargo",
-            None,
+            strategy.collected(),
         )
         .expect("cargo runs");
         assert_eq!(out.outcome, TestOutcome::Completed);
-        assert!(
-            out.output.contains("\"type\":\"test\"") || out.output.contains("\"type\": \"test\""),
-            "libtest JSON was produced: {}",
-            out.output
-        );
-        eprintln!("LEVEL C (cargo): ran a real nightly Cargo test and got libtest JSON.");
+        match strategy {
+            TestStrategy::StableText => {
+                // All three states, in libtest's own words, and the one line that pins all three
+                // at once. A run that `-Z unstable-options` had refused reaches none of this.
+                for expected in [
+                    "test passes ... ok",
+                    "test fails ... FAILED",
+                    "test skipped ... ignored",
+                    "1 passed; 1 failed; 1 ignored",
+                ] {
+                    assert!(
+                        out.output.contains(expected),
+                        "stable libtest text is missing {expected:?}: {}",
+                        out.output
+                    );
+                }
+                // Cargo's own target header is on standard error; the parser needs it, so the
+                // run's output must carry both streams.
+                assert!(
+                    out.output.contains("Running unittests"),
+                    "standard error was joined on: {}",
+                    out.output
+                );
+                eprintln!("LEVEL C (cargo): ran a real stable Cargo test and got libtest text.");
+            }
+            TestStrategy::NightlyJson => {
+                assert!(
+                    out.output.contains("\"type\":\"test\"")
+                        || out.output.contains("\"type\": \"test\""),
+                    "libtest JSON was produced: {}",
+                    out.output
+                );
+                eprintln!("LEVEL C (cargo): ran a real nightly Cargo test and got libtest JSON.");
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1967,7 +2377,7 @@ mod real_tests {
             Arc::new(AtomicBool::new(false)),
             Duration::from_secs(300),
             "cargo",
-            None,
+            Collected::Stream,
         )
         .expect("cargo runs");
         assert_eq!(
@@ -2051,7 +2461,7 @@ mod real_tests {
             Arc::new(AtomicBool::new(false)),
             Duration::from_secs(120),
             "playwright",
-            None,
+            Collected::Stream,
         )
         .expect("playwright runs");
         assert_eq!(out.outcome, TestOutcome::Completed);
