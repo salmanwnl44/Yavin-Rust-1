@@ -2202,6 +2202,20 @@ impl ExtensionService {
         self.safe_mode.load(Ordering::SeqCst)
     }
 
+    /// Nothing an extension asks for is allowed while safe mode is on (SEC-04). Loading a copy
+    /// was already refused, but an extension already running when it was turned on went on
+    /// asking: the window is what stops the host, and until it does -- or if it never does --
+    /// every request is refused here, which is what "no extension code runs" has to mean.
+    fn refuse_in_safe_mode(&self, id: &str) -> Result<(), Denial> {
+        if !self.safe_mode() {
+            return Ok(());
+        }
+        Err(Denial::new(
+            "SafeMode",
+            format!("safe mode is on: {id} is allowed nothing until it is turned off."),
+        ))
+    }
+
     /// Turns safe mode on or off (for this run of Yavin). On, no extension code loads; what is
     /// enabled, installed, granted or signed is untouched.
     pub fn set_safe_mode(&self, on: bool) {
@@ -2495,6 +2509,7 @@ impl ExtensionService {
             .inventory
             .as_ref()
             .ok_or_else(|| Denial::new("InventoryUnavailable", "The inventory is not read."))?;
+        self.refuse_in_safe_mode(&copy.id)?;
         authorize_in(inv, copy, Some(crate::extension_permissions::SECRETS))?;
         let profile = inv.profiles.active.clone();
         // `inner` stays held until the operation is done (see above).
@@ -2889,6 +2904,7 @@ impl ExtensionService {
     /// it and it is granted for that very copy. From the inventory in memory, so a revocation,
     /// a disable or an update holds for the next request.
     pub fn authorize(&self, copy: &HostCopy, capability: Option<&str>) -> Result<(), Denial> {
+        self.refuse_in_safe_mode(&copy.id)?;
         let (inner, _) = self
             .lock()
             .map_err(|why| Denial::new("InventoryUnavailable", why))?;
