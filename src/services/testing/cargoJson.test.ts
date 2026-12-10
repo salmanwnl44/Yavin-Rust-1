@@ -104,6 +104,9 @@ test("non-JSON noise, blank lines, and a truncated final line are tolerated", ()
   assert.equal(report.summary.passed, 1, "the one complete event parsed; the rest was skipped");
 });
 
+// The parser still says only what it saw -- nothing. Whether nothing means a project with no
+// tests or a runner that refused to run them is the controller's question, because only it
+// knows how the process exited; see `refused` in `controller.ts` (LANG-9).
 test("empty output with no build failure is an empty report, not an error", () => {
   const report = parseCargoJson("");
   assert.equal(report.summary.total, 0);
