@@ -32,6 +32,13 @@ export interface FakeServerOptions {
   badFormatEdit?: boolean;
   /** WS18: answer rename with an edit to a file outside the workspace, which the engine refuses. */
   escapingRename?: boolean;
+  /**
+   * LANG-2: the encoding this server counts a `character` in -- "utf-16" (the default and the
+   * specification's), "utf-8" (what rust-analyzer picks when it is offered) or "utf-32". Every
+   * position it sends is counted this way, so a client that assumes UTF-16 units reports the
+   * wrong column for any line holding a character outside ASCII.
+   */
+  positionEncoding?: "utf-16" | "utf-8" | "utf-32";
 }
 
 export interface FakeServerIO {
@@ -90,6 +97,18 @@ export function createFakeServer(options: FakeServerOptions, io: FakeServerIO) {
     const end = position.line + 1 < starts.length ? starts[position.line + 1] - 1 : text.length;
     return Math.min(starts[position.line] + position.character, end);
   };
+  /** How many units of the negotiated encoding `text` is (LANG-2). */
+  const unitsOf = (text: string) => {
+    const encoding = options.positionEncoding ?? "utf-16";
+    if (encoding === "utf-16") return text.length;
+    if (encoding === "utf-32") return [...text].length;
+    let bytes = 0;
+    for (const character of text) {
+      const code = character.codePointAt(0) ?? 0;
+      bytes += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
+    }
+    return bytes;
+  };
   const positionAt = (text: string, offset: number) => {
     const starts = lineStarts(text);
     let low = 0;
@@ -99,7 +118,8 @@ export function createFakeServer(options: FakeServerOptions, io: FakeServerIO) {
       if (starts[middle] <= offset) low = middle;
       else high = middle - 1;
     }
-    return { line: low, character: offset - starts[low] };
+    // The column is the line's prefix, counted the way this server says it counts.
+    return { line: low, character: unitsOf(text.slice(starts[low], offset)) };
   };
   const rangeOf = (text: string, start: number, end: number) => ({
     start: positionAt(text, start),
@@ -180,6 +200,15 @@ export function createFakeServer(options: FakeServerOptions, io: FakeServerIO) {
           {
             location: { uri: doc.uri, range: rangeOf(doc.text, 0, 0) },
             message: "Related to the start of the file",
+          },
+          // A second place, at the word itself rather than at the start of a line: its column is
+          // counted in this server's encoding like every other position it sends (LANG-2).
+          {
+            location: {
+              uri: doc.uri,
+              range: rangeOf(doc.text, match.index ?? 0, (match.index ?? 0) + 5),
+            },
+            message: "Related to the word itself",
           },
         ],
       });
@@ -289,7 +318,7 @@ export function createFakeServer(options: FakeServerOptions, io: FakeServerIO) {
   // --- Requests ----------------------------------------------------------------------------
   const capabilities = () => {
     const all: Record<string, unknown> = {
-      positionEncoding: "utf-16",
+      positionEncoding: options.positionEncoding ?? "utf-16",
       textDocumentSync: {
         openClose: true,
         change: options.syncKind ?? 2,
