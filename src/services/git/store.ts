@@ -449,7 +449,8 @@ export class RepoStore {
    * this worktree. Since only one can ever be in flight per store (`inFlight`
    * above), there is never more than one candidate to address -- no operation id
    * needs to be tracked here at all; `Repository.cancel()` addresses it by
-   * repository on the Rust side instead (see the Git Operation Engine plan).
+   * repository on the Rust side instead (see the Git Operation Engine plan), which
+   * leaves the reads running beside it alone (GIT-03).
    */
   cancel(): void {
     if (!this.inFlight) return;

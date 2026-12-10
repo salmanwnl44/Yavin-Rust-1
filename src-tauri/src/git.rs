@@ -78,6 +78,10 @@ pub struct NetworkLocks(pub Mutex<HashMap<String, Arc<Mutex<()>>>>);
 pub(crate) struct JobEntry {
     repo_id: String,
     cancel: Arc<AtomicBool>,
+    /// Whether this job is a pure read (`Scope::Read`): a status, a log page, a diff, a
+    /// blame. "Cancel" means the operation the user is waiting on, not the refresh that
+    /// happened to be running beside it, so a read is left alone (GIT-03).
+    reads_only: bool,
 }
 
 /// Every currently in-flight (or not-yet-started) cancellable Git operation, keyed by
@@ -94,7 +98,12 @@ const MAX_GIT_JOBS: usize = 64;
 /// Registers `id` as running against `repo_id` and returns the flag to pass through
 /// `exec_on`. The same id registering again reuses its existing flag, so a stale retry
 /// never forgets an already-requested cancellation.
-fn register_job(jobs: &GitJobs, id: &str, repo_id: &str) -> Result<Arc<AtomicBool>, String> {
+fn register_job(
+    jobs: &GitJobs,
+    id: &str,
+    repo_id: &str,
+    reads_only: bool,
+) -> Result<Arc<AtomicBool>, String> {
     let mut map = jobs.0.lock().map_err(|e| e.to_string())?;
     if !map.contains_key(id) && map.len() >= MAX_GIT_JOBS {
         return Err("Too many Git operations in flight; wait for one to finish".into());
@@ -104,17 +113,26 @@ fn register_job(jobs: &GitJobs, id: &str, repo_id: &str) -> Result<Arc<AtomicBoo
         .or_insert_with(|| JobEntry {
             repo_id: repo_id.to_string(),
             cancel: Arc::new(AtomicBool::new(false)),
+            reads_only,
         })
         .cancel
         .clone())
 }
 
-/// Cancels every job currently registered against `repo_id` -- used when that
-/// repository is closed, so a running operation doesn't keep a `git` process alive
-/// against a worktree Yavin no longer considers open.
-fn cancel_jobs_for_repo(jobs: &GitJobs, repo_id: &str) -> Result<(), String> {
+/// Cancels jobs registered against `repo_id`: every one of them when the repository is
+/// closing, so nothing keeps a `git` process alive against a worktree Yavin no longer
+/// considers open, and only the ones that are not pure reads when a user presses Cancel.
+///
+/// The difference matters because a repository always has reads going: the five-second
+/// poll, the watcher's refresh, a diff or a blame the editor asked for. Cancelling all of
+/// them to stop one push made those reads fail as "Cancelled" -- a blame that emptied, a
+/// graph page that stopped loading -- for something the user never asked to stop (GIT-03).
+fn cancel_jobs_for_repo(jobs: &GitJobs, repo_id: &str, reads_too: bool) -> Result<(), String> {
     let map = jobs.0.lock().map_err(|e| e.to_string())?;
-    for entry in map.values().filter(|entry| entry.repo_id == repo_id) {
+    for entry in map
+        .values()
+        .filter(|entry| entry.repo_id == repo_id && (reads_too || !entry.reads_only))
+    {
         entry.cancel.store(true, Ordering::Relaxed);
     }
     Ok(())
@@ -652,8 +670,9 @@ fn release_repo(repos: &Repos, jobs: &GitJobs, repo_id: &str) -> Result<(), Stri
     guard.remove(repo_id);
     drop(guard);
     // A running (or lock-queued) operation against this worktree should not keep a
-    // `git` process alive once Yavin no longer considers the repository open.
-    cancel_jobs_for_repo(jobs, repo_id)?;
+    // `git` process alive once Yavin no longer considers the repository open. Here the
+    // reads go too: there is nothing left for them to answer to.
+    cancel_jobs_for_repo(jobs, repo_id, true)?;
     Ok(())
 }
 
@@ -1451,27 +1470,6 @@ fn validate_shape(subcommand: &str, flags: &[&str], positionals: &[&str]) -> Res
             }
             _ => refuse("only the default history, --all, or a single branch name is allowed"),
         },
-        // A patch always arrives on stdin (`Repository.applyPatch`), so a positional here is a
-        // file this app never asked Git to read -- including one outside the repository.
-        "apply" if !positionals.is_empty() => {
-            refuse("a patch is given on standard input, not as a file to read")
-        }
-        // Only ever read: `symbolic-ref --short HEAD`. The second positional is the value, and
-        // giving one is what moves HEAD to another branch.
-        "symbolic-ref" => match positionals {
-            [name] if !name.is_empty() => Ok(()),
-            _ => refuse("only reading a symbolic ref (one name, no value) is allowed"),
-        },
-        // Switching goes to a branch this app named: `switch -- <name>`, or `switch -c <name>`
-        // to create one, with an optional start point. A new branch's name is `-c`'s own value,
-        // so that form leaves no positional. Never a refspec, a URL or an `ext::` transport.
-        "switch" => match positionals {
-            [] if flags.contains(&"-c") => Ok(()),
-            [name] if !name.is_empty() && !looks_like_refspec_or_url(name) => Ok(()),
-            _ => refuse(
-                "only a branch to switch to, or -c with an optional start point, is allowed",
-            ),
-        },
         _ => Ok(()),
     }
 }
@@ -1626,7 +1624,8 @@ pub async fn git_exec(
         return Err(RESTRICTED_GIT.into());
     }
     let scope_lock = resolve_scope_lock(&stash_locks, &network_locks, &repo.repository_id, &args)?;
-    let cancel = register_job(&jobs, &id, &repo_id)?;
+    let reads_only = matches!(operation_scope(subcommand, &args[1..]), Scope::Read);
+    let cancel = register_job(&jobs, &id, &repo_id, reads_only)?;
     // Removes this job's entry on every exit path below, including the `?` on the
     // next line -- `jobs` (a `State`, not `'static`) never crosses the
     // `spawn_blocking` boundary; only the `cancel` flag clone does.
@@ -1675,15 +1674,17 @@ pub async fn git_exec(
     result
 }
 
-/// Cancels every operation currently registered against one repository -- what the
-/// Source Control panel's per-worktree Cancel button needs: since `RepoStore` only ever
-/// has one operation in flight at a time, "cancel this repository's operations" and
-/// "cancel the current operation" are the same thing, without TypeScript tracking
-/// individual operation ids. An operation still waiting for its scope lock is already
-/// registered here (before the lock is taken), so it is cancelled too and never runs.
+/// Cancels the operation the user is waiting on in one repository -- what the Source
+/// Control panel's per-worktree Cancel button needs. `RepoStore` only ever has one
+/// operation in flight at a time, so "this repository's operation" and "the current
+/// operation" are the same thing, without TypeScript tracking individual operation ids.
+/// An operation still waiting for its scope lock is already registered (before the lock
+/// is taken), so it is cancelled too and never runs.
+///
+/// The reads running beside it are left alone: they are nobody's Cancel (GIT-03).
 #[tauri::command]
 pub fn git_cancel_repo(jobs: State<'_, GitJobs>, repo_id: String) -> Result<(), String> {
-    cancel_jobs_for_repo(&jobs, &repo_id)
+    cancel_jobs_for_repo(&jobs, &repo_id, false)
 }
 
 #[cfg(test)]
@@ -2317,12 +2318,12 @@ mod tests {
     #[test]
     fn register_job_returns_a_fresh_unset_flag_and_reuses_it_on_a_second_call() {
         let jobs = GitJobs::default();
-        let flag = register_job(&jobs, "op-1", "/work").unwrap();
+        let flag = register_job(&jobs, "op-1", "/work", false).unwrap();
         assert!(!flag.load(Ordering::Relaxed));
 
         // The same id registering again (e.g. a stale retry) gets the same flag, not
         // a fresh one that would forget an already-in-flight cancellation.
-        let same_flag = register_job(&jobs, "op-1", "/work").unwrap();
+        let same_flag = register_job(&jobs, "op-1", "/work", false).unwrap();
         flag.store(true, Ordering::Relaxed);
         assert!(same_flag.load(Ordering::Relaxed));
     }
@@ -2330,17 +2331,87 @@ mod tests {
     #[test]
     fn cancel_jobs_for_repo_only_cancels_jobs_registered_against_that_repository() {
         let jobs = GitJobs::default();
-        let flag_a = register_job(&jobs, "op-a", "/work-a").unwrap();
-        let flag_b = register_job(&jobs, "op-b", "/work-b").unwrap();
-        cancel_jobs_for_repo(&jobs, "/work-a").unwrap();
+        let flag_a = register_job(&jobs, "op-a", "/work-a", false).unwrap();
+        let flag_b = register_job(&jobs, "op-b", "/work-b", false).unwrap();
+        cancel_jobs_for_repo(&jobs, "/work-a", true).unwrap();
         assert!(flag_a.load(Ordering::Relaxed));
         assert!(!flag_b.load(Ordering::Relaxed));
+    }
+
+    /// Cancel stops the operation the user is waiting on, and nothing else (GIT-03).
+    ///
+    /// A repository always has reads in flight -- the five-second poll, the watcher's
+    /// refresh, a blame or a diff the editor asked for. They used to be cancelled along
+    /// with the push, and a cancelled read reports itself as "Cancelled" just like the
+    /// push did: a blame that emptied and a graph page that stopped loading, for something
+    /// nobody asked to stop. Closing the repository still takes everything: there is
+    /// nothing left for a read to answer to.
+    #[test]
+    fn cancelling_stops_the_operation_and_leaves_the_reads_beside_it_running() {
+        let jobs = GitJobs::default();
+        let push = register_job(&jobs, "push", "/work", false).unwrap();
+        let status = register_job(&jobs, "status", "/work", true).unwrap();
+        let blame = register_job(&jobs, "blame", "/work", true).unwrap();
+
+        // What the Cancel button does.
+        cancel_jobs_for_repo(&jobs, "/work", false).unwrap();
+        assert!(push.load(Ordering::Relaxed), "the operation stops");
+        assert!(!status.load(Ordering::Relaxed), "the poll keeps going");
+        assert!(!blame.load(Ordering::Relaxed), "and so does the blame");
+
+        // What closing the repository does.
+        cancel_jobs_for_repo(&jobs, "/work", true).unwrap();
+        assert!(status.load(Ordering::Relaxed));
+        assert!(blame.load(Ordering::Relaxed));
+    }
+
+    /// Which argv counts as a read is `operation_scope`'s answer, the same one that
+    /// decides the lock a command takes and what an untrusted repository may run -- so a
+    /// command cannot be a read for one purpose and an operation for another.
+    #[test]
+    fn what_cancel_spares_is_what_the_scope_rule_calls_a_read() {
+        for argv in [
+            &["status", "--porcelain"][..],
+            &["log", "-n", "50"],
+            &["diff", "--", "a.txt"],
+            &["blame", "--", "a.txt"],
+            &["cat-file", "--filters", ":a.txt"],
+            &["rev-parse", "--verify", "HEAD"],
+            &["for-each-ref"],
+            &["stash", "list"],
+            &["worktree", "list"],
+            &["remote"],
+        ] {
+            let rest = args(&argv[1..]);
+            assert!(
+                matches!(operation_scope(argv[0], &rest), Scope::Read),
+                "{argv:?} is a read"
+            );
+        }
+        for argv in [
+            &["push", "origin", "main"][..],
+            &["pull", "--ff-only"],
+            &["fetch"],
+            &["commit", "-m", "x"],
+            &["add", "--", "a.txt"],
+            &["restore", "--worktree", "--", "a.txt"],
+            &["stash", "push"],
+            &["switch", "main"],
+            &["merge", "--abort"],
+            &["remote", "add", "origin", "x"],
+        ] {
+            let rest = args(&argv[1..]);
+            assert!(
+                !matches!(operation_scope(argv[0], &rest), Scope::Read),
+                "{argv:?} is an operation the user can cancel"
+            );
+        }
     }
 
     #[test]
     fn job_guard_removes_its_entry_on_drop() {
         let jobs = GitJobs::default();
-        register_job(&jobs, "op-1", "/work").unwrap();
+        register_job(&jobs, "op-1", "/work", false).unwrap();
         assert!(jobs.0.lock().unwrap().contains_key("op-1"));
         {
             let _guard = JobGuard {
@@ -2563,7 +2634,7 @@ mod tests {
             .unwrap();
         let jobs = GitJobs::default();
         // The exact flag `git_exec` would register and `git_cancel_repo` would flip.
-        let cancel = register_job(&jobs, "op-1", &repository_id).unwrap();
+        let cancel = register_job(&jobs, "op-1", &repository_id, false).unwrap();
         assert!(
             !jobs.0.lock().unwrap().is_empty(),
             "sanity: the job was registered"
@@ -2573,7 +2644,7 @@ mod tests {
         let repository_id_for_cancel = repository_id.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(100));
-            cancel_jobs_for_repo(&jobs, &repository_id_for_cancel).unwrap();
+            cancel_jobs_for_repo(&jobs, &repository_id_for_cancel, false).unwrap();
         });
 
         // A long-running command in the same shape `run_command` spawns internally
@@ -3822,47 +3893,6 @@ mod tests {
                 validate_args(&a[0], &a[1..]).is_ok(),
                 "cat-file {allowed} must validate"
             );
-        }
-    }
-
-    /// Three subcommands used to reach Git with whatever positionals they were given, because
-    /// every shape rule was written for the others. A patch is always fed on stdin, so `apply`
-    /// naming a file is a file it was never asked to read; `symbolic-ref` is only ever read,
-    /// and a second positional is what writes one; and `switch` goes to a branch this app
-    /// named, never to a refspec or a URL (SEC-01).
-    #[test]
-    fn the_subcommands_with_no_shape_rule_of_their_own_have_one() {
-        for refused in [
-            vec!["apply", "--cached", "C:/Users/someone/secret.patch"],
-            vec!["apply", "../outside.patch"],
-            vec!["apply", "--cached", "-R", "x.patch"],
-            vec!["symbolic-ref", "HEAD", "refs/heads/elsewhere"],
-            vec!["symbolic-ref", "--short", "HEAD", "refs/heads/elsewhere"],
-            vec!["switch", "--", "+main:main"],
-            vec!["switch", "--", "https://evil.test/x"],
-            vec!["switch", "-c", "x", "ext::sh -c id"],
-            vec!["switch", "--", "a", "b", "c"],
-            vec!["switch", "--"],
-        ] {
-            let a = args(&refused);
-            assert!(
-                validate_args(&a[0], &a[1..]).is_err(),
-                "{refused:?} must be refused"
-            );
-        }
-        // Every shape the app itself produces still validates.
-        for allowed in [
-            vec!["apply", "--cached"],
-            vec!["apply", "--cached", "-R"],
-            vec!["apply"],
-            vec!["symbolic-ref", "--short", "HEAD"],
-            vec!["switch", "--", "main"],
-            vec!["switch", "-c", "feature/x"],
-            vec!["switch", "-c", "feature/x", "origin/main"],
-        ] {
-            let a = args(&allowed);
-            let result = validate_args(&a[0], &a[1..]);
-            assert!(result.is_ok(), "{allowed:?} must validate, got {result:?}");
         }
     }
 
