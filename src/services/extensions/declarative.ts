@@ -33,8 +33,13 @@ export interface ThemeRule {
 }
 
 export interface ThemeDefinition {
-  /** `ext:<extension id>:<index>`: the editor's theme name. */
+  /** `ext:<extension id>:<label slug>`: the editor's theme name. */
   id: string;
+  /**
+   * The id Yavin gave this theme before ids named the theme: `ext:<extension id>:<index>`. A
+   * theme setting saved then still resolves here (`editor/themes.ts`).
+   */
+  legacyId: string;
   label: string;
   extensionId: string;
   base: "vs" | "vs-dark" | "hc-black" | "hc-light";
@@ -339,6 +344,26 @@ async function readTheme(
   };
 }
 
+/** The longest a theme's slug is; a longer label is cut to it. */
+const MAX_SLUG = 60;
+
+/**
+ * A theme's part of its id: its label as a slug, so the id names the theme rather than its place
+ * in the manifest -- an update that inserts or reorders themes leaves the user's chosen theme
+ * chosen. `taken` holds the slugs of this extension's earlier themes: a label with nothing to
+ * slug, or one that slugs the same as an earlier label, is told apart by its place after all.
+ */
+export function themeSlug(label: string, n: number, taken: Set<string> = new Set()): string {
+  const base = label
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .slice(0, MAX_SLUG)
+    .replace(/^-+|-+$/g, "");
+  const slug = base && !taken.has(base) ? base : base ? `${base}-${n}` : `${n}`;
+  taken.add(slug);
+  return slug;
+}
+
 // --- Snippets ----------------------------------------------------------------------------------
 
 const MAX_SNIPPETS = 2000;
@@ -435,10 +460,14 @@ export function createDeclarativeContributions(options: {
     for (const theme of registry.themes)
       labels.set(theme.label, (labels.get(theme.label) ?? 0) + 1);
     const index = new Map<string, number>();
+    const slugs = new Map<string, Set<string>>();
     const themes = await Promise.all(
       registry.themes.map(async (theme): Promise<ThemeDefinition | null> => {
         const n = index.get(theme.extensionId) ?? 0;
         index.set(theme.extensionId, n + 1);
+        let taken = slugs.get(theme.extensionId);
+        if (!taken) slugs.set(theme.extensionId, (taken = new Set()));
+        const slug = themeSlug(theme.label, n, taken);
         try {
           const mapped = themeFrom(
             await readTheme(readerOf(theme.copy), theme.extensionId, theme.path),
@@ -449,7 +478,8 @@ export function createDeclarativeContributions(options: {
               `Theme "${theme.label}": ${mapped.unmapped.length} colours or scopes are not applied (${mapped.unmapped.slice(0, 8).join(", ")}${mapped.unmapped.length > 8 ? ", …" : ""}).`,
             );
           return {
-            id: `ext:${theme.extensionId}:${n}`,
+            id: `ext:${theme.extensionId}:${slug}`,
+            legacyId: `ext:${theme.extensionId}:${n}`,
             // Two extensions' themes of one name are told apart by their extension.
             label:
               (labels.get(theme.label) ?? 0) > 1

@@ -8,6 +8,7 @@ import {
   parseJsonc,
   snippetsFrom,
   themeFrom,
+  themeSlug,
   type ResourceReader,
 } from "./declarative.ts";
 import { readManifest } from "./manifest.ts";
@@ -252,8 +253,8 @@ test("the store applies enabled extensions' themes and snippets, deterministical
   assert.deepEqual(
     snapshot.themes.map((one) => [one.id, one.label, one.base]),
     [
-      ["ext:alpha.pack:0", "Night (alpha.pack)", "vs"],
-      ["ext:zeta.pack:0", "Night (zeta.pack)", "vs-dark"],
+      ["ext:alpha.pack:night", "Night (alpha.pack)", "vs"],
+      ["ext:zeta.pack:night", "Night (zeta.pack)", "vs-dark"],
     ],
   );
   // `include` merged, the including file's colours winning.
@@ -276,7 +277,7 @@ test("the store applies enabled extensions' themes and snippets, deterministical
   await settle();
   assert.deepEqual(
     t.store.getSnapshot().themes.map((one) => [one.id, one.label]),
-    [["ext:zeta.pack:0", "Night"]],
+    [["ext:zeta.pack:night", "Night"]],
   );
   assert.deepEqual(t.store.getSnapshot().snippets, []);
   // Enabled again: back, with its snippets (EXT-05: one lifecycle for runtime and declarative).
@@ -292,29 +293,86 @@ test("the store applies enabled extensions' themes and snippets, deterministical
   // Uninstalled: its theme is gone; the other extension's, alone now, needs no suffix.
   assert.deepEqual(
     t.store.getSnapshot().themes.map((one) => [one.id, one.label]),
-    [["ext:alpha.pack:0", "Night"]],
+    [["ext:alpha.pack:night", "Night"]],
   );
   t.store.dispose();
 });
 
+test("a theme's id names the theme: an update that reorders or inserts themes leaves the chosen one chosen", async () => {
+  const t = setup({
+    "acme.pack:night.json": JSON.stringify({ colors: { "editor.background": "#000000" } }),
+    "acme.pack:day.json": JSON.stringify({ colors: { "editor.background": "#ffffff" } }),
+    "acme.pack:dusk.json": JSON.stringify({ colors: { "editor.background": "#333333" } }),
+  });
+  const night = { label: "Acme Night", uiTheme: "vs-dark", path: "night.json" };
+  const day = { label: "Acme Day", uiTheme: "vs", path: "day.json" };
+  const dusk = { label: "Acme Dusk", uiTheme: "vs-dark", path: "dusk.json" };
+  t.add("acme", { themes: [night, day] });
+  await settle();
+  const theme = (id: string) => t.store.getSnapshot().themes.find((one) => one.id === id);
+  const chosen = "ext:acme.pack:acme-day";
+  assert.equal(theme(chosen)?.label, "Acme Day");
+  assert.equal(theme(chosen)?.legacyId, "ext:acme.pack:1", "the id it had when ids were places");
+  // Version 2 lists a new theme first, moving the chosen one along.
+  t.registry.replace(
+    "acme.pack",
+    {
+      publisher: "acme",
+      name: "pack",
+      version: "2.0.0",
+      engines: { yavin: "^2.0.0" },
+      contributes: { themes: [dusk, night, day] },
+    },
+    { kind: "folder", path: "/x/acme-2" },
+    "/x/acme-2",
+  );
+  await settle();
+  assert.equal(theme(chosen)?.label, "Acme Day");
+  assert.equal(theme(chosen)?.colors["editor.background"], "#ffffff", "still the theme chosen");
+  t.store.dispose();
+});
+
+test("two themes of one extension whose labels slug the same are still told apart", () => {
+  const taken = new Set<string>();
+  assert.equal(themeSlug("Acme Night", 0, taken), "acme-night");
+  assert.equal(themeSlug("Acme (night)", 1, taken), "acme-night-1");
+  assert.equal(themeSlug("☾", 2, taken), "2", "a label with nothing to slug: its place");
+});
+
 test("the editor theme setting offers extensions' themes and falls back to Yavin Dark when one is gone", () => {
   const settings = createSettingsRegistry([EDITOR_SETTINGS.theme], memoryStorage());
+  assert.equal(EDITOR_SETTINGS.theme.parse("ext:acme.pack:acme-night"), "ext:acme.pack:acme-night");
+  // An id an older Yavin saved, including one past the hundredth theme of an extension.
   assert.equal(EDITOR_SETTINGS.theme.parse("ext:acme.pack:0"), "ext:acme.pack:0");
+  assert.equal(EDITOR_SETTINGS.theme.parse("ext:acme.pack:100"), "ext:acme.pack:100");
   assert.equal(EDITOR_SETTINGS.theme.parse("ext:../x:0"), undefined);
   assert.equal(EDITOR_SETTINGS.theme.parse("solarized"), undefined);
-  editorThemes.setContributed([{ id: "ext:acme.pack:0", label: "Acme Night" }]);
+  editorThemes.setContributed([{ id: "ext:acme.pack:acme-night", label: "Acme Night" }]);
   const options = () =>
     EDITOR_SETTINGS.theme.control.kind === "enum"
       ? EDITOR_SETTINGS.theme.control.options.map((o) => o.label)
       : [];
   assert.deepEqual(options(), ["Yavin Dark", "Yavin Light", "Acme Night"]);
-  settings.set(EDITOR_SETTINGS.theme, "user", "ext:acme.pack:0");
-  assert.equal(resolveEditorSettings(settings, null).settings.theme, "ext:acme.pack:0");
+  settings.set(EDITOR_SETTINGS.theme, "user", "ext:acme.pack:acme-night");
+  assert.equal(resolveEditorSettings(settings, null).settings.theme, "ext:acme.pack:acme-night");
   // Its extension disabled: Yavin Dark, and the choice kept for when it comes back.
   editorThemes.setContributed([]);
   assert.equal(resolveEditorSettings(settings, null).settings.theme, "yavin-dark");
-  assert.equal(settings.get(EDITOR_SETTINGS.theme, null), "ext:acme.pack:0");
+  assert.equal(settings.get(EDITOR_SETTINGS.theme, null), "ext:acme.pack:acme-night");
   assert.deepEqual(options(), ["Yavin Dark", "Yavin Light"]);
+});
+
+test("a theme chosen by the id an older Yavin saved shows that same theme", () => {
+  const settings = createSettingsRegistry([EDITOR_SETTINGS.theme], memoryStorage());
+  // What the user chose when the id was the theme's place in the manifest.
+  settings.set(EDITOR_SETTINGS.theme, "user", "ext:acme.pack:1");
+  editorThemes.setContributed([
+    { id: "ext:acme.pack:acme-night", label: "Acme Night", legacyId: "ext:acme.pack:0" },
+    { id: "ext:acme.pack:acme-day", label: "Acme Day", legacyId: "ext:acme.pack:1" },
+  ]);
+  assert.equal(resolveEditorSettings(settings, null).settings.theme, "ext:acme.pack:acme-day");
+  editorThemes.setContributed([]);
+  assert.equal(resolveEditorSettings(settings, null).settings.theme, "yavin-dark");
 });
 
 test("EXT-08 an update with the same theme and snippet paths is read again; rollback, disable and uninstall follow the copy", async () => {
@@ -366,7 +424,7 @@ test("EXT-08 an update with the same theme and snippet paths is read again; roll
   // The theme id is kept: the user's choice still names it.
   assert.equal(
     t.store.getSnapshot().themes.find((one) => one.extensionId === "acme.pack")?.id,
-    "ext:acme.pack:0",
+    "ext:acme.pack:acme",
   );
 
   // Rolled back to the first copy: its content again.

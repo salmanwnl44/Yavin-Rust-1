@@ -299,6 +299,8 @@ export function createIconThemes() {
   let read: IconReader | null = null;
   let loaded: Loaded | null = null;
   let loading: string | null = null;
+  /** Which read is wanted: a read that returns from an earlier one is not applied. */
+  let request = 0;
   let problems: Record<string, string[]> = {};
   /** `<copy>\n<path>` → its image (null: not drawable), or pending. */
   let images = new Map<string, string | null>();
@@ -322,6 +324,10 @@ export function createIconThemes() {
     const want = active();
     const key = want ? `${want.copy}\n${want.path}` : null;
     if (!want || !read) {
+      // Nothing is wanted now: a read in flight is for a theme no longer chosen, and the next
+      // choice -- this theme again, even -- starts its own read.
+      request++;
+      loading = null;
       if (loaded) {
         loaded = null;
         changed();
@@ -331,10 +337,11 @@ export function createIconThemes() {
     if (loaded && `${loaded.copy}\n${loaded.option.id}` === `${want.copy}\n${want.id}`) return;
     if (loading === key) return;
     loading = key;
+    const mine = ++request;
     const reader = read;
     reader(want.extensionId, want.path).then(
       (text) => {
-        if (loading !== key) return;
+        if (mine !== request) return;
         loading = null;
         try {
           const theme = parseIconTheme(text, want.path);
@@ -351,7 +358,7 @@ export function createIconThemes() {
         changed();
       },
       (error: Error) => {
-        if (loading !== key) return;
+        if (mine !== request) return;
         loading = null;
         problems = { ...problems, [want.id]: [`It could not be read: ${error.message}`] };
         loaded = null;

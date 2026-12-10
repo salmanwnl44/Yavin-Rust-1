@@ -47,14 +47,26 @@ export function createExtensionStorage(
   const open = (extensionId: string, key: string): ExtensionMemento => {
     let values = new Map<string, unknown>();
     let frozen = false;
-    const raw = (() => {
-      try {
-        return storage?.getItem(key) ?? null;
-      } catch {
-        return null;
-      }
-    })();
-    if (raw !== null) {
+    /** The record's text as this window last read or wrote it, to notice another window's write. */
+    let known: string | null = null;
+    /**
+     * Takes the record as it stands. Every window of the same user shares these records, so the
+     * values are read again whenever the text changed: neither window shows state the other has
+     * replaced, and a write starts from the other's keys instead of dropping them.
+     */
+    const sync = () => {
+      const raw = (() => {
+        try {
+          return storage?.getItem(key) ?? null;
+        } catch {
+          return null;
+        }
+      })();
+      if (raw === known) return;
+      known = raw;
+      values = new Map();
+      frozen = false;
+      if (raw === null) return;
       let parsed: { version?: unknown; values?: unknown } | null = null;
       try {
         parsed = JSON.parse(raw);
@@ -85,21 +97,33 @@ export function createExtensionStorage(
           report(extensionId, "Its stored state is from a newer Yavin: it is read, not changed.");
         }
       }
-    }
-    const write = () => {
+    };
+    sync();
+    /** Null when the record was stored; else why it was not, for the extension to be told. */
+    const write = (): "limit" | "refused" | null => {
       const text = JSON.stringify({ version: STORAGE_VERSION, values: Object.fromEntries(values) });
-      if (text.length > STORAGE_LIMIT) return false;
+      if (text.length > STORAGE_LIMIT) return "limit";
       try {
         storage?.setItem(key, text);
       } catch {
-        /* Storage full or blocked: the values hold for the window. */
+        // Storage full or blocked: nothing was stored, and saying otherwise would lose the
+        // value at the next restart.
+        return "refused";
       }
-      return true;
+      known = text;
+      return null;
     };
     return {
-      get: <T>(name: string) => values.get(name) as T | undefined,
-      keys: () => [...values.keys()],
+      get: <T>(name: string) => {
+        sync();
+        return values.get(name) as T | undefined;
+      },
+      keys: () => {
+        sync();
+        return [...values.keys()];
+      },
       async update(name, value) {
+        sync();
         if (frozen)
           throw new ExtensionError(
             "StorageReadOnly",
@@ -120,13 +144,16 @@ export function createExtensionStorage(
             throw new ExtensionError("StorageLimit", extensionId, `"${name}" is not a JSON value.`);
           values.set(name, json);
         }
-        if (!write()) {
+        const refused = write();
+        if (refused) {
           if (previous) values.set(name, previous.value);
           else values.delete(name);
           throw new ExtensionError(
             "StorageLimit",
             extensionId,
-            `Storing "${name}" would exceed ${STORAGE_LIMIT / 1024} KiB for this extension.`,
+            refused === "limit"
+              ? `Storing "${name}" would exceed ${STORAGE_LIMIT / 1024} KiB for this extension.`
+              : `"${name}" could not be stored: this window's storage is full or blocked.`,
           );
         }
       },
