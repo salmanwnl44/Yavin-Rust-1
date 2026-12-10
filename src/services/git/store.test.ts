@@ -529,6 +529,65 @@ test("a lock that Git left behind is offered for removal, and a held one is expl
   assert.equal(removed, 1);
 });
 
+test("every operation that moves a remote-tracking ref re-reads the remote branch list", async () => {
+  // `remoteBranches` is what the graph's scope picker offers. It comes from the same
+  // `for-each-ref` call as the local branch names, which `refresh()` fetches under the name
+  // `branches` -- and none of these kinds asked for that field, so after a fetch the picker
+  // still offered yesterday's remote branches until something unrelated refreshed the store.
+  const calls: string[] = [];
+  let remote = ["origin/main"];
+  const repo = fakeRepository(calls, {
+    refs: () => Promise.resolve({ local: ["main"], remote }),
+  });
+  const store = new RepoStore(repo);
+  await store.refresh();
+  assert.deepEqual(store.getSnapshot().remoteBranches, ["origin/main"]);
+
+  for (const kind of ["fetch", "pull", "push", "pushTo", "publish", "deleteRemoteRef"]) {
+    remote = [...remote, `origin/${kind}`];
+    const before = calls.filter((c) => c === "refs").length;
+    await store.guarded(kind, false, () => Promise.resolve(""));
+    assert.equal(
+      calls.filter((c) => c === "refs").length,
+      before + 1,
+      `"${kind}" must re-read the branch lists`,
+    );
+    assert.deepEqual(
+      store.getSnapshot().remoteBranches,
+      remote,
+      `"${kind}" must leave the remote list current`,
+    );
+  }
+});
+
+test("the first commit in an unborn repository puts the branch it creates in the list", async () => {
+  // `git commit` in a repository with no commits creates refs/heads/<name>. Nothing told
+  // the store to re-read the branch list for a commit, so the branch dropdown kept saying
+  // "No branches yet" after the repository's very first commit.
+  const calls: string[] = [];
+  let local: string[] = [];
+  const repo = fakeRepository(calls, {
+    refs: () => Promise.resolve({ local, remote: [] as string[] }),
+  });
+  const store = new RepoStore(repo);
+  await store.refresh();
+  assert.deepEqual(store.getSnapshot().branches, [], "an unborn repository has no branches");
+
+  await store.guarded("commit", false, () => {
+    local = ["main"];
+    return Promise.resolve("[main (root-commit)] first");
+  });
+  assert.deepEqual(store.getSnapshot().branches, ["main"]);
+});
+
+test("undoing a commit does not re-read the branch list -- a soft reset creates no ref", async () => {
+  const calls: string[] = [];
+  const store = new RepoStore(fakeRepository(calls));
+  const before = calls.filter((c) => c === "refs").length;
+  await store.guarded("undoLastCommit", false, () => Promise.resolve(""));
+  assert.equal(calls.filter((c) => c === "refs").length, before);
+});
+
 test("a failure that is not about the lock never asks about one", async () => {
   const calls: string[] = [];
   const repo = fakeRepository(calls);

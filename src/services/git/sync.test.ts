@@ -2,13 +2,16 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   applyGitChangeEvent,
+  ECHO_WINDOW_MS,
   GRAPH_RESETS,
+  guardedAffecting,
   PARTIAL_ON_FAILURE,
   propagationFor,
   SIBLING_INVALIDATES,
   WATCHER_INVALIDATES,
 } from "./sync.ts";
-import { DIRTY_BLOCKED } from "./store.ts";
+import { DIRTY_BLOCKED, RepoStore } from "./store.ts";
+import type { Repository } from "./repository.ts";
 import type { RepoEntry, RepositoryEntry } from "./registry.ts";
 import type { GitChangeEvent } from "../native.ts";
 import { writeFileSync } from "node:fs";
@@ -137,11 +140,15 @@ test("SIBLING_INVALIDATES only lists kinds that actually touch repository-shared
     stashPop: ["stashes"],
     stashDrop: ["stashes"],
     stashClear: ["stashes"],
-    fetch: ["branch"],
-    pull: ["branch"],
-    pullFrom: ["branch"],
-    pullRebase: ["branch"],
-    pullMerge: ["branch"],
+    fetch: ["branch", "branches"],
+    pull: ["branch", "branches"],
+    pullFrom: ["branch", "branches"],
+    pullRebase: ["branch", "branches"],
+    pullMerge: ["branch", "branches"],
+    push: ["branches"],
+    pushTo: ["branches"],
+    publish: ["branches"],
+    deleteRemoteRef: ["branches"],
     addRemote: ["remotes"],
     removeRemote: ["remotes"],
   };
@@ -154,24 +161,46 @@ test("SIBLING_INVALIDATES only lists kinds that actually touch repository-shared
   }
 });
 
-test("fetch/pull invalidate a sibling's ahead/behind (branch), never its local branch-name list", () => {
-  // A fetch only ever writes refs/remotes/**, never refs/heads/** -- so the
-  // local-branch-NAME list (`branches`, from for-each-ref refs/heads/) can never
-  // go stale from it. What changes is ahead/behind, which lives in `branch`
-  // (branchInfo's status --porcelain=v2 --branch). Mixing these up was a real
-  // error caught while implementing this table (Section E's own draft matrix
-  // mismatched the plan's own, correct Section H watcher-path table).
-  for (const kind of ["fetch", "pull", "pullRebase", "pullMerge"]) {
-    assert.deepEqual(SIBLING_INVALIDATES[kind], ["branch"]);
+test("fetch/pull invalidate a sibling's ahead/behind AND the remote list it reads", () => {
+  // Two separate pieces of staleness, and the old table only had the first. Ahead/behind
+  // lives in `branch` (branchInfo's status --porcelain=v2 --branch). The remote-tracking
+  // names a fetch writes under refs/remotes/** live in `remoteBranches`, which `refresh()`
+  // fetches under the name `branches` -- one for-each-ref call fills both lists -- so a
+  // sibling that is not told to re-fetch `branches` keeps showing the remote branches the
+  // repository had before the fetch.
+  for (const kind of ["fetch", "pull", "pullFrom", "pullRebase", "pullMerge"]) {
+    assert.deepEqual(SIBLING_INVALIDATES[kind], ["branch", "branches"]);
   }
 });
 
-test("only branch creation, deletion or rename invalidates a sibling's local branch-name list", () => {
+test("every kind that writes refs/heads or refs/remotes invalidates a sibling's branch lists", () => {
+  // `branches` is the field both the local branch-name list and `remoteBranches` come from,
+  // so it covers two groups: the local-ref kinds (create/delete/rename a branch) and
+  // everything that moves a remote-tracking ref (push, publish, a remote-branch deletion,
+  // and the fetching kinds above).
+  const writesRefs = new Set([
+    "branch",
+    "deleteBranch",
+    "renameBranch",
+    "fetch",
+    "pull",
+    "pullFrom",
+    "pullRebase",
+    "pullMerge",
+    "push",
+    "pushTo",
+    "publish",
+    "deleteRemoteRef",
+  ]);
   for (const kind of ALL_KINDS) {
-    if (kind === "branch" || kind === "deleteBranch" || kind === "renameBranch")
-      assert.deepEqual(SIBLING_INVALIDATES[kind], ["branches"]);
-    else assert.ok(!(SIBLING_INVALIDATES[kind] ?? []).includes("branches"), `"${kind}" must not`);
+    assert.equal(
+      (SIBLING_INVALIDATES[kind] ?? []).includes("branches"),
+      writesRefs.has(kind),
+      `"${kind}": wrong answer about a sibling's branch lists`,
+    );
   }
+  // `pushTags` is the one remote-writing kind that stays out: a tag is not in `RepoSnapshot`.
+  assert.equal(SIBLING_INVALIDATES.pushTags, undefined);
 });
 
 test("stash-family mutations invalidate only a sibling's shared stash list, never its own working-tree entries", () => {
@@ -180,8 +209,10 @@ test("stash-family mutations invalidate only a sibling's shared stash list, neve
   for (const kind of ["stash", "stashApply", "stashPop", "stashDrop", "stashClear"]) {
     assert.deepEqual(SIBLING_INVALIDATES[kind], ["stashes"]);
   }
-  assert.equal(SIBLING_INVALIDATES.push, undefined);
-  assert.equal(SIBLING_INVALIDATES.publish, undefined);
+  for (const kind of ["push", "publish"]) {
+    assert.ok(!(SIBLING_INVALIDATES[kind] ?? []).includes("entries"));
+    assert.ok(!(SIBLING_INVALIDATES[kind] ?? []).includes("stashes"));
+  }
 });
 
 test("only adding or removing a remote invalidates a sibling's remote list", () => {
@@ -203,10 +234,7 @@ test("switch/commit/abort/continue/skip and the new worktree-exclusive kinds nev
     "abort",
     "continue",
     "skip",
-    "push",
-    "pushTo",
     "pushTags",
-    "deleteRemoteRef",
     "createTag",
     "deleteTag",
   ]) {
@@ -347,6 +375,9 @@ function fakeWorktree(root: string): { entry: RepoEntry; refreshCalls: unknown[]
         refreshCalls.push(args);
         return Promise.resolve();
       },
+      // Enough for the echo check to ask this worktree what state it is holding; a bare
+      // object never matches the fingerprint a real operation records.
+      getSnapshot: () => ({}),
     },
   } as unknown as RepoEntry;
   return { entry, refreshCalls };
@@ -360,7 +391,10 @@ test("WATCHER_INVALIDATES maps every event kind to the fields Section H's watche
     head: { fields: ["entries", "branch"], graphReset: true },
     "operation-state": { fields: ["entries", "branch", "operationInProgress"], graphReset: false },
     refs: { fields: ["branches"], graphReset: true },
-    remotes: { fields: ["branch"], graphReset: true },
+    // An external fetch writes refs/remotes/**: ahead/behind moves (`branch`) and so does
+    // the remote-tracking list the graph's scope picker reads (`remoteBranches`, fetched
+    // under the name `branches`).
+    remotes: { fields: ["branch", "branches"], graphReset: true },
     stash: { fields: ["entries", "stashes"], graphReset: false },
   };
   for (const kind of Object.keys(expected) as GitChangeEvent["kind"][]) {
@@ -383,7 +417,7 @@ test("a 'head'/'operation-state' event refreshes only the worktree it names, nev
     worktreeRoot: "/work/a",
   });
 
-  assert.deepEqual(a.refreshCalls, [[["entries", "branch"]]]);
+  assert.deepEqual(a.refreshCalls, [[["entries", "branch"], { silent: true }]]);
   assert.deepEqual(b.refreshCalls, [], "the sibling must not be refreshed by a per-worktree event");
 });
 
@@ -424,11 +458,145 @@ test("'refs'/'remotes'/'stash' events refresh every worktree of the repository",
   }
 });
 
+/**
+ * A `RepoStore` over a duck-typed `Repository` (the same convention `store.test.ts`
+ * uses), so the watcher path can be checked against the real store's own `loading`
+ * bookkeeping rather than against an assertion about which options were passed.
+ */
+function storeWorktree(
+  root: string,
+  overrides: Partial<Record<string, () => Promise<unknown>>> = {},
+): { entry: RepoEntry; store: RepoStore; calls: string[] } {
+  const calls: string[] = [];
+  const method = (name: string, value: unknown) => () => {
+    calls.push(name);
+    return overrides[name] ? overrides[name]!() : Promise.resolve(value);
+  };
+  const repository = {
+    root,
+    status: method("status", ""),
+    branchInfo: method("branchInfo", "# branch.head main\n"),
+    refs: method("refs", { local: ["main"], remote: ["origin/main"] }),
+    remotes: method("remotes", ["origin"]),
+    stashList: method("stashList", ""),
+    state: method("state", ""),
+  } as unknown as Repository;
+  const store = new RepoStore(repository);
+  const entry = { repoId: root, root, store, status: "ready" } as unknown as RepoEntry;
+  return { entry, store, calls };
+}
+
+const oneRepository = (entry: RepoEntry): RepositoryEntry => ({
+  repositoryId: "/work/.git",
+  worktrees: [entry],
+  knownWorktrees: [],
+});
+
+test("every refresh a watcher event starts is silent -- nobody asked for it", () => {
+  for (const kind of ["head", "operation-state", "refs", "remotes", "stash"] as const) {
+    const a = fakeWorktree("/work/a");
+    applyGitChangeEvent(oneRepository(a.entry), {
+      repositoryId: "/work/.git",
+      kind,
+      worktreeRoot: "/work/a",
+    });
+    assert.equal(a.refreshCalls.length, 1, `"${kind}" must refresh`);
+    assert.deepEqual(a.refreshCalls[0][1], { silent: true }, `"${kind}" must refresh quietly`);
+  }
+});
+
+test("a watcher event never makes the panel go dead, while the work Yavin itself does still shows", async () => {
+  // `loading` spins the refresh icon, says "Refreshing…" and disables every control in the
+  // panel -- including the commit box and the row buttons. The watcher firing it meant any
+  // external `.git` write (another checkout, a terminal commit, a background fetch) killed
+  // the panel mid-typing. Yavin's own operations stay visible, but through `busy`, which is
+  // what the panel actually reports for work in progress.
+  const { entry, store } = storeWorktree("/work/a");
+  const loadingSeen: boolean[] = [];
+  const busySeen: boolean[] = [];
+  store.subscribe(() => {
+    loadingSeen.push(store.getSnapshot().loading);
+    busySeen.push(store.getSnapshot().busy);
+  });
+
+  applyGitChangeEvent(oneRepository(entry), { repositoryId: "/work/.git", kind: "refs" });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.ok(!loadingSeen.includes(true), "a watcher event must never announce itself");
+
+  await guardedAffecting(entry, "stage", false, () => Promise.resolve(""));
+  assert.ok(busySeen.includes(true), "Yavin's own operation still reports itself, as busy");
+  assert.ok(!loadingSeen.includes(true), "and does it with busy, not by killing the controls");
+
+  // A refresh the user asked for (the panel's refresh button) is the one that still spins.
+  const asked = store.refresh(["branches"]);
+  assert.equal(store.getSnapshot().loading, true);
+  await asked;
+  assert.equal(store.getSnapshot().loading, false);
+});
+
+test("the watcher's report of Yavin's own operation is dropped, the same event later is not", async () => {
+  // The watcher cannot tell who wrote `.git`, so Yavin's own commit comes back as an event
+  // ~300 ms later (`watcher.rs`'s settle window) and refreshed everything a second time,
+  // for nothing. Inside the echo window, with the repository's resolved state unchanged
+  // since the operation's own refresh applied it, the event carries no news.
+  const { entry, store, calls } = storeWorktree("/work/a");
+  const repository = oneRepository(entry);
+  await guardedAffecting(entry, "commit", false, () => Promise.resolve("committed"));
+  const afterCommit = calls.filter((c) => c === "refs").length;
+  assert.ok(afterCommit > 0, "the commit's own refresh reads the branch lists");
+
+  applyGitChangeEvent(repository, { repositoryId: "/work/.git", kind: "refs" });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(
+    calls.filter((c) => c === "refs").length,
+    afterCommit,
+    "the echo of Yavin's own commit must not spawn a second round of git processes",
+  );
+
+  applyGitChangeEvent(
+    repository,
+    { repositoryId: "/work/.git", kind: "refs" },
+    Date.now() + ECHO_WINDOW_MS,
+  );
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(
+    calls.filter((c) => c === "refs").length,
+    afterCommit + 1,
+    "the same event past the window is a real external change and must be applied",
+  );
+  assert.equal(store.getSnapshot().stale, false);
+});
+
+test("an event is only the echo of an operation in the worktree that ran it", async () => {
+  // The window alone would swallow a sibling's genuine `head` change that happened to land
+  // while Yavin was committing here; only the worktree that ran the operation is excused.
+  const a = storeWorktree("/work/a");
+  const b = storeWorktree("/work/b");
+  const repository: RepositoryEntry = {
+    repositoryId: "/work/.git",
+    worktrees: [a.entry, b.entry],
+    knownWorktrees: [],
+  };
+  await guardedAffecting(a.entry, "commit", false, () => Promise.resolve("committed"));
+  const before = b.calls.filter((c) => c === "status").length;
+  applyGitChangeEvent(repository, {
+    repositoryId: "/work/.git",
+    kind: "head",
+    worktreeRoot: "/work/b",
+  });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(
+    b.calls.filter((c) => c === "status").length,
+    before + 1,
+    "the sibling's own HEAD change is not anybody's echo",
+  );
+});
+
 test("a failed operation that can have changed refs or HEAD still propagates, atomic ones do not", () => {
   // Git does part of the work and then exits non-zero for these.
   for (const kind of ["fetch", "pull", "pullFrom", "pullRebase", "pullMerge"]) {
     const effect = propagationFor(kind, false, true, "", "");
-    assert.deepEqual(effect.siblingFields, ["branch"], `${kind}: siblings`);
+    assert.deepEqual(effect.siblingFields, ["branch", "branches"], `${kind}: siblings`);
     assert.equal(effect.graphReset, true, `${kind}: graph`);
   }
   assert.equal(propagationFor("publish", false, true, "", "").graphReset, true);
@@ -491,7 +659,7 @@ test("a successful continue/skip resets the graph only when it completes the ope
 
 test("a successful mutation propagates exactly its table entries", () => {
   assert.deepEqual(propagationFor("fetch", true, true, "", ""), {
-    siblingFields: ["branch"],
+    siblingFields: ["branch", "branches"],
     graphReset: true,
   });
   assert.deepEqual(propagationFor("stage", true, true, "", ""), {
