@@ -49,6 +49,12 @@ pub struct TrustRecord {
     pub mac: String,
 }
 
+/// The policy record format: part of what is tagged.
+pub const POLICY_SCHEMA: u32 = 1;
+/// What a policy tag is of: a different domain, so a copy record can never be read as a policy
+/// record nor the other way about.
+const POLICY_DOMAIN: &str = "Yavin.ExtensionPolicy";
+
 /// The facts a record binds -- everything a trust decision rests on.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -60,6 +66,26 @@ pub struct TrustFacts<'a> {
     pub files_sha256: Option<&'a str>,
     pub source: &'a str,
     pub signature: Option<&'a SignatureRecord>,
+}
+
+/// What was decided *about* an extension, rather than about its code: what the user allowed it
+/// to do, and whether it is switched on. Both live in the inventory, a file, and neither was
+/// bound to anything -- so an inventory edited offline or from another account could add
+/// `secrets` to an extension's permissions, or take an id out of the disabled set, and Yavin
+/// honoured it. The grant is bound together with the copy it was given to, so a permission
+/// allowed for one version is not a permission for the next.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PolicyFacts<'a> {
+    pub id: &'a str,
+    /// The copy the grant names, as the grant records it; none when there is no grant.
+    pub folder: Option<&'a str>,
+    pub version: Option<&'a str>,
+    pub sha256: Option<&'a str>,
+    /// What was allowed, sorted (a set's order is not a fact).
+    pub capabilities: Vec<&'a str>,
+    /// Whether the extension is switched on.
+    pub enabled: bool,
 }
 
 /// Why a record does not verify.
@@ -101,14 +127,32 @@ impl TrustKey {
     }
 
     fn mac(&self, schema: u32, key_id: &str, facts: &TrustFacts) -> Hmac<Sha256> {
+        self.tag(
+            DOMAIN,
+            schema,
+            key_id,
+            &serde_json::to_vec(facts).unwrap_or_default(),
+        )
+    }
+
+    fn policy_mac(&self, schema: u32, key_id: &str, facts: &PolicyFacts) -> Hmac<Sha256> {
+        self.tag(
+            POLICY_DOMAIN,
+            schema,
+            key_id,
+            &serde_json::to_vec(facts).unwrap_or_default(),
+        )
+    }
+
+    fn tag(&self, domain: &str, schema: u32, key_id: &str, facts: &[u8]) -> Hmac<Sha256> {
         let mut mac = Hmac::<Sha256>::new_from_slice(&self.bytes).expect("any key length");
-        mac.update(DOMAIN.as_bytes());
+        mac.update(domain.as_bytes());
         mac.update(&[0]);
         mac.update(&schema.to_le_bytes());
         mac.update(key_id.as_bytes());
         mac.update(&[0]);
         // A fixed field order (the struct's): the same facts are always the same bytes.
-        mac.update(&serde_json::to_vec(facts).unwrap_or_default());
+        mac.update(facts);
         mac
     }
 
@@ -123,6 +167,37 @@ impl TrustKey {
                     .into_bytes(),
             ),
         }
+    }
+
+    /// A record of what was decided about an extension ({@link PolicyFacts}).
+    pub fn seal_policy(&self, facts: &PolicyFacts) -> TrustRecord {
+        TrustRecord {
+            schema: POLICY_SCHEMA,
+            key_id: self.id.clone(),
+            mac: crate::extension_package::hex(
+                &self
+                    .policy_mac(POLICY_SCHEMA, &self.id, facts)
+                    .finalize()
+                    .into_bytes(),
+            ),
+        }
+    }
+
+    pub fn verify_policy(
+        &self,
+        facts: &PolicyFacts,
+        record: &TrustRecord,
+    ) -> Result<(), TrustFailure> {
+        if record.schema != POLICY_SCHEMA {
+            return Err(TrustFailure::Schema);
+        }
+        if record.key_id != self.id {
+            return Err(TrustFailure::Key);
+        }
+        let given = decode_hex(&record.mac).ok_or(TrustFailure::Mismatch)?;
+        self.policy_mac(record.schema, &record.key_id, facts)
+            .verify_slice(&given)
+            .map_err(|_| TrustFailure::Mismatch)
     }
 
     pub fn verify(&self, facts: &TrustFacts, record: &TrustRecord) -> Result<(), TrustFailure> {

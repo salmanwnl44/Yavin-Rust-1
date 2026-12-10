@@ -1483,18 +1483,17 @@ fn invalid_or_corrupted_grants_fail_closed() {
     .unwrap();
     let service = fx.service();
     let copy = service.host_copy("acme.hello").unwrap();
-    service.authorize(&copy, Some("documents.read")).unwrap();
-    assert_eq!(
-        service
-            .authorize(&copy, Some("workspace.fs.read"))
-            .unwrap_err()
-            .code,
-        "PermissionDenied"
-    );
-    assert_eq!(
-        permissions_of(&service, "acme.hello").granted,
-        ["documents.read"]
-    );
+    // SEC-3: the grant was edited in the file, so none of it is believed -- not even the part
+    // the user really did allow. (Before permissions were sealed, `documents.read` survived
+    // this edit and only the capability the manifest does not request was refused.)
+    for capability in ["documents.read", "workspace.fs.read"] {
+        assert_eq!(
+            service.authorize(&copy, Some(capability)).unwrap_err().code,
+            "PermissionDenied",
+            "{capability}"
+        );
+    }
+    assert!(permissions_of(&service, "acme.hello").granted.is_empty());
     drop(service);
 
     // Grants that are not even grants: the inventory is kept aside, rebuilt, nothing granted.
@@ -3738,10 +3737,11 @@ fn ext17_the_persisted_schema_is_pinned_to_its_version() {
     // Every persisted field by its path; keys that are data (ids, profile ids, operation
     // keys, setting names) are `*`.
     fn walk(value: &serde_json::Value, path: &str, keys: &mut std::collections::BTreeSet<String>) {
-        const DATA: [&str; 5] = [
+        const DATA: [&str; 6] = [
             "extensions",
             "grants",
             "operations",
+            "policy",
             "profiles.list",
             "profiles.list.*.settings",
         ];
@@ -3831,14 +3831,14 @@ fn ext17_the_persisted_schema_is_pinned_to_its_version() {
         crate::extension_trust::RECORD_SCHEMA
     ));
     assert_eq!(
-        INVENTORY_VERSION, 4,
+        INVENTORY_VERSION, 5,
         "a new version: pin its fields and values with it"
     );
     let text = keys.into_iter().collect::<Vec<_>>().join(
         "
 ",
     );
-    let pinned = include_str!("extension_inventory_v4.fields.txt").replace(
+    let pinned = include_str!("extension_inventory_v5.fields.txt").replace(
         "
 ", "
 ",
@@ -4594,3 +4594,142 @@ fn ext19_two_yavins_share_one_key() {
 
 #[path = "extension_upgrade_tests.rs"]
 mod ext21;
+
+/// SEC-3: what the user allowed an extension to do, and whether it is switched on, are kept in
+/// a file -- so they are sealed with a tag only this user's Yavin can make. An inventory edited
+/// without that key (offline, from another account, by a tool) is not believed: the extension
+/// is allowed nothing and switched off until the user decides again.
+mod sealed_policy {
+    use super::*;
+
+    /// Both copies of the inventory, as an editor of the file would change them.
+    fn rewrite(fx: &Fixture, change: impl Fn(&mut serde_json::Value)) {
+        let text = fs::read_to_string(fx.root.join(INVENTORY)).unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        change(&mut value);
+        let edited = serde_json::to_string_pretty(&value).unwrap();
+        fs::write(fx.root.join(INVENTORY), &edited).unwrap();
+        fs::write(fx.root.join(LAST_GOOD), &edited).unwrap();
+    }
+
+    fn installed_and_granted(fx: &Fixture) -> ExtensionService {
+        let service = fx.service();
+        let op = install_requesting(fx, &service, "acme.hello", "1.0.0", &["documents.read"]);
+        service.finish(&op, "acme.hello", true).unwrap();
+        let state = service
+            .set_grants("acme.hello", None, &strings(&["documents.read"]))
+            .unwrap();
+        assert_eq!(state.granted, ["documents.read"]);
+        service
+    }
+
+    /// The control: nothing was edited, so a restart honours what the user allowed.
+    #[test]
+    fn what_the_user_allowed_survives_a_restart() {
+        let fx = fixture("policy-kept");
+        drop(installed_and_granted(&fx));
+        let service = fx.service();
+        let copy = service.host_copy("acme.hello").expect("it still runs");
+        service
+            .authorize(&copy, Some("documents.read"))
+            .expect("still allowed");
+    }
+
+    /// A capability added to the file is not a capability the user allowed.
+    #[test]
+    fn a_permission_added_to_the_file_allows_nothing() {
+        let fx = fixture("policy-added");
+        drop(installed_and_granted(&fx));
+        rewrite(&fx, |value| {
+            value["grants"]["acme.hello"]["capabilities"] =
+                serde_json::json!(["documents.read", "secrets"]);
+        });
+        let service = fx.service();
+        let state = entry(&service, "acme.hello")
+            .permissions
+            .expect("a usable copy");
+        assert!(
+            state.granted.is_empty(),
+            "nothing is allowed after the file was edited: {state:?}"
+        );
+        // Its code is not in question -- only what someone wrote about it -- so it still runs,
+        // and asks again for what it needs.
+        let copy = service.host_copy("acme.hello").expect("it still runs");
+        for capability in ["documents.read", "secrets"] {
+            assert_eq!(
+                service.authorize(&copy, Some(capability)).unwrap_err().code,
+                "PermissionDenied",
+                "{capability}"
+            );
+        }
+        assert_eq!(state.requested, ["documents.read"], "{state:?}");
+    }
+
+    /// Taking an id out of the disabled set is not the user switching it on.
+    #[test]
+    fn an_extension_switched_on_in_the_file_stays_off() {
+        let fx = fixture("policy-enabled");
+        let service = installed_and_granted(&fx);
+        service.set_enabled("acme.hello", false).unwrap();
+        drop(service);
+        rewrite(&fx, |value| {
+            value["disabled"] = serde_json::json!([]);
+        });
+        let service = fx.service();
+        assert!(
+            service.host_copy("acme.hello").is_err(),
+            "it is still switched off"
+        );
+    }
+
+    /// One extension's record taken out of a file that has others: nothing left can say what
+    /// was decided about it, so it is switched off as well as allowed nothing.
+    #[test]
+    fn an_extension_whose_record_was_taken_away_is_switched_off() {
+        let fx = fixture("policy-gone");
+        let service = installed_and_granted(&fx);
+        // A second extension, so the records are not empty when one is taken out.
+        let op = install_requesting(&fx, &service, "acme.other", "1.0.0", &[]);
+        service.finish(&op, "acme.other", true).unwrap();
+        drop(service);
+        rewrite(&fx, |value| {
+            value["policy"]
+                .as_object_mut()
+                .unwrap()
+                .remove("acme.hello");
+        });
+        let service = fx.service();
+        assert!(
+            service.host_copy("acme.hello").is_err(),
+            "switched off until the user decides again"
+        );
+        service
+            .host_copy("acme.other")
+            .expect("the one whose record is there still runs");
+    }
+
+    /// An inventory from before the records existed: its permissions cannot be told from
+    /// permissions anything else may have written, so they are not carried over -- and the
+    /// extension is still installed and still switched on, to ask again.
+    #[test]
+    fn permissions_from_before_the_records_are_asked_for_again() {
+        let fx = fixture("policy-before");
+        drop(installed_and_granted(&fx));
+        rewrite(&fx, |value| {
+            value["policy"] = serde_json::json!({});
+        });
+        let service = fx.service();
+        let state = entry(&service, "acme.hello")
+            .permissions
+            .expect("a usable copy");
+        assert!(state.granted.is_empty(), "allowed nothing: {state:?}");
+        assert_eq!(
+            state.requested,
+            ["documents.read"],
+            "and asked for again: {state:?}"
+        );
+        service
+            .host_copy("acme.hello")
+            .expect("still installed and still switched on");
+    }
+}
