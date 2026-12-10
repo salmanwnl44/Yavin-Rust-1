@@ -1769,6 +1769,56 @@ test("a file path printed in a terminal opens in the editor on a click, at its l
   );
 });
 
+test("a hyperlink a program printed goes to the native opener, not a window of its own", async ({
+  page,
+}) => {
+  await desktop(page);
+  await openPanel(page);
+  const [id] = await terminalIds(page);
+  // OSC 8: the URL travels in the escape sequence, so the text on screen says nothing about
+  // where the link leads. xterm finds these itself, without the web-link addon.
+  await output(page, id, "\x1b]8;;https://example.test/notes\x07release notes\x1b]8;;\x07\r\n");
+  const screen = view(page, id).locator(".xterm-screen");
+  await expect(view(page, id)).toContainText("release notes");
+  const box = (await screen.boundingBox())!;
+  const rows = await view(page, id).locator(".xterm-rows > div").count();
+  const cell = { width: 0, height: box.height / rows };
+  cell.width = await view(page, id).evaluate((element) => {
+    const measure = element.querySelector(".xterm-char-measure-element") as HTMLElement;
+    return measure.getBoundingClientRect().width / (measure.textContent?.length || 1);
+  });
+  const at = (column: number) => ({
+    x: box.x + cell.width * (column + 0.5),
+    y: box.y + cell.height * 0.5,
+  });
+  // A window of its own, and the question that would offer one, are what this must not do: both
+  // are watched, and accepting the question means a click would have opened the window.
+  await page.evaluate(() => {
+    const spy = window as unknown as { __opened: string[] };
+    spy.__opened = [];
+    window.open = ((url?: string | URL) => (
+      spy.__opened.push(String(url ?? "")),
+      null
+    )) as typeof window.open;
+  });
+  const asked: string[] = [];
+  page.on("dialog", (dialog) => {
+    asked.push(dialog.message());
+    void dialog.accept();
+  });
+
+  await page.mouse.move(at(3).x, at(3).y);
+  await page.mouse.click(at(3).x, at(3).y);
+
+  await expect
+    .poll(async () => (await calls(page, "open_external_url")).map((c) => c.args.url))
+    .toContain("https://example.test/notes");
+  expect(await page.evaluate(() => (window as unknown as { __opened: string[] }).__opened)).toEqual(
+    [],
+  );
+  expect(asked).toEqual([]);
+});
+
 test("a command finishing in a terminal asks Git to refresh; its output does not", async ({
   page,
 }) => {

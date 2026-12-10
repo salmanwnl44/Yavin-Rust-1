@@ -759,6 +759,25 @@ export function createExtensionHost(options: ExtensionHostOptions) {
       return fail("OutsideWorkspace", `"${uri}" is not in this workspace.`);
     return resourceId(parsed);
   };
+  /**
+   * The places a definition or reference provider answers with, keeping those in this workspace.
+   * A location's URI is an extension's like any other -- the editor opens the file it names on a
+   * click -- so it goes through `resourceOf`; one outside the workspace is dropped rather than
+   * refusing the whole answer, since a provider cannot know which of its places Yavin can show.
+   */
+  const locationsWithin = (answer: unknown) => {
+    if (!Array.isArray(answer)) return answer;
+    return answer.filter((item) => {
+      const uri = (item as { uri?: unknown } | null)?.uri;
+      if (typeof uri !== "string") return false;
+      try {
+        resourceOf(uri);
+        return true;
+      } catch {
+        return false;
+      }
+    });
+  };
   const windowOf = () =>
     options.window ?? fail("Unavailable", "This window offers no documents or editor.");
 
@@ -1507,7 +1526,7 @@ export function createExtensionHost(options: ExtensionHostOptions) {
         generation: options.generation,
         kind,
         language,
-        invoke: (request, signal) => {
+        invoke: async (request, signal) => {
           // EXT-29: when Yavin stops waiting, the provider's cancellation token is cancelled.
           const token = `${extensionId}#token#${nextToken++}`;
           signal.addEventListener(
@@ -1522,7 +1541,7 @@ export function createExtensionHost(options: ExtensionHostOptions) {
               }).catch(() => undefined),
             { once: true },
           );
-          return ask(
+          const answer = await ask(
             extensionId,
             "provider.invoke",
             { providerId, kind, ...request, extra: { ...(request.extra ?? {}), token } },
@@ -1531,6 +1550,7 @@ export function createExtensionHost(options: ExtensionHostOptions) {
               : timeouts.provider,
             signal,
           );
+          return kind === "definition" || kind === "references" ? locationsWithin(answer) : answer;
         },
         // EXT-29: a chosen code action's command, run in its own extension.
         ...(kind === "codeActions"

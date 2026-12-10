@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { marked } from "marked";
 import { fileUri, formatUri, resourceId, type ResourceId } from "../resource.ts";
 import { createSettingsRegistry } from "../settings/settings.ts";
 import type { WorkspaceId } from "../terminalProtocol.ts";
@@ -20,6 +21,7 @@ import {
 import {
   createDecorationStore,
   createProviderRegistry,
+  escapeMarkdown,
   type DocumentEvent,
   type DocumentInfo,
   type ExtensionWindow,
@@ -640,6 +642,58 @@ test("language providers: registered, invoked, timed out, isolated, removed with
   await assert.rejects(cancelled, (e: ExtensionError) => e.code === "Cancelled");
   await m.dispose();
   assert.equal(t.providers.getSnapshot().length, 0);
+});
+
+test("a definition provider's places are the ones in this workspace; the rest are dropped", async () => {
+  const t = setup();
+  const place = (uri: string) =>
+    `{ uri: ${JSON.stringify(uri)}, range: { startLine: 1, startColumn: 1, endLine: 1, endColumn: 2 } }`;
+  t.add(
+    { activationEvents: ["onLanguage:markdown"] },
+    `
+    module.exports.activate = function (c, yavin) {
+      c.subscriptions.push(yavin.languages.registerDefinitionProvider("markdown", { provideDefinition: function () { return [
+        ${place("file:///C:/work/other.md")},
+        ${place("file:///C:/secret.txt")},
+        ${place("file:///C:/work/../secret.txt")},
+        ${place("https://example.test/x")},
+        { range: { startLine: 1, startColumn: 1, endLine: 1, endColumn: 2 } },
+      ]; } }));
+    };`,
+  );
+  const m = t.manager();
+  await m.fire({ kind: "language", id: "markdown" });
+  await until(() => t.providers.getSnapshot().length === 1, "provider");
+  const doc = t.win.window.documents.all()[0];
+  const [definition] = t.providers.for("definition", "markdown");
+  const answer = (await definition.invoke(
+    { document: doc, position: { line: 1, column: 1 } },
+    new AbortController().signal,
+  )) as { uri: string }[];
+  assert.deepEqual(
+    answer.map((one) => one.uri),
+    ["file:///C:/work/other.md"],
+  );
+  await m.dispose();
+});
+
+test("an extension's text is escaped, so a Markdown renderer makes no link of it", () => {
+  // What Monaco's hover renderer does with it: marked, as the editor renders a Markdown string.
+  const rendered = (text: string) => marked.parse(escapeMarkdown(text), { async: false });
+  for (const text of [
+    "[Fix](https://example.test/x)",
+    "[x](file:///C:/secret)",
+    "<https://example.test>",
+    "<file:///C:/secret>",
+    "https://example.test/bare",
+    "![shot](https://example.test/a.png)",
+    "[ref][1]\n\n[1]: https://example.test",
+    "[run](command:workbench.action.quit)",
+  ])
+    assert.doesNotMatch(rendered(text), /<a |<img |href=/, text);
+  // The characters still read as themselves, so a hover says what the extension wrote.
+  assert.equal(rendered("[Fix](https://example.test/x)"), "<p>[Fix](https://example.test/x)</p>\n");
+  assert.equal(rendered("a plain sentence"), "<p>a plain sentence</p>\n");
 });
 
 test("documents and editor: by URI inside the workspace only; events; decorations from a fixed set", async () => {

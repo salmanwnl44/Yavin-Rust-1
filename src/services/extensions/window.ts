@@ -91,6 +91,20 @@ export interface InputBoxRequest extends PromptOrigin {
   validate: ((value: string) => Promise<PromptValidation | null>) | null;
 }
 
+/**
+ * Text from an extension, escaped so a Markdown renderer shows the characters it is made of.
+ *
+ * A hover's text and a decoration's hover are plain text in this contract, but Monaco renders a
+ * hover as Markdown whatever it is declared to be -- "not trusted" there means no HTML and no
+ * commands, not no links. So `[Fix](https://example.test)` or `[x](file:///C:/secret)` in an
+ * extension's text would otherwise become a link, which a click hands to the window's opener.
+ * Every ASCII punctuation mark Markdown gives a meaning is backslash-escaped, which CommonMark
+ * renders as the mark itself; the colon among them, because a bare `https://...` is a link too.
+ */
+export function escapeMarkdown(text: string): string {
+  return text.replace(/[\\`*_{}[\]<>()#+\-.!|~:]/g, "\\$&");
+}
+
 /** A text edit an extension makes (EXT-25): the range it replaces (1-based) and the new text. */
 export interface ExtensionTextEdit {
   range: ExtensionRange;
