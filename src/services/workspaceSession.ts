@@ -261,6 +261,8 @@ export function createSessionCoordinator(options: SessionCoordinatorOptions) {
     let timer: ReturnType<typeof setTimeout> | null = null;
     let dirty = false;
     let writing: Promise<void> = Promise.resolve();
+    /** The last record written, as text: one the same as this is already on disk. */
+    let onDisk: string | null = null;
     const owner = { folder: input.folder, workspaceId: input.workspaceId };
     const saved =
       input.saved && (!input.saved.workspaceId || input.saved.workspaceId === input.workspaceId)
@@ -283,6 +285,13 @@ export function createSessionCoordinator(options: SessionCoordinatorOptions) {
       if (!dirty || (state !== "active" && state !== "disposing")) return writing;
       dirty = false;
       const record = options.snapshot(owner);
+      // A record the same as the one already written is not written again. The session is
+      // asked for one at moments that are not changes -- when the window is hidden, and when a
+      // session ends, because the cursor and the scroll positions move without marking it
+      // dirty (ED-10) -- and alt-tabbing is no reason to rewrite the session file.
+      const text = JSON.stringify(record);
+      if (text === onDisk) return writing;
+      onDisk = text;
       options.written?.(record);
       const ending = state === "disposing";
       if (!ending) move("saving");
@@ -291,7 +300,10 @@ export function createSessionCoordinator(options: SessionCoordinatorOptions) {
         // A failed save is not worth interrupting anyone over: the cost is reopening by hand.
         .then(
           () => undefined,
-          () => undefined,
+          () => {
+            // It was not written after all: the next record is written whatever it says.
+            onDisk = null;
+          },
         )
         .finally(() => {
           if (state === "saving") move("active");

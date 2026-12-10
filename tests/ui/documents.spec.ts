@@ -247,10 +247,21 @@ test("typing does not rewrite the session", async ({ page }) => {
   const editor = await open(page, "a.ts");
   const writes = () =>
     page.evaluate(() => (window as unknown as { __sessionWrites?: number }).__sessionWrites ?? 0);
-  // Opening the file is a change to the session; let it be written.
+  // Opening the file is a change to the session; let every write it leads to be written.
   await expect.poll(writes).toBeGreaterThan(0);
-  await page.waitForTimeout(600);
-  const before = await writes();
+  // -1 so the first reading is never mistaken for a settled one.
+  let before = -1;
+  await expect
+    .poll(
+      async () => {
+        const now = await writes();
+        const settled = now === before;
+        before = now;
+        return settled;
+      },
+      { intervals: [600, 600, 600, 600, 600] },
+    )
+    .toBe(true);
   await editor.pressSequentially("typing");
   await page.waitForTimeout(600);
   expect(await writes()).toBe(before);
