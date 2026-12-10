@@ -1,7 +1,7 @@
 import { useMemo, useRef, useState } from "react";
 import { FileIcon } from "../ui/FileIcons";
 import { ArrowDownIcon, ArrowUpIcon, CloseIcon, DiffIcon, PlusIcon, UndoIcon } from "../ui/Icons";
-import { parseUnifiedDiff, splitFileDiffs } from "../../services/git/diffHunks";
+import { parseFileDiffs, unreadableDiffReason } from "../../services/git/diffHunks";
 import { diffWords, wordDiffCells, type WordSegment } from "../../services/git/wordDiff";
 
 // Total LCS cells one diff may spend on intra-line highlights (~250 ms worst case);
@@ -24,7 +24,7 @@ export interface DiffDocument {
 }
 
 interface ParsedDiffLine {
-  type: "header" | "hunk" | "add" | "delete" | "context";
+  type: "header" | "hunk" | "notice" | "add" | "delete" | "context";
   oldLineNumber?: number;
   newLineNumber?: number;
   text: string;
@@ -71,6 +71,7 @@ function attachWordDiffs(parsed: ParsedDiffLine[]): void {
 
 type SplitRow =
   | { type: "header"; text: string }
+  | { type: "notice"; text: string }
   | { type: "hunk"; text: string; hunkIndex?: number }
   | { type: "pair"; left: ParsedDiffLine | null; right: ParsedDiffLine | null };
 
@@ -87,8 +88,13 @@ function buildSplitRows(parsed: ParsedDiffLine[]): SplitRow[] {
   let index = 0;
   while (index < parsed.length) {
     const line = parsed[index];
-    if (line.type === "header" || line.type === "hunk") {
-      rows.push({ type: line.type, text: line.text, hunkIndex: line.hunkIndex });
+    if (line.type === "header" || line.type === "notice") {
+      rows.push({ type: line.type, text: line.text });
+      index++;
+      continue;
+    }
+    if (line.type === "hunk") {
+      rows.push({ type: "hunk", text: line.text, hunkIndex: line.hunkIndex });
       index++;
       continue;
     }
@@ -128,6 +134,19 @@ function buildSplitRows(parsed: ParsedDiffLine[]): SplitRow[] {
 
 const EMPTY_SPLIT_ROWS: SplitRow[] = [];
 
+/** Why one file of the diff is not shown, in the file's own place in the view. */
+function renderNoticeRow(text: string, key: number) {
+  return (
+    <div
+      key={key}
+      role="note"
+      className="mx-2 my-1 rounded border border-amber-900/40 bg-amber-950/20 px-2 py-1.5 font-sans text-[11px] text-amber-200"
+    >
+      {text}
+    </div>
+  );
+}
+
 export function DiffEditor({
   document,
   onClose,
@@ -163,12 +182,12 @@ export function DiffEditor({
     // each file's header and line numbers are its own. Hunks are numbered across the whole
     // view; for the one-file diffs that hunks are staged from, that is the file's own index.
     let hunkBase = 0;
-    for (const fileText of splitFileDiffs(document.text)) {
-      const { headerLines, hunks } = parseUnifiedDiff(fileText);
+    for (const file of parseFileDiffs(document.text)) {
+      const { headerLines, hunks, unreadable } = file;
 
       for (const line of headerLines) {
         if (
-          line.startsWith("diff --git") ||
+          line.startsWith("diff --") ||
           line.startsWith("index ") ||
           line.startsWith("--- ") ||
           line.startsWith("+++ ")
@@ -177,11 +196,19 @@ export function DiffEditor({
         }
       }
 
+      // A shape the parser does not read -- a merge's combined diff -- says so where the
+      // file's lines would be. Read as an ordinary diff, each parent's marker column landed
+      // in the line's text, half the changed lines passed for context, both were counted
+      // into the statistics and the `@@@` header gave no line numbers at all. Showing
+      // nothing would instead look like a file that did not change.
+      if (unreadable) {
+        parsed.push({ type: "notice", text: unreadableDiffReason(unreadable) });
+        continue;
+      }
+
       hunks.forEach((hunk, hunkIndex) => {
-        // Hunk header format: @@ -oldStart,oldLen +newStart,newLen @@
-        const match = hunk.header.match(/@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
-        let oldNum = match ? parseInt(match[1], 10) : 0;
-        let newNum = match ? parseInt(match[2], 10) : 0;
+        let oldNum = hunk.oldStart;
+        let newNum = hunk.newStart;
 
         hunkPositions.push(parsed.length);
         parsed.push({ type: "hunk", text: hunk.header, hunkIndex: hunkBase + hunkIndex + 1 });
@@ -511,6 +538,7 @@ export function DiffEditor({
           <div className="min-w-full inline-block py-1" aria-label="Split diff view">
             {paginatedSplitRows.map((row, idx) => {
               if (row.type === "hunk") return renderHunkRow(row, idx);
+              if (row.type === "notice") return renderNoticeRow(row.text, idx);
               if (row.type === "header") {
                 return (
                   <div
@@ -535,6 +563,7 @@ export function DiffEditor({
           <div className="min-w-full inline-block py-1">
             {paginatedLines.map((line, idx) => {
               if (line.type === "hunk") return renderHunkRow(line, idx);
+              if (line.type === "notice") return renderNoticeRow(line.text, idx);
 
               if (line.type === "header") {
                 return (
