@@ -18,14 +18,21 @@ function line(hash: string, parents: string[] = []): string {
   ].join("\x1f");
 }
 
-function fakeRepository(pages: string[][]): Repository {
+/**
+ * A repository that answers with `pages` in order. `tips` is what `scopeTips` answers with,
+ * one entry per call (the last entry repeats), which is how a test makes the history move
+ * under the loader between two pages.
+ */
+function fakeRepository(pages: string[][], tips: string[][] = [["tip"]]): Repository {
   let call = 0;
+  let asked = 0;
   return {
     graphLog: async (_skip: number, _limit: number) => {
       const page = pages[call] ?? [];
       call++;
       return page.join("\n");
     },
+    scopeTips: async () => tips[Math.min(asked++, tips.length - 1)] ?? [],
     isShallow: async () => false,
   } as unknown as Repository;
 }
@@ -114,6 +121,9 @@ test("reset racing an in-flight loadMore discards the stale page instead of corr
   const loader = new GraphLoader(repository);
 
   const stalePending = loader.loadMore();
+  // The page request is made after the scope's tips are resolved, so let that happen first:
+  // the point of the test is a reset arriving while the fetch is in flight.
+  await new Promise((resolve) => setImmediate(resolve));
   const resetPending = loader.reset();
   resolveFirstFetch();
   await Promise.all([stalePending, resetPending]);
@@ -211,6 +221,107 @@ test("a failing isShallow() neither fails the page nor stops a later retry", asy
 
   await loader.reset();
   assert.equal(loader.getSnapshot().shallow, true, "the retry on the next load got the answer");
+});
+
+test("GIT-9: a page walks from the tips the first page was asked for", async () => {
+  const asked: { skip: number; tips: readonly string[] }[] = [];
+  const page = (n: number) => Array.from({ length: GRAPH_PAGE_SIZE }, (_, i) => line(`c${n}-${i}`));
+  const repository = {
+    graphLog: async (skip: number, _limit: number, tips: readonly string[]) => {
+      asked.push({ skip, tips: [...tips] });
+      return page(asked.length).join("\n");
+    },
+    scopeTips: async () => ["aaa", "bbb"],
+    isShallow: async () => false,
+  } as unknown as Repository;
+  const loader = new GraphLoader(repository);
+
+  await loader.loadMore();
+  await loader.loadMore();
+  assert.deepEqual(
+    asked.map((a) => a.skip),
+    [0, GRAPH_PAGE_SIZE],
+  );
+  assert.deepEqual(asked[1]!.tips, ["aaa", "bbb"], "the second page walks from the same commits");
+  const commits = loader.getSnapshot().commits;
+  assert.equal(commits.length, 2 * GRAPH_PAGE_SIZE);
+  assert.equal(new Set(commits.map((c) => c.fullHash)).size, commits.length, "no hash twice");
+});
+
+test("GIT-9: a history that moved restarts the loader instead of appending to a stale list", async () => {
+  const first = Array.from({ length: GRAPH_PAGE_SIZE }, (_, i) => line(`before-${i}`));
+  const reloaded = [line("after-the-fetch")];
+  // Page one, then the tips move (a fetch landed): the next page is never asked for, so the
+  // second answer the repository gives is the reload's own first page.
+  const loader = new GraphLoader(fakeRepository([first, reloaded], [["old"], ["new"]]));
+
+  await loader.loadMore();
+  assert.equal(loader.getSnapshot().commits.length, GRAPH_PAGE_SIZE);
+
+  await loader.loadMore();
+  const commits = loader.getSnapshot().commits;
+  assert.deepEqual(
+    commits.map((c) => c.fullHash),
+    ["after-the-fetch"],
+    "the second page was never appended to a list it does not belong to",
+  );
+  assert.equal(loader.getSnapshot().notice, "", "a restart is not an error to report");
+});
+
+test("GIT-9: a page that overlaps the one before it adds only what is new", async () => {
+  const first = Array.from({ length: GRAPH_PAGE_SIZE }, (_, i) => line(`c-${i}`));
+  // Ten commits the loader already has, then ten it does not.
+  const overlapping = [
+    ...first.slice(GRAPH_PAGE_SIZE - 10),
+    ...Array.from({ length: 10 }, (_, i) => line(`new-${i}`)),
+  ];
+  const loader = new GraphLoader(fakeRepository([first, overlapping]));
+
+  await loader.loadMore();
+  await loader.loadMore();
+  const commits = loader.getSnapshot().commits;
+  assert.equal(commits.length, GRAPH_PAGE_SIZE + 10, "the ten duplicates were dropped");
+  assert.equal(new Set(commits.map((c) => c.fullHash)).size, commits.length);
+  assert.equal(
+    commits[GRAPH_PAGE_SIZE - 10]!.fullHash,
+    `c-${GRAPH_PAGE_SIZE - 10}`,
+    "the row already on screen is the one that stayed",
+  );
+});
+
+test("GIT-9: a page of nothing but commits already loaded ends the paging", async () => {
+  const first = Array.from({ length: GRAPH_PAGE_SIZE }, (_, i) => line(`c-${i}`));
+  const loader = new GraphLoader(fakeRepository([first, first]));
+
+  await loader.loadMore();
+  assert.equal(loader.getSnapshot().hasMore, true);
+  await loader.loadMore();
+  assert.equal(loader.getSnapshot().commits.length, GRAPH_PAGE_SIZE);
+  assert.equal(
+    loader.getSnapshot().hasMore,
+    false,
+    "asking again could only return the same commits",
+  );
+});
+
+test("GIT-9: tips that cannot be resolved leave the walk as it was", async () => {
+  const asked: { tips: readonly string[]; scope?: string }[] = [];
+  const repository = {
+    graphLog: async (_skip: number, _limit: number, tips: readonly string[], scope?: string) => {
+      asked.push({ tips: [...tips], scope });
+      return [line("a")].join("\n");
+    },
+    scopeTips: async () => {
+      throw new Error("rev-parse failed");
+    },
+    isShallow: async () => false,
+  } as unknown as Repository;
+  const loader = new GraphLoader(repository);
+  await loader.setScope("all");
+
+  assert.equal(loader.getSnapshot().commits.length, 1, "the history still shows");
+  assert.equal(loader.getSnapshot().notice, "", "and no error is reported for the check");
+  assert.deepEqual(asked.at(-1), { tips: [], scope: "all" }, "the symbolic scope, as before");
 });
 
 test("dispose stops further notifications", async () => {

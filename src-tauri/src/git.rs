@@ -1405,6 +1405,14 @@ fn is_remote_name(arg: &str) -> bool {
 /// A bare object name: lowercase hex, long enough to be unambiguous in practice. Used where
 /// the app means "this one commit" and a revision *expression* (`HEAD~3`, `a..b`, `main^`)
 /// would silently mean something much broader.
+/// How many commits `git log` may be asked to walk from at once (GIT-9).
+///
+/// The graph names the scope's tips so its pages are a window into one walk. A repository with
+/// thousands of remote-tracking refs would make an argument list the operating system refuses,
+/// so past this the window falls back to walking the refs symbolically, as it did before. The
+/// window's own cap is the same number.
+const MAX_LOG_TIPS: usize = 256;
+
 fn is_commit_hash(arg: &str) -> bool {
     arg.len() >= 7 && arg.len() <= 64 && arg.chars().all(|c| c.is_ascii_hexdigit())
 }
@@ -1638,11 +1646,35 @@ fn validate_shape(subcommand: &str, flags: &[&str], positionals: &[&str]) -> Res
                  on one already in progress, is allowed",
             ),
         },
-        // The graph's ref scope: the default (HEAD only), --all (every ref), or a single
-        // named branch -- never a refspec, and --all is never combined with a branch name.
+        // The graph's ref scope: the default (HEAD only), --all (every ref), a single named
+        // branch, or the commits a scope resolved to -- never a refspec, and --all is never
+        // combined with anything.
+        //
+        // The list of commit ids is how the graph pages through one history: Git is asked to
+        // walk from exactly the commits the scope had when the first page was fetched, so a
+        // ref that moves between two pages cannot change which commits the later pages are a
+        // window into (GIT-9). They are ids and not names for that reason, and because an id
+        // cannot be a revision range, a pathspec or an option.
+        "log" if positionals.len() > 1 => {
+            if positionals.len() > MAX_LOG_TIPS {
+                return refuse("too many commits are named to walk from");
+            }
+            if flags.contains(&"--all") {
+                return refuse("--all is not combined with commits to walk from");
+            }
+            if positionals.iter().all(|tip| is_commit_hash(tip)) {
+                Ok(())
+            } else {
+                refuse("more than one starting point is allowed only as full commit hashes")
+            }
+        }
         "log" => match positionals {
             [] => Ok(()),
-            [branch] if !flags.contains(&"--all") && !branch.is_empty() && !looks_like_refspec_or_url(branch) => {
+            [branch]
+                if !flags.contains(&"--all")
+                    && !branch.is_empty()
+                    && !looks_like_refspec_or_url(branch) =>
+            {
                 Ok(())
             }
             _ => refuse("only the default history, --all, or a single branch name is allowed"),
@@ -2791,6 +2823,35 @@ mod tests {
         let staged = exec(&repo, &args(&["add", "--", "a.txt"]), None);
         let _ = fs::remove_dir_all(&dir);
         assert!(staged.is_ok(), "{staged:?}");
+    }
+
+    /// GIT-9: the graph may name the commits its pages are walked from, and nothing else.
+    #[test]
+    fn log_takes_the_commits_a_scope_resolved_to_but_not_a_range_or_a_path() {
+        let hash = "0123456789abcdef0123456789abcdef01234567";
+        let other = "89abcdef0123456789abcdef0123456789abcdef";
+        let shape =
+            |flags: &[&str], positionals: &[&str]| validate_shape("log", flags, positionals);
+
+        // What the graph asks for: the default history, every ref, one branch, or the tips.
+        assert!(shape(&[], &[]).is_ok());
+        assert!(shape(&["--all"], &[]).is_ok());
+        assert!(shape(&[], &["main"]).is_ok());
+        assert!(shape(&[], &[hash]).is_ok());
+        assert!(shape(&[], &[hash, other]).is_ok());
+        assert!(shape(&[], &[hash, other, hash]).is_ok());
+
+        // A range or a pathspec is a different and much larger question than a page of history.
+        assert!(shape(&[], &["main..feature", hash]).is_err());
+        assert!(shape(&[], &[hash, "HEAD~3"]).is_err());
+        assert!(shape(&[], &[hash, "--", "src/"]).is_err());
+        assert!(shape(&[], &[hash, "origin/main"]).is_err());
+        // Every ref, or named commits: asking for both says two different things at once.
+        assert!(shape(&["--all"], &[hash, other]).is_err());
+        // An argument list the operating system would refuse is refused here first.
+        let many: Vec<&str> = std::iter::repeat_n(hash, MAX_LOG_TIPS + 1).collect();
+        assert!(shape(&[], &many).is_err());
+        assert!(shape(&[], &many[..MAX_LOG_TIPS]).is_ok());
     }
 
     /// GIT-03: what a killed clone leaves is removed, however deep it got.
