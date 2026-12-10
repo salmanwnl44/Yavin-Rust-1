@@ -16,6 +16,12 @@
 //                                                      built (release/bundle/msi): expected name
 //                                                      (version + x64), a sane size, and its SHA-256
 //   node scripts/validate-artifact.mjs --installer <path.msi>   validate a specific installer file
+//   node scripts/validate-artifact.mjs --config src-tauri/tauri.e2e.conf.json   judge the
+//                                                      configuration the build actually used, not
+//                                                      the production one
+//   node scripts/validate-artifact.mjs --binary auto      also read the bytes of the main binary
+//                                                      target/release built and refuse any marker
+//                                                      only a test build carries
 //
 // Exit 0 only when every check passed; exit 1 with a `validate:` line per problem otherwise.
 import { createHash } from "node:crypto";
@@ -26,9 +32,65 @@ import { parseVersion, productionProblems } from "./release-version.mjs";
 
 const app = fileURLToPath(new URL("..", import.meta.url));
 
-/** The production installer's file name for a version, as Tauri's WiX bundle writes it (x64, MSI). */
-export function expectedInstallerName(version) {
-  return `Yavin IDE_${version}_x64_en-US.msi`;
+/** The product name in tauri.conf.json: what a release installer is called. */
+export const PRODUCT_NAME = "Yavin IDE";
+
+/**
+ * An installer's file name for a version, as Tauri's WiX bundle writes it (x64, MSI). The product
+ * name comes from the configuration the build used, so the end-to-end configuration's own name
+ * (tauri.e2e.conf.json) is never read as the production one.
+ */
+export function expectedInstallerName(version, productName = PRODUCT_NAME) {
+  return `${productName}_${version}_x64_en-US.msi`;
+}
+
+/** The main binary cargo builds into target/release, before Tauri renames it for the bundle. */
+const MAIN_BINARY = process.platform === "win32" ? "yavin-ide.exe" : "yavin-ide";
+
+/**
+ * Byte markers that only a build with a test feature or the test configuration carries: the build
+ * flavour build.rs stamps in, the debugging port argument, the registry key hook, and the test
+ * identifier. One in a shipped binary means a test build under the release name -- an open
+ * debugging port lets every local process drive the window's IPC, and the registry hook lets
+ * whoever sets the environment choose which signatures are trusted. A linker writes string
+ * literals as bytes, narrow or wide, so each marker is looked for both ways.
+ *
+ * The registry marker is only exact once registry_trust.rs guards its override with `#[cfg]` rather
+ * than `cfg!`: under `cfg!` the names are in the source of every build and survive if the optimiser
+ * keeps them. A marker that fires on a clean build is that guard to fix, never a marker to drop.
+ */
+const BUILD_MARKERS = [
+  { text: "yavin-build-flavor=test", what: "the test build flavour" },
+  { text: "remote-debugging-port", what: "a remote debugging port argument" },
+  { text: "YAVIN_TEST_REGISTRY", what: "the test-registry environment hook" },
+  { text: "com.yavin.ide.e2e", what: "the end-to-end test identifier" },
+];
+
+/**
+ * Test-build markers in the bytes of `path` (a binary or an installer). Returns one problem per
+ * marker found. An installer keeps its payload compressed, so a hit there is a bonus and a miss
+ * proves nothing: the binary scan is the one that counts.
+ */
+export function markerProblems(path) {
+  const bytes = readFileSync(path);
+  const problems = [];
+  for (const { text, what } of BUILD_MARKERS)
+    if (bytes.includes(Buffer.from(text, "latin1")) || bytes.includes(Buffer.from(text, "utf16le")))
+      problems.push(`${basename(path)} contains ${what}: that is a test build, not a release.`);
+  return problems;
+}
+
+/**
+ * A Tauri configuration as `tauri build --config <file>` leaves it: the overlay's value wins, key
+ * by key, so what is judged is the configuration the build ran with rather than the production one
+ * sitting beside it.
+ */
+export function mergeConfig(base, overlay) {
+  const plain = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+  if (!plain(overlay)) return overlay;
+  const merged = plain(base) ? { ...base } : {};
+  for (const [key, value] of Object.entries(overlay)) merged[key] = mergeConfig(merged[key], value);
+  return merged;
 }
 
 /**
@@ -104,10 +166,14 @@ export function scanForSecrets(files) {
 }
 
 /** A built installer's problems (name, size), plus its SHA-256 and size for the record. */
-export function validateInstaller(path, version, { minBytes = 5e6, maxBytes = 500e6 } = {}) {
+export function validateInstaller(
+  path,
+  version,
+  { minBytes = 5e6, maxBytes = 500e6, productName = PRODUCT_NAME } = {},
+) {
   const problems = [];
   const name = basename(path);
-  const expected = expectedInstallerName(version);
+  const expected = expectedInstallerName(version, productName);
   if (name !== expected)
     problems.push(`the installer is "${name}", not the expected "${expected}" (version + x64).`);
   const size = statSync(path).size;
@@ -120,18 +186,37 @@ export function validateInstaller(path, version, { minBytes = 5e6, maxBytes = 50
 }
 
 /** The installer Tauri built for this version under the given bundle folder, or null. */
-export function locateInstaller(bundleDir, version) {
+export function locateInstaller(bundleDir, version, productName = PRODUCT_NAME) {
   if (!existsSync(bundleDir)) return null;
-  const name = expectedInstallerName(version);
+  const name = expectedInstallerName(version, productName);
   return readdirSync(bundleDir).includes(name) ? join(bundleDir, name) : null;
+}
+
+/** The value of a `--flag value` or `--flag=value` argument, or null when the flag is absent. */
+function argument(argv, flag) {
+  const found = argv.find((a) => a === flag || a.startsWith(`${flag}=`));
+  if (!found) return null;
+  return found.includes("=")
+    ? found.split("=").slice(1).join("=")
+    : (argv[argv.indexOf(found) + 1] ?? null);
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   const tauriDir = join(app, "src-tauri");
-  const tauriConf = JSON.parse(readFileSync(join(tauriDir, "tauri.conf.json"), "utf8"));
+  const base = JSON.parse(readFileSync(join(tauriDir, "tauri.conf.json"), "utf8"));
+  // What the build ran with: tauri.conf.json, plus any `--config` overlay the same way Tauri
+  // merges it. Judging the production file while another config was packaged is how a test build
+  // passes every gate.
+  const overlay = argument(process.argv, "--config");
+  const tauriConf = overlay
+    ? mergeConfig(base, JSON.parse(readFileSync(resolve(app, overlay), "utf8")))
+    : base;
   const version = tauriConf.version;
+  const productName = tauriConf.productName ?? PRODUCT_NAME;
   const problems = [];
   const notes = [];
+  if (overlay)
+    notes.push(`judging ${overlay} merged over tauri.conf.json (product "${productName}").`);
 
   // 1. Version + production-config rules (reused from release-version.mjs, one source of truth).
   // The against-released-tags comparison stays in release-version.mjs (it owns git); here we gate
@@ -150,27 +235,40 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   else notes.push("dist/ is absent: run the frontend build before a full artifact validation.");
   problems.push(...scanForSecrets([join(tauriDir, "tauri.conf.json")]));
 
-  // 4. The built installer, if asked for.
-  const flag = process.argv.find((a) => a.startsWith("--installer"));
-  if (flag) {
-    const value = flag.includes("=")
-      ? flag.split("=")[1]
-      : process.argv[process.argv.indexOf(flag) + 1];
-    let path = value && value !== "auto" ? resolve(value) : null;
-    if (!path) {
-      const bundleDir = join(
-        process.env.CARGO_TARGET_DIR ?? join(tauriDir, "target"),
-        "release",
-        "bundle",
-        "msi",
+  const releaseDir = join(process.env.CARGO_TARGET_DIR ?? join(tauriDir, "target"), "release");
+
+  // 4. The built binary's own bytes, if asked for: a config and a feature list can say anything,
+  // the linked executable cannot.
+  const binary = argument(process.argv, "--binary");
+  if (binary) {
+    const path = binary === "auto" ? join(releaseDir, MAIN_BINARY) : resolve(binary);
+    if (existsSync(path)) {
+      problems.push(...markerProblems(path));
+      notes.push(
+        `scanned ${basename(path)} (${(statSync(path).size / 1e6).toFixed(1)} MB) for test-build markers.`,
       );
-      path = locateInstaller(bundleDir, version);
+    } else problems.push(`the binary ${path} does not exist -- build first.`);
+  }
+
+  // 5. The built installer, if asked for.
+  const installer = argument(process.argv, "--installer");
+  if (installer) {
+    let path = installer !== "auto" ? resolve(installer) : null;
+    if (!path) {
+      const bundleDir = join(releaseDir, "bundle", "msi");
+      path = locateInstaller(bundleDir, version, productName);
       if (!path)
-        problems.push(`no ${expectedInstallerName(version)} under ${bundleDir} -- build first.`);
+        problems.push(
+          `no ${expectedInstallerName(version, productName)} under ${bundleDir} -- build first.`,
+        );
     }
     if (path && existsSync(path)) {
-      const { problems: installerProblems, size, sha256 } = validateInstaller(path, version);
-      problems.push(...installerProblems);
+      const {
+        problems: installerProblems,
+        size,
+        sha256,
+      } = validateInstaller(path, version, { productName });
+      problems.push(...installerProblems, ...markerProblems(path));
       notes.push(`installer ${basename(path)}: ${(size / 1e6).toFixed(1)} MB, SHA-256 ${sha256}.`);
     } else if (path) {
       problems.push(`the installer ${path} does not exist.`);

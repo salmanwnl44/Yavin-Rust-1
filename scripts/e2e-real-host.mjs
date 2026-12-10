@@ -13,6 +13,7 @@ import { existsSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { expectedInstallerName } from "./validate-artifact.mjs";
 
 if (process.platform !== "win32") throw new Error("The packaged-host test runs on Windows (MSI).");
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -48,7 +49,12 @@ const bundles = join(
 const version = JSON.parse(
   readFileSync(join(root, "src-tauri", "tauri.conf.json"), "utf8"),
 ).version;
-const msi = readdirSync(bundles).find((name) => name === `Yavin IDE_${version}_x64_en-US.msi`);
+// The end-to-end configuration carries its own product name, so this bundle is never called what
+// a release is called and the two cannot be mixed up in the folder or in a release's assets.
+const product = JSON.parse(
+  readFileSync(join(root, "src-tauri", "tauri.e2e.conf.json"), "utf8"),
+).productName;
+const msi = readdirSync(bundles).find((name) => name === expectedInstallerName(version, product));
 if (!msi) throw new Error(`No ${version} installer in ${bundles}`);
 if (!skipBuild && statSync(join(bundles, msi)).mtimeMs < started)
   throw new Error(`${msi} is older than this build: it is not the one just built.`);

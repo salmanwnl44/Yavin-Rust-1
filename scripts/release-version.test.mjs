@@ -95,3 +95,50 @@ test("EXT-24 the production configuration has nothing only a test build may have
     /identifier is com\.yavin\.ide\.e2e/,
   );
 });
+
+test("a build that turns a test-only feature on needs a configuration of its own", async () => {
+  const { testFeatureProblems } = await import("./release-version.mjs");
+  // A release step: the production configuration, no extra features.
+  assert.deepEqual(
+    testFeatureProblems("ci.yml", "      - run: npx tauri build --bundles msi\n"),
+    [],
+  );
+  // The same step with a test feature: its installer would carry the production name.
+  for (const feature of ["test-registry", "c2-test-profiles"])
+    assert.match(
+      testFeatureProblems("ci.yml", `      - run: npx tauri build --features ${feature}\n`).join(),
+      new RegExp(feature),
+      feature,
+    );
+  // The end-to-end build is allowed it: its own configuration gives it its own name.
+  assert.deepEqual(
+    testFeatureProblems(
+      "e2e.mjs",
+      'run("npx", ["tauri", "build", "--config", "src-tauri/tauri.e2e.conf.json", "--features", "test-registry"]);\n',
+    ),
+    [],
+  );
+  // One step's configuration never covers another step's features.
+  assert.match(
+    testFeatureProblems(
+      "ci.yml",
+      "      - run: npx tauri build --config src-tauri/tauri.e2e.conf.json\n" +
+        "      - run: npx tauri build --features c2-test-profiles\n",
+    ).join(),
+    /c2-test-profiles/,
+  );
+});
+
+test("the production configuration turns no test-only feature on, whichever way it is named", async () => {
+  const { productionProblems } = await import("./release-version.mjs");
+  const conf = (build) => ({ identifier: "com.yavin.ide", build });
+  assert.deepEqual(productionProblems(conf(), ""), []);
+  assert.match(
+    productionProblems(conf({ features: ["test-registry"] }), "").join(),
+    /test-registry/,
+  );
+  assert.match(
+    productionProblems(conf(), 'default = ["c2-test-profiles"]\n').join(),
+    /c2-test-profiles/,
+  );
+});
