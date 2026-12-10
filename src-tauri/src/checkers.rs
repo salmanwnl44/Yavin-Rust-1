@@ -150,7 +150,7 @@ fn run_in(
             output.code,
         ),
         Err(CaptureError::Cancelled) => (CheckerOutcome::Cancelled, String::new(), -1),
-        Err(CaptureError::TimedOut) => (CheckerOutcome::TimedOut, String::new(), -1),
+        Err(CaptureError::TimedOut(_)) => (CheckerOutcome::TimedOut, String::new(), -1),
         Err(CaptureError::Failed(error)) => {
             return Err(format!("Could not run {}: {error}", checker.program))
         }

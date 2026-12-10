@@ -228,7 +228,7 @@ fn run_search(
     capture_classified(cmd, options.buffer, cancelled, DEFAULT_TIMEOUT).map_err(|error| match error {
         CaptureError::Cancelled => "Cancelled".to_string(),
         // Its own words: the shared runner's are written for Git.
-        CaptureError::TimedOut => format!(
+        CaptureError::TimedOut(_) => format!(
             "The search was stopped after {} seconds. Narrow it with a folder or a file pattern and search again.",
             DEFAULT_TIMEOUT.as_secs()
         ),
