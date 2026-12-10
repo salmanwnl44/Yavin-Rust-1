@@ -58,15 +58,44 @@ async function desktop(
       children: null as unknown,
     });
 
+    // Real event plumbing, so a test can deliver a native event the way Tauri would.
+    const callbacks: Record<number, (event: unknown) => void> = {};
+    const listeners: Record<string, number[]> = {};
+    let nextId = 1;
+    /** Set while a clone is pretending to run: how the test (or Cancel) ends it. */
+    let stopCloning: ((reason: string) => void) | null = null;
     Object.assign(window, {
       __calls: calls,
+      __emit: (event: string, payload: unknown) => {
+        for (const id of listeners[event] ?? []) callbacks[id]?.({ event, id, payload });
+      },
       isTauri: true,
       __TAURI_INTERNALS__: {
         metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
-        transformCallback: () => 1,
-        unregisterCallback: () => {},
+        transformCallback: (callback: (event: unknown) => void) => {
+          const id = nextId++;
+          callbacks[id] = callback;
+          return id;
+        },
+        unregisterCallback: (id: number) => delete callbacks[id],
         invoke: async (command: string, args: Record<string, unknown> = {}) => {
           calls.push({ command, args });
+          if (command === "plugin:event|listen") {
+            (listeners[args.event as string] ??= []).push(args.handler as number);
+            return nextId++;
+          }
+          if (command === "pick_folder_dialog") return "/picked";
+          // A clone runs until something stops it, which is what the test is about.
+          if (command === "git_clone_repo") {
+            return new Promise((_resolve, reject) => {
+              stopCloning = reject;
+            });
+          }
+          if (command === "git_cancel_repo") {
+            stopCloning?.("Cancelled");
+            stopCloning = null;
+            return null;
+          }
           if (command === "read_session") return session;
           if (command === "save_workspace_session") {
             const state = args.state as StoredWorkspace;
@@ -146,6 +175,47 @@ test("a first run offers the ways to start, and says the explorer has nothing ye
   await expect(welcome(page).getByRole("button", { name: "Clone Repository" })).toBeVisible();
   await expect(welcome(page)).toContainText("Folders you open are listed here");
   await expect(page.getByText("You have not yet opened a folder.")).toBeVisible();
+});
+
+test("a clone says what it is doing, and Cancel stops the clone, not the dialog", async ({
+  page,
+}) => {
+  await desktop(page);
+  await welcome(page).getByRole("button", { name: "Clone Repository" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("textbox").fill("https://example.test/repo.git");
+  await dialog.getByRole("button", { name: "Choose Folder…" }).click();
+  await expect(dialog).toContainText("Cloning into a new folder inside /picked");
+  // `git clone` would name the folder "repo"; the dialog offers the same.
+  await expect(dialog.getByRole("textbox")).toHaveValue("repo");
+  await dialog.getByRole("button", { name: "Clone" }).click();
+
+  // While it runs the dialog says so, and then says what Git is doing.
+  await expect(dialog.getByRole("status")).toHaveText("Starting…");
+  const [clone] = await calls(page, "git_clone_repo");
+  await page.evaluate((cloneId) => {
+    (window as unknown as { __emit: (e: string, p: unknown) => void }).__emit(
+      "git-clone-progress",
+      { cloneId, phase: "Receiving objects", percent: 42, counted: "3/8" },
+    );
+  }, clone.args.cloneId as string);
+  await expect(dialog.getByRole("status")).toHaveText("Receiving objects 42% (3/8)");
+  // Progress for someone else's clone is not this clone's.
+  await page.evaluate(() => {
+    (window as unknown as { __emit: (e: string, p: unknown) => void }).__emit(
+      "git-clone-progress",
+      { cloneId: "another-window", phase: "Resolving deltas", percent: 99, counted: null },
+    );
+  });
+  await expect(dialog.getByRole("status")).toHaveText("Receiving objects 42% (3/8)");
+
+  // Cancel stops the clone by the id the window gave it, and the dialog stays to say so.
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await expect.poll(async () => (await calls(page, "git_cancel_repo")).length).toBe(1);
+  const [cancelled] = await calls(page, "git_cancel_repo");
+  expect(cancelled.args.repoId).toBe(clone.args.cloneId);
+  await expect(dialog.getByRole("alert")).toContainText("Cancelled");
+  await expect(dialog).toBeVisible();
 });
 
 test("the folder from last time is reopened, with the tabs it had", async ({ page }) => {

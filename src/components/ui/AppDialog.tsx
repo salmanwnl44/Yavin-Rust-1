@@ -18,6 +18,19 @@ export interface DialogRequest {
    */
   options?: DialogOption[];
   submit?: (value: string) => void | Promise<void>;
+  /**
+   * What the dialog shows, and offers, while `submit` is still running (GIT-03).
+   *
+   * Some things the dialog starts take minutes -- cloning a repository is the one that
+   * prompted this -- and a dialog that only says "Working…" for that long is
+   * indistinguishable from one that has hung. `watch` is called once the work starts, with a
+   * function to report a line of progress; it returns a function that stops the watching.
+   * When `stop` is given, Cancel stays available while the work runs and calls it.
+   */
+  progress?: {
+    watch: (report: (line: string) => void) => () => void;
+    stop?: () => void;
+  };
   confirmLabel?: string;
   afterClose?: () => void;
   /** It closed without a choice: Escape, Cancel, the backdrop, or another dialog replaced it. */
@@ -33,6 +46,8 @@ export function AppDialog({ request, onClose }: { request: DialogRequest; onClos
   const [activeIndex, setActiveIndex] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  /** The latest line of progress from work the dialog started, while it runs (GIT-03). */
+  const [progress, setProgress] = useState("");
   /** What had the keyboard before the dialog opened (read on the first render only). */
   const opener = useRef(document.activeElement);
   /** A choice was made, or it was dismissed: what `onCancel` must not be told twice. */
@@ -97,6 +112,8 @@ export function AppDialog({ request, onClose }: { request: DialogRequest; onClos
     if (busy) return;
     setBusy(true);
     setError("");
+    setProgress("");
+    const stopWatching = request.progress?.watch((line) => setProgress(line));
     Promise.resolve()
       .then(() => request.submit?.(choice))
       .then(() => {
@@ -106,7 +123,11 @@ export function AppDialog({ request, onClose }: { request: DialogRequest; onClos
         request.afterClose?.();
       })
       .catch((reason) => setError(String(reason)))
-      .finally(() => setBusy(false));
+      .finally(() => {
+        stopWatching?.();
+        setProgress("");
+        setBusy(false);
+      });
   };
 
   const activeOption = filtered[activeIndex];
@@ -223,9 +244,27 @@ export function AppDialog({ request, onClose }: { request: DialogRequest; onClos
             {error}
           </p>
         )}
+        {busy && progress && (
+          <p role="status" aria-live="polite" className="mb-3 text-sm text-ink-2">
+            {progress}
+          </p>
+        )}
         <div className="flex justify-end gap-3">
           {request.submit && (
-            <button type="button" disabled={busy} onClick={dismiss}>
+            <button
+              type="button"
+              // While the work runs, Cancel stops the work rather than the dialog: the dialog
+              // has to stay to say what came of it. Without something to stop, it is the way
+              // out of the dialog itself, and that is no longer offered once work has begun.
+              disabled={busy && !request.progress?.stop}
+              onClick={() => {
+                if (!busy) {
+                  dismiss();
+                  return;
+                }
+                request.progress?.stop?.();
+              }}
+            >
               Cancel
             </button>
           )}

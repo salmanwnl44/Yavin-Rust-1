@@ -336,7 +336,11 @@ interface Commands {
   git_open_repo: { args: { path: string }; result: { repoId: string; root: string } };
   git_init_repo: { args: { path: string }; result: { repoId: string; root: string } };
   git_clone_repo: {
-    args: { parent: string; url: string; folder: string };
+    /**
+     * `cloneId` is the window's own id for this clone (GIT-03): the repository does not exist
+     * yet, so it is what the clone's progress events carry and what `git_cancel_repo` stops.
+     */
+    args: { parent: string; url: string; folder: string; cloneId: string };
     result: { repoId: string; root: string };
   };
   git_close_repo: { args: { repoId: string }; result: void };
@@ -870,6 +874,26 @@ const asLocalGitProgress = (payload: unknown): LocalGitProgress | null =>
   payload && typeof payload === "object" && typeof (payload as LocalGitProgress).jobId === "string"
     ? (payload as LocalGitProgress)
     : null;
+
+/** One step of a clone's progress, as Git reported it (GIT-03). */
+export interface CloneProgress {
+  cloneId: string;
+  phase: string;
+  percent: number | null;
+  counted: string | null;
+}
+
+const asCloneProgress = (payload: unknown): CloneProgress | null =>
+  payload &&
+  typeof payload === "object" &&
+  typeof (payload as CloneProgress).cloneId === "string" &&
+  typeof (payload as CloneProgress).phase === "string"
+    ? (payload as CloneProgress)
+    : null;
+
+/** What a clone is doing, while it runs: the window matches `cloneId` to its own clone. */
+export const onCloneProgress = (handler: (progress: CloneProgress) => void) =>
+  onNativeEvent("git-clone-progress", asCloneProgress, handler);
 
 /** A Local Git snapshot's progress (at most 10 a second), for every handle's jobs. */
 export const onLocalGitProgress = (handler: (progress: LocalGitProgress) => void) =>
