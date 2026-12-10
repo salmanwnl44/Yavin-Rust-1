@@ -513,6 +513,14 @@ fn structured_clone_copies_what_can_be_copied_and_refuses_the_rest() {
         const fail = (v) => { try { structuredClone(v); return "cloned"; } catch (e) { return [e.name, e instanceof DOMException]; } };
         out.refused = [fail(() => 1), fail(Symbol("s")), fail(new WeakMap()), fail(Promise.resolve())];
         out.transfer = (() => { try { structuredClone(new ArrayBuffer(4), { transfer: [new ArrayBuffer(1)] }); return "ok"; } catch (e) { return e.code; } })();
+        // A view of part of a buffer is copied as that part. A DataView is measured in bytes
+        // and has no `length` at all, which is why it has a clone of its own; nothing pinned
+        // that before, so a later simplification into one isView branch would have copied it
+        // by an undefined length -- to the end of the buffer rather than where it ends.
+        const buffer = new ArrayBuffer(8); new DataView(buffer).setUint8(2, 7);
+        const part = new DataView(buffer, 2, 2); const partCopy = structuredClone(part);
+        const slice = new Uint8Array(buffer, 2, 2); const sliceCopy = structuredClone(slice);
+        out.views = [partCopy.byteLength, partCopy.byteOffset, partCopy.getUint8(0), sliceCopy.length, sliceCopy.byteOffset];
         return out;"#,
     );
     assert_eq!(v["distinct"], true);
@@ -528,6 +536,7 @@ fn structured_clone_copies_what_can_be_copied_and_refuses_the_rest() {
         json!(vec![json!(["DataCloneError", true]); 4])
     );
     assert_eq!(v["transfer"], "UnsupportedApi");
+    assert_eq!(v["views"], json!([2, 2, 7, 2, 2]));
 }
 
 #[test]
