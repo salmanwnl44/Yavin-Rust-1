@@ -66,7 +66,7 @@ import { savedFor, viewStateOf } from "./services/workspaceSession";
 import { workspaceIdOf } from "./services/workspaceManager";
 import type { Session, WorkspaceSession } from "./services/session";
 import { cloneRepository } from "./services/git/clone";
-import { readTrust, UNKNOWN_TRUST } from "./services/trust";
+import { hasBackend, readTrust, TRUST_UNAVAILABLE, UNKNOWN_TRUST } from "./services/trust";
 import type { TrustState } from "./services/trust";
 import { WorkspaceTrustDialog } from "./components/trust/WorkspaceTrustDialog";
 
@@ -530,6 +530,9 @@ export default function App() {
   // Re-read whenever the open folder changes: the decision is per folder.
   useEffect(() => {
     let cancelled = false;
+    // Until the new folder's decision is read, no decision is what is known -- and that is
+    // Restricted. Keeping the folder before's answer showed trust that was never asked for.
+    setTrust(UNKNOWN_TRUST);
     readTrust()
       .then((next) => {
         if (cancelled) return;
@@ -537,8 +540,15 @@ export default function App() {
         // An undecided folder is the only thing that raises the prompt unbidden.
         if (!next.decided) setTrustDialog("prompt");
       })
-      // No desktop backend (the browser preview) runs nothing, so there is nothing to gate.
-      .catch(() => !cancelled && setTrust({ ...UNKNOWN_TRUST, trusted: true }));
+      .catch(() => {
+        if (cancelled) return;
+        // A browser preview has no backend, runs nothing, and so has nothing to gate. Anything
+        // else that cannot read the trust state has not read it -- and a folder whose decision
+        // is unknown is Restricted, not trusted. Saying otherwise put the window's own badge,
+        // its terminals and its extensions panel on the wrong side of a question nobody
+        // answered.
+        setTrust(hasBackend() ? TRUST_UNAVAILABLE : { ...UNKNOWN_TRUST, trusted: true });
+      });
     return () => {
       cancelled = true;
     };
