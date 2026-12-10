@@ -494,10 +494,16 @@ pub fn open(
         }
     }
     let starting = format!("Cannot start {shell_name}");
+    // One process created at a time, Yavin-wide: see `process::creating_a_process`. A shell is
+    // the process a user is most likely to start while something else of Yavin's is starting
+    // one, and this is a console process, which inherits whatever is inheritable just then.
+    let creating = ide_workspace::process::creating_a_process();
     let child = pair
         .slave
         .spawn_command(command)
-        .map_err(|e| pty_error(TerminalErrorCause::SpawnFailed, &starting, &e))?;
+        .map_err(|e| pty_error(TerminalErrorCause::SpawnFailed, &starting, &e));
+    drop(creating);
+    let child = child?;
     drop(pair.slave);
     let pid = child.process_id();
     // Contained before anything else happens, so a failure below still ends it all.

@@ -94,9 +94,49 @@ mod crash {
     }
 }
 
+/// Whether one name out of a stored path is a name this system may be asked to write.
+///
+/// A tree's names come from a store, and a store is a file -- so a name is not trusted to be a
+/// name. `EntryName` keeps `\`, `:` and the rest, because a tree may describe another system's
+/// files; refusing them is this step's work, and it was not being done. `PathBuf::push` reads
+/// `..\..\x` as three components on Windows and `C:\x` as a root, so a name like that left
+/// the workspace entirely -- and the check on the folders above it, which splits on `/`, never
+/// saw the difference.
+fn name_ok(name: &str) -> bool {
+    if name.is_empty() || name == "." || name == ".." {
+        return false;
+    }
+    if name.contains(['\\', ':', '/', '\0']) {
+        return false;
+    }
+    // Windows reads a trailing dot or space as if it were not there, so `x. ` and `x` are one
+    // file by two names -- and a check made on one of them is not a check on the other.
+    if name.ends_with('.') || name.ends_with(' ') {
+        return false;
+    }
+    // The device names, which are files everywhere in the file system, whatever follows a dot.
+    const DEVICES: [&str; 22] = [
+        "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+        "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+    ];
+    let stem = name.split('.').next().unwrap_or(name).to_ascii_lowercase();
+    !DEVICES.contains(&stem.as_str())
+}
+
+/// Whether every name in a stored path is one ({@link name_ok}).
+fn path_ok(path: &str) -> bool {
+    let mut names = path.split('/').filter(|name| !name.is_empty()).peekable();
+    names.peek().is_some() && names.all(name_ok)
+}
+
+/// `path`, under `root`. Only ever called for a path `path_ok` has accepted; a name it would
+/// refuse is dropped here as well, so no caller can be the one that writes outside the folder.
 fn absolute(root: &Path, path: &str) -> PathBuf {
     let mut out = root.to_path_buf();
     for name in path.split('/').filter(|n| !n.is_empty()) {
+        if !name_ok(name) {
+            continue;
+        }
         out.push(name);
     }
     out
@@ -249,6 +289,16 @@ pub(crate) fn execute(
             });
             continue;
         };
+        // A path out of the store, before it is a path on this disk: every name must be one
+        // this system may be asked to write (`path_ok`). A path that is not is in the way of
+        // itself -- nothing is done at it, and the user is told.
+        if !path_ok(&op.path) {
+            conflicts.push(RestoreConflict::PathBlocked {
+                folder_id: op.folder_id.clone(),
+                path: op.path.clone(),
+            });
+            continue;
+        }
         let key = format!("{}\0{}", op.folder_id, op.path);
         if !first_seen.contains_key(&key) {
             first_seen.insert(key.clone(), op);

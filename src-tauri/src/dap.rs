@@ -405,9 +405,13 @@ fn start_tcp_node_adapter(
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000);
     }
-    let mut child = command
-        .spawn()
-        .map_err(|e| format!("AdapterFailedToStart: {e}"))?;
+    let mut child = {
+        // One process created at a time, Yavin-wide: see `process::creating_a_process`.
+        let _creating = ide_workspace::process::creating_a_process();
+        command
+            .spawn()
+            .map_err(|e| format!("AdapterFailedToStart: {e}"))?
+    };
     let pid = child.id();
     let connected = connect_loopback(port, BRIDGE_CONNECT_TIMEOUT)
         .and_then(|stream| adapter_owns_connection(&stream, port, pid).map(|()| stream));

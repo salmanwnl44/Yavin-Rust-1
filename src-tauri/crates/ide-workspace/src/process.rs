@@ -32,6 +32,30 @@ const STDERR_LIMIT: usize = 64 * 1024;
 /// finish in well under a second; a command that is still going after two minutes has hung.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Held while a process is created, by everything in Yavin that creates one.
+///
+/// Windows hands a child the handles that are marked inheritable *at that moment*, across the
+/// whole process -- and the sandbox has to mark its three pipe ends inheritable for the moment
+/// it creates its child (`sandbox.rs`), even though it then limits that child to those three
+/// by name. A process another thread creates in that moment inherits them too: it would hold
+/// the write end of someone else's output open, so the read of it never ends, and it could
+/// read and write a stream that was never meant for it.
+///
+/// There is no way to pass a handle to a child without marking it inheritable, so creating one
+/// process at a time is the whole of the remedy, and it works only where it is taken. Every
+/// creation in Yavin's own crates takes it; a crate Yavin depends on that starts a process of
+/// its own does not, and cannot be made to.
+///
+/// Take it immediately around the call that creates the process and let it go directly after.
+/// It is not re-entrant: `capture` takes it itself, so a caller that holds it and then calls
+/// `capture` waits for itself forever.
+pub fn creating_a_process() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // A caller that panicked while holding it left nothing behind to protect: the guard covers
+    // a call to Windows and no state of our own.
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 pub fn capture(
     command: Command,
     input: Option<String>,
@@ -149,9 +173,12 @@ fn run(
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000);
     }
-    let mut child = command
-        .spawn()
-        .map_err(|e| format!("Cannot start tool: {e}"))?;
+    let mut child = {
+        let _creating = creating_a_process();
+        command
+            .spawn()
+            .map_err(|e| format!("Cannot start tool: {e}"))?
+    };
     let stdout = child.stdout.take().ok_or("Missing tool output")?;
     let stderr = child.stderr.take().ok_or("Missing tool errors")?;
     // The tool and everything it starts are in one job, so stopping it stops all of them:
@@ -575,5 +602,46 @@ mod tests {
             .unwrap_err(),
             TIMED_OUT
         );
+    }
+
+    /// Nothing creates a process while the guard is held. The sandbox marks its pipes
+    /// inheritable for exactly that moment, and a child created in it would inherit them.
+    #[test]
+    fn a_process_is_not_created_while_another_is_being_created() {
+        use std::sync::atomic::AtomicUsize;
+        static STARTED: AtomicUsize = AtomicUsize::new(0);
+        let held = creating_a_process();
+        let waiting = std::thread::spawn(|| {
+            let _creating = creating_a_process();
+            STARTED.fetch_add(1, Ordering::SeqCst);
+            // Created the way the guard's holders create one -- directly, not through
+            // `capture`, which takes the guard itself and would wait for this one.
+            Command::new("yavin-no-such-program").spawn().ok();
+        });
+        // While the guard is held, the other thread is still waiting for it.
+        for _ in 0..20 {
+            assert_eq!(
+                STARTED.load(Ordering::SeqCst),
+                0,
+                "a process was created while one was being created"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(held);
+        waiting.join().expect("the waiting thread finishes");
+        assert_eq!(STARTED.load(Ordering::SeqCst), 1, "and then it goes ahead");
+    }
+
+    /// A caller that panicked holding it leaves it usable: it covers a call to Windows, not
+    /// state of ours, so there is nothing a later caller could find half-made.
+    #[test]
+    fn a_panic_while_it_is_held_does_not_shut_the_door() {
+        let panicked = std::thread::spawn(|| {
+            let _creating = creating_a_process();
+            panic!("while creating");
+        })
+        .join();
+        assert!(panicked.is_err());
+        let _creating = creating_a_process();
     }
 }

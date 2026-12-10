@@ -296,13 +296,16 @@ impl ServerProcess {
             // No console window for a background process.
             command.creation_flags(0x08000000);
         }
-        let mut child = command.spawn().map_err(|error| match error.kind() {
+        let creating = crate::process::creating_a_process();
+        let child = command.spawn().map_err(|error| match error.kind() {
             std::io::ErrorKind::NotFound => format!("{} was not found.", program.display()),
             std::io::ErrorKind::PermissionDenied => {
                 format!("{} could not be run: permission denied.", program.display())
             }
             _ => format!("{} could not be started: {error}", program.display()),
-        })?;
+        });
+        drop(creating);
+        let mut child = child?;
         // In the servers' job before it can start anything of its own that would outlive it.
         #[cfg(windows)]
         if let Some(job) = job::servers() {

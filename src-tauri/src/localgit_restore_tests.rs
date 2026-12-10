@@ -322,6 +322,45 @@ fn a_path_that_changed_after_planning_refuses_everything() {
     assert_eq!(s.records(), 0);
 }
 
+/// A path comes out of the store, and a store is a file. Names a scan on Windows cannot
+/// produce -- one with a backslash, one with a drive letter, a device name, a trailing space --
+/// are refused before anything is written, because `PathBuf::push` would read them as several
+/// components or as a root of their own and leave the folder entirely.
+#[test]
+fn a_stored_name_that_would_leave_the_folder_is_refused() {
+    let s = setup("escape");
+    put(&s.p("keep.txt"), "one");
+    let target = s.commit();
+    put(&s.p("keep.txt"), "two");
+    let outside = s.dir.parent().unwrap().join("yavin-escaped-ex4t9.txt");
+    let _ = fs::remove_file(&outside);
+    for name in [
+        "../../yavin-escaped-ex4t9.txt",
+        "..\\..\\yavin-escaped-ex4t9.txt",
+        "C:\\yavin-escaped-ex4t9.txt",
+        "dir\\..\\..\\yavin-escaped-ex4t9.txt",
+        "nul",
+        "trailing. ",
+    ] {
+        let mut plan = s.plan(target, None);
+        plan.operations[0].path = name.to_string();
+        let outcome = s.run(&plan);
+        let Outcome::Refused(conflicts) = outcome else {
+            panic!("{name:?} was not refused: {outcome:?}");
+        };
+        assert!(
+            conflicts
+                .iter()
+                .any(|c| matches!(c, RestoreConflict::PathBlocked { path, .. } if path == name)),
+            "{name:?}: {conflicts:?}"
+        );
+        assert!(!outside.exists(), "{name:?} wrote outside the folder");
+        assert_eq!(s.records(), 0, "{name:?}: nothing was recorded");
+    }
+    // The file the plan was really about is untouched by any of it.
+    assert_eq!(fs::read(s.p("keep.txt")).unwrap(), b"two");
+}
+
 #[cfg(windows)]
 #[test]
 fn nothing_is_written_through_a_link_that_appeared_on_the_way() {

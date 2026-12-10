@@ -8,10 +8,18 @@
 use ide_workspace::file_tree::clean_path_str;
 use std::path::Path;
 
-/// A comparison key for a path: lowercased, `/` separators, no trailing separator. Case is
-/// folded because Windows and macOS both hand back either case for the same folder; on a
+/// A comparison key for a path: ASCII case folded, `/` separators, no trailing separator. Case
+/// is folded because Windows and macOS both hand back either case for the same folder; on a
 /// case-sensitive filesystem this makes two genuinely different folders compare equal, which
 /// costs a needlessly shared session entry and never anything worse.
+///
+/// Only ASCII case. Folding the rest of Unicode went the other way, and that way is not
+/// harmless: `to_lowercase` maps U+212A KELVIN SIGN to `k` and U+0130 (`İ`) to `i` with a
+/// combining dot, while Windows keeps all of those as different names -- so two folders that
+/// the file system holds apart had one key, and a decision made about one of them (trusted,
+/// and trusted for everything beneath it) covered the other, which the user never saw. ASCII
+/// folding errs the other way: `Café` and `CAFÉ`, one folder on Windows, key as two, which
+/// costs a second prompt and a duplicate in the recent list.
 ///
 /// The extended-length prefix is removed first (`clean_path_str`), because the two forms
 /// both occur for one folder: `canonicalize` produces `\\?\C:\Work`, which is what the trust
@@ -23,7 +31,7 @@ use std::path::Path;
 /// back after being removed, and a trust decision that does not cover what it appears to.
 /// Both are tested against `src/services/folderKeys.fixtures.json`.
 pub fn normalise(path: &Path) -> String {
-    let key = clean_path_str(path).to_lowercase();
+    let key = clean_path_str(path).to_ascii_lowercase();
     let trimmed = key.trim_end_matches('/');
     // A path of nothing but separators is the root, not the empty string: an empty key is a
     // prefix of every path, which in the trust store would read as trusting the whole machine.
@@ -106,6 +114,30 @@ mod tests {
         assert_ne!(
             normalise(Path::new("/work/project")),
             normalise(Path::new("/work/project-two"))
+        );
+    }
+
+    /// Two folders Windows holds apart never have one key. Full Unicode lowercasing gave the
+    /// KELVIN SIGN the key of `k`, and U+0130 the key of `i` with a combining dot -- so a
+    /// folder trusted under one of those names was trusted under the other, which the user
+    /// never saw and never agreed to.
+    #[test]
+    fn folders_the_file_system_keeps_apart_do_not_share_a_key() {
+        for (one, other) in [
+            ("C:/\u{212A}afka", "C:/kafka"),
+            ("C:/\u{130}stanbul", "C:/i\u{307}stanbul"),
+            ("C:/\u{1E9E}", "C:/\u{DF}"),
+        ] {
+            assert_ne!(
+                normalise(Path::new(one)),
+                normalise(Path::new(other)),
+                "{one} and {other}"
+            );
+        }
+        // ASCII case still folds, which is what the stores were written with.
+        assert_eq!(
+            normalise(Path::new("C:/KAFKA")),
+            normalise(Path::new("c:/kafka"))
         );
     }
 }
