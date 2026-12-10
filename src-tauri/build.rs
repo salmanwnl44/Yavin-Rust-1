@@ -22,5 +22,13 @@ fn main() {
     let flavor = if test_flavor { "test" } else { "production" };
     println!("cargo:rustc-env=YAVIN_BUILD_FLAVOR={flavor}");
 
+    // The day this was built, as days since 1970-01-01. Nothing was signed before a build
+    // existed, so no clock that says it is earlier than this can be believed when a signature's
+    // validity is being judged (`package_trust::today`).
+    let built = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_secs() / 86_400)
+        .unwrap_or(0);
+    println!("cargo:rustc-env=YAVIN_BUILD_DAY={built}");
     tauri_build::build()
 }

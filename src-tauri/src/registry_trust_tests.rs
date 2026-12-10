@@ -33,9 +33,13 @@ fn anchors() -> Result<RegistryAnchors, String> {
 }
 
 fn index(sequence: u64, registry: &str, expires: &str) -> Vec<u8> {
+    index_issued(sequence, registry, "2026-10-01", expires)
+}
+
+fn index_issued(sequence: u64, registry: &str, issued: &str, expires: &str) -> Vec<u8> {
     serde_json::to_vec_pretty(&serde_json::json!({
         "schema": 1, "registryId": registry, "sequence": sequence,
-        "issuedAt": "2026-10-01", "expiresAt": expires,
+        "issuedAt": issued, "expiresAt": expires,
         "name": "Acme", "categories": [], "recommended": [],
         "extensions": [{"id": "acme.one", "versions": [
             {"version": "1.0.0", "package": "packages/acme.one-1.0.0.yvx", "sha256": "a".repeat(64), "size": 10}
@@ -76,6 +80,37 @@ fn a_signed_fresh_index_of_this_registry_verifies() {
 
 /// The attack EXT-20 closes: the index *and* its checksums replaced together -- refused, as is
 /// any change to the index or the signature, however small.
+/// Freshness is judged against a clock, and a clock is something a machine's owner -- or
+/// something running as them -- can set. Put forward, an index meant for later would be
+/// accepted today; put back, an expired one would be accepted again. So an index issued beyond
+/// a small skew is refused, and `today` is never earlier than the day this Yavin was built.
+#[test]
+fn an_index_from_the_future_is_refused_and_the_clock_has_a_floor() {
+    let later = index_issued(5, "acme", "2027-06-01", "2028-01-01");
+    let sig = sign(7, "k1", "acme", &later);
+    assert_eq!(
+        status(&anchors(), &later, Some(&sig), None),
+        IndexStatus::Malformed,
+        "issued in a future this device has not reached"
+    );
+    // A day or two of skew is allowed, for time zones and clocks that differ by minutes.
+    let tomorrow = index_issued(5, "acme", "2026-10-02", "2028-01-01");
+    let sig = sign(7, "k1", "acme", &tomorrow);
+    assert_eq!(
+        status(&anchors(), &tomorrow, Some(&sig), None),
+        IndexStatus::Verified
+    );
+    // And the floor: whatever the clock says, today is not before this build.
+    assert!(
+        crate::package_trust::today() >= crate::package_trust::build_day(),
+        "the clock has a floor"
+    );
+    assert!(
+        crate::package_trust::build_day() > 20_000,
+        "and the floor is a real day (after 2024), not zero"
+    );
+}
+
 #[test]
 fn a_changed_index_or_signature_does_not_verify() {
     let original = index(5, "acme", "2027-01-01");

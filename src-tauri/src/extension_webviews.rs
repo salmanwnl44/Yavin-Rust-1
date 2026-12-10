@@ -466,10 +466,14 @@ pub fn read_resource(
     if !relative_ok(&path) || path.is_empty() {
         return Err(StatusCode::FORBIDDEN);
     }
+    // No roots at all is the default -- the extension's own copy, as VS Code's default is its
+    // own folder. A root that is named, though, is a folder: the empty string is not one, and
+    // treating it as "everything" made a caller that named a root serve more than it named.
     let inside_root = roots.is_empty()
         || roots
             .iter()
-            .any(|root| root.is_empty() || path == *root || path.starts_with(&format!("{root}/")));
+            .filter(|root| !root.is_empty())
+            .any(|root| path == *root || path.starts_with(&format!("{root}/")));
     if !inside_root {
         return Err(StatusCode::FORBIDDEN);
     }

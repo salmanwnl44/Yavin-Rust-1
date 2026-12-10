@@ -99,6 +99,8 @@ async function desktop(
     /** What the checker exits with. Nonzero and no diagnostics means it did not run. */
     checkerCode?: number;
     trust?: { trusted: boolean; decided: boolean; root: string | null; parent: string | null };
+    /** The trust state cannot be read: the command fails, as a native failure would. */
+    trustUnreadable?: boolean;
     /** Discovery finds one Unix bash, the default: its folders are this POSIX workspace's. */
     unixShell?: boolean;
     /** Installed extensions' folders and manifest texts (IDE-07 discovery). */
@@ -577,7 +579,10 @@ async function desktop(
             if (command === "read_file_content")
               return Array.from({ length: 30 }, (_, i) => `line ${i + 1}`).join("\n");
             if (command === "list_listening_ports") return setup.ports ?? [];
-            if (command === "workspace_trust") return trust;
+            if (command === "workspace_trust") {
+              if (setup.trustUnreadable) throw new Error("the trust store could not be read");
+              return trust;
+            }
             if (command === "set_workspace_trust") {
               trust = { ...trust, trusted: (args as { trusted: boolean }).trusted, decided: true };
               return trust;
@@ -2967,6 +2972,17 @@ test("the parent-folder option is offered and passed through", async ({ page }) 
       (await calls(page, "set_workspace_trust")).map((c) => [c.args.trusted, c.args.parent]),
     )
     .toContainEqual([true, true]);
+});
+
+test("a trust state that cannot be read is Restricted, not trusted", async ({ page }) => {
+  // The window mirrors a decision the native side owns. When it cannot read that decision it
+  // knows nothing -- and a folder whose decision is unknown is Restricted. Showing it as
+  // trusted put the badge, the terminals and the extensions panel on the wrong side of a
+  // question nobody answered.
+  await desktop(page, { trustUnreadable: true });
+  await expect(page.getByRole("button", { name: /Restricted Mode/ })).toBeVisible();
+  // And nothing is asked of the user, because nothing was read to ask about.
+  await expect(page.getByRole("dialog")).toHaveCount(0);
 });
 
 test("the status bar opens the manage view, which is dismissible", async ({ page }) => {

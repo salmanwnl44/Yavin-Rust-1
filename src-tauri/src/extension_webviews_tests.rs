@@ -445,6 +445,41 @@ fn a_link_inside_the_copy_that_leads_out_of_it_is_not_followed() {
     assert_eq!(result.err(), Some(StatusCode::FORBIDDEN));
 }
 
+/// A named root is a folder. No roots at all is the default -- the copy itself, as VS Code's
+/// default is the extension's own folder -- but a root that is named bounds what is served, and
+/// the empty string names nothing.
+#[test]
+fn a_named_root_bounds_what_is_served() {
+    let c = copy("roots");
+    std::fs::create_dir_all(c.join("extension").join("media")).unwrap();
+    std::fs::create_dir_all(c.join("extension").join("secret")).unwrap();
+    std::fs::write(c.join("extension/media/in.txt"), "served").unwrap();
+    std::fs::write(c.join("extension/secret/out.txt"), "not served").unwrap();
+
+    // Named: inside it is served, outside it is not.
+    let roots = vec!["extension/media".to_string()];
+    assert_eq!(
+        read_resource(&c, &roots, "extension/media/in.txt").map(|(bytes, _)| bytes),
+        Ok(b"served".to_vec())
+    );
+    assert_eq!(
+        read_resource(&c, &roots, "extension/secret/out.txt").err(),
+        Some(StatusCode::FORBIDDEN)
+    );
+
+    // The empty string is not a root: naming it serves no more than naming nothing with it.
+    let with_empty = vec![String::new(), "extension/media".to_string()];
+    assert_eq!(
+        read_resource(&c, &with_empty, "extension/secret/out.txt").err(),
+        Some(StatusCode::FORBIDDEN),
+        "an empty root is not every root"
+    );
+    assert!(read_resource(&c, &with_empty, "extension/media/in.txt").is_ok());
+
+    // And with no roots at all, the copy is the root.
+    assert!(read_resource(&c, &[], "extension/secret/out.txt").is_ok());
+}
+
 #[test]
 fn a_frame_may_navigate_only_to_a_live_panels_page() {
     let webviews = Webviews::default();
