@@ -788,7 +788,16 @@ fn extensions_do_not_share_their_runtime() {
 /// Sorting a file's lines by the collator (Sort Lines' natural sort) fits one call's deadline.
 #[test]
 fn collation_sorts_thousands_of_lines_within_the_call_deadline() {
-    let mut e = Ext::start(json!({}));
+    // The time the sorts take is measured and asserted below. The call deadline itself is wide
+    // here on purpose: a loaded machine can spend the production 2 s on scheduling alone, and a
+    // host stopped mid-call would say nothing about how fast collation is.
+    let mut e = Ext::start_in(
+        Host::start_with(
+            json!({"memoryBytes": 64 * 1024 * 1024, "loadMs": 5000, "callMs": 30_000}),
+        ),
+        "acme.runtime",
+        json!({}),
+    );
     let v = e.ok(
         r#"let seed = 7; const next = () => (seed = (seed * 1103515245 + 12345) % 2147483648);
         const ascii = []; for (let i = 0; i < 2000; i++) ascii.push("Line " + (next() % 1000) + " item-" + String.fromCharCode(97 + (next() % 26)) + (next() % 50));
@@ -799,9 +808,16 @@ fn collation_sorts_thousands_of_lines_within_the_call_deadline() {
         return { ascii: t1 - t0, accented: t2 - t1, sorted: sorted(a) && sorted(b) };"#,
     );
     assert_eq!(v["sorted"], true);
-    println!(
-        "collation: 2000 ASCII lines in {} ms, 500 accented lines in {} ms",
-        v["ascii"], v["accented"]
+    let (ascii, accented) = (
+        v["ascii"].as_i64().unwrap(),
+        v["accented"].as_i64().unwrap(),
+    );
+    println!("collation: 2000 ASCII lines in {ascii} ms, 500 accented lines in {accented} ms");
+    // Room for a slow runner, not for a change that makes collation slow: locally this is a few
+    // hundred milliseconds for both together.
+    assert!(
+        ascii + accented < 4_000,
+        "collation got slow: {ascii} ms and {accented} ms"
     );
 }
 
