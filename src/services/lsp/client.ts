@@ -60,6 +60,17 @@ export interface WorkspaceFolderInfo {
   path: string;
 }
 
+/**
+ * LANG-5.1: work a server says it is doing (`$/progress`, work-done): indexing a project,
+ * building, loading metadata. `title` is what the work is, from `begin`; `message` and
+ * `percentage` are the latest detail, which a `report` may leave unchanged.
+ */
+export interface WorkDoneProgress {
+  title: string;
+  message?: string;
+  percentage?: number;
+}
+
 export interface ClientHandlers {
   diagnostics(params: PublishDiagnosticsParams): void;
   /** `workspace/applyEdit`: the server wants the workspace changed (a command's result). */
@@ -70,6 +81,11 @@ export interface ClientHandlers {
   log(text: string, level: "error" | "warning" | "info" | "log"): void;
   /** The server asked for something to be refreshed (semantic tokens, inlay hints...). */
   refresh?(what: string): void;
+  /**
+   * Work the server reports under a token it created: the latest of it, or `null` when the
+   * work has ended -- which also happens, for everything still running, when the process goes.
+   */
+  progress?(token: string, work: WorkDoneProgress | null): void;
 }
 
 /** A transport's error for a server that is not installed starts with this. */
@@ -141,6 +157,29 @@ export function createLanguageClient(init: {
   const listeners = new Set<(state: ServerState) => void>();
   /** Capabilities the server registered after `initialize`, by registration id. */
   const registrations = new Map<string, { method: string; registerOptions?: unknown }>();
+  /**
+   * Work-done tokens this client agreed to (`window/workDoneProgress/create`) and the latest
+   * each reported (`null` until its `begin`). Progress under any other token is never shown,
+   * so a server that invents tokens cannot pin a bar nobody can clear.
+   */
+  const progress = new Map<string, WorkDoneProgress | null>();
+  /**
+   * Progress reported under a token whose `window/workDoneProgress/create` has not been
+   * answered yet: a server sends the request and the first `$/progress` in one breath, and
+   * this client reads a notification a turn before it answers a request, so the `begin` can
+   * arrive first. Each is held until its token is created -- and only the newest few are held,
+   * so a server reporting under tokens it never creates cannot grow this without bound.
+   */
+  const early = new Map<string, WorkDoneProgress | null>();
+  const EARLY_LIMIT = 8;
+
+  /** Every token's work ends: the process is going, or has gone. */
+  const endProgress = () => {
+    const tokens = [...progress.keys()];
+    progress.clear();
+    early.clear();
+    for (const token of tokens) handlers.progress?.(token, null);
+  };
 
   const setState = (next: ServerState, why = "") => {
     state = next;
@@ -159,6 +198,45 @@ export function createLanguageClient(init: {
     };
     conn.onNotification("window/logMessage", logMessage);
     conn.onNotification("window/showMessage", logMessage);
+    conn.onNotification("$/progress", (params) => {
+      const { token, value } = (params ?? {}) as {
+        token?: string | number;
+        value?: { kind?: string; title?: string; message?: string; percentage?: number };
+      };
+      if (token === undefined || token === null || !value) return;
+      const key = String(token);
+      // Work under a token this client agreed to is shown; the rest is only held, in case its
+      // token is on its way, and never shown until it is.
+      const agreed = progress.has(key);
+      const store = agreed ? progress : early;
+      if (value.kind === "end") {
+        store.delete(key);
+        if (agreed) handlers.progress?.(key, null);
+        return;
+      }
+      const started = store.get(key);
+      // `report` carries only what changed, so the rest stands; without a `begin` there is no
+      // title to show it under, and inventing one would describe work nobody named.
+      const work =
+        value.kind === "begin"
+          ? {
+              title: String(value.title ?? ""),
+              message: value.message,
+              percentage: value.percentage,
+            }
+          : value.kind === "report" && started
+            ? {
+                title: started.title,
+                message: value.message ?? started.message,
+                percentage: value.percentage ?? started.percentage,
+              }
+            : null;
+      if (!work?.title) return;
+      if (!agreed && !early.has(key) && early.size >= EARLY_LIMIT)
+        early.delete(early.keys().next().value as string);
+      store.set(key, work);
+      if (agreed) handlers.progress?.(key, work);
+    });
     conn.onUnhandledNotification(() => {});
     conn.onRequest("workspace/configuration", (params) =>
       ((params as { items?: { section?: string }[] })?.items ?? []).map((item) =>
@@ -184,7 +262,17 @@ export function createLanguageClient(init: {
         registrations.delete(one.id);
       return null;
     });
-    conn.onRequest("window/workDoneProgress/create", () => null);
+    conn.onRequest("window/workDoneProgress/create", (params) => {
+      const { token } = (params ?? {}) as { token?: string | number };
+      if (token === undefined || token === null) return null;
+      const key = String(token);
+      // Anything reported before this answer was held rather than dropped (see `early`).
+      const current = early.get(key) ?? progress.get(key) ?? null;
+      early.delete(key);
+      progress.set(key, current);
+      if (current) handlers.progress?.(key, current);
+      return null;
+    });
     conn.onRequest("window/showMessageRequest", (params) => {
       logMessage(params);
       return null;
@@ -250,8 +338,9 @@ export function createLanguageClient(init: {
     async start() {
       if (state === "starting" || state === "initializing" || state === "ready") return;
       const mine = ++generation;
-      // A new process registers afresh.
+      // A new process registers afresh, and reports its own work from the beginning.
       registrations.clear();
+      endProgress();
       setState("starting");
       let opened: ServerChannel;
       try {
@@ -284,6 +373,7 @@ export function createLanguageClient(init: {
         if (mine !== generation) return;
         connection = null;
         channel = null;
+        endProgress();
         if (state === "stopping" || state === "stopped") setState("stopped");
         else setState("crashed", reason);
       });
@@ -323,6 +413,7 @@ export function createLanguageClient(init: {
       const conn = connection;
       const open = channel;
       generation++;
+      endProgress();
       if (!open) {
         if (state !== "unavailable" && state !== "disabled" && state !== "approval")
           setState("stopped");

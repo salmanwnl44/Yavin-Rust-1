@@ -14,6 +14,7 @@ import type {
   LanguageClient,
   ServerState,
   ServerTransport,
+  WorkDoneProgress,
   WorkspaceFolderInfo,
 } from "./client.ts";
 import { LineIndex, incrementalChange } from "./positions.ts";
@@ -95,6 +96,8 @@ export interface ServerStatus {
   folder: string;
   state: ServerState;
   message: string;
+  /** Work the server says it is doing, in the order it began it (LANG-5.1). */
+  progress?: readonly WorkDoneProgress[];
 }
 
 export interface ProblemsSink {
@@ -152,6 +155,8 @@ interface Server {
   restartTimer?: ReturnType<typeof setTimeout>;
   /** Problems-store owners this server has published to. */
   owners: Set<string>;
+  /** Work it is doing and has not ended, by its own token (LANG-5.1). */
+  progress: Map<string, WorkDoneProgress>;
 }
 
 export type LspManager = ReturnType<typeof createLspManager>;
@@ -312,6 +317,21 @@ export function createLspManager(options: LspManagerOptions) {
     server.owners.clear();
   };
 
+  // --- Progress ------------------------------------------------------------------------------
+
+  /**
+   * LANG-5.1: what a server reports it is working on. Indexing a large project takes
+   * rust-analyzer minutes, during which its answers are partial; the status bar shows the work
+   * so the window reads as busy rather than hung. The client has already dropped progress for
+   * tokens it never agreed to, so everything here is work the server really began.
+   */
+  const onProgress = (server: Server, token: string, work: WorkDoneProgress | null) => {
+    if (servers.get(server.key) !== server) return;
+    if (work) server.progress.set(token, work);
+    else if (!server.progress.delete(token)) return;
+    changed();
+  };
+
   // --- Servers -------------------------------------------------------------------------------
 
   const syncKind = (capabilities: ServerCapabilities): number => {
@@ -351,6 +371,7 @@ export function createLspManager(options: LspManagerOptions) {
       folder,
       crashes: [],
       owners: new Set(),
+      progress: new Map(),
       client: createLanguageClient({
         definition,
         root: folderInfo(folder),
@@ -362,6 +383,7 @@ export function createLspManager(options: LspManagerOptions) {
             options.applyEdit(edit, server.client.encoding, label, [server.folder.uri]),
           log: (text, level) => options.log?.(definition.label, text, level),
           refresh: () => changed(),
+          progress: (token, work) => onProgress(server, token, work),
         },
       }),
     };
@@ -371,7 +393,12 @@ export function createLspManager(options: LspManagerOptions) {
         // Everything assigned to it, told again from the Document Model -- after a restart
         // too, when the server has forgotten all of it.
         for (const entry of synced.values()) if (entry.clientKey === key) openOn(server, entry);
-      } else if (state === "crashed") onCrash(server);
+      } else {
+        // A server that is not running is doing nothing: no bar outlives the process, however
+        // it went (LANG-5.1).
+        server.progress.clear();
+        if (state === "crashed") onCrash(server);
+      }
       changed();
     });
     void server.client.start();
@@ -562,6 +589,16 @@ export function createLspManager(options: LspManagerOptions) {
     indexes.set(doc, { version: doc.version, index });
     return index;
   };
+
+  const statusOf = (server: Server): ServerStatus => ({
+    key: server.key,
+    serverId: server.client.definition.id,
+    label: server.client.definition.label,
+    folder: server.folder.name,
+    state: server.client.state,
+    message: server.client.message,
+    progress: [...server.progress.values()],
+  });
 
   const target = (key: string) => {
     const doc = documents.get(key);
@@ -792,14 +829,7 @@ export function createLspManager(options: LspManagerOptions) {
     },
 
     status(): ServerStatus[] {
-      const running: ServerStatus[] = [...servers.values()].map((server) => ({
-        key: server.key,
-        serverId: server.client.definition.id,
-        label: server.client.definition.label,
-        folder: server.folder.name,
-        state: server.client.state,
-        message: server.client.message,
-      }));
+      const running: ServerStatus[] = [...servers.values()].map(statusOf);
       const missing: ServerStatus[] = [...unserved].map(([languageId, why]) => ({
         key: `unserved|${languageId}`,
         serverId: "",
@@ -818,15 +848,7 @@ export function createLspManager(options: LspManagerOptions) {
       const entry = synced.get(doc.id);
       if (entry) {
         const server = servers.get(entry.clientKey);
-        if (server)
-          return {
-            key: server.key,
-            serverId: server.client.definition.id,
-            label: server.client.definition.label,
-            folder: server.folder.name,
-            state: server.client.state,
-            message: server.client.message,
-          };
+        if (server) return statusOf(server);
       }
       const why = unserved.get(doc.languageId);
       return why
@@ -977,6 +999,20 @@ export function describeStatus(status: ServerStatus): {
   tone: "normal" | "busy" | "warning" | "error";
 } {
   const { label, state, message } = status;
+  // LANG-5.1: a server that is working says what it is working on -- the one thing a user
+  // waiting on a long index wants to know -- in place of its plain name.
+  const work = status.progress?.[0];
+  if (work && (state === "ready" || state === "initializing" || state === "starting")) {
+    const percentage =
+      typeof work.percentage === "number" ? ` ${Math.round(work.percentage)}%` : "";
+    return {
+      text: `${label}: ${work.title}…${percentage}`,
+      title: [`The ${label} language server is working: ${work.title}.`, work.message]
+        .filter(Boolean)
+        .join(" "),
+      tone: "busy",
+    };
+  }
   switch (state) {
     case "starting":
     case "initializing":

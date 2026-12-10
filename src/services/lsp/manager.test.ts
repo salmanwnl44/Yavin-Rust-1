@@ -5,7 +5,7 @@ import type { DocumentIO } from "../documents.ts";
 import type { Diagnostic as ProblemDiagnostic } from "../panel/problemMatchers.ts";
 import { fileUri } from "../resource.ts";
 import { CancelledError } from "./jsonrpc.ts";
-import { StaleResultError, createLspManager } from "./manager.ts";
+import { StaleResultError, createLspManager, describeStatus } from "./manager.ts";
 import type { LspManagerOptions } from "./manager.ts";
 import { LANGUAGE_SERVERS } from "./registry.ts";
 import type { LanguageServerDefinition } from "./registry.ts";
@@ -428,7 +428,6 @@ test("two folders get two servers; untitled and proposed documents are sent only
 });
 
 test("the status bar's words for each state say what it means, calmly while starting", async () => {
-  const { describeStatus } = await import("./manager.ts");
   const at = (state: import("./client.ts").ServerState, message = "") =>
     describeStatus({
       key: "k",
@@ -729,4 +728,67 @@ test("WS19: disposing during the restart backoff cancels the pending restart", a
   await manager.dispose();
   await new Promise((r) => setTimeout(r, 40));
   assert.equal(fake.started.length, 1, "no server was started after dispose");
+});
+
+test("LANG-5.1: a server's indexing progress reaches the status bar until it ends", async () => {
+  const { documents, manager, fake } = setup(
+    { "/w/a.ts": "let x = 1;\n" },
+    { options: { typescript: { indexingProgress: true } } },
+  );
+  await documents.open("/w/a.ts");
+  await until(() => manager.status()[0]?.state === "ready");
+  const server = fake.server("typescript");
+  const shown = () => describeStatus(manager.statusFor("/w/a.ts")!);
+
+  // The server creates a token and begins: the slot that said "TypeScript" says what it is at.
+  await until(() => shown().text !== "TypeScript");
+  assert.equal(shown().text, "TypeScript: Indexing… 0%");
+  assert.equal(shown().tone, "busy");
+  assert.match(shown().title, /Indexing/);
+  assert.match(shown().title, /0 of 3 crates/);
+
+  // A report keeps the title the work began with and carries its new message and percentage.
+  server.progress({ kind: "report", message: "2 of 3 crates", percentage: 60 });
+  await until(() => shown().text.includes("60%"));
+  assert.equal(shown().text, "TypeScript: Indexing… 60%");
+  assert.match(shown().title, /2 of 3 crates/);
+
+  // The end puts the slot back to a plain ready server.
+  server.progress({ kind: "end", message: "indexed" });
+  await until(() => shown().text === "TypeScript");
+  assert.equal(shown().tone, "normal");
+  assert.deepEqual(manager.statusFor("/w/a.ts")!.progress, []);
+
+  // A report for a token that has ended is not a second bar.
+  server.progress({ kind: "report", message: "zombie", percentage: 10 });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(shown().text, "TypeScript");
+});
+
+test("LANG-5.1: progress for a token the server never created is ignored", async () => {
+  const { documents, manager, fake } = setup({ "/w/a.ts": "x\n" });
+  await documents.open("/w/a.ts");
+  await until(() => manager.status()[0]?.state === "ready");
+  // No `window/workDoneProgress/create` came first, so there is no bar to pin.
+  fake.server("typescript").progress({ kind: "begin", title: "Ghost", percentage: 50 }, "ghost");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(manager.statusFor("/w/a.ts")!.progress, []);
+  assert.equal(describeStatus(manager.statusFor("/w/a.ts")!).text, "TypeScript");
+});
+
+test("LANG-5.1: progress a server never finishes goes when the server does", async () => {
+  const { documents, manager, fake } = setup(
+    { "/w/a.ts": "x\n" },
+    { options: { typescript: { indexingProgress: true } }, manager: { maxRestarts: 0 } },
+  );
+  await documents.open("/w/a.ts");
+  await until(() => manager.status()[0]?.state === "ready");
+  const shown = () => describeStatus(manager.statusFor("/w/a.ts")!);
+  await until(() => shown().tone === "busy");
+  // It never sends `end`: the process goes away mid-index, as rust-analyzer can.
+  fake.server("typescript").crash(1);
+  await until(() => manager.statusFor("/w/a.ts")?.state === "failed");
+  assert.deepEqual(manager.statusFor("/w/a.ts")!.progress, [], "no bar outlives the process");
+  assert.equal(shown().tone, "error", "a crash is not shown as work in progress");
+  assert.match(shown().text, /not running/);
 });
