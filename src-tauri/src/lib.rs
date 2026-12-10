@@ -45,8 +45,13 @@ mod build_flavor_tests {
 }
 
 mod backups;
+// The command list `build.rs` includes to declare a permission for each name (SEC-04). It is a
+// module here only so its tests run: nothing at run time reads the list, because what it
+// governs was decided when the crate was built.
 mod c2_capability;
 mod checkers;
+#[cfg(test)]
+mod commands;
 mod config;
 mod dap;
 mod extension_dependencies;
