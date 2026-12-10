@@ -159,6 +159,30 @@ for (const syncKind of [2, 1] as const)
     else assert.ok(changes.every((change) => !change.params.contentChanges[0].range));
   });
 
+test("LANG-2: a related place is counted in the server's encoding, like the diagnostic itself", async () => {
+  // rust-analyzer answers in UTF-8 when it is offered, and then every column it sends counts
+  // bytes. "😀" is one character, two UTF-16 units and four UTF-8 bytes, so a line holding one
+  // has a different column in each -- which is what makes the conversion visible.
+  const { documents, manager, all } = setup(
+    { "/w/a.ts": "// 😀 error\n" },
+    { options: { typescript: { positionEncoding: "utf-8" } } },
+  );
+  await documents.open("/w/a.ts");
+  await until(() => all().some((one) => one.severity === "error"));
+  const error = all().find((one) => one.severity === "error")!;
+  // `// 😀 ` is six UTF-16 units, so the word starts at column 7 as the editor counts.
+  assert.equal(error.column, 7, "the diagnostic's own column");
+  const places = error.related ?? [];
+  assert.deepEqual(
+    places.map((place) => [place.message, place.line, place.column]),
+    [
+      ["Related to the start of the file", 1, 1],
+      ["Related to the word itself", 1, 7],
+    ],
+  );
+  manager.dispose();
+});
+
 test("save, close and rename are told to the server; diagnostics follow the document", async () => {
   const { documents, manager, fake, problems, all } = setup({ "/w/a.ts": "// TODO: later\n" });
   await documents.open("/w/a.ts");

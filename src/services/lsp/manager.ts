@@ -209,10 +209,24 @@ export function createLspManager(options: LspManagerOptions) {
     const doc = entry && byId(entry.docId);
     // Columns are shown in UTF-16 units, as the editor counts them.
     const index = doc ? new LineIndex(doc.text) : null;
-    const point = (position: { line: number; character: number }) => {
-      if (!index) return { line: position.line + 1, column: position.character + 1 };
-      const at = index.positionAt(index.offsetAt(position, encoding));
+    const pointIn = (lines: LineIndex | null, position: { line: number; character: number }) => {
+      if (!lines) return { line: position.line + 1, column: position.character + 1 };
+      const at = lines.positionAt(lines.offsetAt(position, encoding));
       return { line: at.line + 1, column: at.character + 1 };
+    };
+    const point = (position: { line: number; character: number }) => pointIn(index, position);
+    /**
+     * The index for a place a diagnostic points at, which is a file of the server's choosing
+     * and often not the one it published about (LANG-2). It is converted like any other
+     * position when that file is open; a file nobody has open has no text here to count, and
+     * then the server's own number is all there is -- right in UTF-16, and the alternative
+     * would be reading the file on every diagnostic.
+     */
+    const indexFor = (uri: string) => {
+      if (uri === params.uri) return index;
+      const open = [...synced.values()].find((one) => one.uri === uri);
+      const text = open && byId(open.docId)?.text;
+      return text === undefined ? null : new LineIndex(text);
     };
     return params.diagnostics.map((diagnostic: Diagnostic) => {
       const start = point(diagnostic.range.start);
@@ -242,12 +256,15 @@ export function createLspManager(options: LspManagerOptions) {
         code: diagnostic.code === undefined ? undefined : String(diagnostic.code),
         origin: diagnostic.source,
         tags: tags.length ? tags : undefined,
-        related: diagnostic.relatedInformation?.map((related) => ({
-          file: lspPath(related.location.uri) ?? related.location.uri,
-          line: related.location.range.start.line + 1,
-          column: related.location.range.start.character + 1,
-          message: related.message,
-        })),
+        related: diagnostic.relatedInformation?.map((related) => {
+          const at = pointIn(indexFor(related.location.uri), related.location.range.start);
+          return {
+            file: lspPath(related.location.uri) ?? related.location.uri,
+            line: at.line,
+            column: at.column,
+            message: related.message,
+          };
+        }),
       };
     });
   };
