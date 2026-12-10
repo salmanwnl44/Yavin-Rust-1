@@ -1148,7 +1148,7 @@ test("Discard All restores every modified file, says so, and offers Undo", async
   await region.getByRole("button", { name: "Discard All Changes" }).click();
 
   await expect(region.getByRole("status")).toContainText("Discarded changes in 2 files.");
-  expect(said[0]).toContain("2 modified files");
+  expect(said[0]).toContain("2 tracked files");
   expect(said[0]).toContain("Staged changes are kept");
   expect(said[0]).not.toContain("will not be touched"); // nothing is being left out here
   expect((await discardedPaths(page)).sort()).toEqual(["a.ts", "b.ts"]);
@@ -1162,24 +1162,50 @@ test("Discard All names what it will not touch, and leaves those files alone", a
     status: " M a.ts\0?? new.txt\0 D gone.ts\0M  staged.ts\0UU clash.ts\0",
   });
   const discard = region.getByRole("button", { name: "Discard All Changes" });
-  await expect(discard).toHaveAttribute("title", /1 modified file\./);
-  await expect(discard).toHaveAttribute("title", /Untracked, deleted, staged-only and conflicted/);
+  // The deleted file is one of the two it restores; only the other three are left out.
+  await expect(discard).toHaveAttribute("title", /2 tracked files\./);
+  await expect(discard).toHaveAttribute("title", /Untracked, staged-only and conflicted/);
 
   const said = answerConfirm(page, true);
   await discard.click();
 
-  await expect(region.getByRole("status")).toContainText("4 other files were not touched.");
-  expect(said[0]).toContain("1 modified file?");
-  expect(said[0]).toContain("4 other files (untracked, deleted, staged-only or in conflict)");
-  expect(await discardedPaths(page)).toEqual(["a.ts"]);
+  await expect(region.getByRole("status")).toContainText("3 other files were not touched.");
+  expect(said[0]).toContain("2 tracked files?");
+  expect(said[0]).toContain("3 other files (untracked, staged-only or in conflict)");
+  expect((await discardedPaths(page)).sort()).toEqual(["a.ts", "gone.ts"]);
+  // The deleted file has no bytes on disk to copy; the modified one does.
+  expect(await copiedPaths(page)).toEqual(["/work/a.ts"]);
+  expect(said[0]).toContain("recovery copy of the files that are still on disk");
 });
 
 test("Discard All is off, with the reason, when nothing is eligible", async ({ page }) => {
-  const region = await panel(page, { status: "?? new.txt\0 D gone.ts\0M  staged.ts\0" });
+  const region = await panel(page, { status: "?? new.txt\0M  staged.ts\0" });
   const discard = region.getByRole("button", { name: "Discard All Changes" });
   await expect(discard).toBeDisabled();
-  await expect(discard).toHaveAttribute("title", /Nothing to discard.*modified tracked files only/);
+  await expect(discard).toHaveAttribute("title", /Nothing to discard.*tracked changes/);
   expect(await discardedPaths(page)).toEqual([]);
+});
+
+test("a deleted file's row offers Discard, and the question promises no recovery copy", async ({
+  page,
+}) => {
+  const region = await panel(page, { status: " D gone.ts\0" });
+  const said = answerConfirm(page, true);
+  await region.getByRole("button", { name: "Discard /work/gone.ts" }).click();
+
+  await expect(region.getByRole("status")).toContainText("Restored the deleted file.");
+  expect(said[0]).toContain("gone.ts");
+  expect(said[0]).not.toContain("recovery copy");
+  expect(await discardedPaths(page)).toEqual(["gone.ts"]);
+  // Nothing was thrown away, so no copy was taken and no undo is offered for it.
+  expect(await copiedPaths(page)).toEqual([]);
+  await expect(region.getByText("Undo last discard")).toHaveCount(0);
+});
+
+test("an untracked file's row offers no Discard, where a modified one does", async ({ page }) => {
+  const region = await panel(page, { status: " M a.ts\0?? new.txt\0" });
+  await expect(region.getByRole("button", { name: "Discard /work/a.ts" })).toHaveCount(1);
+  await expect(region.getByRole("button", { name: "Discard /work/new.txt" })).toHaveCount(0);
 });
 
 test("declining the Discard All confirmation changes nothing", async ({ page }) => {

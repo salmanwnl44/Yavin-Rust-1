@@ -76,6 +76,13 @@ const letterColor: Record<string, string> = {
   "!": "text-red",
 };
 
+/**
+ * What Discard covers, in one sentence: `isDiscardable`'s rule in words, shared by every
+ * notice and tooltip that has to state it so the two cannot say different things (GIT-11.1).
+ */
+const DISCARD_SCOPE =
+  "Discard All restores tracked changes -- files modified, deleted or changed type in the working tree.";
+
 /** The change list shows a filter box once it has more files than this. */
 const FILTER_FROM = 20;
 const GROUPED_STORAGE_KEY = "yavin.scm.grouped";
@@ -96,6 +103,20 @@ const OPERATION_LABEL: Record<Exclude<GitOperation, "">, string> = {
 
 /** Whether `path` is `root` itself or lies inside it, by the rules in `resource.ts`. */
 const rootContains = (root: string, path: string): boolean => containsPath(root, path);
+
+/**
+ * Whether discarding this entry needs a recovery copy taken first. Everything Discard covers
+ * overwrites what is on disk -- except a file deleted from the working tree, which has no bytes
+ * left to copy and loses none when Git puts it back. #228's rule ("a file whose copy cannot be
+ * taken is not discarded") is there because a discard destroys bytes; restoring a deletion
+ * destroys nothing, so it is discarded without a copy and offers no undo rather than refusing.
+ *
+ * A type change does have bytes to copy, and the copy is what reading the path gives: for a
+ * file that became a symlink that is the link target's contents, so undoing such a discard
+ * puts a regular file back rather than the link. The other direction -- a committed symlink
+ * replaced by a real file -- is the one where that copy holds work worth keeping, and it does.
+ */
+const needsRecoveryCopy = (entry: GitEntry) => entry.worktree !== "D";
 
 /**
  * Rows drawn per group before "Show more". Every row is ~22 DOM nodes and measured
@@ -549,7 +570,8 @@ export function SourceControlPanel({
    * The copies from the previous discard go first -- the panel offers one undo, and says so.
    *
    * A file whose copy cannot be taken is not discarded: the copy is what makes a discard
-   * undoable, and a discard nobody can undo is not one this panel offers.
+   * undoable, and a discard nobody can undo is not one this panel offers. A file already gone
+   * from disk is never among `paths` -- see `needsRecoveryCopy` for why it needs no copy.
    */
   const keepCopies = async (paths: string[]) => {
     await native("discard_copy_clear");
@@ -563,9 +585,12 @@ export function SourceControlPanel({
 
   const discard = async (entry: GitEntry) => {
     if (!activeRepo) return;
+    const copy = needsRecoveryCopy(entry);
     if (
       !window.confirm(
-        `Discard saved changes in ${entry.path}? A recovery copy will be kept until the next discard or workspace close.`,
+        copy
+          ? `Discard saved changes in ${entry.path}? A recovery copy will be kept until the next discard or workspace close.`
+          : `Restore deleted ${entry.path}? Git puts the file back as it was last staged. Nothing is thrown away, so there is nothing to undo.`,
       )
     )
       return;
@@ -575,12 +600,14 @@ export function SourceControlPanel({
     }
     await guarded("discard", async () => {
       // The copy first, so nothing is thrown away that cannot be put back; then Git restores
-      // the file from the index, byte for byte, whatever its encoding or size.
-      const copies = await keepCopies([entry.path]);
+      // the file from the index, byte for byte, whatever its encoding or size. A deleted file
+      // throws nothing away, so it takes no copy and leaves any undo already on offer alone
+      // rather than replacing it with one that would undo nothing.
+      const copies = copy ? await keepCopies([entry.path]) : [];
       await activeRepo.store.repository.discardWorktree([entry.path]);
-      setRecovery(copies);
+      if (copies.length) setRecovery(copies);
       await callbacks.current.onChanged();
-      return "Discarded changes.";
+      return copy ? "Discarded changes." : "Restored the deleted file.";
     });
   };
 
@@ -613,22 +640,28 @@ export function SourceControlPanel({
 
   const discardAll = async (targetEntries: GitEntry[]) => {
     if (!activeRepo) return;
-    const modified = targetEntries.filter(isDiscardable);
-    const untouched = targetEntries.length - modified.length;
+    const chosen = targetEntries.filter(isDiscardable);
+    const untouched = targetEntries.length - chosen.length;
     const others = `${untouched} other file${untouched === 1 ? "" : "s"}`;
-    if (!modified.length) {
+    if (!chosen.length) {
       // Never a silent no-op: say what Discard All covers and why nothing happened.
       activeRepo.store.setNotice(
-        "Nothing to discard. Discard All restores modified tracked files only; untracked, deleted, staged-only and conflicted files are left as they are.",
+        `Nothing to discard. ${DISCARD_SCOPE} Untracked files are left where they are, and a staged-only or conflicted change is unstaged or resolved instead.`,
       );
       return;
     }
     const scope = untouched
-      ? `${others} (untracked, deleted, staged-only or in conflict) will not be touched. `
+      ? `${others} (untracked, staged-only or in conflict) will not be touched. `
       : "";
+    // Only the files that still have bytes on disk get a copy, so the question promises an
+    // undo for exactly those and none for a deletion being put back.
+    const copies = chosen.filter(needsRecoveryCopy).length;
+    const undo = !copies
+      ? "Git puts the deleted files back; nothing is thrown away, so there is nothing to undo."
+      : `A recovery copy${copies < chosen.length ? " of the files that are still on disk" : ""} is kept until the next discard or workspace close ("Undo last discard").`;
     if (
       !window.confirm(
-        `Discard saved changes in ${modified.length} modified file${modified.length === 1 ? "" : "s"}? ${scope}Staged changes are kept. A recovery copy is kept until the next discard or workspace close ("Undo last discard").`,
+        `Discard saved changes in ${chosen.length} tracked file${chosen.length === 1 ? "" : "s"}? ${scope}Staged changes are kept. ${undo}`,
       )
     )
       return;
@@ -637,33 +670,39 @@ export function SourceControlPanel({
       return;
     }
     await guarded("discard", async () => {
-      const paths = modified.map((entry) => entry.path);
-      await native("discard_copy_clear");
+      // The previous discard's copies go only when this one takes copies of its own: a batch
+      // of deletions being put back must not cost the user an undo it cannot replace.
+      if (copies) await native("discard_copy_clear");
       // One file at a time, so a file that cannot be copied or restored is reported as itself
       // and the rest still go back -- and so what Undo offers is exactly what changed.
-      const restored: { path: string; token: string }[] = [];
+      const undoable: { path: string; token: string }[] = [];
+      const restored: string[] = [];
       const failures: string[] = [];
-      for (const path of paths) {
+      for (const entry of chosen) {
+        const path = entry.path;
         try {
-          const token = await native("discard_copy_save", { path });
+          const token = needsRecoveryCopy(entry)
+            ? await native("discard_copy_save", { path })
+            : null;
           await activeRepo.store.repository.discardWorktree([path]);
-          restored.push({ path, token });
+          restored.push(path);
+          if (token) undoable.push({ path, token });
         } catch (error) {
           failures.push(`${path}: ${String(error)}`);
         }
       }
-      // Whatever was restored can be undone, even when other files failed: a partial failure
-      // must not also lose the copy of a file that did change.
-      if (restored.length) {
-        setRecovery(restored);
-        await callbacks.current.onChanged();
-      }
+      // Whatever had a copy taken can be undone, even when other files failed: a partial
+      // failure must not also lose the copy of a file that did change.
+      if (undoable.length) setRecovery(undoable);
+      // Refreshed on any file that changed, copy or no copy -- a batch of restored deletions
+      // changes the working tree just as much as a batch of overwritten files.
+      if (restored.length) await callbacks.current.onChanged();
       if (failures.length) {
         throw new Error(
-          `Discarded ${restored.length} of ${paths.length} files. ${failures.join(" ")}`,
+          `Discarded ${restored.length} of ${chosen.length} files. ${failures.join(" ")}`,
         );
       }
-      return `Discarded changes in ${paths.length} file${paths.length === 1 ? "" : "s"}.${
+      return `Discarded changes in ${restored.length} file${restored.length === 1 ? "" : "s"}.${
         untouched ? ` ${others} were not touched.` : ""
       }`;
     });
@@ -748,10 +787,17 @@ export function SourceControlPanel({
       modifiedCount: others.filter((e) => !e.untracked && e.worktree !== " ").length,
       conflictCount: entries.length - others.length,
       allStaged: others.length > 0 && others.every((e) => hasStagedPart(e) && !hasUnstagedPart(e)),
-      // What "Discard All" acts on: modified tracked files only (see `isDiscardable`).
+      // What "Discard All" acts on: tracked working-tree changes (see `isDiscardable`).
       discardable: entries.filter(isDiscardable).length,
     };
   }, [entries]);
+
+  // One sentence for both Discard All buttons -- the grouped view's and the single list's --
+  // so what the two of them promise cannot drift apart.
+  const discardAllTitle =
+    discardable === 0
+      ? `Nothing to discard: ${DISCARD_SCOPE}`
+      : `Discard changes in ${discardable} tracked file${discardable === 1 ? "" : "s"}. Untracked, staged-only and conflicted files are not affected.`;
 
   const toggleSection = (name: keyof SectionVisibility) =>
     setSectionVisible((prev) => ({ ...prev, [name]: !prev[name] }));
@@ -995,11 +1041,15 @@ export function SourceControlPanel({
               <CheckIcon size={12} />
             </button>
           )}
-          {canDiscard && entry.worktree === "M" && (
+          {canDiscard && (
             <button
               disabled={busy || loading}
               aria-label={`Discard ${entry.path}`}
-              title={`Discard changes in ${fileName}`}
+              title={
+                entry.worktree === "D"
+                  ? `Restore deleted ${fileName}`
+                  : `Discard changes in ${fileName}`
+              }
               tabIndex={-1}
               onClick={() => void discard(entry)}
               className="rounded p-0.5 text-ink-3 transition-colors hover:bg-red/15 hover:text-red"
@@ -1700,11 +1750,7 @@ export function SourceControlPanel({
                         <>
                           <IconAction
                             label="Discard All Changes"
-                            title={
-                              discardable === 0
-                                ? "Nothing to discard: Discard All restores modified tracked files only"
-                                : `Discard changes in ${discardable} modified file${discardable === 1 ? "" : "s"}. Untracked, deleted, staged-only and conflicted files are not affected.`
-                            }
+                            title={discardAllTitle}
                             danger
                             disabled={busy || loading || discardable === 0}
                             onClick={() => void discardAll(entries)}
@@ -1727,11 +1773,7 @@ export function SourceControlPanel({
                         <div className="flex h-6 items-center justify-end gap-0.5 px-1">
                           <IconAction
                             label="Discard All Changes"
-                            title={
-                              discardable === 0
-                                ? "Nothing to discard: Discard All restores modified tracked files only"
-                                : `Discard changes in ${discardable} modified file${discardable === 1 ? "" : "s"}. Untracked, deleted, staged-only and conflicted files are not affected.`
-                            }
+                            title={discardAllTitle}
                             danger
                             disabled={busy || loading || discardable === 0}
                             onClick={() => void discardAll(entries)}
