@@ -10,7 +10,22 @@
 | Tauri Rust shell        | Window runtime, native folder authorization, command dispatch                 | `src-tauri/src`                          |
 | Small native operations | Workspace path validation, filesystem I/O, native dialogs, fixed Git commands | `src-tauri/crates/ide-workspace`         |
 
-Complex features belong in TypeScript. Add a Web Worker for expensive browser-safe computation when measured performance requires it. If a future feature needs Node APIs, introduce a packaged TypeScript/Node sidecar with a narrow, validated protocol. No sidecar or general-purpose shell execution is needed for the current feature set.
+### Where code goes
+
+The line between the two languages is drawn by **what a piece of code is trusted with**, not by how complicated it is. An earlier version of this document said to use Rust only for Tauri glue and simple services, and to keep complex work in TypeScript. That is not what the project does, and it has not been for a long time: the Rust side is now over a hundred thousand lines across five crates, including the extension host, the capability sandbox, a content-addressed object store and the Local History engine. The rule below describes the code as it is, so that it can be followed rather than argued with.
+
+**Rust owns** anything that:
+
+- touches the operating system directly -- processes, pseudoconsoles, file handles, locks, sockets;
+- enforces a boundary the renderer must not be able to talk its way past -- the workspace root, capability grants, extension trust, command validation;
+- must survive the window -- child-process lifetime, durable writes, crash recovery;
+- holds state shared by two Yavin processes, where correctness depends on a lock nobody can forget to take.
+
+**TypeScript owns** the user interface, document and tab state, and the interpretation of what the native side reports: what a Git status means for the screen, which completion to show, how a diff is laid out. It is also where a feature's behaviour is decided when that decision is not a matter of trust.
+
+The reason is not taste. Code on the renderer's side of the IPC can be reached by anything running in the webview, including an extension's webview; code that enforces a rule has to sit where the renderer cannot reach it. A capability check written in TypeScript is a suggestion.
+
+Two practical consequences. A native command is added together with its argument validation and its entry in `capabilities/default.json` -- never one without the others. And a feature that wants a Node API does not get a sidecar: it either belongs in Rust or it belongs in the renderer. Add a Web Worker for expensive browser-safe computation when measured performance requires it.
 
 ## Completed conversion
 

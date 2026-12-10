@@ -66,24 +66,25 @@ Do not assume a convention when the repository already establishes one.
 
 ## 6. Technology stack and language boundaries
 
-- Use TypeScript for application logic, backend services, and complex work. Use React TSX with Vite for the frontend.
-- Use Rust only for Tauri and simple microservices that are easy to implement.
-- Do not use Rust for any complex work.
+- Use React TSX with Vite for the frontend.
+- The language boundary is drawn by what the code is **trusted** with, not by how complex it is. See "Where code goes" in [ARCHITECTURE.md](ARCHITECTURE.md) for the rule and the reasoning; in short:
+  - **Rust** owns what touches the operating system, what enforces a boundary the renderer must not be able to talk its way past, what has to outlive the window, and what two Yavin processes share.
+  - **TypeScript** owns the interface, document and tab state, and the interpretation of what the native side reports.
+- Do not take "complex" as a reason to move work across that line in either direction. A capability check written in TypeScript is a suggestion; a diff layout written in Rust is a maintenance cost for nothing.
 
 ## 7. Rust-specific rules
 
 When writing Rust:
 
-- Use Rust only for Tauri integration and simple, easy-to-implement microservices.
-- Do not use Rust for complex work.
 - Prefer safe Rust.
-- Do not use `unsafe` unless it is genuinely required.
-- If `unsafe` is required, keep it as small as possible and document why it is safe.
+- Do not use `unsafe` unless it is genuinely required -- which here mostly means a Win32 call with no safe wrapper.
+- If `unsafe` is required, keep the block as small as the call it wraps and put a `SAFETY:` comment immediately above it saying what makes it sound: which invariant holds, and who guarantees it. This is checked, not merely asked for (#326).
 - Prefer the standard library when practical.
 - Avoid unnecessary crates.
 - Use idiomatic Rust.
 - Handle `Result` and `Option` properly.
-- Do not use `unwrap()` or `expect()` in production paths unless failure is genuinely impossible or explicitly justified.
+- Never `unwrap()` or `expect()` on a value that came from outside the process -- a file's contents, a tool's output, an IPC argument, an environment variable, a path a user chose. Those are the cases where a panic is a crash a person can trigger, and they are the ones a check enforces (#329).
+  Inside the process, `unwrap`/`expect` is allowed where the invariant is local and visible -- a regex literal that compiled, a mutex whose poisoning is already handled, a `match` arm the arm above it made impossible. Say which in the `expect` message, in the form "every grammar but Cargo authorizes its argv above": a reader should learn why it cannot fail, not that you believed it could not.
 - Avoid unnecessary cloning.
 - Avoid unnecessary allocations.
 - Do not introduce complex lifetimes when a simpler design works.
@@ -163,7 +164,7 @@ Do NOT:
 - Copy proprietary code.
 - Introduce unclear-license dependencies.
 - Put secrets into source code.
-- Use Rust for complex work (use TypeScript for backend logic and complex tasks instead).
+- Move work across the language boundary because it is complex. Move it because of what it is trusted with (section 6).
 
 ## 14. Final verification
 
