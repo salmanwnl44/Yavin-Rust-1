@@ -774,6 +774,38 @@ fn hold(path: &Path) -> std::io::Result<File> {
     File::open(path)
 }
 
+/// Opens `path` to read and to write, so that on Windows no other program can write to it
+/// while it is held -- it can still be read, and still be replaced, which is how a save puts
+/// its new bytes in place (WS-2).
+///
+/// This is what closes the window a guarded save used to leave open. The save read the file,
+/// found it was what the editor had opened, and only then wrote; a formatter, a `git checkout`
+/// or another editor writing in between was overwritten without a word. Nothing can open the
+/// file for writing while this handle lives, so there is no such moment any more.
+///
+/// Readers are deliberately still allowed: refusing them would block `ReplaceFileW`, which
+/// opens the file it replaces for reading, and the replace is the save. The handle can write
+/// because a save of a file with other names writes through the file itself, and a second open
+/// for writing would need exactly the sharing this hold exists to refuse.
+///
+/// Off Windows this is an ordinary open: POSIX has no mandatory locks, so there the guard
+/// narrows the window to a single read rather than closing it.
+pub fn hold_for_save(path: &Path) -> std::io::Result<File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 0x1;
+        const FILE_SHARE_DELETE: u32 = 0x4;
+        File::options()
+            .read(true)
+            .write(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .open(path)
+    }
+    #[cfg(not(windows))]
+    File::options().read(true).write(true).open(path)
+}
+
 /// Moves `temporary` onto `target` only if `target` is still exactly the file `pre` records --
 /// checked through a handle that keeps other writers out until the rename is done, so nothing
 /// written in between can be overwritten. Only a recorded file hash can prove that: a save

@@ -231,6 +231,22 @@ impl WorkspaceManager {
         atomic_write_file_via(&validated, &temp_path_for(&validated, nonce), content)
     }
 
+    /// `write_file_with` of a file the caller is holding open, so that nothing can write to it
+    /// between the check that it is what the editor opened and this write (WS-2).
+    pub fn write_file_held<P: AsRef<Path>>(
+        &self,
+        path: P,
+        content: &str,
+        nonce: u128,
+        held: &mut File,
+    ) -> Result<(), String> {
+        if content.len() as u64 > MAX_EDITOR_FILE_SIZE {
+            return Err("Content exceeds the editor's 10 MB file size limit".into());
+        }
+        let validated = self.validate_path(path)?;
+        atomic_write_file_held(&validated, &temp_path_for(&validated, nonce), content, held)
+    }
+
     /// Creates a new empty file inside the workspace.
     pub fn create_file<P: AsRef<Path>>(&self, path: P) -> Result<(), String> {
         let validated = self.validate_path(path)?;
@@ -338,7 +354,17 @@ impl WorkspaceManager {
 
 /// Reads file content with size limit (10MB) and binary detection guards.
 pub fn read_file_content_guarded(path: &Path) -> Result<String, String> {
-    let metadata = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    read_text_from(&file)
+}
+
+/// `read_file_content_guarded` of a file the caller already holds open (WS-2).
+///
+/// A guarded save checks that the file is still what the editor opened, and then replaces it.
+/// Reading that text through the handle it is about to replace -- rather than opening the path
+/// a second time -- is what makes the check and the write about one and the same file.
+pub fn read_text_from(held: &File) -> Result<String, String> {
+    let metadata = held.metadata().map_err(|e| e.to_string())?;
 
     if metadata.len() > MAX_EDITOR_FILE_SIZE {
         return Err(format!(
@@ -347,7 +373,14 @@ pub fn read_file_content_guarded(path: &Path) -> Result<String, String> {
         ));
     }
 
-    let file = File::open(path).map_err(|e| e.to_string())?;
+    // From the start: the handle may have been read from already.
+    let mut file = held;
+    {
+        use std::io::Seek;
+        (&mut file)
+            .seek(std::io::SeekFrom::Start(0))
+            .map_err(|e| e.to_string())?;
+    }
     let mut buffer = Vec::new();
     file.take(MAX_EDITOR_FILE_SIZE + 1)
         .read_to_end(&mut buffer)
@@ -408,20 +441,75 @@ pub fn atomic_write_file(path: &Path, content: &str) -> Result<(), String> {
 
 /// `atomic_write_file` through a given temporary file (see `temp_path_for`).
 pub fn atomic_write_file_via(path: &Path, temp_path: &Path, content: &str) -> Result<(), String> {
+    make_room(path)?;
+    // A file with other names is written where it is: a rename, or a replace, would leave
+    // those names pointing at the file as it was (WS-2).
+    if let Some(mut file) = open_if_hard_linked(path) {
+        return write_in_place(&mut file, content.as_bytes());
+    }
+    write_through_temporary(path, temp_path, content)
+}
+
+/// `atomic_write_file_via` of a file the caller is holding open (WS-2).
+///
+/// The hold is what makes a guarded save safe: nothing else can write to the file between the
+/// check that it is still what the editor opened and the moment the new bytes are in place.
+/// The write therefore cannot open the file for writing itself -- that would need the sharing
+/// the hold exists to refuse -- so when the file has other names, and the write must stay in
+/// the file to keep them, it goes through the caller's handle.
+pub fn atomic_write_file_held(
+    path: &Path,
+    temp_path: &Path,
+    content: &str,
+    held: &mut File,
+) -> Result<(), String> {
+    make_room(path)?;
+    if keeps_other_names(path, held) {
+        return write_in_place(held, content.as_bytes());
+    }
+    write_through_temporary(path, temp_path, content)
+}
+
+/// The folder the file goes in, made if it is not there yet.
+fn make_room(path: &Path) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| "Missing parent directory".to_string())?;
     if !parent.exists() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let temp_path = temp_path.to_path_buf();
+    Ok(())
+}
 
-    // A file with other names is written where it is: a rename, or a replace, would leave
-    // those names pointing at the file as it was (WS-2).
-    if let Some(mut file) = open_if_hard_linked(path) {
-        return write_in_place(&mut file, content.as_bytes());
+/// Whether the file behind `held` has other names, and `path` names that file rather than a
+/// link to it: the question `open_if_hard_linked` answers, asked of a handle the caller
+/// already holds.
+///
+/// A path that is a symbolic link is never written through -- that would write wherever it
+/// leads, and not to the path the command validated -- so it is left to the replace, which
+/// replaces the link exactly as the rename always did. When the answer cannot be told, it is
+/// `false`: that chooses the replace, which is the gentler way to save.
+fn keeps_other_names(path: &Path, held: &File) -> bool {
+    if fs::symlink_metadata(path)
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(true)
+    {
+        return false;
     }
+    #[cfg(windows)]
+    {
+        windows_link_count(held).is_some_and(|count| count > 1)
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        held.metadata().map(|m| m.nlink() > 1).unwrap_or(false)
+    }
+}
 
+/// Writes `content` into a temporary file beside `path` and puts that in its place.
+fn write_through_temporary(path: &Path, temp_path: &Path, content: &str) -> Result<(), String> {
+    let temp_path = temp_path.to_path_buf();
     let mut temp_file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1116,6 +1204,99 @@ mod tests {
         assert_eq!(mgr.read_file(&text_path).unwrap(), "Hello, Yavin!");
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    /// WS-2: while a save holds the file, nothing else can write to it, and the save still
+    /// replaces it -- including a file with other names, which is written where it is.
+    #[test]
+    fn a_held_save_shuts_other_writers_out_and_still_puts_its_bytes_in_place() {
+        let dir = unique_temp_dir("held-save");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("notes.txt");
+        fs::write(&file, "what the editor opened").unwrap();
+
+        let mut held = crate::recovery::hold_for_save(&file).unwrap();
+        // The text to compare against comes through the handle that holds the file, so the
+        // check and the write are about one and the same file.
+        assert_eq!(read_text_from(&held).unwrap(), "what the editor opened");
+        #[cfg(windows)]
+        {
+            // The window this closes: another writer can no longer get in at all. (Off
+            // Windows nothing can promise this -- POSIX has no mandatory locks -- which is
+            // why `hold_for_save` says so.)
+            assert!(
+                fs::OpenOptions::new().write(true).open(&file).is_err(),
+                "another program could still open the held file for writing"
+            );
+            // Reading is still allowed, because `ReplaceFileW` reads what it replaces.
+            assert!(fs::read_to_string(&file).is_ok());
+        }
+        atomic_write_file_held(&file, &temp_path_for(&file, 7), "what was saved", &mut held)
+            .unwrap();
+        drop(held);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "what was saved");
+        assert!(
+            !temp_path_for(&file, 7).exists(),
+            "the temporary file is not left behind"
+        );
+
+        // A file with other names keeps them: the save goes through the held handle rather
+        // than replacing the file, so the other name still describes what was saved.
+        let linked = dir.join("linked.txt");
+        let other = dir.join("other-name.txt");
+        fs::write(&linked, "one copy, two names").unwrap();
+        fs::hard_link(&linked, &other).unwrap();
+        let mut held = crate::recovery::hold_for_save(&linked).unwrap();
+        atomic_write_file_held(&linked, &temp_path_for(&linked, 8), "saved once", &mut held)
+            .unwrap();
+        drop(held);
+        assert_eq!(fs::read_to_string(&linked).unwrap(), "saved once");
+        assert_eq!(
+            fs::read_to_string(&other).unwrap(),
+            "saved once",
+            "the file's other name no longer describes the file that was saved"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// WS-2: a symbolic link is replaced, never written through -- writing through it would
+    /// write wherever it leads, which is not the path the command validated.
+    #[test]
+    fn a_link_is_not_mistaken_for_a_file_with_other_names() {
+        let dir = unique_temp_dir("held-link");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("real.txt");
+        fs::write(&file, "the file itself").unwrap();
+        let held = crate::recovery::hold_for_save(&file).unwrap();
+        assert!(
+            !keeps_other_names(&file, &held),
+            "a file with one name is replaced, not written through"
+        );
+        drop(held);
+
+        let other = dir.join("second-name.txt");
+        fs::hard_link(&file, &other).unwrap();
+        let held = crate::recovery::hold_for_save(&file).unwrap();
+        assert!(keeps_other_names(&file, &held));
+        drop(held);
+
+        // A symbolic link needs a privilege Windows does not give every account, so where it
+        // cannot be made there is nothing to check.
+        let link = dir.join("link.txt");
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(&file, &link).is_ok();
+        #[cfg(not(windows))]
+        let made = std::os::unix::fs::symlink(&file, &link).is_ok();
+        if made {
+            let held = crate::recovery::hold_for_save(&link).unwrap();
+            assert!(
+                !keeps_other_names(&link, &held),
+                "a link was taken for the file it leads to"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn unique_temp_dir(label: &str) -> PathBuf {

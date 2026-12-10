@@ -278,22 +278,31 @@ pub fn write_file_guarded(
 ) -> Result<u64, String> {
     // Inside the workspace, or a file outside it that the user picked in a dialog (ED-2).
     with_file(&state, &external, &path, |manager| {
-        if manager.read_file(&path)? != expected {
+        // One operation: the temporary file the bytes are written to first (gone again, or
+        // holding exactly them), the rename onto the target, and the target's final bytes.
+        let target = manager.validate_path(&path)?;
+        // The file is held open from here until the save has finished (WS-2). Checking that it
+        // is still what the editor opened and then writing used to be two separate visits to
+        // the path, and whatever a formatter, a `git checkout` or another editor wrote in
+        // between was overwritten without a word. Nothing can write to it while it is held.
+        let mut held = ide_workspace::recovery::hold_for_save(&target).map_err(|error| {
+            format!(
+                "Cannot save {}: {error}",
+                target.file_name().unwrap_or_default().to_string_lossy()
+            )
+        })?;
+        let on_disk = ide_workspace::file_tree::read_text_from(&held)?;
+        if on_disk != expected {
             return Err(
                 "File changed on disk. Reopen or review its current contents before saving.".into(),
             );
         }
-        // One operation: the temporary file the bytes are written to first (gone again, or
-        // holding exactly them), the rename onto the target, and the target's final bytes.
-        let target = manager.validate_path(&path)?;
         let nonce = temp_nonce();
         let new = content.as_bytes();
         // Recovery's record of the file before the save: its exact bytes on disk (just shown
-        // to be what the editor opened), so an interrupted save can be finished only if the
-        // file is still exactly that.
-        let before = std::fs::read(&target)
-            .map(|bytes| DiskState::file(&bytes))
-            .unwrap_or(DiskState::Absent);
+        // to be what the editor opened, through the handle that still holds it), so an
+        // interrupted save can be finished only if the file is still exactly that.
+        let before = DiskState::file(on_disk.as_bytes());
         let mut plan = made_folders(&target);
         plan.push(
             Planned::new(
@@ -310,7 +319,7 @@ pub fn write_file_guarded(
         // The operation's id goes back to the document that saved, which recognises the
         // watcher's report of this write by it.
         expecting_operation(&watch, OperationKind::Save, plan, || {
-            manager.write_file_with(&path, &content, nonce)
+            manager.write_file_held(&path, &content, nonce, &mut held)
         })
         .map(|(id, ())| id)
     })
