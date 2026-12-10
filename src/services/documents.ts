@@ -340,8 +340,17 @@ export function createDocumentService(io: DocumentIO, options: DocumentServiceOp
    * text is taken, so its edits are saved too; it never fails a save, and bounds its own time.
    */
   let beforeSave: ((doc: TextDocument) => Promise<void>) | null = null;
-  /** Documents whose before-save step is running: a save asked meanwhile does not run it again. */
-  const preparing = new Set<DocumentId>();
+  /**
+   * The save whose before-save step is still running, for as long as it runs (ED-5). A save
+   * asked for the same document meanwhile joins it rather than starting a second one: before
+   * this it skipped the step -- it was already running -- and wrote the text as it stood, so
+   * the file got the version from before the step's edits, and the document was then reported
+   * clean with those edits unsaved.
+   *
+   * A before-save hook must therefore not save the document it is given: it edits it, and the
+   * save that asked for it writes the result. One that saved would be waiting for itself.
+   */
+  const inFlightSaves = new Map<DocumentId, Promise<TextDocument>>();
   let revision = 0;
   /** Like `revision`, but not moved by an edit that leaves everything but the text as it was. */
   let stateRevision = 0;
@@ -556,6 +565,73 @@ export function createDocumentService(io: DocumentIO, options: DocumentServiceOp
       expected === null ? await io.create(path, raw) : await io.write(path, expected, raw),
     );
 
+  /**
+   * Writes one document to its file: the step extensions run before a save, the encode, the
+   * guarded write, and what the document reports afterwards. Reached only through `save`,
+   * which is what keeps one document from writing twice at once (ED-5).
+   */
+  const writeDocument = async (doc: Doc, prepared: () => void): Promise<TextDocument> => {
+    if (doc.source.kind === "untitled")
+      throw new DocumentError("untitled", `${doc.name} has never been saved. Use Save As.`);
+    if (doc.source.kind === "proposed")
+      throw new DocumentError(
+        "proposed",
+        `${doc.name} is a proposal; it is never saved over its file.`,
+      );
+    if (doc.save.kind === "saving") return doc;
+    // Refused only for a known conflict, which the user resolves first. A file that could
+    // not be read is tried: the native side compares it with the base before replacing it.
+    if (doc.external?.kind === "modified")
+      throw new DocumentError(
+        "conflict",
+        `${doc.name} changed on disk. Revert it, or keep your version, before saving.`,
+      );
+    const recreate = doc.external?.kind === "deleted" || !doc.base;
+    if (!doc.dirty && !recreate) return doc;
+    if (beforeSave) {
+      try {
+        await beforeSave(doc);
+      } catch {
+        // A step before saving never stops the save.
+      }
+      prepared();
+      // Meanwhile it may have been closed.
+      if (!live(doc)) return doc;
+      // (Narrowed above, but the await let the state move on: read it again.)
+      if ((doc.save as { kind: string }).kind === "saving") return doc;
+    } else prepared();
+    const path = doc.path!;
+    const version = doc.version;
+    const text = doc.text;
+    const raw = encode(text, doc.encoding, doc.lineEnding);
+    // A read of the file already on its way is of the file before this save (ED-5). Were
+    // it to come back after the save had finished, it would find a clean document whose
+    // base is not what it read, and put the old text back in the editor as "what is on
+    // disk". Its answer is discarded.
+    doc.checking++;
+    doc.save = { kind: "saving", version };
+    emit({ type: "saving", id: doc.id, version });
+    let operation: number | null;
+    try {
+      operation = await persist(path, recreate ? null : doc.base!.raw, raw);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      doc.save = { kind: "failed", version, message };
+      if (live(doc)) emit({ type: "saveFailed", id: doc.id, version, message });
+      await settle(doc, true);
+      throw error;
+    }
+    remember(doc, operation);
+    doc.base = baseOf(raw);
+    doc.persisted = { version, text };
+    doc.external = null;
+    doc.save = IDLE;
+    doc.dirty = isDirty(doc);
+    if (live(doc)) emit({ type: "saved", id: doc.id, version });
+    await settle(doc, false);
+    return doc;
+  };
+
   const service = {
     /** For `useSyncExternalStore`: the listener is also handed the event. */
     subscribe(listener: (event: DocumentEvent) => void): () => void {
@@ -758,67 +834,29 @@ export function createDocumentService(io: DocumentIO, options: DocumentServiceOp
 
     async save(key: string): Promise<TextDocument> {
       const doc = required(key);
-      if (doc.source.kind === "untitled")
-        throw new DocumentError("untitled", `${doc.name} has never been saved. Use Save As.`);
-      if (doc.source.kind === "proposed")
-        throw new DocumentError(
-          "proposed",
-          `${doc.name} is a proposal; it is never saved over its file.`,
-        );
-      if (doc.save.kind === "saving") return doc;
-      // Refused only for a known conflict, which the user resolves first. A file that could
-      // not be read is tried: the native side compares it with the base before replacing it.
-      if (doc.external?.kind === "modified")
-        throw new DocumentError(
-          "conflict",
-          `${doc.name} changed on disk. Revert it, or keep your version, before saving.`,
-        );
-      const recreate = doc.external?.kind === "deleted" || !doc.base;
-      if (!doc.dirty && !recreate) return doc;
-      if (beforeSave && !preparing.has(doc.id)) {
-        preparing.add(doc.id);
-        try {
-          await beforeSave(doc);
-        } catch {
-          // A step before saving never stops the save.
-        } finally {
-          preparing.delete(doc.id);
-        }
-        // Meanwhile it may have been closed, or another save may have begun.
-        if (!live(doc)) return doc;
-        // (Narrowed above, but the await let another save start: read it again.)
-        if ((doc.save as { kind: string }).kind === "saving") return doc;
-      }
-      const path = doc.path!;
-      const version = doc.version;
-      const text = doc.text;
-      const raw = encode(text, doc.encoding, doc.lineEnding);
-      // A read of the file already on its way is of the file before this save (ED-5). Were
-      // it to come back after the save had finished, it would find a clean document whose
-      // base is not what it read, and put the old text back in the editor as "what is on
-      // disk". Its answer is discarded.
-      doc.checking++;
-      doc.save = { kind: "saving", version };
-      emit({ type: "saving", id: doc.id, version });
-      let operation: number | null;
+      // Ctrl+S twice over, or Save All over a document the user has just saved: one write,
+      // and both callers learn when it is really on disk instead of one of them being told
+      // "saved" about a write that has not happened yet (ED-5).
+      const joined = inFlightSaves.get(doc.id);
+      if (joined) return joined;
+      // The entry comes out as soon as the step is done, which with no step to run is before
+      // the call has even returned -- hence the flag. A save asked after that, while the write
+      // itself is in flight, takes the older road: the write on its way carries the text, so
+      // it is told the document is saving rather than made to wait for the disk.
+      let done = false;
+      const run = writeDocument(doc, () => {
+        done = true;
+        inFlightSaves.delete(doc.id);
+      });
+      if (!done) inFlightSaves.set(doc.id, run);
       try {
-        operation = await persist(path, recreate ? null : doc.base!.raw, raw);
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        doc.save = { kind: "failed", version, message };
-        if (live(doc)) emit({ type: "saveFailed", id: doc.id, version, message });
-        await settle(doc, true);
-        throw error;
+        return await run;
+      } finally {
+        // A save that returned before reaching the step -- nothing typed, a conflict, an
+        // untitled document -- never called `prepared`, so the entry goes here instead. It
+        // must not outlive the call: the next save would join a promise already settled.
+        inFlightSaves.delete(doc.id);
       }
-      remember(doc, operation);
-      doc.base = baseOf(raw);
-      doc.persisted = { version, text };
-      doc.external = null;
-      doc.save = IDLE;
-      doc.dirty = isDirty(doc);
-      if (live(doc)) emit({ type: "saved", id: doc.id, version });
-      await settle(doc, false);
-      return doc;
     },
 
     /**

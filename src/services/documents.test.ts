@@ -970,3 +970,37 @@ test("ED-5 a rescan does not call a briefly locked file deleted", async () => {
   assert.equal(locked.external, null);
   assert.equal(documentStatus(locked), "clean");
 });
+
+test("ED-5 a save asked while the before-save step runs waits for it, and writes once", async () => {
+  const fake = fakeDisk({ "/w/a.ts": "old" });
+  const docs = createDocumentService(fake.io);
+  await docs.open("/w/a.ts");
+  docs.edit("/w/a.ts", "typed");
+
+  // The step extensions run before a save (format on save, for instance): it edits the
+  // document, and it takes a moment.
+  let asked = 0;
+  let release!: () => void;
+  const running = new Promise<void>((resolve) => (release = resolve));
+  docs.setBeforeSave(async (doc) => {
+    asked++;
+    await running;
+    docs.edit(doc.path!, "formatted by the hook");
+  });
+
+  const first = docs.save("/w/a.ts");
+  await flush();
+  // Ctrl+S again, or Save All, while the step is still running. Before this it wrote the
+  // text as it was -- the hook's edits were still to come, so the file got the unformatted
+  // version and the hook's formatting was left unsaved in a document reported as clean.
+  const second = docs.save("/w/a.ts");
+  release();
+  const [one, two] = await Promise.all([first, second]);
+
+  assert.equal(asked, 1, "the step is asked once, not once per save");
+  assert.equal(fake.disk.get("/w/a.ts"), "formatted by the hook");
+  assert.equal(fake.calls.filter((call) => call.startsWith("write ")).length, 1, "one write");
+  assert.equal(documentStatus(one), "clean");
+  assert.equal(two, one, "both callers are told about the same save");
+  docs.setBeforeSave(null);
+});
