@@ -338,7 +338,7 @@ impl SecretStore {
             .ok_or_else(|| format!("SecretCorrupted: the secret \"{key}\" cannot be read; delete it and store it again."))?;
         if blob.id != owner.id || blob.origin != owner.origin {
             return Err(format!(
-                "SecretOwnerChanged: the secret \"{key}\" was kept by another copy of {} (installed from elsewhere); it is not readable by this one.",
+                "SecretOwnerChanged: the secret \"{key}\" was kept by another copy of {} -- a package from elsewhere, or built by someone else -- so this one cannot read it. Storing it again replaces it.",
                 owner.id
             ));
         }

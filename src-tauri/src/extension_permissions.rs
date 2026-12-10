@@ -62,7 +62,10 @@ pub fn capability(raw: &str, owner: &str) -> Option<String> {
         }
         _ => {
             let target = canonical_id(raw.strip_prefix(COMMANDS_EXECUTE)?)?;
-            (target != owner).then(|| format!("{COMMANDS_EXECUTE}{target}"))
+            // Nothing under a name of Yavin's own can be asked for: those commands are not an
+            // extension's to run on another's behalf.
+            (target != owner && !reserved_name(&target))
+                .then(|| format!("{COMMANDS_EXECUTE}{target}"))
         }
     }
 }
@@ -175,8 +178,41 @@ fn string<'a>(params: &'a Value, name: &str) -> Option<&'a str> {
     params.get(name).and_then(Value::as_str)
 }
 
-/// The extension that owns command (or view) `id`: `<publisher>.<name>.<rest>`.
+/// The names Yavin's own commands, views and menus live under. They are not an extension's to
+/// register, to own, or to be granted; an extension that happens to be published under one of
+/// these names owns nothing under it either, because the name was the product's first.
+///
+/// Without this, ownership is read off the id's own shape -- the first two dot-separated parts --
+/// so `workbench.view.explorer` reads as a command of an extension called `workbench.view`, and
+/// an extension could be granted `commands.execute:workbench.view` to run the window's own
+/// commands. In the other direction, an extension published as `editor.action` would own
+/// `editor.action.*` outright.
+pub const RESERVED: [&str; 11] = [
+    "editor",
+    "workbench",
+    "yavin",
+    "git",
+    "terminal",
+    "debug",
+    "extensions",
+    "vscode",
+    "testing",
+    "tasks",
+    "_",
+];
+
+/// Whether `id` begins with a name that belongs to the product (`RESERVED`), whatever follows.
+pub fn reserved_name(id: &str) -> bool {
+    let first = id.split('.').next().unwrap_or(id).to_ascii_lowercase();
+    RESERVED.contains(&first.as_str()) || first.starts_with('_')
+}
+
+/// The extension that owns command (or view) `id`: `<publisher>.<name>.<rest>`. None for a name
+/// under one of the product's own ({@link RESERVED}), which no extension owns.
 fn owner_of(id: &str) -> Option<String> {
+    if reserved_name(id) {
+        return None;
+    }
     let mut parts = id.splitn(3, '.');
     let (publisher, name, rest) = (parts.next()?, parts.next()?, parts.next()?);
     if rest.is_empty() {
@@ -185,10 +221,15 @@ fn owner_of(id: &str) -> Option<String> {
     canonical_id(&format!("{publisher}.{name}"))
 }
 
-/// `name` must be one of `caller`'s own: `<caller><separator>...`.
+/// `name` must be one of `caller`'s own: `<caller><separator>...`, and not under a name that is
+/// the product's (`RESERVED`) -- an extension published as `git.tools` registers nothing under
+/// `git.`, because what is already there is Yavin's.
 fn owned(params: &Value, name: &str, caller: &str, separator: char) -> Need {
     match string(params, name) {
         None => Need::Invalid(format!("\"{name}\" must be a string")),
+        Some(id) if reserved_name(id) => Need::NotOwned(format!(
+            "\"{id}\" is under a name that belongs to Yavin, not to {caller}"
+        )),
         Some(id) if id.starts_with(&format!("{caller}{separator}")) => Need::Nothing,
         Some(id) => Need::NotOwned(format!("\"{id}\" is not {caller}'s own")),
     }

@@ -328,6 +328,56 @@ impl Provenance {
     }
 }
 
+/// Whose secrets a copy's secrets are (EXT-13).
+///
+/// An id is not a publisher. Where a copy came from was the whole of the answer, and every
+/// package installed from a file came from `file` -- so a package carrying another's id, built
+/// by anyone and installed from a file, read the secrets the first one had stored. (Installed
+/// over it, so nothing wiped them on the way.)
+///
+/// So the owner is narrowed to what is actually known about who made the copy:
+/// - signed: the key that signed it, which is a publisher and stays the same across versions,
+///   so an update keeps the secrets and a package signed by somebody else does not get them;
+/// - unsigned, from a file: the package's own bytes. Two different packages are two owners.
+///   An update of an unsigned package is a new owner too and starts with nothing, which is the
+///   safe side of a question that cannot be answered from the bytes alone;
+/// - unsigned, from a registry: the registry, as before -- the registry is the publisher there.
+fn secret_origin(copy: &Copy) -> String {
+    match (
+        copy.signature.as_ref().and_then(|s| s.key_id.as_deref()),
+        copy.source.as_str(),
+        copy.sha256.as_deref(),
+    ) {
+        (Some(key), _, _) => format!("key {key}"),
+        (None, "file", Some(sha256)) => format!("file {sha256}"),
+        (None, source, _) => source.to_string(),
+    }
+}
+
+/// `secret_origin` for the tests, which build the three things it reads rather than a whole
+/// inventory record.
+#[cfg(test)]
+pub fn secret_origin_for_tests(key_id: Option<&str>, source: &str, sha256: Option<&str>) -> String {
+    secret_origin(&Copy {
+        version: "1.0.0".into(),
+        folder: "f".into(),
+        sha256: sha256.map(str::to_string),
+        source: source.into(),
+        installed_at: 0,
+        signature: key_id.map(|key| crate::package_trust::SignatureRecord {
+            status: crate::package_trust::SignatureStatus::IndexSigned,
+            registry: source.into(),
+            key_id: Some(key.to_string()),
+            namespace: String::new(),
+            sha256: sha256.unwrap_or_default().into(),
+            store_revision: 0,
+        }),
+        files_sha256: None,
+        unchecked: None,
+        trust: None,
+    })
+}
+
 /// What is known of a copy's files (EXT-17), as the window shows it.
 #[derive(Serialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -2648,7 +2698,7 @@ impl ExtensionService {
                 .as_ref()
                 .and_then(|inv| inv.extensions.get(&id)),
         ) {
-            ("installed", Some(record)) => record.active.source.clone(),
+            ("installed", Some(record)) => secret_origin(&record.active),
             ("installed", None) => "unknown".into(),
             _ => "development".into(),
         };

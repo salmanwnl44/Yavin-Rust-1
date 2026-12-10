@@ -361,3 +361,44 @@ fn walk(dir: &std::path::Path) -> Vec<Vec<u8>> {
     }
     all
 }
+
+/// EXT-13: whose secrets a copy's secrets are. An id is not a publisher, so two packages that
+/// merely share an id are not one owner.
+#[test]
+fn a_copys_secrets_belong_to_whoever_made_it() {
+    use crate::extension_service::secret_origin_for_tests as origin;
+
+    // Signed: the key is the publisher, and it stays the same across versions.
+    assert_eq!(
+        origin(Some("k1"), "registry https://example.test", Some("aa")),
+        origin(Some("k1"), "file", Some("bb")),
+        "the same publisher, whatever the version or where it came from"
+    );
+    assert_ne!(
+        origin(Some("k1"), "file", Some("aa")),
+        origin(Some("k2"), "file", Some("aa")),
+        "another publisher is another owner"
+    );
+
+    // Unsigned, from a file: the bytes are all there is to go on, so different bytes are a
+    // different owner -- a package carrying someone else's id starts with nothing.
+    assert_ne!(
+        origin(None, "file", Some("aa")),
+        origin(None, "file", Some("bb"))
+    );
+    assert_eq!(
+        origin(None, "file", Some("aa")),
+        origin(None, "file", Some("aa")),
+        "the same package reinstalled keeps its secrets"
+    );
+
+    // Unsigned, from a registry: the registry is the publisher, as before.
+    assert_eq!(
+        origin(None, "registry https://example.test", Some("aa")),
+        origin(None, "registry https://example.test", Some("bb"))
+    );
+    assert_ne!(
+        origin(None, "registry https://example.test", None),
+        origin(None, "registry https://other.test", None)
+    );
+}
