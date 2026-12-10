@@ -506,22 +506,81 @@ impl ServerProcess {
     }
 }
 
+/// How long a process whose output has closed is left to exit on its own.
+const EXIT_GRACE: Duration = Duration::from_secs(5);
+/// And how long after being ended it is waited for, before the job object is left to it.
+const HARD_EXIT_GRACE: Duration = Duration::from_secs(5);
+
+/// What the wait below should do on this poll (WS-1).
+#[derive(Debug, PartialEq, Eq)]
+enum ExitStep {
+    /// Keep waiting.
+    Wait,
+    /// The grace period is over: end it, once.
+    End,
+    /// It was ended and still has not gone: stop waiting for it.
+    GiveUp,
+}
+
 /// The exit code once the process has ended, waiting a little for a process whose output has
 /// closed but which has not quite exited, and ending it if it lingers.
 fn wait_for_exit(child: &Arc<Mutex<Process>>) -> Option<i32> {
+    wait_for_exit_within(child, EXIT_GRACE, HARD_EXIT_GRACE)
+}
+
+/// `wait_for_exit` with the two grace periods given, so a test need not take ten seconds.
+fn wait_for_exit_within(
+    child: &Arc<Mutex<Process>>,
+    grace: Duration,
+    hard: Duration,
+) -> Option<i32> {
     let start = Instant::now();
+    let mut ended_at: Option<Instant> = None;
     loop {
-        if let Ok(mut guard) = child.lock() {
+        // The lock is taken for the check, and for the one `end()`, and let go before the
+        // sleep: `stop()` and `id()` want the same lock, and neither should wait on a kill.
+        {
+            let mut guard = child.lock().unwrap_or_else(|e| e.into_inner());
             match guard.ended() {
                 Ok(Some(code)) => return code,
-                Ok(None) if start.elapsed() > Duration::from_secs(5) => {
-                    guard.end();
+                Ok(None) => {
+                    let waited = start.elapsed();
+                    let since_end = ended_at.map(|at: Instant| at.elapsed());
+                    match exit_step(waited, since_end, grace, hard) {
+                        ExitStep::Wait => {}
+                        ExitStep::End => {
+                            guard.end();
+                            ended_at = Some(Instant::now());
+                        }
+                        ExitStep::GiveUp => return None,
+                    }
                 }
-                Ok(None) => {}
                 Err(_) => return None,
             }
         }
         std::thread::sleep(poll_interval(start.elapsed()));
+    }
+}
+
+/// `waited` is how long the process has had since its output closed; `since_end` how long
+/// since it was ended, if it has been.
+///
+/// Ending it happens exactly once. Before this, every poll past the grace period called
+/// `end()` again, and for an ordinary child that means spawning `taskkill /T /F` -- about
+/// fifty processes a second, each with the child's mutex held, for as long as the wait went
+/// on. And the wait could go on for ever: nothing ended the loop, so a process that never
+/// reported its exit kept a thread and that mutex busy until Yavin itself closed.
+fn exit_step(
+    waited: Duration,
+    since_end: Option<Duration>,
+    grace: Duration,
+    hard: Duration,
+) -> ExitStep {
+    match since_end {
+        None if waited > grace => ExitStep::End,
+        None => ExitStep::Wait,
+        Some(since) if since > hard => ExitStep::GiveUp,
+        Some(_) => ExitStep::Wait,
     }
 }
 
@@ -575,6 +634,86 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// WS-1: the kill happens once, and the wait always ends.
+    #[test]
+    fn a_lingering_process_is_ended_once_and_waited_for_only_so_long() {
+        let grace = Duration::from_millis(40);
+        let hard = Duration::from_millis(60);
+        // Before the grace period, waiting is all there is to do.
+        assert_eq!(
+            exit_step(Duration::from_millis(10), None, grace, hard),
+            ExitStep::Wait
+        );
+        // Past it, it is ended.
+        assert_eq!(
+            exit_step(Duration::from_millis(50), None, grace, hard),
+            ExitStep::End
+        );
+        // And then never ended again, however long the wait has run: this is the bug -- every
+        // poll past the grace period used to spawn another `taskkill`, with the lock held.
+        assert_eq!(
+            exit_step(
+                Duration::from_secs(600),
+                Some(Duration::from_millis(10)),
+                grace,
+                hard
+            ),
+            ExitStep::Wait
+        );
+        // Once even that has run out, the thread stops waiting rather than spinning for ever.
+        assert_eq!(
+            exit_step(
+                Duration::from_secs(600),
+                Some(Duration::from_millis(100)),
+                grace,
+                hard
+            ),
+            ExitStep::GiveUp
+        );
+    }
+
+    /// WS-1: a real process that is still running is ended and reaped, and while that wait is
+    /// going on the child's mutex is free -- `stop()` and `id()` both want it.
+    #[test]
+    fn the_wait_ends_a_running_process_without_holding_its_lock() {
+        let mut command = if cfg!(windows) {
+            let mut command = Command::new("cmd");
+            command.args(["/c", "ping", "-n", "30", "127.0.0.1"]);
+            command
+        } else {
+            let mut command = Command::new("sleep");
+            command.arg("30");
+            command
+        };
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = Arc::new(Mutex::new(Process::Plain(command.spawn().unwrap())));
+
+        // Another thread asks for the id, as `id()` does, while the wait is polling.
+        let asking = child.clone();
+        let (answered, asked) = mpsc::channel();
+        let waiting = std::thread::spawn(move || {
+            let _ = answered.send(asking.lock().unwrap().id());
+        });
+        let started = Instant::now();
+        let code = wait_for_exit_within(&child, Duration::from_millis(50), Duration::from_secs(10));
+        let answer = asked.recv_timeout(Duration::from_secs(5));
+        waiting.join().unwrap();
+        assert!(answer.is_ok(), "the child's lock was never free");
+        assert!(answer.unwrap() > 0, "the id should be a real process id");
+        // It was ended rather than waited out: `ping -n 30` would take half a minute.
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "{:?}",
+            started.elapsed()
+        );
+        // Whether Windows reports a code for a killed process is Windows' business; what
+        // matters is that the wait returned at all.
+        let _ = code;
     }
 
     #[test]
