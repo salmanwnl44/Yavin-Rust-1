@@ -33,7 +33,7 @@ export function StashesSection({
 
   const drop = (index: number, message: string) => {
     if (!window.confirm(`Drop the stash "${message}"? This cannot be undone.`)) return;
-    run("stashDrop", () => entry.store.repository.stashDrop(index));
+    run("stashDrop", () => entry.store.repository.stashDrop(index, message));
   };
 
   /** Stashes the working tree: first what to include, then an optional message. */
@@ -104,12 +104,15 @@ export function StashesSection({
                   <button
                     title="Apply Stash"
                     aria-label={`Apply stash ${stash.message}`}
-                    // Stash indexes shift as soon as one is applied or dropped, so a second
-                    // click before the list refreshes would act on a different stash than
-                    // the one it names. `busy` closes that window.
+                    // Stash indexes shift as soon as one is pushed, applied or dropped, so
+                    // the row's own message goes with its index: the service checks the stash
+                    // is still the one this row names before it acts (GIT-7). `busy` keeps a
+                    // second click from racing the first.
                     disabled={busy}
                     onClick={() =>
-                      run("stashApply", () => entry.store.repository.stashApply(stash.index))
+                      run("stashApply", () =>
+                        entry.store.repository.stashApply(stash.index, stash.message),
+                      )
                     }
                     className="p-1 rounded text-ink-3 hover:text-ink hover:bg-surface-hover disabled:opacity-40 disabled:hover:text-ink-3"
                   >
@@ -120,7 +123,9 @@ export function StashesSection({
                     aria-label={`Pop stash ${stash.message}`}
                     disabled={busy}
                     onClick={() =>
-                      run("stashPop", () => entry.store.repository.stashPop(stash.index))
+                      run("stashPop", () =>
+                        entry.store.repository.stashPop(stash.index, stash.message),
+                      )
                     }
                     className="p-1 rounded text-ink-3 hover:text-ink hover:bg-surface-hover disabled:opacity-40 disabled:hover:text-ink-3"
                   >

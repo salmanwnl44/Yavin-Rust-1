@@ -1,6 +1,7 @@
 import { cancelRepoOperations, closeRepo, gitExec, openRepo, repoState } from "./backend.ts";
 import type { GitOperation, RepoInfo } from "./backend.ts";
 import { describeGitError, gitFailureText } from "./parsers/errors.ts";
+import { parseStashList } from "./parsers/stash.ts";
 import { buildPatch, parseUnifiedDiff } from "./diffHunks.ts";
 import { relativePath } from "../resource.ts";
 
@@ -16,6 +17,65 @@ function requireHash(hash: string): string {
   if (!/^[0-9a-fA-F]{7,64}$/.test(trimmed))
     throw new Error("A full commit hash is required for this operation.");
   return trimmed;
+}
+
+/**
+ * Pins one file's patch to the `a/` and `b/` path prefixes `git apply` expects.
+ *
+ * The patch is `git diff` output, so its headers carry whatever prefixes the user's own
+ * configuration asks for: `diff.noprefix` (or `--no-prefix`) writes none at all,
+ * `diff.mnemonicPrefix` writes `i/` and `w/`, `diff.srcPrefix`/`diff.dstPrefix` write
+ * anything. `git apply` reads none of those settings -- it always removes exactly one
+ * leading component -- so with `diff.noprefix` set it cannot tell the file name from the
+ * header at all, and every Stage, Unstage and Discard Hunk failed with "This change no
+ * longer matches the file" (GIT-7, verified against real Git).
+ *
+ * Only the three lines that name the file are rewritten; the mode, index and similarity
+ * lines are Git's own and are passed through untouched. A rename (whose two names differ)
+ * and a name Git had to quote are both left exactly as Git wrote them: there is no prefix
+ * to recover from them unambiguously, and with the ordinary `a/` and `b/` they already
+ * apply.
+ */
+function pinPatchPrefixes(patch: string): string {
+  const lines = patch.split("\n");
+  // Inside a hunk every line of content carries its own ' ', '+' or '-' marker first, so a
+  // bare `diff --git` at the start of a line is always a file's header, never file text.
+  for (let at = 0; at < lines.length; at++)
+    if (lines[at].startsWith(DIFF_GIT)) pinFileHeader(lines, at);
+  return lines.join("\n");
+}
+
+const DIFF_GIT = "diff --git ";
+
+/** Rewrites one file's `diff --git`, `---` and `+++` lines in place; `at` is its header. */
+function pinFileHeader(lines: string[], at: number): void {
+  if (lines[at].includes('"')) return;
+  // `diff --git <src> <dst>` cannot be split on its space alone -- a path may contain one --
+  // but Git writes the same path on both sides (prefixes apart) for everything that is not a
+  // rename, so the two names are the same length and the space between them is in the middle.
+  const names = lines[at].slice(DIFF_GIT.length);
+  const half = (names.length - 1) / 2;
+  if (!Number.isInteger(half) || names[half] !== " ") return;
+  const src = names.slice(0, half);
+  const dst = names.slice(half + 1);
+  const withoutPrefix = (name: string) =>
+    name.includes("/") ? name.slice(name.indexOf("/") + 1) : undefined;
+  // Identical names mean Git wrote no prefix at all; otherwise the two prefixes differ and
+  // the path is what is left of either name once its first component is removed.
+  const path =
+    src === dst ? src : withoutPrefix(src) === withoutPrefix(dst) ? withoutPrefix(src) : undefined;
+  if (!path) return;
+
+  lines[at] = `${DIFF_GIT}a/${path} b/${path}`;
+  // Only this file's own `---`/`+++` pair, which sits between its header and its first hunk.
+  // "/dev/null" is the side a new or deleted file does not have, and never takes a prefix.
+  for (let line = at + 1; line < lines.length; line++) {
+    if (lines[line].startsWith("@@") || lines[line].startsWith("diff --")) return;
+    if (lines[line].startsWith("--- ") && lines[line] !== "--- /dev/null")
+      lines[line] = `--- a/${path}`;
+    else if (lines[line].startsWith("+++ ") && lines[line] !== "+++ /dev/null")
+      lines[line] = `+++ b/${path}`;
+  }
 }
 
 function relativeToRoot(root: string, absolutePath: string): string {
@@ -271,10 +331,17 @@ export class Repository {
     const args = ["apply"];
     if (options.cached) args.push("--cached");
     if (options.reverse) args.push("-R");
-    return this.runWithInput(args, patch);
+    return this.runWithInput(args, pinPatchPrefixes(patch));
   }
 
-  /** Stages only the given hunks (indexes into `diffText`'s hunks) into the index. */
+  /**
+   * Stages only the given hunks (indexes into `diffText`'s hunks) into the index.
+   *
+   * Read one file at a time and numbered right through the patch, the same as the diff
+   * view numbers the hunks it offers (GIT-10). A diff of one file is the usual case, but
+   * when Git decides a rename is too dissimilar to pair up it prints a deletion and an
+   * addition instead, and then the hunk clicked is in the file the view thinks it is.
+   */
   stageHunks(diffText: string, hunkIndexes: number[]): Promise<string> {
     const patch = buildPatch(parseUnifiedDiff(diffText), new Set(hunkIndexes));
     return this.applyPatch(patch, { cached: true, reverse: false });
@@ -411,15 +478,15 @@ export class Repository {
   }
 
   /**
-   * `prune` defaults to on: a remote branch deleted upstream would otherwise leave its
-   * refs/remotes/<remote>/* entry (and any graph decoration badge on it) around
-   * indefinitely -- --prune only ever removes local records of refs the remote no
-   * longer has, it can never delete anything from the remote itself. `allRemotes` is
-   * "Fetch From All Remotes" (`--all`); plain "Fetch" passes `{ prune: false }`.
+   * `prune` is off unless it is asked for: pruning deletes this repository's record of every
+   * remote branch the remote no longer has, which is "Fetch (Prune)"'s own job and not
+   * something plain Fetch should do unasked (GIT-7). It used to default to on, so the Fetch
+   * button, the Fetch menu items and Sync-when-even all pruned, and "Fetch (Prune)" named
+   * something that happened anyway. `allRemotes` is "Fetch From All Remotes" (`--all`).
    */
   fetch(options: { prune?: boolean; allRemotes?: boolean } = {}): Promise<string> {
     const args = ["fetch"];
-    if (options.prune ?? true) args.push("--prune");
+    if (options.prune) args.push("--prune");
     if (options.allRemotes) args.push("--all");
     return this.run(args);
   }
@@ -586,8 +653,10 @@ export class Repository {
    * reports it (no `relativeToRoot` conversion needed, unlike `diff()`'s absolute-path
    * callers). Reuses the identical unified-diff format `diff()` produces -- the
    * output is parsed by the same `parseUnifiedDiff`/`DiffEditor` pipeline, no new
-   * parser is introduced. Merge commits produce Git's own combined-diff format,
-   * which this method does not special-case (see the plan's own deferred-scope note).
+   * parser is introduced. Merge commits produce Git's own combined-diff format, which
+   * this method does not special-case: the parser now refuses it and the view says the
+   * merge cannot be shown line by line, instead of reading each parent's marker column
+   * as file content (GIT-10).
    */
   commitFileDiff(hash: string, path: string, oldPath?: string): Promise<string> {
     if (!hash.trim()) throw new Error("Commit hash required");
@@ -621,14 +690,37 @@ export class Repository {
     if (options.message?.trim()) args.push("-m", options.message.trim());
     return this.run(args);
   }
-  stashPop(index?: number): Promise<string> {
-    return this.run(index === undefined ? ["stash", "pop"] : ["stash", "pop", `stash@{${index}}`]);
+  /**
+   * `stash@{N}` is a position in the stash list, not a stash: a `git stash` in a terminal or
+   * in a sibling worktree puts a new entry at 0 and moves every other one down. The index a
+   * caller holds was read when the list was last refreshed, so `expected` -- the message the
+   * stash was shown under -- is checked against the list as it is now and the stash's index
+   * read again from it. Without that, Drop on the row the user read, confirmed by that row's
+   * own message, deleted whichever stash had taken its place (GIT-7).
+   *
+   * Git offers no way to apply or drop a stash by commit id -- a reflog selector is its only
+   * handle on an entry -- so this is a check immediately before the command rather than one
+   * indivisible operation: a stash pushed in the moment between the two still slips through.
+   */
+  private async resolveStash(index: number, expected?: string): Promise<number> {
+    if (expected === undefined) return index;
+    const entries = parseStashList(await this.stashList());
+    if (entries.find((entry) => entry.index === index)?.message === expected) return index;
+    const moved = entries.filter((entry) => entry.message === expected);
+    if (moved.length === 1) return moved[0].index;
+    throw new Error(
+      `The stash list has changed since it was shown, and "${expected}" is no longer where it was. Refresh and try again.`,
+    );
   }
-  stashApply(index: number): Promise<string> {
-    return this.run(["stash", "apply", `stash@{${index}}`]);
+  async stashPop(index?: number, expected?: string): Promise<string> {
+    if (index === undefined) return this.run(["stash", "pop"]);
+    return this.run(["stash", "pop", `stash@{${await this.resolveStash(index, expected)}}`]);
   }
-  stashDrop(index: number): Promise<string> {
-    return this.run(["stash", "drop", `stash@{${index}}`]);
+  async stashApply(index: number, expected?: string): Promise<string> {
+    return this.run(["stash", "apply", `stash@{${await this.resolveStash(index, expected)}}`]);
+  }
+  async stashDrop(index: number, expected?: string): Promise<string> {
+    return this.run(["stash", "drop", `stash@{${await this.resolveStash(index, expected)}}`]);
   }
   /** "Drop All Stashes": clears the entire stash list at once. */
   stashClear(): Promise<string> {

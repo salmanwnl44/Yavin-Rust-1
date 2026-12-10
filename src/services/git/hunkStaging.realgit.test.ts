@@ -141,3 +141,49 @@ test("a hunk patch that no longer matches the file is refused, not silently misa
     r.dispose();
   }
 });
+
+test("hunk staging works in a repository configured to write diffs without a/ and b/", async () => {
+  const r = realRepo();
+  try {
+    // `diff.noprefix` (or `--no-prefix`) is a common personal setting: it makes `git diff`
+    // write `--- f.txt` instead of `--- a/f.txt`. `git apply` does not read that setting, so
+    // it cannot tell the file name from such a header and refuses the patch outright (GIT-7).
+    r.git("config", "diff.noprefix", "true");
+    const abs = seedFile(r.root, "f.txt");
+    r.git("add", "f.txt");
+    r.git("commit", "-qm", "seed");
+    editTopAndBottom(abs);
+
+    const diff = await r.repository.diff(abs, false);
+    assert.match(diff, /^--- f\.txt$/m, "the configuration under test must take effect");
+    await r.repository.stageHunks(diff, [0]);
+
+    const staged = await r.repository.diff(abs, true);
+    assert.match(staged, /L01-top-changed/);
+    assert.doesNotMatch(staged, /L20-bottom-changed/);
+  } finally {
+    r.dispose();
+  }
+});
+
+test("hunk staging works in a repository configured with Git's mnemonic diff prefixes", async () => {
+  const r = realRepo();
+  try {
+    // `diff.mnemonicPrefix` writes `i/` and `w/` (index and working tree) in place of `a/`
+    // and `b/`; a nested path then also carries a prefix that is not the one `git apply`
+    // documents. Pinned to `a/` and `b/` like every other patch this app applies.
+    r.git("config", "diff.mnemonicPrefix", "true");
+    const abs = seedFile(r.root, "f.txt");
+    r.git("add", "f.txt");
+    r.git("commit", "-qm", "seed");
+    editTopAndBottom(abs);
+
+    const diff = await r.repository.diff(abs, false);
+    assert.match(diff, /^--- i\/f\.txt$/m, "the configuration under test must take effect");
+    await r.repository.stageHunks(diff, [0]);
+
+    assert.match(await r.repository.diff(abs, true), /L01-top-changed/);
+  } finally {
+    r.dispose();
+  }
+});

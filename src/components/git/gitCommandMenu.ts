@@ -81,6 +81,10 @@ export function buildGitCommandMenu({
       label: s.message || `stash@{${s.index}}`,
       description: s.branch ? `On ${s.branch}` : undefined,
     }));
+  /** The message the chosen row was listed under, so the action acts on that stash and not
+   * on whatever has since taken its place in the list (GIT-7). */
+  const stashMessage = (index: number) =>
+    snapshot.stashes.find((s) => s.index === index)?.message ?? "";
 
   /** "Delete Branch…"'s safe two-tier delete (-d, then a confirmed -D), exactly matching the
    * branch drawer's own escalation (Section D.2/Q): the only refusal with a real, informed
@@ -163,7 +167,7 @@ export function buildGitCommandMenu({
           submit: (branch) => void run("switch", () => repo.switchBranch(branch)),
         }),
     },
-    { label: "Fetch", onSelect: () => run("fetch", () => repo.fetch({ prune: false })) },
+    { label: "Fetch", onSelect: () => run("fetch", () => repo.fetch()) },
     { separator: true },
     {
       label: "Commit",
@@ -520,7 +524,10 @@ export function buildGitCommandMenu({
             onDialog({
               title: "Apply stash",
               options: stashPicker(),
-              submit: (index) => void run("stashApply", () => repo.stashApply(Number(index))),
+              submit: (index) =>
+                void run("stashApply", () =>
+                  repo.stashApply(Number(index), stashMessage(Number(index))),
+                ),
             }),
         },
         { separator: true },
@@ -536,7 +543,10 @@ export function buildGitCommandMenu({
             onDialog({
               title: "Pop stash",
               options: stashPicker(),
-              submit: (index) => void run("stashPop", () => repo.stashPop(Number(index))),
+              submit: (index) =>
+                void run("stashPop", () =>
+                  repo.stashPop(Number(index), stashMessage(Number(index))),
+                ),
             }),
         },
         { separator: true },
@@ -555,7 +565,7 @@ export function buildGitCommandMenu({
                   )
                 )
                   return;
-                run("stashDrop", () => repo.stashDrop(Number(index)));
+                run("stashDrop", () => repo.stashDrop(Number(index), stashMessage(Number(index))));
               },
             }),
         },

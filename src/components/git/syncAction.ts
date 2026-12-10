@@ -15,13 +15,25 @@ export function syncAction(entry: RepoEntry, dirty: boolean) {
   const title =
     state === "diverged"
       ? "Sync changes (diverged — choose Rebase or Merge)"
-      : state === "ahead"
-        ? `Sync changes (push ${snapshot.branch.ahead})`
-        : state === "behind"
-          ? `Sync changes (pull ${snapshot.branch.behind})`
-          : "Sync changes (fetch)";
+      : state === "gone"
+        ? "Sync changes (the upstream branch is gone — publish this branch again)"
+        : state === "ahead"
+          ? `Sync changes (push ${snapshot.branch.ahead})`
+          : state === "behind"
+            ? `Sync changes (pull ${snapshot.branch.behind})`
+            : "Sync changes (fetch)";
 
   const run = (onDiverged: () => void) => {
+    // An upstream that no longer exists cannot be pulled from or pushed to, and fetching
+    // would quietly do nothing: say so, and open the drawer where the branch is published
+    // again (GIT-7).
+    if (state === "gone") {
+      entry.store.setNotice(
+        `${snapshot.branch.upstream} no longer exists, so there is nothing to sync with. Fetch if it may just be missing here, or publish this branch again to re-create it.`,
+      );
+      onDiverged();
+      return;
+    }
     if (state === "diverged") {
       entry.store.setNotice(
         `Your branch and its upstream have diverged (${snapshot.branch.ahead} local and ${snapshot.branch.behind} remote commits). Choose Rebase or Merge to reconcile them.`,
