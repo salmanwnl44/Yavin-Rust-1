@@ -1,17 +1,24 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import test from "node:test";
 import {
   EMPTY_RESULT,
   MAX_HITS,
   compileReplacer,
   describeSearchResult,
+  describeSkippedFiles,
   expandReplacement,
   hitOffset,
   parseFileList,
   parseSearch,
+  prepareReplacer,
   replaceHits,
   replaceHitsWith,
   searchWorkspace,
+  withoutReadOnlyFiles,
   type SearchResult,
 } from "./search.ts";
 import { fakeRipgrep } from "./search.fake.ts";
@@ -497,4 +504,181 @@ test("ED-3 capture groups come from the search's own engine when it can be asked
   await prepareReplacer({ ...mode, regex: false }, "$1", [unicodeHit], engine);
   await prepareReplacer(mode, "plain", [unicodeHit], engine);
   assert.deepEqual(asked, []);
+});
+
+// ED-3.2. ripgrep reads with `--encoding utf-8`, which drops a leading byte order mark before
+// anything is reported: line 1 of a file that has one comes back a character short, offsets
+// included. The mark is the file's, not the line's, and replacing must put it back untouched.
+const BOM = String.fromCharCode(0xfeff);
+
+test("ED-3.2 a byte order mark on line 1 does not make a result stale", () => {
+  const raw = `${BOM}let needle = 1;\nlet needle = 2;\n`;
+  // As ripgrep reports it: no mark on line 1, so `start` counts from `let`.
+  const hit = (line: number) => ({
+    path: "C:/w/a.ts",
+    line,
+    text: `let needle = ${line};\n`,
+    start: 4,
+    end: 10,
+  });
+  assert.equal(replaceHits(raw, [hit(1)], "pin"), `${BOM}let pin = 1;\nlet needle = 2;\n`);
+  assert.equal(replaceHits(raw, [hit(2)], "pin"), `${BOM}let needle = 1;\nlet pin = 2;\n`);
+  assert.equal(replaceHits(raw, [hit(1), hit(2)], "pin"), `${BOM}let pin = 1;\nlet pin = 2;\n`);
+  // Revealing the hit lands on the match, not a character before it.
+  assert.equal(hitOffset(raw, hit(1)), 5);
+  assert.equal(raw.slice(5, 11), "needle");
+  assert.equal(hitOffset(raw, hit(2)), 21);
+  // A mark and CRLF together: both survive, and line 1 is still not stale.
+  const crlf = `${BOM}let needle = 1;\r\nlet needle = 2;\r\n`;
+  const ending = (line: number) => ({ ...hit(line), text: `let needle = ${line};\r\n` });
+  assert.equal(
+    replaceHits(crlf, [ending(1), ending(2)], "pin"),
+    `${BOM}let pin = 1;\r\nlet pin = 2;\r\n`,
+  );
+  // A line that really did change is still stale, mark or no mark.
+  assert.throws(() => replaceHits(`${BOM}let pin = 1;\n`, [hit(1)], "pin"), /stale/);
+});
+
+test("ED-3.1 replace-in-files leaves a read-only file alone instead of dirtying it", async () => {
+  const locked = new Set(["C:/w/locked.ts"]);
+  const probed: string[] = [];
+  const readOnly = async (path: string) => {
+    probed.push(path);
+    return locked.has(path);
+  };
+  assert.deepEqual(
+    await withoutReadOnlyFiles(["C:/w/a.ts", "C:/w/locked.ts", "C:/w/b.ts"], readOnly),
+    { allowed: ["C:/w/a.ts", "C:/w/b.ts"], skipped: ["C:/w/locked.ts"] },
+  );
+  assert.deepEqual(probed, ["C:/w/a.ts", "C:/w/locked.ts", "C:/w/b.ts"], "each file asked once");
+  // Every file locked: nothing is written, and nothing is lost either.
+  assert.deepEqual(await withoutReadOnlyFiles(["C:/w/locked.ts"], readOnly), {
+    allowed: [],
+    skipped: ["C:/w/locked.ts"],
+  });
+  // A probe that cannot answer must not block a replace the write itself would allow.
+  assert.deepEqual(
+    await withoutReadOnlyFiles(["C:/w/a.ts"], () => Promise.reject(new Error("gone"))),
+    { allowed: ["C:/w/a.ts"], skipped: [] },
+  );
+});
+
+test("ED-3.1 the report names the files that were skipped", () => {
+  assert.equal(describeSkippedFiles([]), "");
+  assert.equal(describeSkippedFiles(["a.ts"]), "1 file skipped (read-only): a.ts.");
+  assert.equal(describeSkippedFiles(["a.ts", "b.ts"]), "2 files skipped (read-only): a.ts, b.ts.");
+  assert.equal(
+    describeSkippedFiles(["a.ts", "b.ts", "c.ts", "d.ts", "e.ts"]),
+    "5 files skipped (read-only): a.ts, b.ts, c.ts and 2 more.",
+  );
+});
+
+/**
+ * ED-3.2 against the real engine. The finding was that ripgrep's view of line 1 and the file's
+ * own text disagree; what ripgrep actually does cannot be assumed, so the bundled binary --
+ * the one the app runs -- is asked, with the arguments `search_args` passes it, and the
+ * replace path is driven from its answer. Skipped where the binary is not in the checkout.
+ */
+const ripgrep = resolve("src-tauri/resources/search/rg.exe");
+
+test(
+  "ED-3.2 real ripgrep drops the byte order mark, and the result it reports still replaces",
+  { skip: existsSync(ripgrep) ? false : "ripgrep is not in this checkout" },
+  async () => {
+    const folder = mkdtempSync(join(tmpdir(), "yavin-search-bom-"));
+    try {
+      const files = {
+        "lf.txt": `${BOM}let needle = 1;\nlet needle = 2;\n`,
+        "crlf.txt": `${BOM}let needle = 1;\r\nlet needle = 2;\r\n`,
+      };
+      for (const [name, text] of Object.entries(files))
+        writeFileSync(join(folder, name), text, "utf8");
+      const search = (name: string) => {
+        const run = spawnSync(
+          ripgrep,
+          // `search_args`: --encoding utf-8 is what drops the mark.
+          [
+            "--no-config",
+            "--json",
+            "--encoding",
+            "utf-8",
+            "--color",
+            "never",
+            "--fixed-strings",
+            "--ignore-case",
+            "--regexp",
+            "needle",
+            name,
+          ],
+          { cwd: folder, encoding: "utf8" },
+        );
+        return parseSearch(
+          { stdout: run.stdout, stderr: run.stderr, code: run.status ?? 0, truncated: false },
+          folder.replace(/\\/g, "/"),
+        ).hits;
+      };
+
+      const lf = search("lf.txt");
+      assert.equal(lf.length, 2);
+      // The engine's own answer: line 1 has no mark, so its offsets start at `let`.
+      assert.equal(lf[0].text, "let needle = 1;\n");
+      assert.deepEqual([lf[0].start, lf[0].end], [4, 10]);
+
+      // The whole replace path, driven by what the engine reported, against the bytes on disk.
+      for (const [name, hits] of [
+        ["lf.txt", lf],
+        ["crlf.txt", search("crlf.txt")],
+      ] as const) {
+        const raw = files[name as keyof typeof files];
+        const matched: string[] = [];
+        const written = replaceHitsWith(raw, hits, (text) => {
+          matched.push(text);
+          return "pin";
+        });
+        // Every span we splice out is the text the engine said it matched: the two agree.
+        assert.deepEqual(matched, ["needle", "needle"], name);
+        assert.equal(written, raw.replace(/needle/g, "pin"), name);
+        assert.equal(written.charCodeAt(0), 0xfeff, `${name} keeps its byte order mark`);
+
+        // And the capture-group path: the text handed to the engine that fills the groups in
+        // is the same span, so a line-1 result is expanded rather than refused.
+        const asked: string[] = [];
+        const replace = await prepareReplacer(
+          { regex: true, caseSensitive: false, query: "need(le)" },
+          "<$1>",
+          hits,
+          async (_query, _case, texts) => {
+            asked.push(...texts);
+            return texts.map((text) => ({ groups: [text, text.slice(4)], names: {} }));
+          },
+        );
+        assert.deepEqual(asked, ["needle"], name);
+        assert.equal(replaceHitsWith(raw, hits, replace), raw.replace(/needle/g, "<le>"), name);
+      }
+    } finally {
+      rmSync(folder, { recursive: true, force: true });
+    }
+  },
+);
+
+test("ED-3.2 a line that itself begins with a byte order mark keeps its true columns", () => {
+  // Not the file's mark (ripgrep drops that one) but a stray U+FEFF at the start of a later
+  // line, which the engine does report. Decoding the line's bytes must not swallow it, or the
+  // column is one short and the splice eats the character before the match.
+  const record = JSON.stringify({
+    type: "match",
+    data: {
+      path: { text: "./a.ts" },
+      lines: { text: `${BOM}foo bar\n` },
+      line_number: 2,
+      // Bytes: three for the mark, then `foo `; `bar` is bytes 7 to 10.
+      submatches: [{ start: 7, end: 10 }],
+    },
+  });
+  const hits = parseSearch(
+    { stdout: `${record}\n${summary}\n`, stderr: "", code: 0, truncated: false },
+    "/work",
+  ).hits;
+  assert.deepEqual([hits[0].start, hits[0].end], [5, 8]);
+  assert.equal(replaceHits(`x\n${BOM}foo bar\n`, hits, "pin"), `x\n${BOM}foo pin\n`);
 });
