@@ -47,8 +47,12 @@ interface CargoMessage {
   };
 }
 
-/** Pull `file:line:col` out of a libtest panic line, when present. */
-function locationFromOutput(output: string | undefined): {
+/**
+ * Pull `file:line:col` out of a libtest panic line, when present. Shared with
+ * {@link ./cargoText.ts}, which reads the same panics out of libtest's human output, so one
+ * Cargo failure reports the same location whichever strategy produced it.
+ */
+export function locationFromOutput(output: string | undefined): {
   file?: string;
   line?: number;
   column?: number;
@@ -58,7 +62,9 @@ function locationFromOutput(output: string | undefined): {
   // src/lib.rs:12:5` (older). Match the first `path:line:col` that looks like a source location.
   const match = output.match(/([A-Za-z0-9_./\\-]+\.rs):(\d+):(\d+)/);
   if (!match) return {};
-  return { file: match[1], line: Number(match[2]), column: Number(match[3]) };
+  // On Windows libtest prints `alpha\src\lib.rs:30:13`; the editor and every other adapter
+  // speak forward slashes.
+  return { file: match[1]!.replace(/\\/g, "/"), line: Number(match[2]), column: Number(match[3]) };
 }
 
 /** libtest `event` -> our status. `ok` passes, `failed` fails, `ignored` is skipped. */
@@ -80,8 +86,12 @@ function statusOf(event: string | undefined): TestStatus | null {
  * Split a Cargo test's full path into a module ancestry and a leaf label, and choose the "file"
  * the Test Explorer groups it under: the top-level module (the crate's test root), which is the
  * closest stable analogue Cargo offers to a test file.
+ *
+ * That group name is also what the adapter sends back as `--filter <module>` to re-run a "file",
+ * so it has to stay a test-name substring Cargo can match. Shared with {@link ./cargoText.ts} so
+ * the Test Explorer's tree keys do not move when the toolchain, and with it the strategy, changes.
  */
-function partsOf(name: string): { file: string; ancestors: string[]; label: string } {
+export function partsOf(name: string): { file: string; ancestors: string[]; label: string } {
   const segments = name.split("::").filter((s) => s.length > 0);
   if (segments.length === 0) return { file: "(tests)", ancestors: [], label: name };
   const label = segments[segments.length - 1]!;

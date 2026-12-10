@@ -1,0 +1,30 @@
+
+running 2 tests
+test alpha\src\lib.rs - sub (line 12) ... FAILED
+test alpha\src\lib.rs - add (line 3) ... ok
+
+failures:
+
+---- alpha\src\lib.rs - sub (line 12) stdout ----
+Test executable failed (exit code: 101).
+
+stderr:
+
+thread 'main' (24148) panicked at alpha\src\lib.rs:5:1:
+assertion `left == right` failed
+  left: 3
+ right: 99
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+
+failures:
+    alpha\src\lib.rs - sub (line 12)
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.44s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.02s
+   Doc-tests alpha
+error: doctest failed, to rerun pass `-p alpha --doc`
+error: 1 target failed:
+    `-p alpha --doc`
