@@ -529,6 +529,13 @@ struct Emitting {
 
 impl ServerEvents for Emitting {
     fn message(&self, message: String) {
+        // Every file this server names, it may be asked to show: Go to Definition into a
+        // dependency or a standard library is a path outside the folder the user opened, and
+        // reading one was refused, so the jump ended in an error banner. Recorded as readable,
+        // never as writable (ED-2).
+        self.app
+            .state::<crate::ExternalFiles>()
+            .note_reported(&message);
         let _ = self.app.emit(
             "lsp-message",
             Message {

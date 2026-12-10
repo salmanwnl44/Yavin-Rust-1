@@ -1,7 +1,14 @@
 import { test, expect } from "@playwright/test";
 import type { Page } from "@playwright/test";
 import { installFakeLsp, withLsp } from "./lsp-harness";
-import { appAlert, editorInput, editorSelections, expectText, withEditor } from "./editor-harness";
+import {
+  appAlert,
+  editorInput,
+  editorOptions,
+  editorSelections,
+  expectText,
+  withEditor,
+} from "./editor-harness";
 
 async function menu(page: Page, name: string, action: string) {
   await page.getByRole("menubar").getByRole("menuitem", { name, exact: true }).click();
@@ -715,4 +722,32 @@ test("a page stops any server an earlier page left running before it starts its 
   expect(lifecycle[0]).toBe("lsp_stop_all");
   expect(lifecycle.filter((one) => one === "lsp_stop_all")).toHaveLength(1);
   expect(lifecycle.indexOf("lsp_start")).toBeGreaterThan(0);
+});
+
+test("definition: a symbol in a file outside the folder opens, read-only", async ({ page }) => {
+  // ED-2: the answer is a file in a dependency, which Yavin has never opened and the user has
+  // never picked. Before this the jump ended in an error banner; now the file opens, and it
+  // opens read-only, because nothing here stands for permission to change it.
+  await installFakeLsp(page, {
+    options: {
+      typescript: { definedElsewhere: { helper: "file:///deps/pkg/lib.ts" } },
+    },
+    readOnly: ["lib.ts"],
+  });
+  await fixture(page, {
+    "/work/b.ts": "helper();\n",
+    "/deps/pkg/lib.ts": "export function helper() {}\n",
+  });
+  await openServed(page, "b.ts");
+  await page.keyboard.press("Control+Home");
+  await page.keyboard.press("F12");
+
+  await expect(
+    page.locator('[role="tab"][aria-controls="editor-panel"][aria-selected="true"]'),
+  ).toContainText("lib.ts");
+  // And the note says why it is read-only, which is not "on disk".
+  await expect(page.getByRole("note", { name: "Document state" })).toContainText(
+    "outside the folder you opened",
+  );
+  expect((await editorOptions(page))?.readOnly).toBe(true);
 });

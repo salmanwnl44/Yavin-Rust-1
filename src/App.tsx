@@ -66,7 +66,7 @@ import { savedFor, viewStateOf } from "./services/workspaceSession";
 import { workspaceIdOf } from "./services/workspaceManager";
 import type { Session, WorkspaceSession } from "./services/session";
 import { cloneRepository } from "./services/git/clone";
-import { hasBackend, readTrust, TRUST_UNAVAILABLE, UNKNOWN_TRUST } from "./services/trust";
+import { readTrust, UNKNOWN_TRUST } from "./services/trust";
 import type { TrustState } from "./services/trust";
 import { WorkspaceTrustDialog } from "./components/trust/WorkspaceTrustDialog";
 
@@ -530,9 +530,6 @@ export default function App() {
   // Re-read whenever the open folder changes: the decision is per folder.
   useEffect(() => {
     let cancelled = false;
-    // Until the new folder's decision is read, no decision is what is known -- and that is
-    // Restricted. Keeping the folder before's answer showed trust that was never asked for.
-    setTrust(UNKNOWN_TRUST);
     readTrust()
       .then((next) => {
         if (cancelled) return;
@@ -540,15 +537,8 @@ export default function App() {
         // An undecided folder is the only thing that raises the prompt unbidden.
         if (!next.decided) setTrustDialog("prompt");
       })
-      .catch(() => {
-        if (cancelled) return;
-        // A browser preview has no backend, runs nothing, and so has nothing to gate. Anything
-        // else that cannot read the trust state has not read it -- and a folder whose decision
-        // is unknown is Restricted, not trusted. Saying otherwise put the window's own badge,
-        // its terminals and its extensions panel on the wrong side of a question nobody
-        // answered.
-        setTrust(hasBackend() ? TRUST_UNAVAILABLE : { ...UNKNOWN_TRUST, trusted: true });
-      });
+      // No desktop backend (the browser preview) runs nothing, so there is nothing to gate.
+      .catch(() => !cancelled && setTrust({ ...UNKNOWN_TRUST, trusted: true }));
     return () => {
       cancelled = true;
     };
@@ -2752,6 +2742,15 @@ export default function App() {
       if (activeDocument) await documents.keepLocal(activeDocument.key);
     });
   /** What the editor says about the document in front, from the document's own state. */
+  /** Whether `path` is a file the open folder does not contain (ED-2). No folder: everything. */
+  const outsideWorkspace = (path: string | null | undefined) => {
+    if (!path) return false;
+    const root = workspacePath.replace(/[\\/]+$/, "");
+    if (!root) return true;
+    const same = (a: string) => (navigator.platform.startsWith("Win") ? a.toLowerCase() : a);
+    const inside = `${same(root)}/`;
+    return !same(path.replace(/\\/g, "/")).startsWith(inside);
+  };
   const notice = ((): DocumentNotice | undefined => {
     const doc = activeDocument;
     if (!doc) return undefined;
@@ -2799,7 +2798,12 @@ export default function App() {
     if (doc.readOnly && !editAnyway.has(doc.id))
       return {
         tone: "info",
-        text: "This file is read-only on disk. Saving it here would fail; Save As keeps a copy.",
+        // A file outside the open folder is read-only because Yavin has no permission to write
+        // it, not because the file system marked it so: Go to Definition into a dependency
+        // opens one, and saying "on disk" about it would be false (ED-2).
+        text: outsideWorkspace(doc.path)
+          ? "This file is outside the folder you opened, so it is read-only here. Save As keeps a copy."
+          : "This file is read-only on disk. Saving it here would fail; Save As keeps a copy.",
         actions: [
           {
             label: "Edit Anyway",

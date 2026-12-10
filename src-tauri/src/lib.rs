@@ -54,7 +54,6 @@ mod checkers;
 mod commands;
 mod config;
 mod dap;
-mod discard_copy;
 mod extension_dependencies;
 mod extension_diagnostics;
 mod extension_host;
@@ -90,7 +89,6 @@ mod workbench;
 use backups::{backup_clear, backup_list, backup_write};
 use checkers::{available_checkers, cancel_checker, run_checker, Checks};
 use dap::{dap_available_adapters, dap_send, dap_start, dap_stop, dap_stop_all, DapSessions};
-use discard_copy::{discard_copy_clear, discard_copy_restore, discard_copy_save};
 use extension_host::{
     ext_host_send, ext_host_start, ext_host_stop, ext_host_stop_all, ExtHostSessions,
 };
@@ -158,8 +156,32 @@ struct Workspace(Mutex<Option<WorkspaceManager>>);
 /// writing it, asking whether it is read-only. Listing, renaming, deleting, copying and every
 /// recursive operation stay inside the workspace. Grants last as long as the process and are
 /// never written down.
+/// Files outside the workspace that a language server named in a message to this window, and
+/// so may be read -- never written (ED-2).
+///
+/// Go to Definition into a dependency, a standard library, a sibling package: the answer is a
+/// path outside the folder the user opened, and reading it was refused, so the jump ended in an
+/// error banner. The user did not pick the file in a dialog, so there is nothing to treat as
+/// their permission to write it; what there is, is a server this window started, for this
+/// workspace, telling the window that this is where the symbol lives. That is enough to show
+/// the file, and not enough to change it: Yavin reports such a file as read-only, and Save As
+/// -- which goes through the dialog, and so through a real grant -- is how it becomes editable.
+///
+/// The set is bounded, because a server that named a new path in every message would otherwise
+/// grow it without limit.
+const REPORTED_LIMIT: usize = 4096;
+
+/// How many paths are taken from one message. A server's answer to one request mentions a
+/// handful; a workspace-symbol answer mentions many; nothing legitimate mentions thousands.
+const REPORTED_PER_MESSAGE: usize = 256;
+
 #[derive(Default)]
-pub(crate) struct ExternalFiles(Mutex<HashSet<String>>);
+pub(crate) struct ExternalFiles {
+    /// Chosen in a dialog: readable and writable.
+    granted: Mutex<HashSet<String>>,
+    /// Named by a language server: readable only.
+    reported: Mutex<HashSet<String>>,
+}
 
 impl ExternalFiles {
     /// Records the user's choice and answers with the path to use for it.
@@ -180,11 +202,55 @@ impl ExternalFiles {
             }
         };
         let path = file_tree::clean_path_str(&canonical);
-        self.0
+        self.granted
             .lock()
             .map_err(|error| error.to_string())?
             .insert(key_of(&path));
         Ok(path)
+    }
+
+    /// Records every file a language server named in one message it sent this window, so the
+    /// window may show them (ED-2). Nothing here makes a file writable.
+    pub(crate) fn note_reported(&self, message: &str) {
+        let Ok(mut reported) = self.reported.lock() else {
+            return;
+        };
+        for uri in file_uris_in(message).take(REPORTED_PER_MESSAGE) {
+            if reported.len() >= REPORTED_LIMIT {
+                return;
+            }
+            reported.insert(key_of(&file_tree::clean_path_str(Path::new(&uri))));
+        }
+    }
+
+    fn holds(set: &Mutex<HashSet<String>>, cleaned: &str) -> Result<bool, String> {
+        Ok(set
+            .lock()
+            .map_err(|error| error.to_string())?
+            .contains(&key_of(cleaned)))
+    }
+
+    /// Whether `path` is a file a server named and the user has not been given write access to:
+    /// readable, and reported to the window as read-only.
+    fn reported_only(&self, path: &str) -> Result<bool, String> {
+        let cleaned = file_tree::clean_path_str(Path::new(path));
+        Ok(Self::holds(&self.reported, &cleaned)? && !Self::holds(&self.granted, &cleaned)?)
+    }
+
+    /// A manager for a file that may be read: granted, or named by a server.
+    fn readable(&self, path: &str) -> Result<Option<WorkspaceManager>, String> {
+        let cleaned = file_tree::clean_path_str(Path::new(path));
+        if !Self::holds(&self.granted, &cleaned)? && !Self::holds(&self.reported, &cleaned)? {
+            return Ok(None);
+        }
+        Self::rooted_at_its_folder(&cleaned)
+    }
+
+    fn rooted_at_its_folder(cleaned: &str) -> Result<Option<WorkspaceManager>, String> {
+        let folder = Path::new(cleaned)
+            .parent()
+            .ok_or("That file has no folder")?;
+        WorkspaceManager::new(folder).map(Some)
     }
 
     /// A manager for `path` when it is a granted external file: rooted at the file's own
@@ -192,19 +258,72 @@ impl ExternalFiles {
     /// and nothing else is reachable through it, because only this one path is granted.
     fn manager(&self, path: &str) -> Result<Option<WorkspaceManager>, String> {
         let cleaned = file_tree::clean_path_str(Path::new(path));
-        if !self
-            .0
-            .lock()
-            .map_err(|error| error.to_string())?
-            .contains(&key_of(&cleaned))
-        {
+        if !Self::holds(&self.granted, &cleaned)? {
             return Ok(None);
         }
-        let folder = Path::new(&cleaned)
-            .parent()
-            .ok_or("That file has no folder")?;
-        WorkspaceManager::new(folder).map(Some)
+        Self::rooted_at_its_folder(&cleaned)
     }
+}
+
+/// Every `file://` URI in `text`, as the path it names. A language server's messages are JSON,
+/// so the URIs are inside string literals: the scan takes what follows `file://` up to the
+/// quote that ends the literal, which is where a URI always ends.
+fn file_uris_in(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.match_indices("file://").filter_map(|(at, _)| {
+        let rest = &text[at..];
+        let end = rest.find('"').unwrap_or(rest.len());
+        path_of_file_uri(&rest[..end])
+    })
+}
+
+/// The path a `file://` URI names, or `None` for one this cannot read.
+///
+/// `file:///C:/x/y` is a Windows path, `file:///home/a` a POSIX one, and `file://server/share`
+/// a UNC path; percent escapes are decoded, because a server sends `%20` for a space and the
+/// file on disk has the space.
+fn path_of_file_uri(uri: &str) -> Option<String> {
+    let rest = uri.strip_prefix("file://")?;
+    // A query or fragment is not part of the path, and nothing Yavin opens has one.
+    let rest = rest.split(['?', '#']).next().unwrap_or(rest);
+    let decoded = percent_decoded(rest)?;
+    let path = match decoded.strip_prefix('/') {
+        // `/C:/x` -- a Windows path whose drive letter the URI's root slash precedes.
+        Some(after) if is_windows_drive(after) => after.to_string(),
+        Some(_) => decoded.clone(),
+        // No root slash: an authority, which for a file URI is a UNC host.
+        None if !decoded.is_empty() => format!("//{decoded}"),
+        None => return None,
+    };
+    (!path.is_empty()).then_some(path)
+}
+
+/// Whether `text` starts with a drive letter and a colon, as `C:/x` does.
+fn is_windows_drive(text: &str) -> bool {
+    let mut characters = text.chars();
+    characters.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && characters.next() == Some(':')
+        && matches!(characters.next(), None | Some('/') | Some('\\'))
+}
+
+/// `%XX` escapes decoded; `None` if any escape is malformed, which no real URI has.
+fn percent_decoded(text: &str) -> Option<String> {
+    if !text.contains('%') {
+        return Some(text.to_string());
+    }
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = text.get(index + 1..index + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 /// How a granted path is compared: two spellings of one Windows path differ in case without
@@ -214,6 +333,21 @@ fn key_of(path: &str) -> String {
         path.to_lowercase()
     } else {
         path.to_string()
+    }
+}
+
+/// The manager one read runs under: the workspace's, or -- for a file outside it that the user
+/// picked in a dialog, or that a language server named -- one rooted at that file's own folder
+/// (ED-2). Reading is all this allows; `with_file` is what a write goes through.
+pub(crate) fn with_readable_file<T>(
+    state: &Workspace,
+    external: &ExternalFiles,
+    path: &str,
+    action: impl FnOnce(&WorkspaceManager) -> Result<T, String>,
+) -> Result<T, String> {
+    match external.readable(path)? {
+        Some(manager) => action(&manager),
+        None => with_workspace(state, action),
     }
 }
 
@@ -227,6 +361,12 @@ pub(crate) fn with_file<T>(
 ) -> Result<T, String> {
     match external.manager(path)? {
         Some(manager) => action(&manager),
+        // A file a server named is readable and not writable, and saying so beats the refusal
+        // the workspace check would give for a path it has never heard of (ED-2).
+        None if external.reported_only(path)? => Err(format!(
+            "{path} is outside the folder you opened. Use Save As to choose where to keep your \
+             changes."
+        )),
         None => with_workspace(state, action),
     }
 }
@@ -513,7 +653,7 @@ fn read_file_content(
     external: State<'_, ExternalFiles>,
     path: String,
 ) -> Result<String, String> {
-    with_file(&state, &external, &path, |manager| manager.read_file(&path))
+    with_readable_file(&state, &external, &path, |manager| manager.read_file(&path))
 }
 
 /// An image for a Markdown preview, as raw bytes (not JSON numbers): see `read_image`.
@@ -531,7 +671,13 @@ fn is_read_only(
     external: State<'_, ExternalFiles>,
     path: String,
 ) -> Result<bool, String> {
-    with_file(&state, &external, &path, |manager| {
+    // A file a server named, which the user has not picked in a dialog, is read-only to Yavin
+    // however the file system has it: there is nothing standing for the user's permission to
+    // write it. Save As, which goes through the dialog, is how it becomes editable (ED-2).
+    if external.reported_only(&path)? {
+        return Ok(true);
+    }
+    with_readable_file(&state, &external, &path, |manager| {
         manager.is_read_only(&path)
     })
 }
@@ -1112,9 +1258,6 @@ pub fn run() {
             backup_write,
             backup_list,
             backup_clear,
-            discard_copy_save,
-            discard_copy_restore,
-            discard_copy_clear,
             save_workspace_session,
             forget_workspace,
             run_checker,
@@ -1376,7 +1519,7 @@ mod tests {
 
         let path = chosen_file(&state, &external, &inside).unwrap();
         assert!(
-            external.0.lock().unwrap().is_empty(),
+            external.granted.lock().unwrap().is_empty(),
             "a file in the workspace needs no grant"
         );
         assert_eq!(
@@ -1384,6 +1527,98 @@ mod tests {
             "inside\n"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// ED-2: a file a language server named can be opened, read-only, without the user having
+    /// picked it in a dialog -- which is what Go to Definition into a dependency needs.
+    #[test]
+    fn a_file_a_server_named_can_be_read_but_not_written() {
+        let outside = temp_folder("ed2-reported");
+        let target = outside.join("lib.rs");
+        std::fs::write(&target, "pub fn f() {}\n").unwrap();
+        let neighbour = outside.join("secrets.rs");
+        std::fs::write(&neighbour, "const KEY: &str = \"\";\n").unwrap();
+        let root = temp_folder("ed2-reported-root");
+        let state = Workspace(Mutex::new(Some(WorkspaceManager::new(&root).unwrap())));
+        let external = ExternalFiles::default();
+        let path = spelled(&target);
+
+        // Until a server names it, it is outside the workspace and that is the end of it.
+        assert!(
+            with_readable_file(&state, &external, &path, |manager| manager.read_file(&path))
+                .is_err()
+        );
+
+        // The server's answer to a definition request, as it arrives.
+        let uri = format!("file:///{}", path.trim_start_matches('/'));
+        external.note_reported(&format!(
+            "{{\"id\":3,\"result\":[{{\"uri\":\"{uri}\",\"range\":{{}}}}]}}"
+        ));
+        assert_eq!(
+            with_readable_file(&state, &external, &path, |manager| manager.read_file(&path))
+                .unwrap(),
+            "pub fn f() {}\n"
+        );
+        // Read-only, whatever the file system says: nothing here stands for the user's
+        // permission to change the file, and Save As is how that is given.
+        assert!(external.reported_only(&path).unwrap());
+        // A write is refused, because the write path knows only about dialog grants.
+        assert!(external.manager(&path).unwrap().is_none());
+        let refused = with_file(&state, &external, &path, |manager| {
+            manager.create_file_with(&path, "edited")
+        })
+        .unwrap_err();
+        assert!(refused.contains("Use Save As"), "{refused}");
+
+        // The file beside it was never named: a report is for one file, like a grant.
+        let other = spelled(&neighbour);
+        assert!(
+            with_readable_file(&state, &external, &other, |manager| manager
+                .read_file(&other))
+            .is_err()
+        );
+
+        // Picking it in a dialog afterwards is what makes it writable, and then it is no
+        // longer reported-only.
+        let granted = chosen_file(&state, &external, &target).unwrap();
+        assert!(!external.reported_only(&granted).unwrap());
+        assert!(external.manager(&granted).unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&outside);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// ED-2: what a `file://` URI in a server's message means, including the spellings that
+    /// are easy to get wrong.
+    #[test]
+    fn file_uris_in_a_message_are_read_as_paths() {
+        let found: Vec<String> = file_uris_in(
+            r#"{"a":"file:///C:/work/a.rs","b":"file:///home/me/b%20c.rs",
+                "c":"file://server/share/d.rs","d":"https://example.com/e.rs",
+                "e":"file:///C:/work/f.rs?v=1","f":"file://"}"#,
+        )
+        .collect();
+        assert_eq!(
+            found,
+            vec![
+                "C:/work/a.rs".to_string(),
+                "/home/me/b c.rs".to_string(),
+                "//server/share/d.rs".to_string(),
+                "C:/work/f.rs".to_string(),
+            ],
+            "a web address is not a file, an empty URI is no path, and %20 is a space"
+        );
+        // A malformed escape is not guessed at.
+        assert_eq!(path_of_file_uri("file:///C:/work/%2.rs"), None);
+        // One message cannot fill the table, however many paths it names.
+        let external = ExternalFiles::default();
+        let many: String = (0..REPORTED_PER_MESSAGE + 50)
+            .map(|n| format!("\"file:///C:/w/{n}.rs\","))
+            .collect();
+        external.note_reported(&many);
+        assert_eq!(
+            external.reported.lock().unwrap().len(),
+            REPORTED_PER_MESSAGE
+        );
     }
 
     fn records_in(root: &Path) -> usize {
