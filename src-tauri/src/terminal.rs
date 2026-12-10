@@ -32,6 +32,10 @@ use ide_terminal_protocol::{
     TerminalStateChanged, TerminalSubscribeRequest, TerminalUnsubscribeRequest,
     TerminalWriteRequest,
 };
+// The form a working directory has to take for a process to start in it, and the form a tool
+// is given one in as an argument. It lives with the process runner now, because the launchers
+// that need it are not only this one (LANG-03).
+use ide_workspace::process::process_cwd;
 use portable_pty::{native_pty_system, Child, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use serde::Serialize;
 use std::{
@@ -1143,71 +1147,6 @@ fn resolve_cwd(requested: Option<&str>, fallback: PathBuf) -> Result<PathBuf, Te
     // Deliberately NOT canonicalised: that would produce the extended-length form. The path
     // has already been shown to be a real directory, which is what actually needed checking.
     Ok(process_cwd(path))
-}
-
-/// `path` in the form a process can be started in.
-///
-/// On Windows, `canonicalize` -- and so the workspace root -- returns the extended-length
-/// `\\?\C:\...` / `\\?\UNC\server\share\...` form. That is the right form for identity and for
-/// file I/O, but not for a working directory: `cmd.exe` refuses it with "UNC paths are not
-/// supported" and starts in the Windows directory instead, so the terminal silently lands in
-/// the wrong folder. The prefix is removed when the plain form names the same folder, and kept
-/// when it would not -- a path too long for the plain form, or a component that plain Win32
-/// paths cannot express -- so the shell is never quietly given a different folder.
-///
-/// Anywhere else a path has no such prefix, and this returns it unchanged.
-pub(crate) fn process_cwd(path: PathBuf) -> PathBuf {
-    use std::path::{Component, Prefix};
-
-    let mut components = path.components();
-    let plain = match components.next() {
-        Some(Component::Prefix(prefix)) => match prefix.kind() {
-            Prefix::VerbatimDisk(drive) => format!("{}:", drive as char),
-            Prefix::VerbatimUNC(server, share) => format!(
-                r"\\{}\{}",
-                server.to_string_lossy(),
-                share.to_string_lossy()
-            ),
-            _ => return path,
-        },
-        _ => return path,
-    };
-    let mut result = PathBuf::from(plain);
-    for component in components {
-        match component {
-            Component::RootDir => result.push(component),
-            Component::Normal(name) if plain_name_is_safe(&name.to_string_lossy()) => {
-                result.push(name)
-            }
-            // `.`/`..` are literal names under the prefix but not without it, and a name the
-            // plain form cannot hold would be read as something else.
-            _ => return path,
-        }
-    }
-    // MAX_PATH less the terminator, which is the limit a working directory has to respect.
-    if result.as_os_str().len() >= 259 {
-        return path;
-    }
-    result
-}
-
-/// Whether `name` means the same thing without the extended-length prefix: plain Win32 paths
-/// trim trailing dots and spaces, and treat the reserved device names as devices.
-fn plain_name_is_safe(name: &str) -> bool {
-    if name.ends_with('.') || name.ends_with(' ') {
-        return false;
-    }
-    let stem = name
-        .split('.')
-        .next()
-        .unwrap_or("")
-        .trim_end()
-        .to_ascii_uppercase();
-    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.len() == 4
-            && matches!(stem.as_bytes()[3], b'1'..=b'9'));
-    !reserved
 }
 
 // ---------------------------------------------------------------------------------------------
