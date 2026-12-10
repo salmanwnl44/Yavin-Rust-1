@@ -42,6 +42,13 @@ pub const MAX_HOST_WORKERS: usize = 16;
 pub const MAX_WORKER_MESSAGE: usize = 4 * 1024 * 1024;
 /// The most messages waiting either way, for one worker.
 pub const MAX_QUEUED: usize = 1000;
+/// The most bytes of messages waiting either way, for one worker.
+///
+/// Counting messages bounds nothing: a thousand of four megabytes each is four gigabytes, and
+/// these queues are Rust's, outside the memory the JavaScript runtime accounts for -- so an
+/// extension could fill them until the process died, taking every other extension with it. The
+/// bytes are what is bounded; the count stays as a second bound on very small messages.
+pub const MAX_QUEUED_BYTES: usize = 16 * 1024 * 1024;
 /// The largest worker script.
 pub const MAX_SOURCE: usize = 16 * 1024 * 1024;
 /// The most timers one worker may have waiting.
@@ -159,7 +166,10 @@ impl Worker {
                 match message.get("kind").and_then(Value::as_str) {
                     Some("message") => {
                         let data = field("data");
-                        if data.len() > MAX_WORKER_MESSAGE || queue.len() >= MAX_QUEUED {
+                        if data.len() > MAX_WORKER_MESSAGE
+                            || queue.len() >= MAX_QUEUED
+                            || queued_bytes(&queue) + data.len() > MAX_QUEUED_BYTES
+                        {
                             return false;
                         }
                         queue.push_back(FromWorker::Message(data));
@@ -375,6 +385,19 @@ pub enum WorkerRequest {
     },
 }
 
+/// How many bytes of messages are waiting in a worker's queue to the host.
+fn queued_bytes(queue: &VecDeque<FromWorker>) -> usize {
+    queue
+        .iter()
+        .map(|one| match one {
+            FromWorker::Message(data) => data.len(),
+            FromWorker::Error(text) => text.len(),
+            FromWorker::Log(level, text) => level.len() + text.len(),
+            FromWorker::Close => 0,
+        })
+        .sum()
+}
+
 /// The requests waiting, which ids are the extension's (started or starting), and how many of
 /// its messages each has not yet been given -- shared with the functions its context is given.
 #[derive(Default)]
@@ -420,6 +443,21 @@ impl WorkerRequests {
             return Some(format!(
                 "A worker's message is at most {} MiB of JSON.",
                 MAX_WORKER_MESSAGE / 1024 / 1024
+            ));
+        }
+        let waiting: usize = self
+            .queue
+            .iter()
+            .map(|request| match request {
+                WorkerRequest::Post { data, .. } => data.len(),
+                WorkerRequest::Start { source, .. } => source.len(),
+                WorkerRequest::End { .. } => 0,
+            })
+            .sum();
+        if waiting + data.len() > MAX_QUEUED_BYTES {
+            return Some(format!(
+                "Too much is waiting for that worker (the limit is {} MiB of messages).",
+                MAX_QUEUED_BYTES / 1024 / 1024
             ));
         }
         let undelivered = self.undelivered.entry(id).or_default();
@@ -485,6 +523,40 @@ mod tests {
         ] {
             assert_eq!(WORKER_BOOTSTRAP.matches(mark).count(), 1, "{mark}");
         }
+    }
+
+    /// The queue to a worker is bounded in bytes as well as in messages: a thousand messages of
+    /// four megabytes each would be four gigabytes of the host's own memory, which is not the
+    /// memory a worker's limit is about.
+    #[test]
+    fn what_waits_for_a_worker_is_bounded_in_bytes() {
+        let mut asked = WorkerRequests::default();
+        assert_eq!(
+            asked.start(1, String::new(), "u".into(), String::new()),
+            None
+        );
+        let big = "x".repeat(MAX_WORKER_MESSAGE);
+        let fits = MAX_QUEUED_BYTES / MAX_WORKER_MESSAGE;
+        for i in 0..fits {
+            assert_eq!(asked.post(1, big.clone()), None, "message {i} fits");
+        }
+        let refused = asked.post(1, big.clone()).unwrap();
+        assert!(refused.contains("Too much is waiting"), "{refused}");
+        assert!(refused.contains("16 MiB"), "it says the limit: {refused}");
+        // Far short of the count limit, which is what used to be the only bound.
+        assert!(fits < MAX_QUEUED, "{fits} of {MAX_QUEUED}");
+        // At the brim, even one byte is too much.
+        assert!(asked
+            .post(1, "1".into())
+            .unwrap()
+            .contains("Too much is waiting"));
+        // The worker ends: what was waiting for it goes, and there is room again.
+        asked.forget(1);
+        assert_eq!(
+            asked.start(2, String::new(), "u".into(), String::new()),
+            None
+        );
+        assert_eq!(asked.post(2, big), None);
     }
 
     #[test]

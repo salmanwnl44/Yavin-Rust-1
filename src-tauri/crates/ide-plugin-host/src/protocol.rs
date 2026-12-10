@@ -138,3 +138,59 @@ pub fn parse(text: &str) -> Result<Inbound, String> {
         other => Err(format!("unknown message type \"{other}\"")),
     }
 }
+
+/// The kinds of message an extension's own code sends: it asks, it answers, it tells Yavin
+/// something happened, it logs. What an extension *is* -- loaded, unloaded, in error, the host
+/// ready -- is the host's to say, and only the host says it.
+///
+/// The glue that writes an extension's messages used `JSON.stringify` and `Object.assign` as
+/// extension code could leave them, so a lifecycle frame could be made up by the extension it
+/// is about. Yavin's own side screens those too, which held the damage to that one extension;
+/// this is the other half of the same rule. It is applied where the extension writes, so the
+/// host's own frames -- a timeout, an unhandled rejection -- pass through untouched.
+pub const EXTENSION_TYPES: [&str; 4] = ["request", "response", "event", "log"];
+
+/// An extension's own message, or a log saying it was not sent.
+pub fn from_extension(message: Value) -> Value {
+    let kind = message
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if EXTENSION_TYPES.contains(&kind.as_str()) {
+        return message;
+    }
+    serde_json::json!({
+        "type": "log",
+        "level": "error",
+        "text": format!("A message of type \"{kind}\" was not sent: an extension sends requests, responses, events and logs."),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only the host says what an extension is.
+    #[test]
+    fn only_the_host_says_what_an_extension_is() {
+        for kind in EXTENSION_TYPES {
+            let message = serde_json::json!({"type": kind, "requestId": "r1"});
+            assert_eq!(
+                from_extension(message.clone()),
+                message,
+                "{kind} is an extension's own"
+            );
+        }
+        for kind in ["loaded", "unloaded", "error", "ready", "", "anything"] {
+            let turned =
+                from_extension(serde_json::json!({"type": kind, "error": {"code": "Forged"}}));
+            assert_eq!(turned["type"], "log", "{kind} is not sent as itself");
+            assert_eq!(turned["level"], "error");
+            let text = turned["text"].as_str().unwrap_or_default();
+            assert!(text.contains("was not sent"), "{text}");
+            assert!(text.contains(kind), "it says which: {text}");
+            assert_eq!(turned.get("error"), None, "and nothing of it is kept");
+        }
+    }
+}

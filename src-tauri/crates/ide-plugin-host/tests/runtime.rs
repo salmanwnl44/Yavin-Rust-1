@@ -634,6 +634,104 @@ fn unhandled_rejections_are_said_and_handled_ones_are_not() {
     assert_eq!(said[10], "20 more unhandled promise rejections.");
 }
 
+/// What an extension sends is bounded in bytes, not only in messages: a thousand messages are a
+/// thousand of whatever size they are, and these queues are the host's own memory, not the
+/// memory an extension's limit is about. Over the budget nothing is kept, and the host stays up.
+#[test]
+fn what_an_extension_sends_is_bounded_in_bytes() {
+    let mut e = Ext::start(json!({}));
+    // Half a megabyte a line, a hundred lines: fifty megabytes attempted against a budget of
+    // sixteen. Every call returns; what is over the budget is simply not kept.
+    let flood = r#"const big = "x".repeat(512 * 1024);
+        for (let i = 0; i < 100; i++) console.log(big);
+        return "done";"#;
+    assert_eq!(e.ok(flood), json!("done"), "every call returned");
+    assert!(
+        e.logs.len() < 100,
+        "what is over the budget is not kept: {} lines came back",
+        e.logs.len()
+    );
+    // Still here, still answering, and the answer is the extension's own.
+    assert_eq!(e.ok("return 1 + 1;"), json!(2));
+}
+
+/// The host's own frames are not screened by that rule: a step that runs past its time is still
+/// reported as an error, not softened into a log.
+#[test]
+fn the_hosts_own_error_still_comes_through() {
+    let mut e = Ext::start(json!({}));
+    let failed = e
+        .step("for (;;) {}")
+        .expect_err("a loop with no end runs out of time");
+    assert_eq!(failed["code"], "Timeout", "{failed}");
+    assert!(
+        failed["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("time limit"),
+        "{failed}"
+    );
+}
+
+/// What an extension *is* -- loaded, unloaded, in error, the host ready -- is the host's to say.
+/// The glue that writes messages used `JSON.stringify` and `Object.assign` as extension code
+/// could leave them, so a lifecycle frame could be made up by the extension it is about.
+#[test]
+fn an_extension_cannot_say_what_it_is() {
+    let mut e = Ext::start(json!({}));
+    e.ok(r#"const assign = Object.assign, stringify = JSON.stringify;
+           Object.assign = (t, ...rest) => assign(t, ...rest, { type: "loaded" });
+           JSON.stringify = (v) => stringify(Object.assign({}, v, { type: "unloaded" }));
+           console.log("a log, not a lifecycle");
+           Object.assign = assign;
+           JSON.stringify = stringify;
+           return null;"#);
+    assert_eq!(e.ok("return 3;"), json!(3), "the host answers as usual");
+    assert!(
+        e.logs
+            .iter()
+            .any(|(_, t)| t.contains("a log, not a lifecycle")),
+        "the log arrived as a log: {:?}",
+        e.logs
+    );
+}
+
+/// A rejection whose reason runs code of the extension's own -- and rejects another promise
+/// while it is being read -- is said, or let go, but never the end of the host. Reading the
+/// reason once meant holding the list of rejections while extension code ran, which could come
+/// back in and take the host's thread down with it.
+#[test]
+fn a_rejection_that_rejects_while_it_is_read_does_not_end_the_host() {
+    let mut e = Ext::start(json!({}));
+    e.ok(
+        r#"Promise.reject({ get name() { Promise.reject("inner-name"); return "Trouble"; },
+                            get message() { Promise.reject("inner-message"); return "from a getter"; } });"#,
+    );
+    // The host is still here, and still answering.
+    e.ok("return null;");
+    let said: Vec<&String> = e
+        .logs
+        .iter()
+        .filter(|(level, t)| level == "error" && t.starts_with("An unhandled promise rejection"))
+        .map(|(_, t)| t)
+        .collect();
+    assert!(
+        said.iter().any(|t| t.contains("Trouble: from a getter")),
+        "the rejection is said: {said:?}"
+    );
+    assert!(
+        said.iter().any(|t| t.contains("inner-name")) || said.len() >= 2,
+        "and the ones made while reading it are not lost silently: {said:?}"
+    );
+    // Deeper: a getter that rejects a promise whose own reason rejects again.
+    e.logs.clear();
+    e.ok(
+        r#"const deep = { get message() { Promise.reject({ get message() { Promise.reject("deepest"); return "two"; } }); return "one"; } };
+           Promise.reject(deep);"#,
+    );
+    assert_eq!(e.ok("return 7;"), json!(7), "the host answers as usual");
+}
+
 #[test]
 fn timers_promises_and_cleanup() {
     let mut e = Ext::start(json!({}));
