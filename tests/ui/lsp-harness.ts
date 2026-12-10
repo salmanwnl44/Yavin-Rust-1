@@ -64,6 +64,16 @@ export async function installFakeLsp(page: Page, setup: FakeLspSetup = {}) {
       command: string,
       args: Record<string, unknown>,
     ): Promise<unknown> | undefined => {
+      // The fake backend answers for trust too, as a real one always does: a window that
+      // cannot read the trust state shows Restricted, so a harness that stays silent would
+      // leave every test in a folder it never decided about.
+      if (command === "workspace_trust")
+        return Promise.resolve({
+          trusted: config.trusted ?? true,
+          decided: true,
+          root: "/work",
+          parent: null,
+        });
       if (command === "lsp_servers")
         return Promise.resolve({
           trusted: config.trusted ?? true,
