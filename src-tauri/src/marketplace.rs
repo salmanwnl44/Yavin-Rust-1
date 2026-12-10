@@ -61,6 +61,8 @@ fn invalid(message: impl Into<String>) -> String {
 /// - HTTPS (plain HTTP to the loopback interface only where `loopback` allows it: tests);
 /// - a host of DNS labels (`a-z`, `0-9`, `-`; no empty label), no credentials (`user@`), and a
 ///   port only if it is a number from 1 to 65535;
+/// - a name on the internet rather than an address or a name on this network: a host written as
+///   numbers, or as a single label with no dot in it, is refused (SEC-06);
 /// - no whitespace, control characters or backslashes anywhere;
 /// - a path with no query or fragment, no `.` or `..` segment (written or percent-encoded), no
 ///   encoded `/` or `\`, no empty segment (`//`), and only well-formed `%XX` escapes -- so a
@@ -118,6 +120,24 @@ fn split_url(url: &str, loopback: bool) -> Result<(String, String, String), Stri
     };
     if host.is_empty() || host.len() > 253 || !host.split('.').all(label_ok) {
         return Err(invalid(format!("\"{url}\" has no plain host")));
+    }
+    // A registry is a name on the internet. A host written as numbers is an address, and one
+    // with no dot in it is a name only this network knows -- both reach this machine or the
+    // network around it, which a marketplace never is, and the window would have no other way
+    // to make a request to either. An IPv6 literal is already out: its brackets and colons are
+    // not DNS label characters. Hex and octal shorthands (`0x7f.1`, `0177.1`) are numbers to
+    // the resolver, so a leading `0x` or a label of digits counts as written in numbers.
+    // Loopback is for the end-to-end test's own registry, and only where it is allowed.
+    if !loopback {
+        let numbers = host
+            .split('.')
+            .all(|label| label.bytes().all(|b| b.is_ascii_digit()));
+        let hex = host.starts_with("0x");
+        if numbers || hex || !host.contains('.') {
+            return Err(invalid(format!(
+                "\"{url}\" is an address or a name on this network, not a registry on the internet"
+            )));
+        }
     }
     let is_loopback = host == "127.0.0.1" || host == "localhost";
     let default_port = match scheme.as_str() {
@@ -991,7 +1011,8 @@ pub(crate) mod tests {
         for (base, why) in [
             ("http://example.com/r/", "InsecureTransport"),
             ("ftp://example.com/r/", "InsecureTransport"),
-            ("http://127.0.0.1:8080/r/", "InsecureTransport"),
+            // Refused for being an address before its scheme is even looked at.
+            ("http://127.0.0.1:8080/r/", "InvalidRegistry"),
             ("https://user@example.com/r/", "InvalidRegistry"),
             ("https://example.com/r", "InvalidRegistry"),
             ("https://example.com/r/?q=1", "InvalidRegistry"),
@@ -1005,6 +1026,46 @@ pub(crate) mod tests {
         // Loopback over HTTP only where explicitly allowed (tests, the test-registry build).
         assert!(registry_with("http://127.0.0.1:8080/r/", true).is_ok());
         assert!(registry_with("http://example.com/r/", true).is_err());
+    }
+
+    /// A registry is a name on the internet: an address, or a name only this network knows,
+    /// is not one -- however it is written, and wherever a redirect tries to go.
+    #[test]
+    fn an_address_or_a_name_on_this_network_is_not_a_registry() {
+        for base in [
+            "https://127.0.0.1/r/",
+            "https://10.0.0.5/r/",
+            "https://192.168.1.1/r/",
+            "https://169.254.169.254/r/",
+            "https://[::1]/r/",
+            "https://localhost/r/",
+            "https://intranet/r/",
+            "https://2130706433/r/",
+            "https://0x7f.1/r/",
+            "https://metadata/r/",
+        ] {
+            let refused = registry_with(base, false).unwrap_err();
+            assert!(
+                refused.starts_with("InvalidRegistry"),
+                "{base} was not refused: {refused}"
+            );
+        }
+        // A public registry that redirects somewhere on this network: refused as well, at the
+        // hop, which is also pinned to the registry's own origin.
+        let r = registry_with("https://example.com/registry/", false).unwrap();
+        for location in [
+            "https://10.0.0.5/registry/index.json",
+            "https://localhost/registry/index.json",
+            "//127.0.0.1/registry/index.json",
+        ] {
+            assert!(
+                redirect(&r, "https://example.com/registry/index.json", location).is_err(),
+                "{location}"
+            );
+        }
+        // And the names a registry really has still work.
+        assert!(registry_with("https://registry.yavin.dev/", false).is_ok());
+        assert!(registry_with("https://open-vsx.org/vscode/", false).is_ok());
     }
 
     #[test]
