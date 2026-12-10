@@ -241,7 +241,12 @@ export function SourceControlPanel({
   const getMessage = useCallback(() => messageRef.current, []);
   const [branchesOpen, setBranchesOpen] = useState(false);
   const [rowLimits, setRowLimits] = useState<Record<string, number>>({});
-  const [recovery, setRecovery] = useState<Replacement[] | null>(null);
+  /**
+   * What the last discard threw away, so it can be put back: one native copy of the file's
+   * bytes per file, taken before Git restored it (GIT-04). Bytes and not text -- a file
+   * committed in an encoding that is not UTF-8 did not survive the text round trip.
+   */
+  const [recovery, setRecovery] = useState<{ path: string; token: string }[] | null>(null);
   // How the changed files are ordered. A view preference like the section toggles: it applies
   // to whichever repository is shown, is remembered across restarts, and is not repository
   // state -- switching repositories keeps it, and a refresh never resets it.
@@ -539,6 +544,23 @@ export function SourceControlPanel({
     }
   };
 
+  /**
+   * Copies each file's working-tree bytes aside and answers the tokens that bring them back.
+   * The copies from the previous discard go first -- the panel offers one undo, and says so.
+   *
+   * A file whose copy cannot be taken is not discarded: the copy is what makes a discard
+   * undoable, and a discard nobody can undo is not one this panel offers.
+   */
+  const keepCopies = async (paths: string[]) => {
+    await native("discard_copy_clear");
+    const copies: { path: string; token: string }[] = [];
+    for (const path of paths) {
+      const token = await native("discard_copy_save", { path });
+      copies.push({ path, token });
+    }
+    return copies;
+  };
+
   const discard = async (entry: GitEntry) => {
     if (!activeRepo) return;
     if (
@@ -552,12 +574,11 @@ export function SourceControlPanel({
       return;
     }
     await guarded("discard", async () => {
-      const before = await native("read_file_content", { path: entry.path });
-      const after = await activeRepo.store.repository.indexContent(entry.path);
-      const change = { path: entry.path, before, after };
-      const outcome = await apply([change]);
-      if (outcome.errors.length) throw new Error(outcome.errors.join(" "));
-      setRecovery([change]);
+      // The copy first, so nothing is thrown away that cannot be put back; then Git restores
+      // the file from the index, byte for byte, whatever its encoding or size.
+      const copies = await keepCopies([entry.path]);
+      await activeRepo.store.repository.discardWorktree([entry.path]);
+      setRecovery(copies);
       await callbacks.current.onChanged();
       return "Discarded changes.";
     });
@@ -576,12 +597,12 @@ export function SourceControlPanel({
     if (!activeRepo) return;
     await guarded("stage", async () => {
       const repo = activeRepo.store.repository;
+      const copies = await keepCopies([entry.path]);
       const before = await native("read_file_content", { path: entry.path });
       const after = await repo.conflictSide(entry.path, side);
-      const change = { path: entry.path, before, after };
-      const outcome = await apply([change]);
+      const outcome = await apply([{ path: entry.path, before, after }]);
       if (outcome.errors.length) throw new Error(outcome.errors.join(" "));
-      setRecovery([change]);
+      setRecovery(copies);
       await repo.stage(entry.path);
       await callbacks.current.onChanged();
       return side === "ours"
@@ -616,25 +637,33 @@ export function SourceControlPanel({
       return;
     }
     await guarded("discard", async () => {
-      const changes: Replacement[] = [];
-      for (const entry of modified) {
-        const before = await native("read_file_content", { path: entry.path });
-        const after = await activeRepo.store.repository.indexContent(entry.path);
-        changes.push({ path: entry.path, before, after });
+      const paths = modified.map((entry) => entry.path);
+      await native("discard_copy_clear");
+      // One file at a time, so a file that cannot be copied or restored is reported as itself
+      // and the rest still go back -- and so what Undo offers is exactly what changed.
+      const restored: { path: string; token: string }[] = [];
+      const failures: string[] = [];
+      for (const path of paths) {
+        try {
+          const token = await native("discard_copy_save", { path });
+          await activeRepo.store.repository.discardWorktree([path]);
+          restored.push({ path, token });
+        } catch (error) {
+          failures.push(`${path}: ${String(error)}`);
+        }
       }
-      const outcome = await apply(changes);
-      // Whatever was actually restored can be undone, even when other files failed: a
-      // partial failure must not also lose the recovery copy of the files that did change.
-      if (outcome.applied.length) {
-        setRecovery(outcome.applied);
+      // Whatever was restored can be undone, even when other files failed: a partial failure
+      // must not also lose the copy of a file that did change.
+      if (restored.length) {
+        setRecovery(restored);
         await callbacks.current.onChanged();
       }
-      if (outcome.errors.length) {
+      if (failures.length) {
         throw new Error(
-          `Discarded ${outcome.applied.length} of ${changes.length} files. ${outcome.errors.join(" ")}`,
+          `Discarded ${restored.length} of ${paths.length} files. ${failures.join(" ")}`,
         );
       }
-      return `Discarded changes in ${changes.length} file${changes.length === 1 ? "" : "s"}.${
+      return `Discarded changes in ${paths.length} file${paths.length === 1 ? "" : "s"}.${
         untouched ? ` ${others} were not touched.` : ""
       }`;
     });
@@ -1560,24 +1589,22 @@ export function SourceControlPanel({
                   <button
                     disabled={busy}
                     onClick={() => {
-                      const changes = recovery;
-                      void apply(
-                        changes.map((change) => ({
-                          path: change.path,
-                          before: change.after,
-                          after: change.before,
-                        })),
-                      )
-                        .then(async (outcome) => {
-                          if (outcome.errors.length)
-                            activeRepo?.store.setNotice(outcome.errors.join(" "));
-                          else {
-                            setRecovery(null);
-                            await callbacks.current.onChanged();
-                            await activeRepo?.store.refresh();
+                      // The bytes go back as they were taken, file by file: a copy that is no
+                      // longer there is reported and the others are still restored.
+                      const copies = recovery;
+                      void (async () => {
+                        const failures: string[] = [];
+                        for (const { path, token } of copies)
+                          try {
+                            await native("discard_copy_restore", { path, token });
+                          } catch (error) {
+                            failures.push(String(error));
                           }
-                        })
-                        .catch((e) => activeRepo?.store.setNotice(String(e)));
+                        await callbacks.current.onChanged();
+                        await activeRepo?.store.refresh();
+                        if (failures.length) activeRepo?.store.setNotice(failures.join(" "));
+                        else setRecovery(null);
+                      })().catch((e) => activeRepo?.store.setNotice(String(e)));
                     }}
                     className="flex w-full items-center justify-center gap-1.5 rounded bg-border-strong py-1 text-[11px] text-ink transition-colors hover:bg-surface-hover"
                   >

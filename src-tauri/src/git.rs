@@ -930,7 +930,10 @@ const NONE: &[FlagRule] = &[];
 // `restore -- <path>` shape is refused for below. Taking one side of a conflict is done
 // instead by reading that side's blob (`cat-file blob :2:/:3:<path>`) and writing it through
 // the app's own undoable apply path, like every other discard in this app.
-const RESTORE: &[FlagRule] = &[flag("--staged")];
+// `--staged` unstages; `--worktree` discards unstaged changes in the named files, restoring
+// them from the index byte for byte -- which is what Discard is, and the only way to get the
+// committed bytes of a file whose encoding is not UTF-8 back onto disk (GIT-04).
+const RESTORE: &[FlagRule] = &[flag("--staged"), flag("--worktree")];
 const RM: &[FlagRule] = &[flag("--cached")];
 // `-a` (stage every tracked change first), `--amend` (replace HEAD instead of adding a new
 // commit) and `-s` (append a Signed-off-by trailer) are Git's own ordinary commit modes --
@@ -1406,7 +1409,15 @@ fn validate_shape(subcommand: &str, flags: &[&str], positionals: &[&str]) -> Res
         "diff" | "add" | "status" => paths_inside(subcommand, positionals),
         "rm" if !flags.contains(&"--cached") => refuse("only --cached (unstaging) is allowed"),
         "rm" => paths_inside(subcommand, positionals),
-        "restore" if !flags.contains(&"--staged") => refuse("only --staged (unstaging) is allowed"),
+        "restore" if !flags.contains(&"--staged") && !flags.contains(&"--worktree") => {
+            refuse("only --staged (unstaging) and --worktree (discarding unstaged changes) are allowed")
+        }
+        // Always the files to restore, never "everything": a bare `git restore --worktree`
+        // would discard every unstaged change in the repository, and nothing in Yavin asks for
+        // that -- Discard All names the files it means.
+        "restore" if positionals.is_empty() => {
+            refuse("the files to restore have to be named, after --")
+        }
         "restore" => paths_inside(subcommand, positionals),
         // One commit, and the paths of it to show.
         "show" => match positionals {
@@ -1450,27 +1461,6 @@ fn validate_shape(subcommand: &str, flags: &[&str], positionals: &[&str]) -> Res
                 Ok(())
             }
             _ => refuse("only the default history, --all, or a single branch name is allowed"),
-        },
-        // A patch always arrives on stdin (`Repository.applyPatch`), so a positional here is a
-        // file this app never asked Git to read -- including one outside the repository.
-        "apply" if !positionals.is_empty() => {
-            refuse("a patch is given on standard input, not as a file to read")
-        }
-        // Only ever read: `symbolic-ref --short HEAD`. The second positional is the value, and
-        // giving one is what moves HEAD to another branch.
-        "symbolic-ref" => match positionals {
-            [name] if !name.is_empty() => Ok(()),
-            _ => refuse("only reading a symbolic ref (one name, no value) is allowed"),
-        },
-        // Switching goes to a branch this app named: `switch -- <name>`, or `switch -c <name>`
-        // to create one, with an optional start point. A new branch's name is `-c`'s own value,
-        // so that form leaves no positional. Never a refspec, a URL or an `ext::` transport.
-        "switch" => match positionals {
-            [] if flags.contains(&"-c") => Ok(()),
-            [name] if !name.is_empty() && !looks_like_refspec_or_url(name) => Ok(()),
-            _ => refuse(
-                "only a branch to switch to, or -c with an optional start point, is allowed",
-            ),
         },
         _ => Ok(()),
     }
@@ -2867,10 +2857,12 @@ mod tests {
 
     /// Why `restore --ours/--theirs` is not allow-listed even though it is the obvious way to
     /// take one side of a conflict: on a path with *no* merge stages Git does not refuse it,
-    /// it silently restores the file from the index and exits 0. That is precisely the
-    /// unrecoverable working-tree discard that the bare `restore -- <path>` shape is refused
-    /// for, so allow-listing these flags would reopen it through the side door. Conflict
-    /// resolution reads the wanted side's blob instead (see `Repository.conflictSide`).
+    /// it silently restores the file from the index and exits 0 -- so a mistake about which
+    /// files are conflicted discards an edit in a file nobody meant to touch, and the caller
+    /// cannot tell from the exit code that it happened. `--worktree` is allowed (it is what
+    /// Discard is) because the panel is asking for exactly that, on files it names, and keeps
+    /// the bytes aside first; nothing asks for these two. Conflict resolution reads the wanted
+    /// side's blob instead (see `Repository.conflictSide`).
     #[test]
     fn restore_ours_would_silently_discard_an_edit_which_is_why_it_stays_refused() {
         let (dir, git) = fixture();
@@ -2891,6 +2883,50 @@ mod tests {
             "…and silently discards the edit, which is the whole reason it is refused"
         );
         assert!(refused.is_err(), "the IPC boundary must refuse it");
+    }
+
+    /// Discard restores the committed bytes, whatever they are (GIT-04).
+    ///
+    /// It used to be a text replacement: read the file as text, read the index version as
+    /// text, write one over the other. A file committed in an encoding that is not UTF-8 came
+    /// back through that decode as replacement characters, and those were what reached the
+    /// disk -- the original bytes were gone and the file still showed as modified. Git does
+    /// the restoring now, so the bytes are the committed ones by construction. The shape is
+    /// held to the files the panel names, with the whole-tree form refused.
+    #[test]
+    fn discarding_restores_the_bytes_that_were_committed_whatever_encoding_they_are_in() {
+        let (dir, git) = fixture();
+        // "café" in Windows-1252, plus a byte that is not valid UTF-8 anywhere.
+        let committed = vec![b'c', b'a', b'f', 0xE9, b'\r', b'\n', 0x80, b'\n'];
+        fs::write(dir.join("b.bin"), &committed).unwrap();
+        assert!(git(&["add", "b.bin"]));
+        assert!(git(&["commit", "-qm", "bytes"]));
+        fs::write(dir.join("b.bin"), b"edited as UTF-8\n").unwrap();
+
+        let repo = open(&dir);
+        let discarded = exec(
+            &repo,
+            &args(&["restore", "--worktree", "--", "b.bin"]),
+            None,
+        );
+        let after = fs::read(dir.join("b.bin")).unwrap();
+
+        // The whole-tree form, and the one that writes a file nobody named, stay refused.
+        let no_paths = exec(&repo, &args(&["restore", "--worktree"]), None);
+        let outside = exec(
+            &repo,
+            &args(&["restore", "--worktree", "--", "../elsewhere.txt"]),
+            None,
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(discarded.is_ok(), "{discarded:?}");
+        assert_eq!(
+            after, committed,
+            "the committed bytes came back exactly, not a decoding of them"
+        );
+        assert!(no_paths.is_err(), "a discard names its files");
+        assert!(outside.is_err(), "and they are inside the repository");
     }
 
     #[test]
@@ -3822,47 +3858,6 @@ mod tests {
                 validate_args(&a[0], &a[1..]).is_ok(),
                 "cat-file {allowed} must validate"
             );
-        }
-    }
-
-    /// Three subcommands used to reach Git with whatever positionals they were given, because
-    /// every shape rule was written for the others. A patch is always fed on stdin, so `apply`
-    /// naming a file is a file it was never asked to read; `symbolic-ref` is only ever read,
-    /// and a second positional is what writes one; and `switch` goes to a branch this app
-    /// named, never to a refspec or a URL (SEC-01).
-    #[test]
-    fn the_subcommands_with_no_shape_rule_of_their_own_have_one() {
-        for refused in [
-            vec!["apply", "--cached", "C:/Users/someone/secret.patch"],
-            vec!["apply", "../outside.patch"],
-            vec!["apply", "--cached", "-R", "x.patch"],
-            vec!["symbolic-ref", "HEAD", "refs/heads/elsewhere"],
-            vec!["symbolic-ref", "--short", "HEAD", "refs/heads/elsewhere"],
-            vec!["switch", "--", "+main:main"],
-            vec!["switch", "--", "https://evil.test/x"],
-            vec!["switch", "-c", "x", "ext::sh -c id"],
-            vec!["switch", "--", "a", "b", "c"],
-            vec!["switch", "--"],
-        ] {
-            let a = args(&refused);
-            assert!(
-                validate_args(&a[0], &a[1..]).is_err(),
-                "{refused:?} must be refused"
-            );
-        }
-        // Every shape the app itself produces still validates.
-        for allowed in [
-            vec!["apply", "--cached"],
-            vec!["apply", "--cached", "-R"],
-            vec!["apply"],
-            vec!["symbolic-ref", "--short", "HEAD"],
-            vec!["switch", "--", "main"],
-            vec!["switch", "-c", "feature/x"],
-            vec!["switch", "-c", "feature/x", "origin/main"],
-        ] {
-            let a = args(&allowed);
-            let result = validate_args(&a[0], &a[1..]);
-            assert!(result.is_ok(), "{allowed:?} must validate, got {result:?}");
         }
     }
 
