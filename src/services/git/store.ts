@@ -1,5 +1,6 @@
 import type { Repository } from "./repository.ts";
 import type { GitOperation } from "./backend.ts";
+import { categorizeGitError } from "./parsers/errors.ts";
 import type { Branch } from "./parsers/branch.ts";
 import { parseBranch } from "./parsers/branch.ts";
 import type { GitEntry } from "./parsers/status.ts";
@@ -69,6 +70,14 @@ export interface RepoSnapshot {
    * error), only flagged. Cleared on the next successful `refresh()`.
    */
   stale: boolean;
+  /**
+   * Set when an operation failed because of a leftover `index.lock` that looks removable:
+   * how old the file is, for the offer to say (GIT-03). Git leaves that file behind when a
+   * command is killed, and until it goes every command that writes the index refuses --
+   * which the panel could report and nothing more, leaving the repository unusable until
+   * the user went looking for the file.
+   */
+  staleLock: { ageSeconds: number } | null;
 }
 
 /** One of `refresh()`'s independently-fetchable pieces of worktree state. */
@@ -154,6 +163,7 @@ const initialSnapshot: RepoSnapshot = {
   notice: "",
   cancelled: false,
   stale: false,
+  staleLock: null,
 };
 
 /**
@@ -418,7 +428,7 @@ export class RepoStore {
       return false;
     }
     this.inFlight = true;
-    this.patch({ busy: true, notice: "", cancelled: false });
+    this.patch({ busy: true, notice: "", cancelled: false, staleLock: null });
     for (const field of Object.keys(this.fieldGeneration) as RefreshField[])
       this.fieldGeneration[field]++;
     this.mutationEpoch++;
@@ -433,6 +443,10 @@ export class RepoStore {
       // it lets the UI show "Cancelled" as informational rather than as a failure.
       const message = String(error);
       this.patch({ notice: message, cancelled: message === "Cancelled" });
+      // Git refused because `index.lock` is there. Whether that is a command still running
+      // or one that was killed and left the file behind is a question only the native side
+      // can answer, so it is asked -- and the offer appears only for the second (GIT-03).
+      if (categorizeGitError(message) === "locked") await this.offerStaleLock();
     } finally {
       this.inFlight = false;
       this.mutationEpoch++;
@@ -451,6 +465,41 @@ export class RepoStore {
    * needs to be tracked here at all; `Repository.cancel()` addresses it by
    * repository on the Rust side instead (see the Git Operation Engine plan).
    */
+  /**
+   * Asks the native side about `index.lock` and offers to remove it when it is leftover.
+   * A lock that is held, or too young to judge, is not offered: the reason is said instead,
+   * because "wait" and "this is rubbish, clear it" are different answers and the user
+   * should not have to guess which one they are looking at.
+   */
+  private async offerStaleLock(): Promise<void> {
+    try {
+      const lock = await this.repository.staleLock();
+      if (lock.removable) this.patch({ staleLock: { ageSeconds: lock.ageSeconds } });
+      else if (lock.present && lock.reason)
+        this.patch({ notice: `${this.snapshot.notice} ${lock.reason}`.trim() });
+    } catch {
+      // Asking is a courtesy: the failure the user is reading is already on screen.
+    }
+  }
+
+  /**
+   * Removes the leftover lock the offer named. The native side checks again that it is
+   * stale -- between the offer and this a command may have started -- so this can be
+   * refused, and then says why.
+   */
+  async removeStaleLock(): Promise<boolean> {
+    if (!this.snapshot.staleLock) return false;
+    try {
+      const said = await this.repository.removeStaleLock();
+      this.patch({ staleLock: null, notice: said, cancelled: false });
+      await this.refresh();
+      return true;
+    } catch (error) {
+      this.patch({ staleLock: null, notice: String(error), cancelled: false });
+      return false;
+    }
+  }
+
   cancel(): void {
     if (!this.inFlight) return;
     void this.repository.cancel().catch((error) => this.setNotice(String(error)));

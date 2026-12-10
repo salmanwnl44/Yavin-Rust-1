@@ -106,8 +106,8 @@ use extension_service::{
 use external::open_external_url;
 use git::{
     git_cancel_repo, git_clone_repo, git_close_repo, git_exec, git_init_repo, git_open_repo,
-    git_probe_worktree, git_repo_state, git_unwatch_repo, git_watch_repo, GitJobs, GitWatches,
-    NetworkLocks, Repos, StashLocks,
+    git_probe_worktree, git_remove_stale_lock, git_repo_state, git_stale_lock, git_unwatch_repo,
+    git_watch_repo, GitJobs, GitWatches, NetworkLocks, Repos, StashLocks,
 };
 use localgit::lg09::{
     localgit_compare_git, localgit_gc_plan, localgit_gc_purge, localgit_gc_roll_back,
@@ -1100,6 +1100,8 @@ pub fn run() {
             git_close_repo,
             git_exec,
             git_cancel_repo,
+            git_stale_lock,
+            git_remove_stale_lock,
             git_probe_worktree,
             open_external_url,
             available_checkers,

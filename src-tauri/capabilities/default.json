@@ -108,6 +108,8 @@
     "allow-git-close-repo",
     "allow-git-exec",
     "allow-git-cancel-repo",
+    "allow-git-stale-lock",
+    "allow-git-remove-stale-lock",
     "allow-git-probe-worktree",
     "allow-open-external-url",
     "allow-available-checkers",

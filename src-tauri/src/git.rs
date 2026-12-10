@@ -78,6 +78,10 @@ pub struct NetworkLocks(pub Mutex<HashMap<String, Arc<Mutex<()>>>>);
 pub(crate) struct JobEntry {
     repo_id: String,
     cancel: Arc<AtomicBool>,
+    /// Whether this job is a pure read (`Scope::Read`): a status, a log page, a diff, a
+    /// blame. "Cancel" means the operation the user is waiting on, not the refresh that
+    /// happened to be running beside it, so a read is left alone (GIT-03).
+    reads_only: bool,
 }
 
 /// Every currently in-flight (or not-yet-started) cancellable Git operation, keyed by
@@ -86,35 +90,75 @@ pub(crate) struct JobEntry {
 #[derive(Default)]
 pub struct GitJobs(pub Mutex<HashMap<String, JobEntry>>);
 
-/// A small, purely defensive cap (mirroring `workbench::Jobs`'s own limit) on how many
-/// Git operations may be registered at once. Ordinary concurrent-operation counts never
-/// approach this.
-const MAX_GIT_JOBS: usize = 64;
+/// How many jobs of each kind may be registered at once -- defensive caps, not a queue.
+///
+/// They are counted apart because the two kinds arrive in different numbers (GIT-03). One
+/// flat cap of 64 covered both, and a refresh across many worktrees is reads in bulk: the
+/// panel asks for several fields per worktree and the window regaining focus asks for all
+/// of them at once, so a workspace with enough worktrees filled the table and the reads
+/// that did not fit failed -- a status, a graph page or a blame reporting an error about
+/// Git operations the user had not started.
+///
+/// A read is short, takes no lock and runs with `GIT_OPTIONAL_LOCKS=0`, so a high
+/// allowance costs little and is never reached by a legitimate refresh; one that does not
+/// fit is asked for again by the next poll rather than lost. An operation is the opposite:
+/// `RepoStore` runs one at a time per worktree, so more than a few registered at once
+/// means something is wrong, and a low cap is what says so.
+const MAX_GIT_READS: usize = 256;
+const MAX_GIT_OPERATIONS: usize = 16;
 
 /// Registers `id` as running against `repo_id` and returns the flag to pass through
 /// `exec_on`. The same id registering again reuses its existing flag, so a stale retry
 /// never forgets an already-requested cancellation.
-fn register_job(jobs: &GitJobs, id: &str, repo_id: &str) -> Result<Arc<AtomicBool>, String> {
+fn register_job(
+    jobs: &GitJobs,
+    id: &str,
+    repo_id: &str,
+    reads_only: bool,
+) -> Result<Arc<AtomicBool>, String> {
     let mut map = jobs.0.lock().map_err(|e| e.to_string())?;
-    if !map.contains_key(id) && map.len() >= MAX_GIT_JOBS {
-        return Err("Too many Git operations in flight; wait for one to finish".into());
+    if !map.contains_key(id) {
+        let (limit, same_kind) = if reads_only {
+            (MAX_GIT_READS, map.values().filter(|e| e.reads_only).count())
+        } else {
+            (
+                MAX_GIT_OPERATIONS,
+                map.values().filter(|e| !e.reads_only).count(),
+            )
+        };
+        if same_kind >= limit {
+            return Err(if reads_only {
+                "Too many Git reads in flight; this one will be asked for again".to_string()
+            } else {
+                "Too many Git operations in flight; wait for one to finish".to_string()
+            });
+        }
     }
     Ok(map
         .entry(id.to_string())
         .or_insert_with(|| JobEntry {
             repo_id: repo_id.to_string(),
             cancel: Arc::new(AtomicBool::new(false)),
+            reads_only,
         })
         .cancel
         .clone())
 }
 
-/// Cancels every job currently registered against `repo_id` -- used when that
-/// repository is closed, so a running operation doesn't keep a `git` process alive
-/// against a worktree Yavin no longer considers open.
-fn cancel_jobs_for_repo(jobs: &GitJobs, repo_id: &str) -> Result<(), String> {
+/// Cancels jobs registered against `repo_id`: every one of them when the repository is
+/// closing, so nothing keeps a `git` process alive against a worktree Yavin no longer
+/// considers open, and only the ones that are not pure reads when a user presses Cancel.
+///
+/// The difference matters because a repository always has reads going: the five-second
+/// poll, the watcher's refresh, a diff or a blame the editor asked for. Cancelling all of
+/// them to stop one push made those reads fail as "Cancelled" -- a blame that emptied, a
+/// graph page that stopped loading -- for something the user never asked to stop (GIT-03).
+fn cancel_jobs_for_repo(jobs: &GitJobs, repo_id: &str, reads_too: bool) -> Result<(), String> {
     let map = jobs.0.lock().map_err(|e| e.to_string())?;
-    for entry in map.values().filter(|entry| entry.repo_id == repo_id) {
+    for entry in map
+        .values()
+        .filter(|entry| entry.repo_id == repo_id && (reads_too || !entry.reads_only))
+    {
         entry.cancel.store(true, Ordering::Relaxed);
     }
     Ok(())
@@ -652,8 +696,9 @@ fn release_repo(repos: &Repos, jobs: &GitJobs, repo_id: &str) -> Result<(), Stri
     guard.remove(repo_id);
     drop(guard);
     // A running (or lock-queued) operation against this worktree should not keep a
-    // `git` process alive once Yavin no longer considers the repository open.
-    cancel_jobs_for_repo(jobs, repo_id)?;
+    // `git` process alive once Yavin no longer considers the repository open. Here the
+    // reads go too: there is nothing left for them to answer to.
+    cancel_jobs_for_repo(jobs, repo_id, true)?;
     Ok(())
 }
 
@@ -1616,7 +1661,8 @@ pub async fn git_exec(
         return Err(RESTRICTED_GIT.into());
     }
     let scope_lock = resolve_scope_lock(&stash_locks, &network_locks, &repo.repository_id, &args)?;
-    let cancel = register_job(&jobs, &id, &repo_id)?;
+    let reads_only = matches!(operation_scope(subcommand, &args[1..]), Scope::Read);
+    let cancel = register_job(&jobs, &id, &repo_id, reads_only)?;
     // Removes this job's entry on every exit path below, including the `?` on the
     // next line -- `jobs` (a `State`, not `'static`) never crosses the
     // `spawn_blocking` boundary; only the `cancel` flag clone does.
@@ -1665,15 +1711,140 @@ pub async fn git_exec(
     result
 }
 
-/// Cancels every operation currently registered against one repository -- what the
-/// Source Control panel's per-worktree Cancel button needs: since `RepoStore` only ever
-/// has one operation in flight at a time, "cancel this repository's operations" and
-/// "cancel the current operation" are the same thing, without TypeScript tracking
-/// individual operation ids. An operation still waiting for its scope lock is already
-/// registered here (before the lock is taken), so it is cancelled too and never runs.
+/// How old `index.lock` has to be before Yavin will call it stale: long enough that a
+/// command Yavin itself started milliseconds ago is never mistaken for a leftover, short
+/// enough to be useful to someone staring at a repository they cannot commit to.
+const STALE_LOCK_AGE: Duration = Duration::from_secs(10);
+
+/// What `git_stale_lock` found: whether a lock file is there, and whether it looks like
+/// nothing is using it.
+#[derive(Serialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StaleLock {
+    /// Whether `index.lock` exists at all.
+    pub present: bool,
+    /// Whether it is old enough, and this repository quiet enough, to offer removing it.
+    pub removable: bool,
+    /// How many seconds old the file is, for the offer to say.
+    pub age_seconds: u64,
+    /// Why it is not removable, when it is not: shown as it is.
+    pub reason: String,
+}
+
+/// Looks at `index.lock` after a command failed because of it (GIT-03).
+///
+/// Git leaves that file behind when a command is killed -- Task Manager, a power cut, a
+/// crash -- and until it goes, every command that writes the index refuses with "Another
+/// git process seems to be running in this repository". Git does not clear it for the user
+/// and nothing in Yavin could either, so the repository stayed unusable until they found
+/// the file themselves.
+///
+/// This only reports. It calls the lock removable when the file is older than
+/// `STALE_LOCK_AGE` and Yavin has no job of its own registered against the repository --
+/// the two things it can actually check. It cannot know about a `git` someone else
+/// started, which is why removing it is a separate, explicit act (`git_remove_stale_lock`)
+/// and the offer says so.
+#[tauri::command]
+pub async fn git_stale_lock(
+    state: State<'_, Repos>,
+    jobs: State<'_, GitJobs>,
+    repo_id: String,
+) -> Result<StaleLock, String> {
+    let repo = repo_of(&state, &repo_id)?;
+    look_at_lock(&repo, jobs_running_for(&jobs, &repo_id)?)
+}
+
+/// Whether Yavin has a Git job of its own registered against this repository.
+fn jobs_running_for(jobs: &GitJobs, repo_id: &str) -> Result<bool, String> {
+    let map = jobs.0.lock().map_err(|e| e.to_string())?;
+    Ok(map.values().any(|entry| entry.repo_id == repo_id))
+}
+
+fn look_at_lock(repo: &Repo, busy: bool) -> Result<StaleLock, String> {
+    let lock = git_dir_of(repo)?.join("index.lock");
+    let age = match std::fs::metadata(&lock) {
+        Ok(data) => data
+            .modified()
+            .ok()
+            .and_then(|at| at.elapsed().ok())
+            .unwrap_or_default(),
+        Err(_) => {
+            return Ok(StaleLock {
+                present: false,
+                removable: false,
+                age_seconds: 0,
+                reason: "There is no lock file: whatever held the repository has let go of it."
+                    .into(),
+            })
+        }
+    };
+    let (removable, reason) = if busy {
+        (
+            false,
+            "Yavin is running a Git command in this repository; wait for it to finish.".to_string(),
+        )
+    } else if age < STALE_LOCK_AGE {
+        (
+            false,
+            "The lock was taken moments ago, so something is probably still using it.".to_string(),
+        )
+    } else {
+        (true, String::new())
+    };
+    Ok(StaleLock {
+        present: true,
+        removable,
+        age_seconds: age.as_secs(),
+        reason,
+    })
+}
+
+/// Removes a stale `index.lock`, having checked again that it is one (GIT-03).
+///
+/// The checks run here and not only in `git_stale_lock`, because between the offer being
+/// shown and the user accepting it a command may have started: what is removed has to be
+/// stale at the moment it is removed, not when it was described.
+#[tauri::command]
+pub async fn git_remove_stale_lock(
+    state: State<'_, Repos>,
+    jobs: State<'_, GitJobs>,
+    repo_id: String,
+) -> Result<String, String> {
+    let repo = repo_of(&state, &repo_id)?;
+    remove_lock(&repo, jobs_running_for(&jobs, &repo_id)?)
+}
+
+fn remove_lock(repo: &Repo, busy: bool) -> Result<String, String> {
+    if busy {
+        return Err(
+            "Yavin started a Git command in this repository; the lock is not stale.".into(),
+        );
+    }
+    let lock = git_dir_of(repo)?.join("index.lock");
+    let age = std::fs::metadata(&lock)
+        .map_err(|_| "There is no lock file to remove.".to_string())?
+        .modified()
+        .ok()
+        .and_then(|at| at.elapsed().ok())
+        .unwrap_or_default();
+    if age < STALE_LOCK_AGE {
+        return Err("The lock was taken moments ago; it is not stale.".into());
+    }
+    std::fs::remove_file(&lock).map_err(|error| format!("Cannot remove the lock file: {error}"))?;
+    Ok("Removed the leftover lock file. Try the operation again.".into())
+}
+
+/// Cancels the operation the user is waiting on in one repository -- what the Source
+/// Control panel's per-worktree Cancel button needs. `RepoStore` only ever has one
+/// operation in flight at a time, so "this repository's operation" and "the current
+/// operation" are the same thing, without TypeScript tracking individual operation ids.
+/// An operation still waiting for its scope lock is already registered (before the lock
+/// is taken), so it is cancelled too and never runs.
+///
+/// The reads running beside it are left alone: they are nobody's Cancel (GIT-03).
 #[tauri::command]
 pub fn git_cancel_repo(jobs: State<'_, GitJobs>, repo_id: String) -> Result<(), String> {
-    cancel_jobs_for_repo(&jobs, &repo_id)
+    cancel_jobs_for_repo(&jobs, &repo_id, false)
 }
 
 #[cfg(test)]
@@ -2307,12 +2478,12 @@ mod tests {
     #[test]
     fn register_job_returns_a_fresh_unset_flag_and_reuses_it_on_a_second_call() {
         let jobs = GitJobs::default();
-        let flag = register_job(&jobs, "op-1", "/work").unwrap();
+        let flag = register_job(&jobs, "op-1", "/work", false).unwrap();
         assert!(!flag.load(Ordering::Relaxed));
 
         // The same id registering again (e.g. a stale retry) gets the same flag, not
         // a fresh one that would forget an already-in-flight cancellation.
-        let same_flag = register_job(&jobs, "op-1", "/work").unwrap();
+        let same_flag = register_job(&jobs, "op-1", "/work", false).unwrap();
         flag.store(true, Ordering::Relaxed);
         assert!(same_flag.load(Ordering::Relaxed));
     }
@@ -2320,17 +2491,172 @@ mod tests {
     #[test]
     fn cancel_jobs_for_repo_only_cancels_jobs_registered_against_that_repository() {
         let jobs = GitJobs::default();
-        let flag_a = register_job(&jobs, "op-a", "/work-a").unwrap();
-        let flag_b = register_job(&jobs, "op-b", "/work-b").unwrap();
-        cancel_jobs_for_repo(&jobs, "/work-a").unwrap();
+        let flag_a = register_job(&jobs, "op-a", "/work-a", false).unwrap();
+        let flag_b = register_job(&jobs, "op-b", "/work-b", false).unwrap();
+        cancel_jobs_for_repo(&jobs, "/work-a", true).unwrap();
         assert!(flag_a.load(Ordering::Relaxed));
         assert!(!flag_b.load(Ordering::Relaxed));
+    }
+
+    /// Cancel stops the operation the user is waiting on, and nothing else (GIT-03).
+    ///
+    /// A repository always has reads in flight -- the five-second poll, the watcher's
+    /// refresh, a blame or a diff the editor asked for. They used to be cancelled along
+    /// with the push, and a cancelled read reports itself as "Cancelled" just like the
+    /// push did: a blame that emptied and a graph page that stopped loading, for something
+    /// nobody asked to stop. Closing the repository still takes everything: there is
+    /// nothing left for a read to answer to.
+    #[test]
+    fn cancelling_stops_the_operation_and_leaves_the_reads_beside_it_running() {
+        let jobs = GitJobs::default();
+        let push = register_job(&jobs, "push", "/work", false).unwrap();
+        let status = register_job(&jobs, "status", "/work", true).unwrap();
+        let blame = register_job(&jobs, "blame", "/work", true).unwrap();
+
+        // What the Cancel button does.
+        cancel_jobs_for_repo(&jobs, "/work", false).unwrap();
+        assert!(push.load(Ordering::Relaxed), "the operation stops");
+        assert!(!status.load(Ordering::Relaxed), "the poll keeps going");
+        assert!(!blame.load(Ordering::Relaxed), "and so does the blame");
+
+        // What closing the repository does.
+        cancel_jobs_for_repo(&jobs, "/work", true).unwrap();
+        assert!(status.load(Ordering::Relaxed));
+        assert!(blame.load(Ordering::Relaxed));
+    }
+
+    /// Which argv counts as a read is `operation_scope`'s answer, the same one that
+    /// decides the lock a command takes and what an untrusted repository may run -- so a
+    /// command cannot be a read for one purpose and an operation for another.
+    #[test]
+    fn what_cancel_spares_is_what_the_scope_rule_calls_a_read() {
+        for argv in [
+            &["status", "--porcelain"][..],
+            &["log", "-n", "50"],
+            &["diff", "--", "a.txt"],
+            &["blame", "--", "a.txt"],
+            &["cat-file", "--filters", ":a.txt"],
+            &["rev-parse", "--verify", "HEAD"],
+            &["for-each-ref"],
+            &["stash", "list"],
+            &["worktree", "list"],
+            &["remote"],
+        ] {
+            let rest = args(&argv[1..]);
+            assert!(
+                matches!(operation_scope(argv[0], &rest), Scope::Read),
+                "{argv:?} is a read"
+            );
+        }
+        for argv in [
+            &["push", "origin", "main"][..],
+            &["pull", "--ff-only"],
+            &["fetch"],
+            &["commit", "-m", "x"],
+            &["add", "--", "a.txt"],
+            &["restore", "--worktree", "--", "a.txt"],
+            &["stash", "push"],
+            &["switch", "main"],
+            &["merge", "--abort"],
+            &["remote", "add", "origin", "x"],
+        ] {
+            let rest = args(&argv[1..]);
+            assert!(
+                !matches!(operation_scope(argv[0], &rest), Scope::Read),
+                "{argv:?} is an operation the user can cancel"
+            );
+        }
+    }
+
+    /// Reads in bulk do not push operations out, or each other (GIT-03).
+    ///
+    /// A refresh across many worktrees is several reads per worktree at once, and the
+    /// window regaining focus asks for every field of every one of them. Under a single
+    /// cap of 64 that filled the table, and the reads that did not fit failed -- a status,
+    /// a graph page or a blame reporting an error about Git operations nobody started.
+    #[test]
+    fn reads_and_operations_are_counted_apart_so_a_refresh_cannot_crowd_out_a_commit() {
+        let jobs = GitJobs::default();
+        // Enough reads to have filled the old table twice over.
+        for n in 0..128 {
+            register_job(&jobs, &format!("read-{n}"), "/work", true)
+                .unwrap_or_else(|error| panic!("read {n} was refused: {error}"));
+        }
+        // An operation still registers, because the reads were never counted against it.
+        let commit = register_job(&jobs, "commit", "/work", false);
+        assert!(commit.is_ok(), "{commit:?}");
+
+        // Each kind has its own ceiling, and reaching one says which it is.
+        for n in 0..MAX_GIT_OPERATIONS {
+            let _ = register_job(&jobs, &format!("op-{n}"), "/work", false);
+        }
+        let refused = register_job(&jobs, "one-too-many", "/work", false)
+            .expect_err("the operation ceiling is reached");
+        assert!(refused.contains("operations in flight"), "{refused}");
+        // And a read is still accepted while the operations are full.
+        assert!(register_job(&jobs, "read-while-full", "/work", true).is_ok());
+    }
+
+    /// A leftover `index.lock` can be found, described and removed -- and only when it
+    /// really is leftover (GIT-03).
+    ///
+    /// Git leaves the file behind when a command is killed, and until it goes every
+    /// command that writes the index refuses. Yavin could say what was wrong and nothing
+    /// else, so the repository stayed unusable until the user went looking for the file.
+    #[test]
+    fn a_leftover_index_lock_is_offered_for_removal_only_when_it_is_old_and_nothing_is_running() {
+        let (dir, _git) = fixture();
+        let repo = open(&dir);
+        let lock = git_dir_of(&repo).unwrap().join("index.lock");
+
+        // No lock: nothing to offer, and nothing to remove.
+        let none = look_at_lock(&repo, false).unwrap();
+        assert!(!none.present);
+        assert!(!none.removable);
+        assert!(remove_lock(&repo, false).is_err(), "there is no file");
+
+        // A lock just taken: present, but too young to call stale -- something is probably
+        // using it, and this is the case where removing it would corrupt a live operation.
+        fs::write(&lock, b"").unwrap();
+        let fresh = look_at_lock(&repo, false).unwrap();
+        assert!(fresh.present);
+        assert!(!fresh.removable);
+        assert!(fresh.reason.contains("moments ago"), "{}", fresh.reason);
+        assert!(remove_lock(&repo, false).is_err(), "too young");
+        assert!(lock.exists(), "and it is still there");
+
+        // Old enough, but Yavin is running something: still not stale.
+        let old = std::time::SystemTime::now() - STALE_LOCK_AGE - Duration::from_secs(60);
+        let file = fs::File::options().write(true).open(&lock).unwrap();
+        file.set_modified(old).unwrap();
+        drop(file);
+        let busy = look_at_lock(&repo, true).unwrap();
+        assert!(busy.present);
+        assert!(!busy.removable);
+        assert!(busy.reason.contains("wait for it"), "{}", busy.reason);
+        assert!(remove_lock(&repo, true).is_err(), "Yavin is using it");
+        assert!(lock.exists());
+
+        // Old, and nothing of Yavin's running: offered, and removed when accepted.
+        let stale = look_at_lock(&repo, false).unwrap();
+        assert!(stale.removable, "{}", stale.reason);
+        assert!(stale.age_seconds >= STALE_LOCK_AGE.as_secs());
+        assert_eq!(stale.reason, "", "nothing to explain when it is offered");
+        let removed = remove_lock(&repo, false).unwrap();
+        assert!(removed.contains("Try the operation again"), "{removed}");
+        assert!(!lock.exists(), "the file is gone");
+
+        // And Git is usable again: the commit that the lock refused now runs.
+        fs::write(dir.join("a.txt"), "after the lock went\n").unwrap();
+        let staged = exec(&repo, &args(&["add", "--", "a.txt"]), None);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(staged.is_ok(), "{staged:?}");
     }
 
     #[test]
     fn job_guard_removes_its_entry_on_drop() {
         let jobs = GitJobs::default();
-        register_job(&jobs, "op-1", "/work").unwrap();
+        register_job(&jobs, "op-1", "/work", false).unwrap();
         assert!(jobs.0.lock().unwrap().contains_key("op-1"));
         {
             let _guard = JobGuard {
@@ -2553,7 +2879,7 @@ mod tests {
             .unwrap();
         let jobs = GitJobs::default();
         // The exact flag `git_exec` would register and `git_cancel_repo` would flip.
-        let cancel = register_job(&jobs, "op-1", &repository_id).unwrap();
+        let cancel = register_job(&jobs, "op-1", &repository_id, false).unwrap();
         assert!(
             !jobs.0.lock().unwrap().is_empty(),
             "sanity: the job was registered"
@@ -2563,7 +2889,7 @@ mod tests {
         let repository_id_for_cancel = repository_id.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(100));
-            cancel_jobs_for_repo(&jobs, &repository_id_for_cancel).unwrap();
+            cancel_jobs_for_repo(&jobs, &repository_id_for_cancel, false).unwrap();
         });
 
         // A long-running command in the same shape `run_command` spawns internally

@@ -57,6 +57,24 @@ export function cancelRepoOperations(repoId: string): Promise<void> {
   return native("git_cancel_repo", { repoId });
 }
 
+/**
+ * What the leftover-lock offer needs: whether `index.lock` is there, and whether it is old
+ * enough -- with nothing of Yavin's running -- to be worth offering to remove (GIT-03).
+ */
+export function staleLock(repoId: string): Promise<{
+  present: boolean;
+  removable: boolean;
+  ageSeconds: number;
+  reason: string;
+}> {
+  return native("git_stale_lock", { repoId });
+}
+
+/** Removes a leftover `index.lock`, after the native side checks again that it is one. */
+export function removeStaleLock(repoId: string): Promise<string> {
+  return native("git_remove_stale_lock", { repoId });
+}
+
 export async function repoState(repoId: string): Promise<GitOperation> {
   return (await native("git_repo_state", { repoId })) as GitOperation;
 }
