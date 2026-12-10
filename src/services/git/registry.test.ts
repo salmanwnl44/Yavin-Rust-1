@@ -495,3 +495,62 @@ test("GIT-1 opening a repository a second way keeps the handle the first one is 
     r.dispose();
   }
 });
+
+test("two repositories opening at once both stay in the list", async () => {
+  const storage = withStorage();
+  const one = realRepo();
+  const two = realRepo();
+  try {
+    const registry = new GitRegistry();
+    // The panel opening the workspace while `restore()` opens a persisted repository, or one
+    // `Promise.all` over a multi-root workspace. Each open used to write back a repository
+    // list it had computed before its own awaits, so the second write dropped the first
+    // repository: its handle and watcher stayed alive, its store was orphaned, and the
+    // persisted list was rewritten without it (GIT-01).
+    const [first, second] = await Promise.all([registry.open(one.root), registry.open(two.root)]);
+    await settle();
+
+    assert.ok(first, "the first opened");
+    assert.ok(second, "the second opened");
+    // Compared by what each open answered, which is the root as the registry spells it.
+    const roots = registry
+      .getSnapshot()
+      .repos.map((repo) => repo.root)
+      .sort();
+    assert.deepEqual(roots, [first.root, second.root].sort(), "both are in the list");
+    assert.notEqual(first.repoId, second.repoId, "two different repositories");
+  } finally {
+    storage.restore();
+    one.dispose();
+    two.dispose();
+  }
+});
+
+test("two paths of one repository opening at once make one entry, not two", async () => {
+  const storage = withStorage();
+  const r = realRepo();
+  try {
+    const registry = new GitRegistry();
+    mkdirSync(join(r.root, "sub"), { recursive: true });
+    // Both paths resolve to the same top level. Run at once, each used to pass the
+    // already-tracked check before the other had registered anything, and attach the same
+    // repository twice -- two entries, two stores, two watchers for one repository.
+    const [root, sub] = await Promise.all([
+      registry.open(r.root),
+      registry.open(join(r.root, "sub")),
+    ]);
+    await settle();
+
+    assert.ok(root);
+    assert.equal(sub?.repoId, root.repoId, "the same repository");
+    assert.equal(registry.getSnapshot().repos.length, 1, "one entry for it");
+    assert.equal(registry.getSnapshot().repositories.length, 1);
+    // And the entry still works: whichever hold was given back, it was not the live one.
+    await root.store.refresh();
+    await settle();
+    assert.equal(root.status, "ready");
+  } finally {
+    storage.restore();
+    r.dispose();
+  }
+});

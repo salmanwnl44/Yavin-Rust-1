@@ -175,11 +175,36 @@ export class GitRegistry {
   }
   private listeners = new Set<() => void>();
   private opening = new Map<string, Promise<RepoEntry | null>>();
+  /**
+   * One repository list, changed one caller at a time (GIT-01).
+   *
+   * Opening and closing both read the repository list, await Git, and write the list back.
+   * Run two of them at once -- the panel opening the workspace while `restore()` opens a
+   * persisted repository, or `Promise.all` over a multi-root workspace -- and each wrote back
+   * a list computed before the other's await: the second write dropped the first repository,
+   * leaving its native handle and watcher alive, its store orphaned, and the persisted list
+   * rewritten without it. Two paths of one repository could also both pass the
+   * already-tracked check and attach the same repository twice.
+   *
+   * Every change goes through here instead, so one finishes before the next looks.
+   */
+  private changes: Promise<unknown> = Promise.resolve();
   private restorePromise: Promise<void> | null = null;
   /** Repositories whose `.git` watcher could not be (re)started: only polling covers them. */
   private watcherDown = new Set<string>();
   /** Worktrees a status probe is already running for, so a failing poll does not stack probes. */
   private probing = new Set<string>();
+
+  /** Runs `work` after every change already queued, whether those succeeded or failed. */
+  private queued<T>(work: () => Promise<T>): Promise<T> {
+    const run = this.changes.then(work, work);
+    // The queue itself never carries a rejection: a failed open must not fail the next one.
+    this.changes = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
 
   subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener);
@@ -385,7 +410,9 @@ export class GitRegistry {
     }
     const pending = this.opening.get(path);
     if (pending) return pending;
-    const task = this.openNew(path, options).finally(() => this.opening.delete(path));
+    const task = this.queued(() => this.openNew(path, options)).finally(() =>
+      this.opening.delete(path),
+    );
     this.opening.set(path, task);
     return task;
   }
@@ -434,11 +461,6 @@ export class GitRegistry {
       };
       void worktree.store.refresh();
 
-      // A second worktree of an already-tracked repository is attached as a sibling
-      // rather than registered as an unrelated top-level entry -- this is the actual
-      // fix this phase makes: a linked worktree is never mistaken for its own
-      // independent repository.
-      const attached = attachWorktree(this.snapshot.repositories, repositoryId, worktree);
       // Inert metadata only -- discovering a worktree here never creates a RepoStore
       // for it, so browsing this list doesn't start status polling for worktrees
       // nobody has actually opened. See the plan's Phase 5/6 notes.
@@ -451,8 +473,16 @@ export class GitRegistry {
         void repository.close();
         return null;
       }
-      const repositories = attached.map((r) =>
-        r.repositoryId === repositoryId ? { ...r, knownWorktrees } : r,
+      // A second worktree of an already-tracked repository is attached as a sibling
+      // rather than registered as an unrelated top-level entry -- this is the actual
+      // fix this phase makes: a linked worktree is never mistaken for its own
+      // independent repository.
+      //
+      // Read after the awaits above, never before them: a list captured earlier is a list
+      // without whatever another open or close has since put in it (GIT-01). The queue keeps
+      // the changes apart; reading here is what makes each one build on the last.
+      const repositories = attachWorktree(this.snapshot.repositories, repositoryId, worktree).map(
+        (r) => (r.repositoryId === repositoryId ? { ...r, knownWorktrees } : r),
       );
 
       // Re-registers with the now-expanded worktree list every time, rather than
