@@ -39,6 +39,12 @@ export interface FakeServerOptions {
    * wrong column for any line holding a character outside ASCII.
    */
   positionEncoding?: "utf-16" | "utf-8" | "utf-32";
+  /**
+   * ED-2: answer a definition request with a file the server knows and Yavin has never opened
+   * -- a dependency, a standard library -- by URI, as a real server does. Keyed by the word
+   * under the cursor.
+   */
+  definedElsewhere?: Record<string, string>;
 }
 
 export interface FakeServerIO {
@@ -447,6 +453,17 @@ export function createFakeServer(options: FakeServerOptions, io: FakeServerIO) {
       case "textDocument/typeDefinition": {
         const here = doc && wordAt(doc, params.position);
         if (!here) return null;
+        // A symbol that lives in a file the editor has never opened: the server answers with
+        // its URI, and nothing about the answer says where that file is (ED-2).
+        const elsewhere = options.definedElsewhere?.[here.word];
+        if (elsewhere)
+          return {
+            uri: elsewhere,
+            range: {
+              start: { line: 0, character: 0 },
+              end: { line: 0, character: 0 },
+            },
+          };
         const found = declarations(here.word);
         if (method === "textDocument/implementation") return [];
         if (method === "textDocument/typeDefinition")
