@@ -795,7 +795,7 @@ test("Save All bumps the active repository's revision, not just individual saves
   await expect.poll(() => gitCalls(page, "status")).toBeGreaterThan(before);
 });
 
-test("committing re-fetches status, branch and operation state, still skipping branches/remotes", async ({
+test("committing re-fetches status, branch, the branch list and operation state, still skipping remotes", async ({
   page,
 }) => {
   const region = await panel(page, { status: "M  a.ts\0" });
@@ -814,7 +814,11 @@ test("committing re-fetches status, branch and operation state, still skipping b
   await expect.poll(() => gitCalls(page, "status")).toBe(before.status + 1);
   await expect.poll(() => gitCalls(page, "branchInfo")).toBe(before.branchInfo + 1);
   await expect.poll(() => gitCalls(page, "state")).toBe(before.state + 1);
-  expect(await gitCalls(page, "branches")).toBe(before.branches);
+  // The branch list is read again because the first commit in a repository creates
+  // `refs/heads/<name>`: until the refs are re-read, the UI keeps saying there are no
+  // branches. It is one `for-each-ref`, which is nothing beside the commit itself.
+  await expect.poll(() => gitCalls(page, "branches")).toBe(before.branches + 1);
+  // A commit cannot add, remove or rename a remote, so that list is still left alone.
   expect(await gitCalls(page, "remotes")).toBe(before.remotes);
 });
 
