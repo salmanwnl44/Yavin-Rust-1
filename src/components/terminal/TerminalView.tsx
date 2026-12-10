@@ -141,6 +141,16 @@ export function TerminalView({
     const container = host.current;
     if (!container) return;
 
+    /**
+     * Where every link in this terminal goes: the validated native launcher, the same one the
+     * Git view uses. Terminal output is not trusted input, so the launcher -- not the web view
+     * -- decides what may be opened, and a local file or a UNC path is refused there.
+     */
+    const openLink = (event: MouseEvent, uri: string) => {
+      event.preventDefault();
+      void native("open_external_url", { url: uri }).catch((error) => notice(String(error)));
+    };
+
     const term = new XTerm({
       fontFamily: 'ui-monospace, "Cascadia Mono", Menlo, Consolas, monospace',
       fontSize,
@@ -149,6 +159,12 @@ export function TerminalView({
       scrollback: SCROLLBACK,
       scrollOnUserInput: true,
       allowProposedApi: true,
+      // OSC 8 hyperlinks, which a program prints around the text they label -- so the text says
+      // nothing about where the link leads. xterm finds these itself, and with no handler set it
+      // asks and then opens a window of its own; they are output like any other, so they take
+      // the same path as a URL the addon below detects. `allowNonHttpProtocols: false` is
+      // xterm's own refusal of every other scheme, before the launcher is asked at all.
+      linkHandler: { activate: openLink, allowNonHttpProtocols: false },
       theme: {
         background: "#000000",
         foreground: "#d4d4d8",
@@ -161,15 +177,8 @@ export function TerminalView({
     const search = new SearchAddon();
     term.loadAddon(fit);
     term.loadAddon(search);
-    // URLs a program printed become clickable. The handler goes through the same validated
-    // native launcher the Git view uses, so a link made of terminal output -- which is not
-    // trusted input -- cannot open a local file or a UNC path.
-    term.loadAddon(
-      new WebLinksAddon((event, uri) => {
-        event.preventDefault();
-        void native("open_external_url", { url: uri }).catch((error) => notice(String(error)));
-      }),
-    );
+    // URLs a program printed become clickable, through the same launcher as everything else.
+    term.loadAddon(new WebLinksAddon(openLink));
     term.open(container);
     // The panel may still be laying out; measuring on the next frame avoids telling the
     // session a size that is about to change.

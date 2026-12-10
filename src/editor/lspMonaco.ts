@@ -1261,19 +1261,21 @@ export function installLanguageFeatures(init: {
         return true;
       },
     }),
+    // Every link Monaco renders -- in a hover, in a code lens, in the text itself -- arrives
+    // here. Monaco's own opener, which runs for a link this leaves unclaimed, hands http(s) to
+    // `window.open` and anything else to the window's location, so this claims them all: a web
+    // address goes to the native launcher, which validates it, and a file opens as a document
+    // opens. Anything else -- `mailto:`, `command:`, a scheme nobody has heard of -- is claimed
+    // and does nothing, rather than being handed to the web view.
     monaco.editor.registerLinkOpener({
       open(resource) {
-        if (!installed) return false;
-        if (resource.scheme === "https" || resource.scheme === "http") {
-          installed.host.openExternal(resource.toString());
-          return true;
+        if (resource.scheme === "https" || resource.scheme === "http")
+          installed?.host.openExternal(resource.toString());
+        else {
+          const path = resource.scheme === "file" ? lspPath(resource.toString()) : null;
+          if (path) installed?.host.openLocation(path);
         }
-        const path = resource.scheme === "file" ? lspPath(resource.toString()) : null;
-        if (path) {
-          installed.host.openLocation(path);
-          return true;
-        }
-        return false;
+        return true;
       },
     }),
   );

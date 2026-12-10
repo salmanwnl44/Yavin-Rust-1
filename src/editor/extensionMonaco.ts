@@ -16,6 +16,7 @@ import { editorModelOf, monacoLanguage } from "./monacoHost";
 import type { EditorModelBridge } from "../services/editorModelBridge";
 import type { TextDocument } from "../services/documents";
 import { resourceId, type ResourceId } from "../services/resource";
+import { escapeMarkdown } from "../services/extensions/window";
 import type {
   DecorationStore,
   DocumentInfo,
@@ -113,8 +114,14 @@ const toRange = (raw: unknown): monaco.IRange | null => {
     endColumn: r.endColumn!,
   };
 };
+/**
+ * An extension's text, as Monaco shows it: a Markdown string, escaped. Monaco renders a hover
+ * as Markdown whichever way it is declared, so escaping is what keeps plain text plain -- see
+ * `escapeMarkdown`. No rich content from an extension is rendered anywhere here, so no link in
+ * an extension's text ever reaches the window's opener.
+ */
 const plain = (text: unknown) => ({
-  value: String(text ?? "").slice(0, 2000),
+  value: escapeMarkdown(String(text ?? "").slice(0, 2000)),
   isTrusted: false,
   supportHtml: false,
 });
@@ -218,6 +225,9 @@ export function attachExtensionEditor(
           const doc = docOf(model);
           if (!doc) return [];
           const answers = await ask(matching(), infoOf(doc), position(at), token);
+          // A place is somewhere the editor navigates to, so only a file URI is taken. Which
+          // files those may be is the host's: it has already dropped every place outside the
+          // workspace, as it does for any URI an extension names.
           return answers.flatMap((answer) =>
             (Array.isArray(answer) ? answer : []).slice(0, 500).flatMap((item) => {
               const range = toRange(item?.range);
