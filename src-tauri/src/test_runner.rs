@@ -535,7 +535,7 @@ pub async fn cargo_test_executable(
 
     let output = match output {
         Ok(out) => out,
-        Err(CaptureError::TimedOut) => return Err("The cargo build timed out.".to_string()),
+        Err(CaptureError::TimedOut(_)) => return Err("The cargo build timed out.".to_string()),
         Err(CaptureError::Cancelled) => return Err("The cargo build was cancelled.".to_string()),
         Err(CaptureError::Failed(error)) => return Err(format!("Could not run cargo: {error}")),
     };
@@ -768,7 +768,7 @@ fn execute(
             code: -1,
             root: root_str,
         }),
-        Err(CaptureError::TimedOut) => Ok(TestRunOutput {
+        Err(CaptureError::TimedOut(_)) => Ok(TestRunOutput {
             outcome: TestOutcome::TimedOut,
             output: String::new(),
             code: -1,

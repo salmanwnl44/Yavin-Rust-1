@@ -8,7 +8,9 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-#[derive(Serialize, Debug)]
+// Comparable and clonable so a caller -- and a test -- can hold on to the output of a run
+// that was stopped at its deadline as easily as one that finished (WS-5).
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
 pub struct ToolOutput {
     pub stdout: String,
     pub stderr: String,
@@ -28,6 +30,40 @@ pub struct ToolOutput {
 pub const DRAIN_AFTER_EXIT: Duration = Duration::from_secs(2);
 /// The most of standard error that is kept.
 const STDERR_LIMIT: usize = 64 * 1024;
+/// The most of standard output that is kept.
+const STDOUT_LIMIT: usize = 16 * 1024 * 1024;
+
+/// How much of a tool's output is kept, and whether it may be cut mid-line (WS-5).
+///
+/// The numbers belong to the caller, not to the runner: a search over a large tree and a
+/// linter on one file want the same deadline policy and wildly different amounts of output,
+/// and the runner cannot tell which is which. `Caps::default()` is what every caller got
+/// before there was a choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Caps {
+    /// The most of standard output that is kept. Reading stops here and the tool is ended.
+    pub stdout: usize,
+    /// The most of standard error that is kept. Reading goes on past it -- and is dropped --
+    /// so the tool is never blocked writing to a pipe nobody is emptying.
+    pub stderr: usize,
+    /// Cut what is kept back to the last complete line instead of at the byte the cap fell on.
+    ///
+    /// For a tool read as records -- one JSON object per line, one diagnostic per line -- half
+    /// a line is not a smaller answer but an unparseable one, and the parser that meets it
+    /// usually discards the whole run rather than the one line. Off by default, because for
+    /// plain text shown to a person the last partial line is still worth reading.
+    pub line_oriented: bool,
+}
+
+impl Default for Caps {
+    fn default() -> Self {
+        Self {
+            stdout: STDOUT_LIMIT,
+            stderr: STDERR_LIMIT,
+            line_oriented: false,
+        }
+    }
+}
 
 /// How long a tool may run before it is killed. Generous for interactive commands, which all
 /// finish in well under a second; a command that is still going after two minutes has hung.
@@ -77,8 +113,13 @@ const TIMED_OUT: &str = "Tool timed out. Refresh before retrying a Git operation
 pub enum CaptureError {
     /// The caller's cancel flag stopped it.
     Cancelled,
-    /// It outlived its deadline and was ended.
-    TimedOut,
+    /// It outlived its deadline and was ended, carrying what it had written by then (WS-5).
+    ///
+    /// A tool that is killed at its deadline has usually done most of its work: a linter that
+    /// timed out over a large tree still found the problems it reported before it ran out of
+    /// time. Throwing those away is throwing away the only answer there is. Boxed because the
+    /// output is far larger than the other variants and this one is the rare case.
+    TimedOut(Box<ToolOutput>),
     /// It could not be started, or its output could not be read.
     Failed(String),
 }
@@ -90,11 +131,30 @@ pub fn capture_classified(
     cancel: Arc<AtomicBool>,
     timeout: Duration,
 ) -> Result<ToolOutput, CaptureError> {
-    capture_within(command, input, cancel, timeout).map_err(|error| match error.as_str() {
-        CANCELLED => CaptureError::Cancelled,
-        TIMED_OUT => CaptureError::TimedOut,
-        _ => CaptureError::Failed(error),
-    })
+    capture_with(command, input, cancel, Some(timeout), Caps::default())
+}
+
+/// `capture_classified` with the caller's own limits on how much output is kept (WS-5).
+///
+/// `timeout` of `None` means it runs until it ends or its caller cancels it, as
+/// `capture_until_cancelled` does.
+pub fn capture_with(
+    command: Command,
+    input: Option<String>,
+    cancel: Arc<AtomicBool>,
+    timeout: Option<Duration>,
+    caps: Caps,
+) -> Result<ToolOutput, CaptureError> {
+    run(command, input, cancel, timeout, caps, None)
+}
+
+/// What a caller that only wants a message says about a stopped run.
+fn message_for(error: CaptureError) -> String {
+    match error {
+        CaptureError::Cancelled => CANCELLED.into(),
+        CaptureError::TimedOut(_) => TIMED_OUT.into(),
+        CaptureError::Failed(message) => message,
+    }
 }
 
 /// `capture` with an explicit deadline, for the few commands where the default is genuinely
@@ -107,7 +167,7 @@ pub fn capture_within(
     cancel: Arc<AtomicBool>,
     timeout: Duration,
 ) -> Result<ToolOutput, String> {
-    run(command, input, cancel, Some(timeout), None)
+    run(command, input, cancel, Some(timeout), Caps::default(), None).map_err(message_for)
 }
 
 /// `capture` with no deadline at all: it runs until it ends or its caller cancels it. For work
@@ -119,7 +179,7 @@ pub fn capture_until_cancelled(
     input: Option<String>,
     cancel: Arc<AtomicBool>,
 ) -> Result<ToolOutput, String> {
-    run(command, input, cancel, None, None)
+    run(command, input, cancel, None, Caps::default(), None).map_err(message_for)
 }
 
 /// Reads a tool's standard error as it arrives, chunk by chunk (GIT-03).
@@ -132,21 +192,43 @@ pub fn capture_watching_errors(
     cancel: Arc<AtomicBool>,
     watch: ErrorWatcher,
 ) -> Result<ToolOutput, String> {
-    run(command, None, cancel, None, Some(watch))
+    run(command, None, cancel, None, Caps::default(), Some(watch)).map_err(message_for)
 }
 
 /// Reads `from` to its end into `into`, keeping at most `limit` bytes (one more marks the
 /// overflow) and raising `over` past it. With `stop_at_limit` reading ends there; without, the
 /// rest is read and dropped so the writer is never blocked. Says so on `done` when it ends.
+/// How much of one stream is kept, and how the cap is applied to it.
+#[derive(Debug, Clone, Copy)]
+struct Keep {
+    /// The most that is kept; one byte more marks the overflow.
+    limit: usize,
+    /// Stop reading at the cap. Without it the rest is read and dropped, so the writer is
+    /// never blocked on a pipe nobody is emptying.
+    stop_at_limit: bool,
+    /// Cut what is kept back to its last whole line rather than at the byte the cap fell on.
+    line_oriented: bool,
+}
+
 fn collect(
     from: impl Read + Send + 'static,
     into: Arc<std::sync::Mutex<Vec<u8>>>,
-    limit: usize,
-    stop_at_limit: bool,
+    keep: Keep,
     over: Arc<AtomicBool>,
     done: std::sync::mpsc::Sender<()>,
 ) {
-    collect_watching(from, into, limit, stop_at_limit, over, done, None)
+    collect_watching(from, into, keep, over, done, None)
+}
+
+/// Cuts `kept` back to the end of its last complete line, for a cap that fell mid-record.
+///
+/// Nothing is cut when there is no complete line at all: a cap small enough to fall inside the
+/// first line would otherwise leave the caller with nothing, and a truncated first line is
+/// more use than no output and no explanation.
+fn to_last_line(kept: &mut Vec<u8>) {
+    if let Some(end) = kept.iter().rposition(|byte| *byte == b'\n') {
+        kept.truncate(end + 1);
+    }
 }
 
 /// `collect`, with `watch` called on each chunk as it is read (GIT-03).
@@ -159,14 +241,22 @@ fn collect(
 fn collect_watching(
     mut from: impl Read + Send + 'static,
     into: Arc<std::sync::Mutex<Vec<u8>>>,
-    limit: usize,
-    stop_at_limit: bool,
+    keep: Keep,
     over: Arc<AtomicBool>,
     done: std::sync::mpsc::Sender<()>,
     mut watch: Option<ErrorWatcher>,
 ) {
+    let Keep {
+        limit,
+        stop_at_limit,
+        line_oriented,
+    } = keep;
     std::thread::spawn(move || {
         let mut buffer = [0; 16 * 1024];
+        // The cap has been reached and what is kept is settled; the rest is read and dropped.
+        // Without this, cutting back to a line boundary would free room for the next chunk to
+        // fill, and the output would end mid-line after all.
+        let mut full = false;
         loop {
             let count = match from.read(&mut buffer) {
                 Ok(0) | Err(_) => break,
@@ -175,11 +265,18 @@ fn collect_watching(
             if let Some(watch) = watch.as_mut() {
                 watch(&buffer[..count]);
             }
+            if full {
+                continue;
+            }
             let mut kept = into.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let room = limit.saturating_sub(kept.len());
             kept.extend_from_slice(&buffer[..count.min(room)]);
             if count > room {
                 over.store(true, Ordering::Relaxed);
+                full = true;
+                if line_oriented {
+                    to_last_line(&mut kept);
+                }
                 if stop_at_limit {
                     break;
                 }
@@ -194,9 +291,9 @@ fn run(
     input: Option<String>,
     cancel: Arc<AtomicBool>,
     timeout: Option<Duration>,
+    caps: Caps,
     watch: Option<ErrorWatcher>,
-) -> Result<ToolOutput, String> {
-    const LIMIT: u64 = 16 * 1024 * 1024;
+) -> Result<ToolOutput, CaptureError> {
     command
         .stdin(if input.is_some() {
             Stdio::piped()
@@ -214,10 +311,17 @@ fn run(
         let _creating = creating_a_process();
         command
             .spawn()
-            .map_err(|e| format!("Cannot start tool: {e}"))?
+            .map_err(|e| CaptureError::Failed(format!("Cannot start tool: {e}")))?
     };
-    let stdout = child.stdout.take().ok_or("Missing tool output")?;
-    let stderr = child.stderr.take().ok_or("Missing tool errors")?;
+    let failed = |message: &str| CaptureError::Failed(message.to_string());
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| failed("Missing tool output"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| failed("Missing tool errors"))?;
     // The tool and everything it starts are in one job, so stopping it stops all of them:
     // `taskkill /T` (the fallback) cannot find the children of a parent that has already gone.
     // The job does not end them when it closes: what a tool leaves running on purpose after a
@@ -232,8 +336,11 @@ fn run(
     collect(
         stdout,
         bytes.clone(),
-        LIMIT as usize,
-        true,
+        Keep {
+            limit: caps.stdout,
+            stop_at_limit: true,
+            line_oriented: caps.line_oriented,
+        },
         overflow.clone(),
         done.clone(),
     );
@@ -241,8 +348,11 @@ fn run(
     collect_watching(
         stderr,
         errors.clone(),
-        STDERR_LIMIT,
-        false,
+        Keep {
+            limit: caps.stderr,
+            stop_at_limit: false,
+            line_oriented: caps.line_oriented,
+        },
         stderr_overflow.clone(),
         done,
         watch,
@@ -260,7 +370,10 @@ fn run(
     let mut kill_reason: Option<&'static str> = None;
     let mut killed = false;
     let status = loop {
-        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|e| CaptureError::Failed(e.to_string()))?
+        {
             break status;
         }
         kill_reason = stop_reason(
@@ -278,8 +391,12 @@ fn run(
         }
         std::thread::sleep(poll_interval(start.elapsed()));
     };
-    // A cancelled or timed-out run has nothing worth waiting for.
-    outcome(kill_reason, overflow.load(Ordering::Relaxed))?;
+    // A cancelled run has nothing worth waiting for, and a timed-out one has only what it has
+    // already written -- which is in the buffers below, not in the pipe. Neither waits.
+    let stopped_early = outcome(kill_reason, overflow.load(Ordering::Relaxed));
+    if stopped_early == Some(Stopped::Cancelled) {
+        return Err(CaptureError::Cancelled);
+    }
     // The tool has ended, so its output is already written: reading it to the end takes
     // moments. It is waited for with a deadline all the same, because the pipes close only when
     // every process holding them has -- and one the tool started and left running (measured:
@@ -287,12 +404,18 @@ fn run(
     // the handles made the call never return) may hold them for as long as it lives.
     let deadline = Instant::now() + DRAIN_AFTER_EXIT;
     let mut output_incomplete = false;
-    for _ in 0..2 {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if finished.recv_timeout(left).is_err() {
-            output_incomplete = true;
-            break;
+    if stopped_early.is_none() {
+        for _ in 0..2 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if finished.recv_timeout(left).is_err() {
+                output_incomplete = true;
+                break;
+            }
         }
+    } else {
+        // Killed at its deadline: the readers are still at their pipes and what they have is
+        // what there is, so the rest of the output is knowingly not here.
+        output_incomplete = true;
     }
     let take = |from: &Arc<std::sync::Mutex<Vec<u8>>>| {
         std::mem::take(&mut *from.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
@@ -304,8 +427,8 @@ fn run(
     // impossible for a cancel flag flipping true *after* the process already finished
     // to turn an otherwise-successful result into a reported cancellation. (Called
     // once more here only because `truncated` is final once the output is read.)
-    outcome(kill_reason, truncated)?;
-    Ok(ToolOutput {
+    let stopped = outcome(kill_reason, truncated);
+    let output = ToolOutput {
         // Lossy, like stderr below, rather than failing the whole call: a path that is not
         // valid UTF-8 is legal on Linux and turns up after a latin-1 checkout on any OS, and
         // hard-erroring meant one such filename anywhere in a repository made `git status`
@@ -318,7 +441,12 @@ fn run(
         truncated,
         stderr_truncated: stderr_overflow.load(Ordering::Relaxed),
         output_incomplete,
-    })
+    };
+    match stopped {
+        Some(Stopped::Cancelled) => Err(CaptureError::Cancelled),
+        Some(Stopped::TimedOut) => Err(CaptureError::TimedOut(Box::new(output))),
+        None => Ok(output),
+    }
 }
 
 /// Terminates the child and everything it started. `Child::kill()` maps to
@@ -376,14 +504,22 @@ fn stop_reason(cancelled: bool, overflowed: bool, timed_out: bool) -> Option<&'s
 /// `capture()` is still joining its reader threads) to turn an already-successful
 /// result into a reported cancellation: this function has no way to observe that
 /// later flip at all.
-fn outcome(kill_reason: Option<&'static str>, truncated: bool) -> Result<(), String> {
+fn outcome(kill_reason: Option<&'static str>, truncated: bool) -> Option<Stopped> {
     if kill_reason == Some("cancelled") {
-        return Err(CANCELLED.into());
+        return Some(Stopped::Cancelled);
     }
     if kill_reason == Some("timed out") && !truncated {
-        return Err(TIMED_OUT.into());
+        return Some(Stopped::TimedOut);
     }
-    Ok(())
+    None
+}
+
+/// What ended a run short of its own exit, as `outcome` classifies it. Not the public error:
+/// a timed-out run still has to be given its output before a caller hears about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stopped {
+    Cancelled,
+    TimedOut,
 }
 
 /// `path` in the form a process can be started in, or be told about.
@@ -594,24 +730,24 @@ mod tests {
     /// every `(kill_reason, truncated)` combination `capture()` can actually produce.
     #[test]
     fn outcome_is_ok_when_nothing_stopped_the_process() {
-        assert!(outcome(None, false).is_ok());
+        assert_eq!(outcome(None, false), None);
         assert!(
-            outcome(None, true).is_ok(),
+            outcome(None, true).is_none(),
             "truncated alone is not an error"
         );
     }
 
     #[test]
     fn outcome_reports_cancellation_regardless_of_truncation() {
-        assert_eq!(outcome(Some("cancelled"), false), Err("Cancelled".into()));
-        assert_eq!(outcome(Some("cancelled"), true), Err("Cancelled".into()));
+        assert_eq!(outcome(Some("cancelled"), false), Some(Stopped::Cancelled));
+        assert_eq!(outcome(Some("cancelled"), true), Some(Stopped::Cancelled));
     }
 
     #[test]
     fn outcome_reports_timeout_only_when_not_also_truncated() {
-        assert!(outcome(Some("timed out"), false).is_err());
+        assert_eq!(outcome(Some("timed out"), false), Some(Stopped::TimedOut));
         assert!(
-            outcome(Some("timed out"), true).is_ok(),
+            outcome(Some("timed out"), true).is_none(),
             "a truncated timeout is reported as truncated output, not a timeout error"
         );
     }
@@ -621,8 +757,8 @@ mod tests {
         // kill_reason == "truncated" only ever arises together with truncated == true
         // (see stop_reason), but outcome makes no such assumption -- proving it stays
         // Ok either way keeps the two functions independently correct.
-        assert!(outcome(Some("truncated"), true).is_ok());
-        assert!(outcome(Some("truncated"), false).is_ok());
+        assert_eq!(outcome(Some("truncated"), true), None);
+        assert_eq!(outcome(Some("truncated"), false), None);
     }
 
     /// The bug the final audit reproduced: killing only the direct child left a
@@ -767,6 +903,168 @@ mod tests {
         }
     }
 
+    /// WS-5: a cap that falls inside a record cuts back to the last whole line.
+    #[test]
+    fn a_line_oriented_cap_ends_on_a_whole_line_and_a_plain_one_does_not() {
+        let kept = |limit: usize, line_oriented: bool| {
+            let into = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let over = Arc::new(AtomicBool::new(false));
+            let (done, finished) = std::sync::mpsc::channel();
+            // Six 10-byte records, so a cap of 45 falls in the middle of the fifth.
+            let records: Vec<u8> = (0..6)
+                .flat_map(|n| format!("{n}23456789\n").into_bytes())
+                .collect();
+            collect(
+                std::io::Cursor::new(records),
+                into.clone(),
+                Keep {
+                    limit,
+                    stop_at_limit: false,
+                    line_oriented,
+                },
+                over.clone(),
+                done,
+            );
+            finished.recv_timeout(Duration::from_secs(5)).unwrap();
+            let bytes = std::mem::take(&mut *into.lock().unwrap());
+            (
+                String::from_utf8(bytes).unwrap(),
+                over.load(Ordering::Relaxed),
+            )
+        };
+
+        let (lines, overflowed) = kept(45, true);
+        assert!(overflowed, "45 bytes of a 60-byte stream is over the cap");
+        assert_eq!(lines, "023456789\n123456789\n223456789\n323456789\n");
+        assert!(
+            lines.ends_with('\n'),
+            "a reader of records must never see half of one"
+        );
+
+        let (bytes, overflowed) = kept(45, false);
+        assert!(overflowed);
+        assert_eq!(
+            bytes, "023456789\n123456789\n223456789\n323456789\n42345",
+            "cut at the byte"
+        );
+
+        // A cap too small for even one record keeps what it can rather than nothing at all.
+        assert_eq!(kept(4, true).0, "0234");
+        // And nothing is cut when the stream fits.
+        assert!(
+            !kept(1000, true).1,
+            "a stream that fits is not over its cap"
+        );
+        assert_eq!(kept(1000, true).0.lines().count(), 6);
+    }
+
+    /// WS-5: the cut is made once, so what is kept does not creep past the line it ended on.
+    #[test]
+    fn output_read_past_its_cap_still_ends_where_it_was_cut() {
+        let into = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let over = Arc::new(AtomicBool::new(false));
+        let (done, finished) = std::sync::mpsc::channel();
+        // More than one read's worth, so chunks keep arriving after the cap is reached. Standard
+        // error is read to its end this way, so the tool is never blocked writing to it.
+        let records: Vec<u8> = (0..8000)
+            .flat_map(|n| format!("record {n}\n").into_bytes())
+            .collect();
+        collect(
+            std::io::Cursor::new(records),
+            into.clone(),
+            Keep {
+                limit: 1000,
+                stop_at_limit: false,
+                line_oriented: true,
+            },
+            over.clone(),
+            done,
+        );
+        finished.recv_timeout(Duration::from_secs(5)).unwrap();
+        let kept = String::from_utf8(std::mem::take(&mut *into.lock().unwrap())).unwrap();
+        assert!(over.load(Ordering::Relaxed));
+        assert!(
+            kept.len() <= 1000,
+            "kept {} bytes for a cap of 1000",
+            kept.len()
+        );
+        assert!(
+            kept.ends_with('\n'),
+            "ends mid-record: {:?}",
+            &kept[kept.len() - 20..]
+        );
+        assert!(kept.starts_with("record 0\n"), "the start is what is kept");
+    }
+
+    /// WS-5: the caller's own caps, and the defaults they replace.
+    #[test]
+    fn caps_default_to_what_every_caller_had_before_they_were_a_choice() {
+        let caps = Caps::default();
+        assert_eq!(caps.stdout, 16 * 1024 * 1024);
+        assert_eq!(caps.stderr, 64 * 1024);
+        assert!(
+            !caps.line_oriented,
+            "plain text keeps its last partial line"
+        );
+    }
+
+    /// WS-5: a tool told to keep little says so, on a line boundary, through the public API.
+    #[cfg(windows)]
+    #[test]
+    fn a_run_with_a_small_cap_reports_truncation_and_keeps_whole_lines() {
+        let mut command = Command::new("cmd");
+        command.args([
+            "/C",
+            "for /L %i in (1,1,400) do @echo line %i of four hundred",
+        ]);
+        let output = capture_with(
+            command,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            Some(Duration::from_secs(60)),
+            Caps {
+                stdout: 500,
+                line_oriented: true,
+                ..Caps::default()
+            },
+        )
+        .expect("a truncated run still succeeds");
+        assert!(output.truncated, "400 lines do not fit in 500 bytes");
+        assert!(output.stdout.ends_with('\n'), "{:?}", output.stdout);
+        assert!(output.stdout.starts_with("line 1 "), "{:?}", output.stdout);
+        assert!(output.stdout.len() <= 500);
+    }
+
+    /// WS-5: what a tool wrote before its deadline is not thrown away with it.
+    #[cfg(windows)]
+    #[test]
+    fn a_run_stopped_at_its_deadline_hands_back_what_it_had_written() {
+        // Writes a line, then runs on for ~30 s: the shape of a checker that reports as it
+        // goes over a tree too large to finish inside its deadline.
+        let mut command = Command::new("cmd");
+        command.args(["/C", "echo found something& ping -n 30 127.0.0.1"]);
+        let error = capture_with(
+            command,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            Some(Duration::from_millis(600)),
+            Caps::default(),
+        )
+        .expect_err("it cannot have finished");
+        let CaptureError::TimedOut(output) = error else {
+            panic!("expected a timeout, got {error:?}");
+        };
+        assert!(
+            output.stdout.contains("found something"),
+            "the work it did finish is lost: {:?}",
+            output.stdout
+        );
+        assert!(
+            output.output_incomplete,
+            "a run that was cut short must say its output is not all there"
+        );
+    }
+
     #[test]
     fn a_classified_run_tells_cancelled_timed_out_and_failed_apart() {
         let cancel = Arc::new(AtomicBool::new(false));
@@ -779,7 +1077,9 @@ mod tests {
             capture_classified(long_running(), None, cancel, Duration::from_secs(20)).unwrap_err(),
             CaptureError::Cancelled
         );
-        assert_eq!(
+        // What it had written by the deadline comes back with the timeout; that it is the
+        // tool's own output is pinned by its own test below. Here only the kind matters.
+        assert!(matches!(
             capture_classified(
                 long_running(),
                 None,
@@ -787,8 +1087,8 @@ mod tests {
                 Duration::from_millis(300)
             )
             .unwrap_err(),
-            CaptureError::TimedOut
-        );
+            CaptureError::TimedOut(_)
+        ));
         assert!(matches!(
             capture_classified(
                 Command::new("yavin-no-such-program"),
