@@ -90,10 +90,22 @@ pub(crate) struct JobEntry {
 #[derive(Default)]
 pub struct GitJobs(pub Mutex<HashMap<String, JobEntry>>);
 
-/// A small, purely defensive cap (mirroring `workbench::Jobs`'s own limit) on how many
-/// Git operations may be registered at once. Ordinary concurrent-operation counts never
-/// approach this.
-const MAX_GIT_JOBS: usize = 64;
+/// How many jobs of each kind may be registered at once -- defensive caps, not a queue.
+///
+/// They are counted apart because the two kinds arrive in different numbers (GIT-03). One
+/// flat cap of 64 covered both, and a refresh across many worktrees is reads in bulk: the
+/// panel asks for several fields per worktree and the window regaining focus asks for all
+/// of them at once, so a workspace with enough worktrees filled the table and the reads
+/// that did not fit failed -- a status, a graph page or a blame reporting an error about
+/// Git operations the user had not started.
+///
+/// A read is short, takes no lock and runs with `GIT_OPTIONAL_LOCKS=0`, so a high
+/// allowance costs little and is never reached by a legitimate refresh; one that does not
+/// fit is asked for again by the next poll rather than lost. An operation is the opposite:
+/// `RepoStore` runs one at a time per worktree, so more than a few registered at once
+/// means something is wrong, and a low cap is what says so.
+const MAX_GIT_READS: usize = 256;
+const MAX_GIT_OPERATIONS: usize = 16;
 
 /// Registers `id` as running against `repo_id` and returns the flag to pass through
 /// `exec_on`. The same id registering again reuses its existing flag, so a stale retry
@@ -105,8 +117,22 @@ fn register_job(
     reads_only: bool,
 ) -> Result<Arc<AtomicBool>, String> {
     let mut map = jobs.0.lock().map_err(|e| e.to_string())?;
-    if !map.contains_key(id) && map.len() >= MAX_GIT_JOBS {
-        return Err("Too many Git operations in flight; wait for one to finish".into());
+    if !map.contains_key(id) {
+        let (limit, same_kind) = if reads_only {
+            (MAX_GIT_READS, map.values().filter(|e| e.reads_only).count())
+        } else {
+            (
+                MAX_GIT_OPERATIONS,
+                map.values().filter(|e| !e.reads_only).count(),
+            )
+        };
+        if same_kind >= limit {
+            return Err(if reads_only {
+                "Too many Git reads in flight; this one will be asked for again".to_string()
+            } else {
+                "Too many Git operations in flight; wait for one to finish".to_string()
+            });
+        }
     }
     Ok(map
         .entry(id.to_string())
@@ -2406,6 +2432,35 @@ mod tests {
                 "{argv:?} is an operation the user can cancel"
             );
         }
+    }
+
+    /// Reads in bulk do not push operations out, or each other (GIT-03).
+    ///
+    /// A refresh across many worktrees is several reads per worktree at once, and the
+    /// window regaining focus asks for every field of every one of them. Under a single
+    /// cap of 64 that filled the table, and the reads that did not fit failed -- a status,
+    /// a graph page or a blame reporting an error about Git operations nobody started.
+    #[test]
+    fn reads_and_operations_are_counted_apart_so_a_refresh_cannot_crowd_out_a_commit() {
+        let jobs = GitJobs::default();
+        // Enough reads to have filled the old table twice over.
+        for n in 0..128 {
+            register_job(&jobs, &format!("read-{n}"), "/work", true)
+                .unwrap_or_else(|error| panic!("read {n} was refused: {error}"));
+        }
+        // An operation still registers, because the reads were never counted against it.
+        let commit = register_job(&jobs, "commit", "/work", false);
+        assert!(commit.is_ok(), "{commit:?}");
+
+        // Each kind has its own ceiling, and reaching one says which it is.
+        for n in 0..MAX_GIT_OPERATIONS {
+            let _ = register_job(&jobs, &format!("op-{n}"), "/work", false);
+        }
+        let refused = register_job(&jobs, "one-too-many", "/work", false)
+            .expect_err("the operation ceiling is reached");
+        assert!(refused.contains("operations in flight"), "{refused}");
+        // And a read is still accepted while the operations are full.
+        assert!(register_job(&jobs, "read-while-full", "/work", true).is_ok());
     }
 
     #[test]
