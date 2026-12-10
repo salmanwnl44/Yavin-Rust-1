@@ -1,4 +1,4 @@
-import { native } from "../native";
+import { native, onCloneProgress } from "../native";
 import { currentGit } from "../workspaces";
 import type { DialogRequest } from "../../components/ui/AppDialog";
 
@@ -15,6 +15,26 @@ export function suggestedCloneFolder(url: string): string {
       .split(/[/:]/)
       .pop() || "repository"
   );
+}
+
+/**
+ * A clone's progress in one line: "Receiving objects 42% (1234/5678)" (GIT-03).
+ *
+ * Git's phase names are already the plainest description of what is happening, so they are
+ * shown as they come rather than translated into something of Yavin's own.
+ */
+export function describeCloneStep(step: {
+  phase: string;
+  percent: number | null;
+  counted: string | null;
+}): string {
+  const measure = [
+    step.percent === null ? "" : `${step.percent}%`,
+    step.counted === null ? "" : `(${step.counted})`,
+  ]
+    .filter(Boolean)
+    .join(" ");
+  return measure ? `${step.phase} ${measure}` : step.phase;
 }
 
 /**
@@ -40,17 +60,37 @@ export function cloneRepository(
       if (!trimmed) throw new Error("Enter a repository URL.");
       const parent = await native("pick_folder_dialog").catch(() => null);
       if (!parent) return;
+      // The clone's own id: what its progress events carry, and what cancelling it names,
+      // since there is no repository to name until it has finished (GIT-03).
+      const cloneId = crypto.randomUUID();
       onDialog({
         title: "Folder name",
         message: `Cloning into a new folder inside ${parent}.`,
         input: suggestedCloneFolder(trimmed),
         confirmLabel: "Clone",
+        progress: {
+          watch: (report) => {
+            report("Starting…");
+            return onCloneProgress((step) => {
+              if (step.cloneId !== cloneId) return;
+              report(describeCloneStep(step));
+            });
+          },
+          // Cancel while it runs stops Git, and the clone removes the folder it had begun
+          // filling; the dialog stays to report what came of it.
+          stop: () => void native("git_cancel_repo", { repoId: cloneId }).catch(() => undefined),
+        },
         submit: async (folder) => {
           const name = folder.trim();
           if (!name) throw new Error("Enter a folder name.");
           // Reported by the dialog itself (it renders a thrown error), so a failed clone
           // explains itself instead of closing as though it had worked.
-          const info = await native("git_clone_repo", { parent, url: trimmed, folder: name });
+          const info = await native("git_clone_repo", {
+            parent,
+            url: trimmed,
+            folder: name,
+            cloneId,
+          });
           await currentGit().open(info.root, { makeActive: true });
           onCloned?.(info.root);
         },

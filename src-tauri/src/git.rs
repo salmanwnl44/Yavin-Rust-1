@@ -384,25 +384,6 @@ pub(crate) fn toplevel_of(path: &Path) -> Option<PathBuf> {
     discover_toplevel(path).ok()
 }
 
-/// `run` with a longer deadline than the shared default, for `clone` -- the one Git command
-/// here whose legitimate running time is measured in minutes rather than milliseconds.
-fn run_within(root: &Path, args: &[&str], timeout: Duration) -> Result<ToolOutput, String> {
-    let mut command = Command::new("git");
-    command
-        .current_dir(root)
-        .args(["--no-pager", "--literal-pathspecs"])
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_EDITOR", "true")
-        .env("LC_ALL", "C")
-        .env("LANGUAGE", "C");
-    let result = capture_within(command, None, Arc::new(AtomicBool::new(false)), timeout)?;
-    if result.truncated {
-        return Err("Git output exceeded 16 MB; narrow the operation".into());
-    }
-    Ok(result)
-}
-
 /// Like `run`, but pipes `input` to Git's stdin -- the only current use is feeding a
 /// patch to `git apply` for hunk-level staging/unstaging/discarding -- and accepts a
 /// real cancellation flag for use by `exec_on`, where an operation is actually
@@ -585,7 +566,102 @@ fn init_repository(path: &Path) -> Result<PathBuf, String> {
 /// `is_safe_remote_url` gate as `remote add`: a clone URL reaches Git's transport layer in
 /// exactly the same way, so `ext::` here would be arbitrary command execution too, and this
 /// one runs the helper immediately rather than on some later fetch.
-fn clone_repository(parent: &Path, url: &str, folder: &str) -> Result<PathBuf, String> {
+/// Removes what a clone had begun writing, when the clone is not going to finish (GIT-03).
+///
+/// Git tidies up after itself when it fails on its own -- a URL it cannot reach, a refusal
+/// from the remote -- but not when it is killed, which is exactly what Cancel does to it, and
+/// not when the machine stops. What is left then is a folder holding a half-fetched repository
+/// that the next attempt refuses to clone into, because something is already there. The folder
+/// did not exist before the clone began (`clone_repository` checks), so removing it takes
+/// nothing of anyone else's.
+fn remove_partial_clone(destination: &Path) {
+    let _ = std::fs::remove_dir_all(destination);
+}
+
+/// One step of a clone's progress, as Git reports it on standard error (GIT-03).
+///
+/// A clone of a large repository takes minutes, and before this the window showed nothing at
+/// all while it ran: no phase, no percentage, no way to stop it, and a folder left half-written
+/// if it failed. Git already says all of this when asked with `--progress`; it was simply not
+/// being read.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CloneProgress {
+    /// The clone this belongs to: the id the window gave, which is also how it cancels.
+    pub clone_id: String,
+    /// Git's own name for the phase -- "Receiving objects", "Resolving deltas", "Updating files".
+    pub phase: String,
+    /// How far through that phase, when Git gives a percentage.
+    pub percent: Option<u8>,
+    /// The counts in brackets, when Git gives them: "1234/5678".
+    pub counted: Option<String>,
+}
+
+/// Reads whatever Git has just written to standard error and keeps the last complete progress
+/// line, if there is one.
+///
+/// Git rewrites one line in place, separating updates with a carriage return, and a chunk from
+/// the pipe can hold several of those or stop in the middle of one. Only the last complete
+/// update in the chunk is worth reporting -- the ones before it are already out of date -- and
+/// a partial tail is kept for the next chunk to finish.
+pub(crate) fn progress_from(
+    buffer: &mut String,
+    chunk: &str,
+) -> Option<(String, Option<u8>, Option<String>)> {
+    buffer.push_str(chunk);
+    let mut last = None;
+    // Updates are separated by \r, lines by \n; both end an update.
+    while let Some(at) = buffer.find(['\r', '\n']) {
+        let line: String = buffer.drain(..=at).collect();
+        if let Some(parsed) = parse_progress(line.trim()) {
+            last = Some(parsed);
+        }
+    }
+    // What is left is an update Git has not finished writing; it stays for the next chunk. A
+    // line that never ends (a tool that is not Git, writing without separators) cannot grow
+    // without limit here, because the buffer is cleared once it is clearly not a progress line.
+    if buffer.len() > 4096 {
+        buffer.clear();
+    }
+    last
+}
+
+/// `Receiving objects:  42% (1234/5678), 1.42 MiB | 2.00 MiB/s` -> the phase, 42, "1234/5678".
+fn parse_progress(line: &str) -> Option<(String, Option<u8>, Option<String>)> {
+    let (phase, rest) = line.split_once(':')?;
+    let phase = phase.trim();
+    if phase.is_empty()
+        || phase.len() > 64
+        || !phase.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ')
+    {
+        return None;
+    }
+    let percent = rest
+        .split_once('%')
+        .and_then(|(before, _)| before.trim().rsplit(' ').next()?.parse::<u8>().ok())
+        .map(|value| value.min(100));
+    let counted = rest
+        .split_once('(')
+        .and_then(|(_, after)| after.split_once(')'))
+        .map(|(inside, _)| inside.to_string())
+        .filter(|inside| {
+            inside.len() <= 32
+                && inside.contains('/')
+                && inside.chars().all(|c| c.is_ascii_digit() || c == '/')
+        });
+    // A line with neither a percentage nor counts is not progress: it is an ordinary message
+    // ("Cloning into 'x'...", a warning) that happens to hold a colon.
+    (percent.is_some() || counted.is_some()).then(|| (phase.to_string(), percent, counted))
+}
+
+fn clone_repository(
+    parent: &Path,
+    url: &str,
+    folder: &str,
+    cancel: Arc<AtomicBool>,
+    report: impl FnMut(String, Option<u8>, Option<String>) + Send + 'static,
+) -> Result<PathBuf, String> {
+    let mut report = report;
     if !is_safe_remote_url(url) {
         return Err(
             "That clone URL is not an accepted transport -- a remote helper such as `ext::` \
@@ -617,27 +693,72 @@ fn clone_repository(parent: &Path, url: &str, folder: &str) -> Result<PathBuf, S
         return Err(format!("\"{folder}\" already exists in that folder."));
     }
     // `--` keeps a URL that begins with a dash from being read as an option, belt and braces
-    // alongside the `is_safe_remote_url` check above.
-    let cloned = run_within(
-        &canonical,
-        &["clone", "--", url, folder],
-        Duration::from_secs(30 * 60),
-    )?;
+    // alongside the `is_safe_remote_url` check above. `--progress` because Git reports its
+    // phases only when it is asked (its output here is not a terminal), and that report is
+    // what the window shows while the clone runs (GIT-03).
+    let mut command = Command::new("git");
+    command
+        .current_dir(&canonical)
+        .args(["--no-pager", "--literal-pathspecs"])
+        .args(["clone", "--progress", "--", url, folder])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_EDITOR", "true")
+        .env("LC_ALL", "C")
+        .env("LANGUAGE", "C");
+    let mut tail = String::new();
+    let cloned = ide_workspace::process::capture_watching_errors(
+        command,
+        cancel.clone(),
+        Box::new(move |chunk: &[u8]| {
+            // Git writes progress as ASCII; anything else in it is not progress.
+            let text = String::from_utf8_lossy(chunk).to_string();
+            if let Some((phase, percent, counted)) = progress_from(&mut tail, &text) {
+                report(phase, percent, counted);
+            }
+        }),
+    );
+    let failed = |message: String| -> String {
+        remove_partial_clone(&destination);
+        message
+    };
+    let cloned = cloned.map_err(failed)?;
     if cloned.code != 0 {
-        return Err(cloned.stderr.trim().to_string());
+        let said = cloned.stderr.trim();
+        return Err(failed(if cancel.load(Ordering::Relaxed) {
+            "Cancelled".to_string()
+        } else if said.is_empty() {
+            format!("The clone failed (exit code {}).", cloned.code)
+        } else {
+            said.to_string()
+        }));
     }
-    discover_toplevel(&destination)
+    discover_toplevel(&destination).map_err(failed)
 }
 
 #[tauri::command]
+// A Tauri command's arguments are the shape the window calls it with, so they cannot be
+// gathered into a struct without changing that call; eight of them is what this one needs.
+#[allow(clippy::too_many_arguments)]
 pub async fn git_clone_repo(
+    app: AppHandle,
     state: State<'_, Repos>,
+    jobs: State<'_, GitJobs>,
     watch: State<'_, crate::Watch>,
     parent: String,
     url: String,
     folder: String,
+    clone_id: String,
 ) -> Result<RepoInfo, String> {
     let parent = PathBuf::from(parent);
+    // A clone is a job like any other, registered under the id the window chose, because the
+    // repository it would be identified by does not exist yet. That id is how the window
+    // cancels it -- `git_cancel_repo(clone_id)` -- and how it recognises its own progress
+    // events (GIT-03).
+    let cancel = register_job(&jobs, &clone_id, &clone_id, false)?;
+    let _guard = JobGuard {
+        jobs: &jobs,
+        id: clone_id.clone(),
+    };
     // A clone checks a whole tree out: what lands there as Git's index holds it is this
     // operation's, should the clone be inside the watched folder.
     let operation = watch.expected.begin(OperationKind::Git);
@@ -653,11 +774,30 @@ pub async fn git_clone_repo(
         ));
     }
     let intent = crate::record_intent(&watch, operation.id(), OperationKind::Git, effects)?;
-    let toplevel =
-        tauri::async_runtime::spawn_blocking(move || clone_repository(&parent, &url, &folder))
-            .await
-            .map_err(|e| e.to_string())
-            .and_then(|cloned| cloned);
+    let reporting = app.clone();
+    let reported_id = clone_id.clone();
+    let toplevel = tauri::async_runtime::spawn_blocking(move || {
+        clone_repository(
+            &parent,
+            &url,
+            &folder,
+            cancel,
+            move |phase, percent, counted| {
+                let _ = reporting.emit(
+                    "git-clone-progress",
+                    CloneProgress {
+                        clone_id: reported_id.clone(),
+                        phase,
+                        percent,
+                        counted,
+                    },
+                );
+            },
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|cloned| cloned);
     operation.finish(&toplevel);
     if let Some(intent) = intent {
         intent.close();
@@ -2653,6 +2793,57 @@ mod tests {
         assert!(staged.is_ok(), "{staged:?}");
     }
 
+    /// GIT-03: what a killed clone leaves is removed, however deep it got.
+    #[test]
+    fn a_clone_that_was_stopped_leaves_no_folder_behind() {
+        let parent = temp_dir();
+        let destination = parent.join("half-fetched");
+        fs::create_dir_all(destination.join(".git/objects/pack")).unwrap();
+        fs::write(destination.join(".git/objects/pack/tmp_pack_abc"), b"part").unwrap();
+        fs::write(destination.join("README.md"), b"half a checkout").unwrap();
+
+        remove_partial_clone(&destination);
+        assert!(!destination.exists(), "the folder and everything under it");
+        // It is also safe to call for a clone that never made a folder at all.
+        remove_partial_clone(&parent.join("never-existed"));
+        let _ = fs::remove_dir_all(&parent);
+    }
+
+    /// GIT-03: what Git says while it clones, as the window gets it.
+    #[test]
+    fn clone_progress_is_read_from_what_git_writes_as_it_goes() {
+        let mut tail = String::new();
+        // Git rewrites one line, separating updates with a carriage return, and a chunk from
+        // the pipe can hold several or stop in the middle of one.
+        assert_eq!(
+            progress_from(&mut tail, "Cloning into 'x'...\nRemote: counting\r"),
+            None,
+            "a message that is not progress is not progress"
+        );
+        assert_eq!(
+            progress_from(
+                &mut tail,
+                "Receiving objects:  12% (1/8)\rReceiving objects:  42% (3/8), 1.42 MiB\r"
+            ),
+            Some(("Receiving objects".into(), Some(42), Some("3/8".into()))),
+            "the last complete update wins: the ones before it are already stale"
+        );
+        // A half-written update waits for the rest of itself.
+        assert_eq!(progress_from(&mut tail, "Resolving deltas:  50%"), None);
+        assert_eq!(
+            progress_from(&mut tail, " (2/4)\r"),
+            Some(("Resolving deltas".into(), Some(50), Some("2/4".into())))
+        );
+        // Counts without a percentage still count; a percentage over 100 does not exist.
+        assert_eq!(
+            progress_from(&mut tail, "Updating files: (7/7)\r"),
+            Some(("Updating files".into(), None, Some("7/7".into())))
+        );
+        // A tool that writes without separators cannot grow the buffer without limit.
+        progress_from(&mut tail, &"x".repeat(5000));
+        assert!(tail.len() <= 4096, "{}", tail.len());
+    }
+
     #[test]
     fn job_guard_removes_its_entry_on_drop() {
         let jobs = GitJobs::default();
@@ -3263,20 +3454,79 @@ mod tests {
         fs::create_dir_all(&parent).unwrap();
         let source_url = clean_path_str(&source);
 
-        let cloned = clone_repository(&parent, &source_url, "checkout").unwrap();
+        // What Git said as it went: the phases, collected, so the test sees what the window
+        // would have been shown (GIT-03).
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let noted = seen.clone();
+        let cloned = clone_repository(
+            &parent,
+            &source_url,
+            "checkout",
+            Arc::new(AtomicBool::new(false)),
+            move |phase, percent, _counted| {
+                if let Ok(mut phases) = noted.lock() {
+                    phases.push((phase, percent));
+                }
+            },
+        )
+        .unwrap();
         assert!(cloned.join(".git").exists(), "clone must be a work tree");
+        // A local clone of a one-commit fixture is small, so which phases Git reports is its
+        // business -- but it is asked for them, and whatever it reports arrives in order.
+        let phases = seen.lock().unwrap().clone();
+        assert!(
+            phases.iter().all(|(phase, _)| !phase.is_empty()),
+            "{phases:?}"
+        );
         // It is a real repository the rest of the app can address, not just a folder.
         let log = run(&cloned, &["log", "--oneline"]).unwrap();
         assert_eq!(log.code, 0);
 
+        let plainly = |parent: &Path, url: &str, folder: &str| {
+            clone_repository(
+                parent,
+                url,
+                folder,
+                Arc::new(AtomicBool::new(false)),
+                |_, _, _| {},
+            )
+        };
         // A second clone into the same name must not silently overwrite the first.
-        assert!(clone_repository(&parent, &source_url, "checkout").is_err());
+        assert!(plainly(&parent, &source_url, "checkout").is_err());
         // A remote helper URL is refused here exactly as `remote add` refuses it.
-        assert!(clone_repository(&parent, "ext::sh -c touch% pwned", "x").is_err());
+        assert!(plainly(&parent, "ext::sh -c touch% pwned", "x").is_err());
+
+        // A clone that cannot even reach its source fails, and leaves nothing behind. Git
+        // removes its own folder when it fails that way; what GIT-03 adds is that the same
+        // holds when Yavin is the one that stops it, which `remove_partial_clone` does and
+        // the test below checks directly -- a kill timed mid-clone is not something a unit
+        // test can arrange reliably.
+        let failed = plainly(
+            &parent,
+            &clean_path_str(parent.join("not-a-repository")),
+            "fresh",
+        );
+        assert!(failed.is_err(), "{failed:?}");
+        assert!(
+            !parent.join("fresh").exists(),
+            "a half-written clone is not left behind"
+        );
+
+        // Cancelled: it says so in the word the rest of the app already knows, rather than
+        // passing on Git's own complaint about being killed.
+        let stopped = clone_repository(
+            &parent,
+            &source_url,
+            "stopped",
+            Arc::new(AtomicBool::new(true)),
+            |_, _, _| {},
+        );
+        assert_eq!(stopped.unwrap_err(), "Cancelled");
+        assert!(!parent.join("stopped").exists());
         // The folder is a name inside the picked directory, never a path out of it.
         for bad_name in ["../escape", "a/b", "a\\b", "", "-x", ".", ".."] {
             assert!(
-                clone_repository(&parent, &source_url, bad_name).is_err(),
+                plainly(&parent, &source_url, bad_name).is_err(),
                 "folder name must be refused: {bad_name}"
             );
         }

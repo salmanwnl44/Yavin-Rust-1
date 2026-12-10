@@ -107,7 +107,7 @@ pub fn capture_within(
     cancel: Arc<AtomicBool>,
     timeout: Duration,
 ) -> Result<ToolOutput, String> {
-    run(command, input, cancel, Some(timeout))
+    run(command, input, cancel, Some(timeout), None)
 }
 
 /// `capture` with no deadline at all: it runs until it ends or its caller cancels it. For work
@@ -119,19 +119,51 @@ pub fn capture_until_cancelled(
     input: Option<String>,
     cancel: Arc<AtomicBool>,
 ) -> Result<ToolOutput, String> {
-    run(command, input, cancel, None)
+    run(command, input, cancel, None, None)
+}
+
+/// Reads a tool's standard error as it arrives, chunk by chunk (GIT-03).
+pub type ErrorWatcher = Box<dyn FnMut(&[u8]) + Send>;
+
+/// `capture_until_cancelled`, with `watch` called on each chunk of standard error as it
+/// arrives, for a tool whose progress someone is waiting to see (GIT-03).
+pub fn capture_watching_errors(
+    command: Command,
+    cancel: Arc<AtomicBool>,
+    watch: ErrorWatcher,
+) -> Result<ToolOutput, String> {
+    run(command, None, cancel, None, Some(watch))
 }
 
 /// Reads `from` to its end into `into`, keeping at most `limit` bytes (one more marks the
 /// overflow) and raising `over` past it. With `stop_at_limit` reading ends there; without, the
 /// rest is read and dropped so the writer is never blocked. Says so on `done` when it ends.
 fn collect(
+    from: impl Read + Send + 'static,
+    into: Arc<std::sync::Mutex<Vec<u8>>>,
+    limit: usize,
+    stop_at_limit: bool,
+    over: Arc<AtomicBool>,
+    done: std::sync::mpsc::Sender<()>,
+) {
+    collect_watching(from, into, limit, stop_at_limit, over, done, None)
+}
+
+/// `collect`, with `watch` called on each chunk as it is read (GIT-03).
+///
+/// A tool whose progress the user is waiting on -- a clone, so far -- writes it to standard
+/// error as it goes, and the buffer this fills is only read when the tool has finished. The
+/// watcher sees the same bytes on the way past; it is given the chunk as it came, because
+/// where one read ends in the middle of a line is the reader's accident, not a boundary the
+/// tool meant, and the caller is the one who knows how to piece its own output together.
+fn collect_watching(
     mut from: impl Read + Send + 'static,
     into: Arc<std::sync::Mutex<Vec<u8>>>,
     limit: usize,
     stop_at_limit: bool,
     over: Arc<AtomicBool>,
     done: std::sync::mpsc::Sender<()>,
+    mut watch: Option<ErrorWatcher>,
 ) {
     std::thread::spawn(move || {
         let mut buffer = [0; 16 * 1024];
@@ -140,6 +172,9 @@ fn collect(
                 Ok(0) | Err(_) => break,
                 Ok(count) => count,
             };
+            if let Some(watch) = watch.as_mut() {
+                watch(&buffer[..count]);
+            }
             let mut kept = into.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let room = limit.saturating_sub(kept.len());
             kept.extend_from_slice(&buffer[..count.min(room)]);
@@ -159,6 +194,7 @@ fn run(
     input: Option<String>,
     cancel: Arc<AtomicBool>,
     timeout: Option<Duration>,
+    watch: Option<ErrorWatcher>,
 ) -> Result<ToolOutput, String> {
     const LIMIT: u64 = 16 * 1024 * 1024;
     command
@@ -202,13 +238,14 @@ fn run(
         done.clone(),
     );
     // Standard error is read to its end even past its limit, so the tool is never blocked on it.
-    collect(
+    collect_watching(
         stderr,
         errors.clone(),
         STDERR_LIMIT,
         false,
         stderr_overflow.clone(),
         done,
+        watch,
     );
     // Never joined: a process the tool started may hold the pipe and never read it.
     if let Some(mut stdin) = child.stdin.take() {
