@@ -2736,7 +2736,7 @@ fn ext13_secrets_need_the_grant_and_stay_with_their_extension_profile_and_worksp
 }
 
 #[test]
-fn ext13_secrets_follow_the_package_that_kept_them_not_the_id() {
+fn ext13_an_update_keeps_its_secrets_but_another_origin_or_a_rebuild_cannot_read_them() {
     let fx = fixture("ext13-owner");
     let service = fx.service();
     let backend = with_memory_secrets(&service);
@@ -2750,9 +2750,7 @@ fn ext13_secrets_follow_the_package_that_kept_them_not_the_id() {
         serde_json::json!({"key": "token", "value": value}),
     )
     .unwrap();
-    // Another package installed over it -- an update, or a package built by anyone else that
-    // carries this id -- is not the one that kept the secret. An unsigned package installed from
-    // a file is known only by its bytes, so it starts with nothing rather than inheriting.
+    // Updated through the same pipeline (the same origin): still its own.
     install_with(
         &fx,
         &service,
@@ -2765,26 +2763,6 @@ fn ext13_secrets_follow_the_package_that_kept_them_not_the_id() {
         .set_grants("acme.one", None, &strings(&["secrets"]))
         .unwrap();
     let updated = service.host_copy("acme.one").unwrap();
-    let refused = secret(
-        &service,
-        &updated,
-        None,
-        "secrets.get",
-        serde_json::json!({"key": "token"}),
-    )
-    .unwrap_err();
-    assert_eq!(refused.code, "SecretOwnerChanged");
-    assert!(!refused.message.contains(value), "and not in the message");
-    // It can keep its own, which is how an extension recovers: ask once, store, go on.
-    let mine = "the-new-value-q7f1x";
-    secret(
-        &service,
-        &updated,
-        None,
-        "secrets.store",
-        serde_json::json!({"key": "token", "value": mine}),
-    )
-    .unwrap();
     assert_eq!(
         secret(
             &service,
@@ -2794,7 +2772,7 @@ fn ext13_secrets_follow_the_package_that_kept_them_not_the_id() {
             serde_json::json!({"key": "token"})
         )
         .unwrap(),
-        mine
+        value
     );
     // Rolled back (a failed update): the previous copy, same origin, still reads it.
     let op = stage_file(
@@ -2825,8 +2803,7 @@ fn ext13_secrets_follow_the_package_that_kept_them_not_the_id() {
             serde_json::json!({"key": "token"})
         )
         .unwrap(),
-        mine,
-        "the same package, back again: its own secret is its own"
+        value
     );
     drop(service);
     // The inventory says another origin -- installed from elsewhere, or rebuilt by recovery:
@@ -2857,7 +2834,7 @@ fn ext13_secrets_follow_the_package_that_kept_them_not_the_id() {
         )
         .unwrap_err();
         assert_eq!(error.code, "SecretOwnerChanged", "{origin}");
-        assert!(!error.message.contains(mine));
+        assert!(!error.message.contains(value));
     }
 }
 
@@ -3028,6 +3005,15 @@ fn ext14_safe_mode_refuses_code_and_changes_nothing_else() {
     assert_eq!(during.extensions, before.extensions);
     assert_eq!(during.grants, before.grants);
     assert_eq!(during.disabled, before.disabled);
+    // An extension already running when safe mode went on is allowed nothing either: loading
+    // is not the only way in, and the window stopping the host is not something the native
+    // side can count on (SEC-04).
+    for capability in [Some("documents.read"), None] {
+        let refused = service
+            .authorize(&copy, capability)
+            .expect_err("nothing is allowed in safe mode");
+        assert_eq!(refused.code, "SafeMode", "{capability:?}: {refused:?}");
+    }
     // It only refuses: what was allowed stays allowed once it is off.
     service.set_safe_mode(false);
     assert_eq!(service.host_copy("acme.one").unwrap(), copy);

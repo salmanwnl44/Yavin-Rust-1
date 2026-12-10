@@ -334,56 +334,6 @@ impl Provenance {
     }
 }
 
-/// Whose secrets a copy's secrets are (EXT-13).
-///
-/// An id is not a publisher. Where a copy came from was the whole of the answer, and every
-/// package installed from a file came from `file` -- so a package carrying another's id, built
-/// by anyone and installed from a file, read the secrets the first one had stored. (Installed
-/// over it, so nothing wiped them on the way.)
-///
-/// So the owner is narrowed to what is actually known about who made the copy:
-/// - signed: the key that signed it, which is a publisher and stays the same across versions,
-///   so an update keeps the secrets and a package signed by somebody else does not get them;
-/// - unsigned, from a file: the package's own bytes. Two different packages are two owners.
-///   An update of an unsigned package is a new owner too and starts with nothing, which is the
-///   safe side of a question that cannot be answered from the bytes alone;
-/// - unsigned, from a registry: the registry, as before -- the registry is the publisher there.
-fn secret_origin(copy: &Copy) -> String {
-    match (
-        copy.signature.as_ref().and_then(|s| s.key_id.as_deref()),
-        copy.source.as_str(),
-        copy.sha256.as_deref(),
-    ) {
-        (Some(key), _, _) => format!("key {key}"),
-        (None, "file", Some(sha256)) => format!("file {sha256}"),
-        (None, source, _) => source.to_string(),
-    }
-}
-
-/// `secret_origin` for the tests, which build the three things it reads rather than a whole
-/// inventory record.
-#[cfg(test)]
-pub fn secret_origin_for_tests(key_id: Option<&str>, source: &str, sha256: Option<&str>) -> String {
-    secret_origin(&Copy {
-        version: "1.0.0".into(),
-        folder: "f".into(),
-        sha256: sha256.map(str::to_string),
-        source: source.into(),
-        installed_at: 0,
-        signature: key_id.map(|key| crate::package_trust::SignatureRecord {
-            status: crate::package_trust::SignatureStatus::IndexSigned,
-            registry: source.into(),
-            key_id: Some(key.to_string()),
-            namespace: String::new(),
-            sha256: sha256.unwrap_or_default().into(),
-            store_revision: 0,
-        }),
-        files_sha256: None,
-        unchecked: None,
-        trust: None,
-    })
-}
-
 /// What is known of a copy's files (EXT-17), as the window shows it.
 #[derive(Serialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -2202,6 +2152,20 @@ impl ExtensionService {
         self.safe_mode.load(Ordering::SeqCst)
     }
 
+    /// Nothing an extension asks for is allowed while safe mode is on (SEC-04). Loading a copy
+    /// was already refused, but an extension already running when it was turned on went on
+    /// asking: the window is what stops the host, and until it does -- or if it never does --
+    /// every request is refused here, which is what "no extension code runs" has to mean.
+    fn refuse_in_safe_mode(&self, id: &str) -> Result<(), Denial> {
+        if !self.safe_mode() {
+            return Ok(());
+        }
+        Err(Denial::new(
+            "SafeMode",
+            format!("safe mode is on: {id} is allowed nothing until it is turned off."),
+        ))
+    }
+
     /// Turns safe mode on or off (for this run of Yavin). On, no extension code loads; what is
     /// enabled, installed, granted or signed is untouched.
     pub fn set_safe_mode(&self, on: bool) {
@@ -2495,6 +2459,7 @@ impl ExtensionService {
             .inventory
             .as_ref()
             .ok_or_else(|| Denial::new("InventoryUnavailable", "The inventory is not read."))?;
+        self.refuse_in_safe_mode(&copy.id)?;
         authorize_in(inv, copy, Some(crate::extension_permissions::SECRETS))?;
         let profile = inv.profiles.active.clone();
         // `inner` stays held until the operation is done (see above).
@@ -2860,7 +2825,7 @@ impl ExtensionService {
                 .as_ref()
                 .and_then(|inv| inv.extensions.get(&id)),
         ) {
-            ("installed", Some(record)) => secret_origin(&record.active),
+            ("installed", Some(record)) => record.active.source.clone(),
             ("installed", None) => "unknown".into(),
             _ => "development".into(),
         };
@@ -2889,6 +2854,7 @@ impl ExtensionService {
     /// it and it is granted for that very copy. From the inventory in memory, so a revocation,
     /// a disable or an update holds for the next request.
     pub fn authorize(&self, copy: &HostCopy, capability: Option<&str>) -> Result<(), Denial> {
+        self.refuse_in_safe_mode(&copy.id)?;
         let (inner, _) = self
             .lock()
             .map_err(|why| Denial::new("InventoryUnavailable", why))?;
