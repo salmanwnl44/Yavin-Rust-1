@@ -82,6 +82,8 @@ export function createMarketplaceService(
     setProvider(next: ExtensionMarketplaceProvider) {
       if (next === provider) return;
       provider = next;
+      // Whatever check is in flight was asked of the marketplace being left.
+      checks++;
       publish({
         providerId: next.id,
         providerLabel: next.label,
@@ -114,12 +116,13 @@ export function createMarketplaceService(
     latestCompatible: (extension: MarketplaceExtension) => latestCompatible(extension, compat),
     /** Asks the marketplace which installed extensions have a newer compatible version. */
     async checkForUpdates(installed: readonly InstalledExtension[]) {
-      const asked = provider;
       const tag = ++checks;
       // A check whose answers arrive after the marketplace changed, or after a newer check was
       // started, is no longer the one the view is waiting for: its answers are another
-      // marketplace's, or stale, and are not published as this one's.
-      const current = () => tag === checks && asked === provider;
+      // marketplace's, or stale, and are not published as this one's. Changing the marketplace
+      // moves this count on, so one number answers both -- and a provider object rebuilt around
+      // the same marketplace, which the window may do at any time, is not mistaken for a change.
+      const current = () => tag === checks;
       try {
         const found = await provider.checkForUpdates(installed);
         if (current())

@@ -41,14 +41,17 @@ const sameRegistry = (one: string, other: string) =>
 
 /**
  * Whether a marketplace at `location` is the source an installed copy came from, and so may
- * offer it updates and list its versions. A copy with no source on record -- an older inventory,
- * a package installed from a file -- is nobody's to contradict, and is taken to be this one's.
+ * offer it updates and list its versions. It takes two addresses to tell two sources apart: a
+ * copy with no source on record -- an older inventory, a package installed from a file -- is
+ * nobody's to contradict, and a marketplace that does not say where it is cannot be shown to be
+ * somewhere else. Either way the answer is yes, because refusing would leave an extension with
+ * no marketplace willing to offer it the update it has.
  */
 export function isOriginOf(
   location: string | null | undefined,
   origin: InstalledOrigin | null | undefined,
 ): boolean {
   if (!origin || origin.kind === "unknown" || origin.kind === "file") return true;
-  if (!origin.location) return true;
-  return !!location && sameRegistry(location, origin.location);
+  if (!origin.location || !location) return true;
+  return sameRegistry(location, origin.location);
 }
