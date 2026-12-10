@@ -836,7 +836,24 @@ struct Host {
     workspace: Option<String>,
 }
 
-type Live = Arc<Mutex<HashMap<u32, Host>>>;
+/// The hosts that are live, by session number, and the sessions whose exit was reported before
+/// they were listed.
+///
+/// A host is listed only once it has started, while the threads that read it and report its end
+/// are started inside the spawn call itself -- so a host that dies at once is reported gone
+/// before it was ever listed. That order is remembered (`ended`, written by `Session::exit`),
+/// and a session already there is not listed at all: its dead host is dropped and the start
+/// fails, rather than leaving a host that is handed out, spoken to and stopped as though it
+/// were running. The language servers' `Running` keeps the same two parts for the same reason.
+///
+/// `ended` holds a session only between its exit and the listing that consults and clears it,
+/// so ordinary use cannot grow it: nothing else writes to it. `stop_all` is the exception --
+/// it takes the whole list as Yavin exits, so the exits that follow find nothing to remove and
+/// leave their ids behind. That is one id per host still running at exit, after which no host
+/// starts again.
+type LiveState = (HashMap<u32, Host>, std::collections::HashSet<u32>);
+
+type Live = Arc<Mutex<LiveState>>;
 
 /// How a host process is started: in the OS sandbox (`ServerProcess::spawn_sandboxed`). Tests
 /// put one that fails in its place, to see that nothing starts.
@@ -956,7 +973,11 @@ impl ServerEvents for Session {
     }
     fn exit(&self, code: Option<i32>, error: Option<String>) {
         if let Ok(mut live) = self.live.lock() {
-            live.remove(&self.session);
+            // Its end came before it was listed (a host that died at once): remembered, so the
+            // listing drops it instead of handing out a host that has already gone.
+            if live.0.remove(&self.session).is_none() {
+                live.1.insert(self.session);
+            }
         }
         // Not stopped, not replaced: it ended on its own (EXT-14: recorded, without what it
         // wrote -- extensions' output is not a diagnostic).
@@ -1035,6 +1056,7 @@ impl ExtHostSessions {
     #[cfg(test)]
     pub fn running_hosts_of(&self, window: &str) -> usize {
         held(&self.live)
+            .0
             .values()
             .filter(|host| !host.shared.retired() && host.owner.window == window)
             .count()
@@ -1044,6 +1066,7 @@ impl ExtHostSessions {
     #[cfg(test)]
     pub fn running_hosts(&self) -> usize {
         held(&self.live)
+            .0
             .values()
             .filter(|host| !host.shared.retired())
             .count()
@@ -1136,7 +1159,7 @@ impl ExtHostSessions {
                 let process = live
                     .lock()
                     .ok()
-                    .and_then(|live| live.get(&session).map(|host| host.process.clone()));
+                    .and_then(|live| live.0.get(&session).map(|host| host.process.clone()));
                 if let Some(process) = process {
                     let _ = process.send(&answer);
                 }
@@ -1167,15 +1190,27 @@ impl ExtHostSessions {
             shared.note(code_of(&why), "host", None, Some(why.clone()));
             why
         })?;
-        self.live.lock().map_err(|e| e.to_string())?.insert(
-            session,
-            Host {
-                process: Arc::new(process),
-                shared,
-                owner: owner.clone(),
-                workspace,
-            },
-        );
+        let process = Arc::new(process);
+        // Listed now that it has started -- unless its end was reported first (WS-1.2), in
+        // which case there is nothing to list and the caller is told it did not start. Its exit
+        // has already been recorded as a crash, by the callback that got in first.
+        {
+            let mut live = self.live.lock().map_err(|e| e.to_string())?;
+            if live.1.remove(&session) {
+                drop(live);
+                process.stop();
+                return Err("HostStopped: the extension host ended as soon as it started.".into());
+            }
+            live.0.insert(
+                session,
+                Host {
+                    process,
+                    shared,
+                    owner: owner.clone(),
+                    workspace,
+                },
+            );
+        }
         Ok(session)
     }
 
@@ -1183,6 +1218,7 @@ impl ExtHostSessions {
         self.live
             .lock()
             .map_err(|e| e.to_string())?
+            .0
             .get(&session)
             .cloned()
             .ok_or_else(|| "HostStopped: The extension host has stopped.".to_string())
@@ -1192,7 +1228,12 @@ impl ExtHostSessions {
     /// then ended. Idempotent.
     fn retire_where(&self, which: impl Fn(&Host) -> bool) {
         let picked: Vec<Host> = match self.live.lock() {
-            Ok(live) => live.values().filter(|host| which(host)).cloned().collect(),
+            Ok(live) => live
+                .0
+                .values()
+                .filter(|host| which(host))
+                .cloned()
+                .collect(),
             Err(_) => return,
         };
         for host in picked {
@@ -1307,7 +1348,7 @@ impl ExtHostSessions {
         let _one = held(&self.starting);
         self.exiting.store(true, Ordering::SeqCst);
         let all: Vec<_> = match self.live.lock() {
-            Ok(mut live) => live.drain().map(|(_, host)| host).collect(),
+            Ok(mut live) => live.0.drain().map(|(_, host)| host).collect(),
             Err(_) => return,
         };
         for host in all {
@@ -2266,6 +2307,60 @@ mod tests {
             .start(Path::new("C:/host.exe"), Arc::new(Quiet), authority)
             .unwrap_err();
         assert!(error.starts_with("HostFailed:"), "{error}");
+    }
+
+    /// A host that ends before it was listed is not listed at all (WS-1.2): the exit of a host
+    /// that dies at once is reported from a thread started inside the spawn call, so it arrives
+    /// before the start has listed it. The start must then fail -- and leave nothing behind to
+    /// be handed out, spoken to or stopped as though it were running.
+    #[test]
+    fn a_host_that_exits_at_once_is_never_listed() {
+        // Set once the session's exit has been reported, while the start is still inside the
+        // spawn call: the order this test is about.
+        static EXITED: Mutex<bool> = Mutex::new(false);
+        static REPORTED: std::sync::Condvar = std::sync::Condvar::new();
+        fn exits_at_once(
+            _: &Path,
+            _: &SandboxPolicy,
+            events: Arc<dyn ServerEvents>,
+        ) -> Result<ServerProcess, String> {
+            // A real child that is gone by the time this returns: `ServerProcess::run` reads it
+            // and reports its end on threads of its own, as it does for the sandboxed host.
+            let shell = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".into());
+            let process = ServerProcess::spawn(
+                Path::new(&shell),
+                &["/c", "exit", "3"],
+                &std::env::temp_dir(),
+                events,
+            )?;
+            let mut exited = EXITED.lock().unwrap();
+            while !*exited {
+                exited = REPORTED.wait(exited).unwrap();
+            }
+            Ok(process)
+        }
+        struct Watch;
+        impl HostEvents for Watch {
+            fn message(&self, _: u32, _: String) {}
+            fn exit(&self, _: u32, _: Option<i32>, _: Option<String>) {
+                *EXITED.lock().unwrap() = true;
+                REPORTED.notify_all();
+            }
+        }
+        let sessions = ExtHostSessions::with_spawner(exits_at_once);
+        let authority = ServiceAuthority::new(Arc::new(ExtensionService::default()));
+        let error = sessions
+            .start(Path::new("C:/host.exe"), Arc::new(Watch), authority)
+            .unwrap_err();
+        assert!(error.starts_with("HostStopped:"), "{error}");
+        // Nothing of it is left: not handed out, not counted, not spoken to -- and nothing for
+        // `stop_all` to take (it drains the same list `running_hosts` counts).
+        assert!(sessions.live(1).is_err());
+        assert_eq!(sessions.running_hosts(), 0);
+        assert!(sessions.process_id(1).is_none());
+        assert!(sessions.send(1, "{}").is_err());
+        sessions.stop_all();
+        assert_eq!(sessions.running_hosts(), 0);
     }
 
     /// A sandbox that cannot be set up, a crash loop, a flood of messages: each recorded
