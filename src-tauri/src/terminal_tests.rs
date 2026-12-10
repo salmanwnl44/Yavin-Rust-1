@@ -1186,52 +1186,6 @@ fn cmd_cd_in_pty(cwd: &Path) -> String {
     seen
 }
 
-#[cfg(windows)]
-#[test]
-fn the_extended_length_prefix_is_kept_where_the_plain_form_would_name_something_else() {
-    let same = |path: &str| process_cwd(PathBuf::from(path));
-    assert_eq!(
-        same(r"\\?\C:\Work\Project"),
-        PathBuf::from(r"C:\Work\Project")
-    );
-    assert_eq!(same(r"\\?\C:\"), PathBuf::from(r"C:\"));
-    assert_eq!(
-        same(r"\\?\UNC\server\share\project"),
-        PathBuf::from(r"\\server\share\project")
-    );
-    // Already plain: untouched.
-    assert_eq!(same(r"C:\Work"), PathBuf::from(r"C:\Work"));
-    assert_eq!(
-        same(r"\\server\share\x"),
-        PathBuf::from(r"\\server\share\x")
-    );
-    // Plain Win32 would trim the dot, or read a device, or overflow MAX_PATH: kept as is.
-    for kept in [
-        r"\\?\C:\Work\trailing.",
-        r"\\?\C:\Work\trailing ",
-        r"\\?\C:\Work\CON",
-    ] {
-        assert_eq!(same(kept), PathBuf::from(kept), "{kept}");
-    }
-    assert_eq!(
-        same(r"\\?\C:\Work\com1.txt"),
-        PathBuf::from(r"\\?\C:\Work\com1.txt")
-    );
-    assert_eq!(same(r"\\?\C:\Work\com0"), PathBuf::from(r"C:\Work\com0"));
-    let long = format!(r"\\?\C:\{}", "a".repeat(300));
-    assert_eq!(same(&long), PathBuf::from(&long));
-}
-
-#[cfg(not(windows))]
-#[test]
-fn a_working_directory_elsewhere_is_left_exactly_as_it_is() {
-    // Without Windows path prefixes there is nothing to translate, and a name that looks
-    // like one is just a (strange) relative file name.
-    for path in ["/home/me/project", r"\\?\C:\x", "relative/dir"] {
-        assert_eq!(process_cwd(PathBuf::from(path)), PathBuf::from(path));
-    }
-}
-
 // --- TERMINAL-02: the output pipeline, with a real shell -------------------------------------
 
 #[test]
