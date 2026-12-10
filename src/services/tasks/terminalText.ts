@@ -16,11 +16,21 @@
  *   stream does not. Nothing here depends on the terminal's width.
  *
  * Deterministic and streaming: bytes may be split anywhere, including inside an escape
- * sequence, and the same text gives the same lines however it is split.
+ * sequence, and the same text gives the same lines however it is split. Not all of it is
+ * terminal output, either: a build log can carry a binary byte that opens an escape sequence
+ * nothing ever ends, so what is held for one is bounded as well as what is drawn.
  */
 
 /** A line longer than this is not a diagnostic; it is cut, not kept growing. */
 export const MAX_LINE = 8192;
+
+/**
+ * An escape sequence longer than this is not one. A stray `ESC ]` in binary or cat-ed output
+ * opens an OSC string that nothing in the rest of the output ends, and waiting for its
+ * terminator would hold every byte after it. Past this, its introducer is dropped and what
+ * follows is read as text: a binary byte costs one garbled line, not every later diagnostic.
+ */
+export const MAX_SEQUENCE = 4096;
 
 const ESC = "\u001b";
 const BEL = "\u0007";
@@ -29,19 +39,25 @@ export class TerminalText {
   /** The line being written, one cell per character. */
   private cells: string[] = [];
   private column = 0;
-  /** An escape sequence not yet complete, from a previous chunk. */
+  /** An escape sequence not yet complete, from a previous chunk, under {@link MAX_SEQUENCE}. */
   private pending = "";
   private readonly lines: string[] = [];
+  /** Characters handled, a held part counted again for each chunk it waits across. */
+  private work = 0;
 
   /** Output text, in order, split anywhere. Returns the lines it completed. */
   push(text: string): string[] {
     const input = this.pending + text;
+    // What was held is an unfinished sequence at the start of `input`, scanned once already:
+    // it is taken up where that scan stopped, not read again from its introducer.
+    const scanned = this.pending.length;
+    this.work += input.length;
     this.pending = "";
     let i = 0;
     while (i < input.length) {
       const char = input[i];
       if (char === ESC) {
-        const length = sequenceLength(input, i);
+        const length = sequenceLength(input, i, i === 0 ? scanned : 0);
         if (length === 0) {
           // Incomplete: wait for the rest.
           this.pending = input.slice(i);
@@ -69,6 +85,22 @@ export class TerminalText {
     return this.lines.splice(0);
   }
 
+  /**
+   * Text held for an escape sequence that has not ended yet, at most {@link MAX_SEQUENCE} of it
+   * -- for tests and diagnostics.
+   */
+  held(): number {
+    return this.pending.length;
+  }
+
+  /**
+   * Characters handled, held text counted again for each chunk it waits across -- for tests and
+   * diagnostics: it stays in proportion to the output, it does not grow with its square.
+   */
+  handled(): number {
+    return this.work;
+  }
+
   private write(char: string): void {
     if (this.column >= MAX_LINE) return;
     while (this.cells.length < this.column) this.cells.push(" ");
@@ -93,6 +125,7 @@ export class TerminalText {
     if (kind === "c") return this.endLine(); // RIS: the screen is reset
     if (kind === "E") return this.endLine(); // NEL
     if (kind !== "[") return; // ESC 7, ESC 8, ESC =, charset selection...
+    if (sequence.length === 2) return; // an introducer alone: a sequence too long to be one
     const final = sequence[sequence.length - 1];
     const body = sequence.slice(2, -1);
     if (/^[?>=!<]/.test(body)) return; // private modes (?25h, ?9001h...)
@@ -145,24 +178,34 @@ export class TerminalText {
 }
 
 /**
- * How long the escape sequence at `start` is, or 0 when the text ends before it does.
+ * How long the escape sequence at `start` is; 0 when the text ends before it does; 2, its
+ * introducer alone, when {@link MAX_SEQUENCE} characters go by without it ending, so that what
+ * follows is read as text. `scanned` is how much of it an earlier chunk scanned already: the
+ * scan takes up one character short of that, so an ESC that ended a chunk is read with what
+ * comes after it. Which of the three it is depends on the output alone, not on where the
+ * chunks fall.
+ *
  * CSI: `ESC [` parameters, intermediates, one final byte. OSC, DCS, APC, PM: up to BEL or
  * `ESC \`. Anything else: ESC and one character (plus one more for charset selection).
  */
-function sequenceLength(text: string, start: number): number {
+function sequenceLength(text: string, start: number, scanned = 0): number {
   const kind = text[start + 1];
   if (kind === undefined) return 0;
+  const from = Math.max(start + 2, start + scanned - 1);
+  const stop = Math.min(text.length, start + MAX_SEQUENCE);
+  // Stopped short of the text: there is more, and it does not belong to a sequence this long.
+  const tooLong = stop < text.length ? 2 : 0;
   if (kind === "[") {
-    for (let i = start + 2; i < text.length; i++) {
+    for (let i = from; i < stop; i++) {
       const code = text.charCodeAt(i);
       if (code >= 0x40 && code <= 0x7e) return i - start + 1; // the final byte
       if (code >= 0x20 && code <= 0x3f) continue; // parameters and intermediates
       return Math.max(2, i - start); // malformed: dropped up to what cannot belong to it
     }
-    return 0;
+    return tooLong;
   }
   if (kind === "]" || kind === "P" || kind === "_" || kind === "^") {
-    for (let i = start + 2; i < text.length; i++) {
+    for (let i = from; i < stop; i++) {
       if (text[i] === BEL) return i - start + 1;
       if (text[i] === ESC) {
         if (i + 1 >= text.length) return 0;
@@ -170,7 +213,7 @@ function sequenceLength(text: string, start: number): number {
         return text[i + 1] === "\\" ? i - start + 2 : i - start;
       }
     }
-    return 0;
+    return tooLong;
   }
   if (kind === "(" || kind === ")" || kind === "*" || kind === "+")
     return start + 2 < text.length ? 3 : 0;
