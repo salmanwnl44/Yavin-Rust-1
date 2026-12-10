@@ -52,5 +52,8 @@
     "oniguruma-parser": "0.12.2",
     "regex": "6.1.0",
     "regex-recursion": "6.0.2"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true
   }
 }
