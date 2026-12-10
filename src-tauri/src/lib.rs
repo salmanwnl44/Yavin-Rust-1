@@ -54,6 +54,7 @@ mod checkers;
 mod commands;
 mod config;
 mod dap;
+mod discard_copy;
 mod extension_dependencies;
 mod extension_diagnostics;
 mod extension_host;
@@ -89,6 +90,7 @@ mod workbench;
 use backups::{backup_clear, backup_list, backup_write};
 use checkers::{available_checkers, cancel_checker, run_checker, Checks};
 use dap::{dap_available_adapters, dap_send, dap_start, dap_stop, dap_stop_all, DapSessions};
+use discard_copy::{discard_copy_clear, discard_copy_restore, discard_copy_save};
 use extension_host::{
     ext_host_send, ext_host_start, ext_host_stop, ext_host_stop_all, ExtHostSessions,
 };
@@ -1110,6 +1112,9 @@ pub fn run() {
             backup_write,
             backup_list,
             backup_clear,
+            discard_copy_save,
+            discard_copy_restore,
+            discard_copy_clear,
             save_workspace_session,
             forget_workspace,
             run_checker,

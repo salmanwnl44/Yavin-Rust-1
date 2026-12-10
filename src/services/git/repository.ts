@@ -255,6 +255,25 @@ export class Repository {
   }
 
   /**
+   * Discard: the named files go back to what the index holds, byte for byte, and staged
+   * changes are left alone (GIT-04).
+   *
+   * Git does this, rather than the editor writing text it read back through a decode. A file
+   * committed in an encoding that is not UTF-8 lost its bytes to that decode -- every byte
+   * that is not valid UTF-8 reached the disk as a replacement character -- and a file too
+   * large for the text reader, or holding a NUL, could not be discarded at all. What makes it
+   * undoable is a copy of the working-tree bytes, taken natively before this runs.
+   *
+   * The files are always named: the allow-list refuses the whole-tree form, which would
+   * discard every unstaged change in the repository.
+   */
+  async discardWorktree(absolutePaths: readonly string[]): Promise<string> {
+    const paths = absolutePaths.map((path) => relativeToRoot(this.root, path));
+    if (!paths.length) throw new Error("Nothing to discard.");
+    return this.run(["restore", "--worktree", "--", ...paths]);
+  }
+
+  /**
    * One side of a conflicted file, for "Accept Ours"/"Accept Theirs": stage 2 is the current
    * branch's version, stage 3 is the incoming one.
    *

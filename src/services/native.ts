@@ -308,6 +308,15 @@ interface Commands {
   backup_write: { args: { backup: BackupRecord }; result: void };
   backup_list: { args: { workspace: string }; result: BackupRecord[] };
   backup_clear: { args: { workspace: string; key: string }; result: void };
+  /**
+   * Discard (GIT-04): a copy of a file's working-tree bytes, kept until the next discard, so
+   * "Undo last discard" puts back exactly what was there. Bytes, because Git restores bytes --
+   * a file committed in an encoding that is not UTF-8 did not survive a text round trip. The
+   * token names the copy, and a copy goes back only to the path whose token it is.
+   */
+  discard_copy_save: { args: { path: string }; result: string };
+  discard_copy_restore: { args: { path: string; token: string }; result: void };
+  discard_copy_clear: { args: undefined; result: void };
   save_file_dialog: { args: { defaultName?: string }; result: string | null };
   /** Resolves to the operation's id, which the watcher credits the write to (Module 03). */
   write_file_guarded: {

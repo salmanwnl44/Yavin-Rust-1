@@ -95,6 +95,8 @@ async function panel(page: Page, scenario: Partial<Scenario> = {}) {
               case "add":
                 return "stage";
               case "restore":
+                // `--worktree` restores the file itself (Discard); `--staged` unstages.
+                return argv.includes("--worktree") ? "discard" : "unstage";
               case "rm":
                 return "unstage";
               case "commit":
@@ -122,6 +124,15 @@ async function panel(page: Page, scenario: Partial<Scenario> = {}) {
             // A force delete (-D) always succeeds in this mock even if a plain -d
             // was set up to fail (Git's own two-tier safety, not something this
             // scenario needs a second, separate failure map to express).
+            // A discard that Git cannot do for one file: named by path, like a real failure
+            // (a file held open, or read-only), so a partial Discard All can be tested.
+            if (action === "discard") {
+              const failing =
+                (window as unknown as { __failDiscard?: string[] }).__failDiscard ?? [];
+              const named = argvForFailure.slice(argvForFailure.indexOf("--") + 1);
+              if (named.some((path) => failing.includes(`/work/${path}`)))
+                throw "Permission denied";
+            }
             const forcedBranchDelete = action === "deleteBranch" && argvForFailure.includes("-D");
             const failure = action && !forcedBranchDelete ? state.fail[action] : undefined;
             if (failure) throw failure;
@@ -167,6 +178,18 @@ async function panel(page: Page, scenario: Partial<Scenario> = {}) {
             }
             return null;
           }
+          // Discard keeps a native copy of the file's bytes so it can be undone (GIT-04).
+          if (command === "discard_copy_save") {
+            const w = window as unknown as { __copies?: string[] };
+            (w.__copies ??= []).push(args.path as string);
+            return `token-for-${args.path as string}`;
+          }
+          if (command === "discard_copy_restore") {
+            const w = window as unknown as { __restored?: string[] };
+            (w.__restored ??= []).push(args.path as string);
+            return null;
+          }
+          if (command === "discard_copy_clear") return null;
           if (command === "write_file_guarded") {
             const w = window as unknown as { __writes?: string[]; __failWrite?: string[] };
             (w.__writes ??= []).push(args.path as string);
@@ -1076,8 +1099,23 @@ test("the diff's close button does not advertise an Escape shortcut it does not 
 
 // ---- Discard All --------------------------------------------------------------------------
 
-async function writtenPaths(page: Page) {
-  return page.evaluate(() => (window as unknown as { __writes?: string[] }).__writes ?? []);
+/** The files a discard asked Git to restore: the paths after `--` of every `restore --worktree`. */
+async function discardedPaths(page: Page) {
+  return page.evaluate(() =>
+    (
+      window as unknown as { __calls: { action: string | null; args: { args?: string[] } }[] }
+    ).__calls
+      .filter((call) => call.action === "discard")
+      .flatMap((call) => {
+        const argv = call.args.args ?? [];
+        return argv.slice(argv.indexOf("--") + 1);
+      }),
+  );
+}
+
+/** The files a copy was kept of before discarding, which is what Undo puts back. */
+async function copiedPaths(page: Page) {
+  return page.evaluate(() => (window as unknown as { __copies?: string[] }).__copies ?? []);
 }
 
 /** Accepts (or dismisses) the next confirm and records what it said. */
@@ -1099,7 +1137,9 @@ test("Discard All restores every modified file, says so, and offers Undo", async
   expect(said[0]).toContain("2 modified files");
   expect(said[0]).toContain("Staged changes are kept");
   expect(said[0]).not.toContain("will not be touched"); // nothing is being left out here
-  expect((await writtenPaths(page)).sort()).toEqual(["/work/a.ts", "/work/b.ts"]);
+  expect((await discardedPaths(page)).sort()).toEqual(["a.ts", "b.ts"]);
+  // And a copy of each was kept first, which is what Undo puts back.
+  expect((await copiedPaths(page)).sort()).toEqual(["/work/a.ts", "/work/b.ts"]);
   await expect(region.getByText("Undo last discard")).toBeVisible();
 });
 
@@ -1117,7 +1157,7 @@ test("Discard All names what it will not touch, and leaves those files alone", a
   await expect(region.getByRole("status")).toContainText("4 other files were not touched.");
   expect(said[0]).toContain("1 modified file?");
   expect(said[0]).toContain("4 other files (untracked, deleted, staged-only or in conflict)");
-  expect(await writtenPaths(page)).toEqual(["/work/a.ts"]);
+  expect(await discardedPaths(page)).toEqual(["a.ts"]);
 });
 
 test("Discard All is off, with the reason, when nothing is eligible", async ({ page }) => {
@@ -1125,14 +1165,14 @@ test("Discard All is off, with the reason, when nothing is eligible", async ({ p
   const discard = region.getByRole("button", { name: "Discard All Changes" });
   await expect(discard).toBeDisabled();
   await expect(discard).toHaveAttribute("title", /Nothing to discard.*modified tracked files only/);
-  expect(await writtenPaths(page)).toEqual([]);
+  expect(await discardedPaths(page)).toEqual([]);
 });
 
 test("declining the Discard All confirmation changes nothing", async ({ page }) => {
   const region = await panel(page, { status: " M a.ts\0 M b.ts\0" });
   answerConfirm(page, false);
   await region.getByRole("button", { name: "Discard All Changes" }).click();
-  expect(await writtenPaths(page)).toEqual([]);
+  expect(await discardedPaths(page)).toEqual([]);
   await expect(region.getByText("Undo last discard")).toHaveCount(0);
 });
 
@@ -1141,7 +1181,7 @@ test("a partly failed Discard All says how many files were restored, why the res
 }) => {
   const region = await panel(page, { status: " M a.ts\0 M b.ts\0 M c.ts\0" });
   await page.evaluate(() => {
-    (window as unknown as { __failWrite: string[] }).__failWrite = ["/work/b.ts"];
+    (window as unknown as { __failDiscard: string[] }).__failDiscard = ["/work/b.ts"];
   });
   answerConfirm(page, true);
   await region.getByRole("button", { name: "Discard All Changes" }).click();
@@ -1160,7 +1200,7 @@ test("a Discard All where every file fails reports the failure and offers no Und
 }) => {
   const region = await panel(page, { status: " M a.ts\0 M b.ts\0" });
   await page.evaluate(() => {
-    (window as unknown as { __failWrite: string[] }).__failWrite = ["/work/a.ts", "/work/b.ts"];
+    (window as unknown as { __failDiscard: string[] }).__failDiscard = ["/work/a.ts", "/work/b.ts"];
   });
   answerConfirm(page, true);
   await region.getByRole("button", { name: "Discard All Changes" }).click();
