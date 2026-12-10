@@ -2751,6 +2751,15 @@ export default function App() {
     run(async () => {
       if (activeDocument) await documents.keepLocal(activeDocument.key);
     });
+  /** Whether `path` is a file the open folder does not contain (ED-2). No folder: everything. */
+  const outsideWorkspace = (path: string | null | undefined) => {
+    if (!path) return false;
+    const root = workspacePath.replace(/[\\/]+$/, "");
+    if (!root) return true;
+    const same = (a: string) => (navigator.platform.startsWith("Win") ? a.toLowerCase() : a);
+    const inside = `${same(root)}/`;
+    return !same(path.replace(/\\/g, "/")).startsWith(inside);
+  };
   /** What the editor says about the document in front, from the document's own state. */
   const notice = ((): DocumentNotice | undefined => {
     const doc = activeDocument;
@@ -2799,7 +2808,12 @@ export default function App() {
     if (doc.readOnly && !editAnyway.has(doc.id))
       return {
         tone: "info",
-        text: "This file is read-only on disk. Saving it here would fail; Save As keeps a copy.",
+        // A file outside the open folder is read-only because Yavin has no permission to write
+        // it, not because the file system marked it so: Go to Definition into a dependency
+        // opens one, and saying "on disk" about it would be false (ED-2).
+        text: outsideWorkspace(doc.path)
+          ? "This file is outside the folder you opened, so it is read-only here. Save As keeps a copy."
+          : "This file is read-only on disk. Saving it here would fail; Save As keeps a copy.",
         actions: [
           {
             label: "Edit Anyway",
