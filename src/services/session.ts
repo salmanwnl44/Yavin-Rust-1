@@ -206,12 +206,20 @@ export const windowSessions = createSessionCoordinator({
   },
 });
 
-// The window closing is the one moment the debounce would lose a change that matters --
-// `pagehide` fires for a closing webview where `beforeunload` is not guaranteed to.
-if (typeof window !== "undefined") {
-  window.addEventListener("pagehide", () => {
+// The window going away is the one moment the debounce would lose a change that matters, and
+// an event handler cannot wait for the write it starts (ED-10): so the session is written at
+// the first sign the window is leaving rather than only at the last. `visibilitychange` to
+// hidden comes while the page is still live, which is what gives that write time to reach the
+// native side; `pagehide` is the last word for a webview already being torn down, where
+// `beforeunload` is not guaranteed to fire at all.
+if (typeof window !== "undefined" && typeof document !== "undefined") {
+  const save = () => {
     // The cursor and scroll move without marking anything: taken now, as the window goes.
     windowSessions.current()?.markDirty();
     void windowSessions.flush();
+  };
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") save();
   });
+  window.addEventListener("pagehide", save);
 }

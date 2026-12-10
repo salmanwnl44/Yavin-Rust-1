@@ -331,12 +331,22 @@ export function createSessionCoordinator(options: SessionCoordinatorOptions) {
         if (state !== "active" && state !== "saving") return;
         if (!timer) timer = setTimeout(() => void write(), delay);
       },
-      flush: () => write(),
+      async flush() {
+        await write();
+        // Twice over (ED-10): a save already on its way when the flush arrived left what came
+        // after it waiting on the debounce, and a window being closed never lives long enough
+        // to reach that. The second call writes it, or waits on the first, and the flush does
+        // not resolve with anything of the session still pending.
+        await write();
+      },
       async dispose() {
         if (state === "disposing" || state === "disposed") return writing;
         // Only a session that finished restoring has a state worth keeping.
         const keep = state === "active" || state === "saving";
-        if (!keep) dirty = false;
+        // Its record is taken afresh rather than only when something asked for a save (ED-10):
+        // the cursor and the scroll positions move without marking the session dirty, so
+        // leaving a folder with nothing else pending used to forget where the editors were.
+        dirty = keep;
         move("disposing");
         if (current === handle) current = null;
         await write();
