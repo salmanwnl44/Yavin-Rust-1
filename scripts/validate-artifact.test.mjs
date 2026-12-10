@@ -37,6 +37,22 @@ test("the end-to-end installer cannot be taken for the one that ships", () => {
   assert.ok(e2e.mainBinaryName && e2e.mainBinaryName !== production.mainBinaryName);
 });
 
+test("the bundle the configuration asks for is the one the release builds", () => {
+  const conf = (name) => JSON.parse(readFileSync(new URL(name, import.meta.url), "utf8"));
+  const production = conf("../src-tauri/tauri.conf.json");
+  const e2e = mergeConfig(production, conf("../src-tauri/tauri.e2e.conf.json"));
+  // Windows is the supported platform and an MSI is what ships: the validator looks for one,
+  // the release job builds one, and the configuration says so rather than "all", which would
+  // name bundle kinds nothing here produces or checks.
+  assert.deepEqual(production.bundle.targets, ["msi"]);
+  assert.deepEqual(e2e.bundle.targets, ["msi"]);
+  const ci = readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8");
+  assert.ok(
+    ci.includes("tauri build --bundles msi"),
+    "the release job builds the bundle the configuration names",
+  );
+});
+
 test("missingResources flags an absent file, an empty glob folder, and a host that is only the placeholder", () => {
   const dir = mkdtempSync(join(tmpdir(), "yavin-res-"));
   try {
