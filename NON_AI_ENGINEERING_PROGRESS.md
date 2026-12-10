@@ -1,6 +1,6 @@
 # Yavin — Non-AI Engineering Progress
 
-Continuous engineering log for Yavin's desktop IDE quality (AI/LLM functionality explicitly out of scope). Each entry records a concrete, verified change. Completed entries are not rewritten.
+Continuous engineering log for Yavin's desktop IDE quality (AI/LLM functionality explicitly out of scope). Each entry records a concrete, verified change. Completed entries are not rewritten: every figure in an entry -- a test count, a timing, a pass or fail -- is what that entry's own verification run produced, not a claim about the tree today. For what passes now, run the suites; for what is known broken now, read the open issues.
 
 - Branch: `main` · started: 2026-11-05
 - Rules in force: no commits/push; no `git add .`/reset/clean/stash/restore; protected search license files untouched; C2 registry stays empty; no test-only profiles in production; E6 not begun; no AI features.

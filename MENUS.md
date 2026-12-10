@@ -1,5 +1,14 @@
 # Menu implementation plan
 
+> **Historical.** This plan was written before the menus were built, and its description of the
+> "current" product -- title-bar labels with no handlers, Explorer menus without keyboard
+> support, quick open listing only files, additional terminals disabled -- no longer holds. The
+> menus, their labels, shortcuts, enabled and checked state and handlers are one list in
+> `src/services/commands.ts` (`menuNames` and the commands under it), which is also what the
+> command palette shows; the AI panel's entry is there only when that unfinished panel is
+> asked for (ED-13). Read that list for what the menus are; this file records how they were
+> planned.
+
 Read `../GEMINI.md` before planning. Scope: the eight existing application menus, Explorer context menus, and searchable commands. Keep application logic in TypeScript and reuse native filesystem validation.
 
 ## Audit and plan review
