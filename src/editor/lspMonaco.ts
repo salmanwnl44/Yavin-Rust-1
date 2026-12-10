@@ -1266,15 +1266,20 @@ export function installLanguageFeatures(init: {
     // `window.open` and anything else to the window's location, so this claims them all: a web
     // address goes to the native launcher, which validates it, and a file opens as a document
     // opens. Anything else -- `mailto:`, `command:`, a scheme nobody has heard of -- is claimed
-    // and does nothing, rather than being handed to the web view.
+    // and not followed; a click that does nothing says why, rather than leaving someone
+    // wondering whether they missed.
     monaco.editor.registerLinkOpener({
       open(resource) {
-        if (resource.scheme === "https" || resource.scheme === "http")
+        if (resource.scheme === "https" || resource.scheme === "http") {
           installed?.host.openExternal(resource.toString());
-        else {
-          const path = resource.scheme === "file" ? lspPath(resource.toString()) : null;
-          if (path) installed?.host.openLocation(path);
+          return true;
         }
+        const path = resource.scheme === "file" ? lspPath(resource.toString()) : null;
+        if (path) installed?.host.openLocation(path);
+        else
+          installed?.host.report(
+            `Yavin does not open ${resource.scheme}: links (${resource.toString().slice(0, 120)}).`,
+          );
         return true;
       },
     }),
