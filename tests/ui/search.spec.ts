@@ -15,9 +15,11 @@ async function desktop(
   page: Page,
   files: Record<string, string>,
   other: Record<string, string> = {},
+  /** Files the native side reports read-only (`is_read_only`), as a locked file is. */
+  readOnly: string[] = [],
 ) {
   await page.addInitScript(
-    ({ initial, others, ripgrep }) => {
+    ({ initial, others, ripgrep, locked }) => {
       const search = new Function(`return (${ripgrep})`)() as (
         disk: Record<string, string>,
         options: Record<string, unknown>,
@@ -68,6 +70,7 @@ async function desktop(
                   .map((file) => ({ path: file, name: file.split("\\").pop(), is_dir: false })),
               };
             }
+            if (command === "is_read_only") return locked.some((file) => norm(file) === norm(path));
             if (command === "read_file_content") {
               const key = find(path);
               if (!key) throw "The system cannot find the file specified.";
@@ -96,7 +99,7 @@ async function desktop(
         __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener: () => {} },
       });
     },
-    { initial: files, others: other, ripgrep: fakeRipgrep.toString() },
+    { initial: files, others: other, ripgrep: fakeRipgrep.toString(), locked: readOnly },
   );
   await page.goto("/");
   await expect(page.getByText("work", { exact: true }).first()).toBeVisible();
@@ -220,6 +223,49 @@ test("Replace All in an open CRLF document edits the editor's text, not a stale 
   expect((await disk(page))["C:\\work\\b.ts"]).toBe(FILES["C:\\work\\b.ts"]);
   await page.getByRole("button", { name: /Undo last replacement/ }).click();
   await expect.poll(() => editorText(page)).toBe("one\ntwo needle\n");
+});
+
+test("ED-3.2 a result on line 1 of a file with a byte order mark replaces, mark and all", async ({
+  page,
+}) => {
+  // `--encoding utf-8` hides the mark from ripgrep's line 1, so the result's offsets count from
+  // the first real character while the file's own text still begins with the mark.
+  const mark = String.fromCharCode(0xfeff);
+  await desktop(page, { "C:\\work\\d.ts": `${mark}let needle = 1;\nlet needle = 2;\n` });
+  await page.keyboard.press("Control+Shift+h");
+  await searchFor(page, "needle");
+  await expect(status(page)).toHaveText("2 matches in 1 files");
+  await page.getByRole("textbox", { name: "Workspace replacement" }).fill("pin");
+  await page.getByTitle("Preview Replacements").click();
+  await page.getByRole("button", { name: "Apply 1 reviewed files" }).click();
+  await expect(status(page)).toContainText("1 files updated");
+  await expect(status(page)).not.toContainText("stale");
+  expect((await disk(page))["C:\\work\\d.ts"]).toBe(`${mark}let pin = 1;\nlet pin = 2;\n`);
+});
+
+test("ED-3.1 Replace All skips a read-only file, names it, and leaves its document clean", async ({
+  page,
+}) => {
+  await desktop(page, FILES, { "C:\\work\\locked.ts": "a needle b\n" }, ["C:\\work\\locked.ts"]);
+  // Open the read-only file: today its document was edited and left dirty with a save that
+  // could never succeed.
+  await page.getByLabel("locked.ts", { exact: true }).click();
+  await expect(
+    page.locator('[role="tab"][aria-controls="editor-panel"][aria-selected="true"]'),
+  ).toContainText("locked.ts");
+  await page.keyboard.press("Control+Shift+h");
+  await searchFor(page, "needle");
+  await expect(status(page)).toHaveText("3 matches in 3 files");
+  await page.getByRole("textbox", { name: "Workspace replacement" }).fill("pin");
+  page.once("dialog", (dialog) => void dialog.accept());
+  await page.getByTitle("Replace All in Selection").click();
+  await expect(status(page)).toContainText("2 files updated");
+  await expect(status(page)).toContainText("1 file skipped (read-only): locked.ts");
+  // The read-only document is untouched: no edit, nothing unsaved, and the file as it was.
+  await expect.poll(() => editorText(page)).toBe("a needle b\n");
+  await expect(page.getByTitle("Unsaved changes (Ctrl+S to save)")).toHaveCount(0);
+  expect((await disk(page))["C:\\work\\locked.ts"]).toBe("a needle b\n");
+  expect((await disk(page))["C:\\work\\a.ts"]).toBe("const a = 1;\nlet pin = 2;\n");
 });
 
 test("WS8 regex Replace expands capture groups in the preview and the written file", async ({

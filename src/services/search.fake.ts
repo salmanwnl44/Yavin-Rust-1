@@ -62,7 +62,10 @@ export function fakeRipgrep(
   const encoder = new TextEncoder();
   const records: string[] = [];
   const scan = (text: string, path: { text: string } | undefined) => {
-    const lines = text.split(/(?<=\n)/);
+    // As `--encoding utf-8` does (ED-3.2): a leading byte order mark is dropped before
+    // anything is reported, so line 1 comes back without it and its offsets count from the
+    // first real character. Pinned against the bundled binary in `search.test.ts`.
+    const lines = (text.charCodeAt(0) === 0xfeff ? text.slice(1) : text).split(/(?<=\n)/);
     lines.forEach((line, index) => {
       const submatches = [...line.replace(/\r?\n$/, "").matchAll(pattern)].map((match) => ({
         match: { text: match[0] },

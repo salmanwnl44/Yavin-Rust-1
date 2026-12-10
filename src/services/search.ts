@@ -56,7 +56,11 @@ export function describeSearchResult(result: SearchResult): string {
   ].filter(Boolean);
   return `${result.hits.length} matches in ${files} files${notes.length ? ` (${notes.join("; ")})` : ""}`;
 }
-const decoder = new TextDecoder("utf-8", { fatal: true });
+// `ignoreBOM` keeps a leading U+FEFF in the decoded text instead of dropping it (ED-3.2):
+// `byteToColumn` decodes the start of a reported line to count characters, and a mark silently
+// swallowed there made every column on that line one too small -- the splice then ate the
+// character before the match.
+const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const encoder = new TextEncoder();
 
 /** Joins a ripgrep path (relative to `folder`) onto the folder with forward slashes. */
@@ -299,14 +303,33 @@ function lineBody(text: string): string {
 }
 
 /**
+ * A file's byte order mark split off its first line (ED-3.2). ripgrep reads with `--encoding
+ * utf-8`, which drops a leading U+FEFF before it reports anything: the line 1 it reports -- and
+ * every offset into it -- is a character short of line 1 of the file's own text. The mark
+ * belongs to the file, not to the line, so it is taken off here, once, where the search's view
+ * of a file meets ours; every offset below then counts in the same text ripgrep searched, and
+ * the mark is put back exactly as it was found.
+ */
+function withoutMark(content: string): { mark: string; body: string } {
+  return content.charCodeAt(0) === 0xfeff
+    ? { mark: content.slice(0, 1), body: content.slice(1) }
+    : { mark: "", body: content };
+}
+
+/**
  * Where a hit is in a document's text (always `\n` line endings), or null when that line no
  * longer reads as it did. A hit found on disk in a CRLF file carries its `\r\n`.
  */
 export function hitOffset(content: string, hit: SearchHit): number | null {
-  const lines = content.split("\n");
+  const { mark, body } = withoutMark(content);
+  const lines = body.split("\n");
   const line = lines[hit.line - 1];
   if (line === undefined || lineBody(line) !== lineBody(hit.text)) return null;
-  return lines.slice(0, hit.line - 1).reduce((n, line) => n + line.length + 1, 0) + hit.start;
+  return (
+    mark.length +
+    lines.slice(0, hit.line - 1).reduce((n, line) => n + line.length + 1, 0) +
+    hit.start
+  );
 }
 
 /**
@@ -322,7 +345,9 @@ export function replaceHitsWith(
   hits: SearchHit[],
   replacementFor: (matchedText: string, hit: SearchHit) => string,
 ): string {
-  const lines = content.split("\n");
+  const { mark, body } = withoutMark(content);
+  let text = body;
+  const lines = text.split("\n");
   const offsets = [0];
   for (let i = 0; i < lines.length - 1; i++) offsets.push(offsets[i] + lines[i].length + 1);
   const ranges = hits
@@ -334,19 +359,17 @@ export function replaceHitsWith(
         throw new Error("Search results are stale. Search again before replacing.");
       const start = offsets[hit.line - 1] + hit.start;
       const end = offsets[hit.line - 1] + hit.end;
-      return { start, end, matched: content.slice(start, end), hit };
+      return { start, end, matched: text.slice(start, end), hit };
     })
     .sort((a, b) => b.start - a.start);
-  let previous = content.length + 1;
+  let previous = text.length + 1;
   for (const range of ranges) {
     if (range.end > previous) throw new Error("Overlapping search matches");
-    content =
-      content.slice(0, range.start) +
-      replacementFor(range.matched, range.hit) +
-      content.slice(range.end);
+    text =
+      text.slice(0, range.start) + replacementFor(range.matched, range.hit) + text.slice(range.end);
     previous = range.start;
   }
-  return content;
+  return mark + text;
 }
 
 /** Apply a single literal replacement string across a content's hits. */
@@ -517,4 +540,35 @@ export async function prepareReplacer(
     groups.groups = { ...match.names };
     return expandReplacement(replacement, groups);
   };
+}
+
+/**
+ * ED-3.1: which of the files a replace is about to rewrite may be rewritten, and which are
+ * marked read-only on disk. Replacing in a read-only file cannot end well -- an open document
+ * is left dirty with a save that will be refused, a closed one fails its guarded write -- so
+ * those files are left out of the replace entirely and reported, rather than attempted.
+ *
+ * `readOnly` is the native check (`is_read_only`, the same one the Document Model opens files
+ * with). A probe that cannot answer never blocks a replace: the write itself decides then, as
+ * it did before.
+ */
+export async function withoutReadOnlyFiles(
+  paths: Iterable<string>,
+  readOnly: (path: string) => Promise<boolean>,
+): Promise<{ allowed: string[]; skipped: string[] }> {
+  const files = [...paths];
+  const locked = await Promise.all(files.map((path) => readOnly(path).then(Boolean, () => false)));
+  return {
+    allowed: files.filter((_, index) => !locked[index]),
+    skipped: files.filter((_, index) => locked[index]),
+  };
+}
+
+/** How many files a replace left alone, and which -- for the line the panel reports. */
+export function describeSkippedFiles(names: readonly string[]): string {
+  if (!names.length) return "";
+  const shown = names.slice(0, 3);
+  const rest = names.length - shown.length;
+  const list = rest ? `${shown.join(", ")} and ${rest} more` : shown.join(", ");
+  return `${names.length} ${names.length === 1 ? "file" : "files"} skipped (read-only): ${list}.`;
 }

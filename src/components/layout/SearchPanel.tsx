@@ -5,8 +5,10 @@ import {
   prepareReplacer,
   type CaptureLookup,
   describeSearchResult,
+  describeSkippedFiles,
   replaceHitsWith,
   searchWorkspace,
+  withoutReadOnlyFiles,
 } from "../../services/search";
 import { workspaces } from "../../services/workspaces";
 import type { SearchHit, SearchResult } from "../../services/search";
@@ -29,6 +31,14 @@ import {
   SearchIcon,
   UndoIcon,
 } from "../ui/Icons";
+
+/**
+ * Whether the native side marks a file read-only (ED-3.1) -- the same check the Document Model
+ * opens a file with. A file that cannot be written is left out of a replace rather than edited
+ * into a document whose save will be refused; a check that cannot answer leaves it in.
+ */
+const readOnlyOf = (path: string): Promise<boolean> =>
+  native("is_read_only", { path }).then(Boolean, () => false);
 
 export interface Replacement {
   path: string;
@@ -304,10 +314,30 @@ export function SearchPanel({
     onOpen(hit);
   };
 
+  /**
+   * The selected hits a replace may actually write, with the read-only files among them left
+   * out (ED-3.1) and named for the report.
+   */
+  const writableHits = async () => {
+    const selectedHits = result.hits.filter((h) => selected.has(hitId(h)));
+    const { allowed, skipped } = await withoutReadOnlyFiles(
+      new Set(selectedHits.map((h) => h.path)),
+      readOnlyOf,
+    );
+    const writable = new Set(allowed);
+    return {
+      chosen: selectedHits.filter((h) => writable.has(h.path)),
+      files: allowed,
+      skipped: describeSkippedFiles(
+        skipped.map((path) => relativeTo(workspace, path) ?? path.split(/[\\/]/).pop() ?? path),
+      ),
+    };
+  };
+
   const makePreview = async () => {
     setWriting(true);
     try {
-      const chosen = result.hits.filter((h) => selected.has(hitId(h)));
+      const { chosen, files, skipped } = await writableHits();
       const replace = await prepareReplacer(
         { regex, caseSensitive, query },
         replacement,
@@ -316,7 +346,7 @@ export function SearchPanel({
       );
       const changes: Replacement[] = [];
       let bytes = 0;
-      for (const path of new Set(chosen.map((h) => h.path))) {
+      for (const path of files) {
         const before = await read(path);
         const after = replaceHitsWith(
           before,
@@ -330,11 +360,18 @@ export function SearchPanel({
       }
       setPreview(changes);
       setStatus(
-        changes.length
-          ? `Review replacement in ${changes.length} files. ${
-              regex ? "Capture groups ($1, $<name>) are expanded." : "Replacement text is literal."
-            }`
-          : "No changes to apply",
+        [
+          changes.length
+            ? `Review replacement in ${changes.length} files. ${
+                regex
+                  ? "Capture groups ($1, $<name>) are expanded."
+                  : "Replacement text is literal."
+              }`
+            : "No changes to apply",
+          skipped,
+        ]
+          .filter(Boolean)
+          .join(" "),
       );
     } catch (error) {
       setStatus(error instanceof Error ? error.message : String(error));
@@ -343,7 +380,7 @@ export function SearchPanel({
     }
   };
 
-  const write = async (changes: Replacement[], recovering = false) => {
+  const write = async (changes: Replacement[], recovering = false, skipped = "") => {
     setWriting(true);
     try {
       const outcome = await apply(changes);
@@ -356,7 +393,7 @@ export function SearchPanel({
       );
       setPreview([]);
       setStatus(
-        `${outcome.applied.length} files ${recovering ? "restored" : "updated"}. ${outcome.errors.join(" ")}`,
+        `${outcome.applied.length} files ${recovering ? "restored" : "updated"}. ${[skipped, ...outcome.errors].filter(Boolean).join(" ")}`,
       );
       setResult({ ...EMPTY_RESULT, warning: "Search again to refresh results." });
     } catch (error) {
@@ -367,18 +404,22 @@ export function SearchPanel({
   };
 
   const replaceAllDirectly = async () => {
-    const chosen = result.hits.filter((h) => selected.has(hitId(h)));
-    if (!chosen.length) return;
-    const fileCount = new Set(chosen.map((h) => h.path)).size;
-    if (
-      !window.confirm(
-        `Replace ${chosen.length} occurrences across ${fileCount} files with "${replacement}"?`,
-      )
-    )
-      return;
-
+    if (!result.hits.some((h) => selected.has(hitId(h)))) return;
     setWriting(true);
     try {
+      // The read-only files are found before the question is asked, so the count confirmed is
+      // the count that will be written.
+      const { chosen, files, skipped } = await writableHits();
+      if (!chosen.length) {
+        setStatus(skipped || "No changes to apply");
+        return;
+      }
+      if (
+        !window.confirm(
+          `Replace ${chosen.length} occurrences across ${files.length} files with "${replacement}"?`,
+        )
+      )
+        return;
       const replace = await prepareReplacer(
         { regex, caseSensitive, query },
         replacement,
@@ -387,7 +428,7 @@ export function SearchPanel({
       );
       const changes: Replacement[] = [];
       let bytes = 0;
-      for (const path of new Set(chosen.map((h) => h.path))) {
+      for (const path of files) {
         const before = await read(path);
         const after = replaceHitsWith(
           before,
@@ -399,7 +440,7 @@ export function SearchPanel({
           throw new Error("Replacement exceeds 20 MB. Select fewer files.");
         if (before !== after) changes.push({ path, before, after });
       }
-      await write(changes);
+      await write(changes, false, skipped);
     } catch (error) {
       setStatus(String(error));
     } finally {
