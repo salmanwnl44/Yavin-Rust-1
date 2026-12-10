@@ -263,6 +263,7 @@ pub mod dpapi {
         BCryptGenRandom, CryptProtectData, CryptUnprotectData, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
         CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     };
+    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH};
 
     /// What DPAPI mixes in besides the user's keys: a blob for another purpose does not unwrap.
     const ENTROPY: &[u8] = b"Yavin.ExtensionTrust.v1";
@@ -311,7 +312,9 @@ pub mod dpapi {
         Ok(take(out))
     }
 
-    pub fn unprotect(sealed: &[u8]) -> Result<Vec<u8>, String> {
+    /// Unwraps what `protect` sealed, with the code the call failed with: that code says
+    /// whether the bytes are wrong or the service could not answer.
+    pub fn unprotect(sealed: &[u8]) -> Result<Vec<u8>, (String, Option<i32>)> {
         let input = blob(sealed);
         let entropy = blob(ENTROPY);
         let mut out = CRYPT_INTEGER_BLOB {
@@ -331,10 +334,9 @@ pub mod dpapi {
             )
         };
         if ok == 0 {
-            return Err(format!(
-                "the key could not be unwrapped ({})",
-                std::io::Error::last_os_error()
-            ));
+            let failed = std::io::Error::last_os_error();
+            let code = failed.raw_os_error();
+            return Err((format!("the key could not be unwrapped ({failed})"), code));
         }
         Ok(take(out))
     }
@@ -356,28 +358,192 @@ pub mod dpapi {
         Ok(bytes)
     }
 
-    fn read(file: &Path) -> Result<Option<TrustKey>, String> {
-        let sealed = match fs::read(file) {
+    /// Why a key could not be read, which decides what may be done about it (EXT-9).
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum KeyProblem {
+        /// There is no key file yet: one may be made.
+        Missing,
+        /// The file is there but could not be read or unwrapped this time, and may read next
+        /// time: something else holds it, or the service that unwraps it is not answering. The
+        /// file is left exactly as it is -- the key is simply not available in this session.
+        Transient(String),
+        /// The bytes were read in full and are not a key of this user's: the file itself is
+        /// damaged, and reading it again will not change that.
+        Damaged(String),
+    }
+
+    impl KeyProblem {
+        fn why(&self) -> String {
+            match self {
+                KeyProblem::Missing => "there is no key file".into(),
+                KeyProblem::Transient(why) | KeyProblem::Damaged(why) => why.clone(),
+            }
+        }
+    }
+
+    /// Whether a failure to open or read the file is one that may pass. Sharing violations, a
+    /// lock held by something that scans files, a denial while another process has the file
+    /// open, and interrupted reads all pass on their own.
+    fn transient_io(e: &std::io::Error) -> bool {
+        use std::io::ErrorKind::*;
+        matches!(
+            e.kind(),
+            PermissionDenied | Interrupted | WouldBlock | TimedOut | ResourceBusy | Unsupported
+        ) || matches!(e.raw_os_error(), Some(32) | Some(33) | Some(1224))
+    }
+
+    /// Whether DPAPI's refusal means the bytes are not a key of this user's -- the file itself
+    /// is wrong -- or that it could not answer right now. A malformed blob comes back as
+    /// `ERROR_INVALID_PARAMETER`, one that fails its own integrity check as
+    /// `ERROR_INVALID_DATA` or `NTE_BAD_DATA`, and a file read short as `ERROR_FILE_CORRUPT`.
+    /// Everything else -- a key set that is not loaded, a profile that is not, a service that
+    /// is not answering -- says nothing about the bytes and may pass (EXT-9).
+    fn damaged_dpapi(code: Option<i32>) -> bool {
+        matches!(code, Some(13) | Some(87) | Some(1392) | Some(-2146893819))
+    }
+
+    fn read(file: &Path) -> Result<TrustKey, KeyProblem> {
+        read_with(|at| fs::read(at), file)
+    }
+
+    /// `read`, with the file's bytes from `load`, so a test can make reading fail the way the
+    /// file system does.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn read_with(
+        load: impl Fn(&Path) -> std::io::Result<Vec<u8>>,
+        file: &Path,
+    ) -> Result<TrustKey, KeyProblem> {
+        let sealed = match load(file) {
             Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(format!("the key file cannot be read ({e})")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(KeyProblem::Missing),
+            Err(e) if transient_io(&e) => {
+                return Err(KeyProblem::Transient(format!(
+                    "the key file cannot be read just now ({e})"
+                )));
+            }
+            Err(e) => {
+                return Err(KeyProblem::Damaged(format!(
+                    "the key file cannot be read ({e})"
+                )));
+            }
         };
-        let bytes = unprotect(&sealed)?;
+        let bytes = unprotect(&sealed).map_err(|(why, code)| {
+            if damaged_dpapi(code) {
+                KeyProblem::Damaged(why)
+            } else {
+                KeyProblem::Transient(why)
+            }
+        })?;
         let bytes: [u8; 32] = bytes
             .try_into()
-            .map_err(|_| "the key file does not hold a key".to_string())?;
-        Ok(Some(TrustKey::from_bytes(bytes)))
+            .map_err(|_| KeyProblem::Damaged("the key file does not hold a key".to_string()))?;
+        Ok(TrustKey::from_bytes(bytes))
+    }
+
+    /// Reads the key, waiting out a failure that may pass: about two seconds in all, which is
+    /// longer than a scan holds a small file and short enough not to delay a start that is
+    /// never going to work.
+    fn read_patiently(file: &Path) -> Result<TrustKey, KeyProblem> {
+        let mut waited = 0;
+        loop {
+            match read(file) {
+                Err(KeyProblem::Transient(why)) if waited < 2_000 => {
+                    let pause = 100 + waited / 2;
+                    std::thread::sleep(std::time::Duration::from_millis(pause as u64));
+                    waited += pause;
+                    if waited >= 2_000 {
+                        return Err(KeyProblem::Transient(why));
+                    }
+                }
+                other => return other,
+            }
+        }
+    }
+
+    /// A key set aside earlier that unwraps now, newest first: the one a damaged file replaced.
+    fn kept_aside(root: &Path) -> Option<(PathBuf, TrustKey)> {
+        let mut aside: Vec<PathBuf> = fs::read_dir(root)
+            .ok()?
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(KEY_FILE) && name.ends_with(".bak"))
+            })
+            .collect();
+        aside.sort();
+        aside
+            .into_iter()
+            .rev()
+            .find_map(|path| read(&path).ok().map(|key| (path, key)))
+    }
+
+    /// Puts `sealed` at `file` only if nothing is there: the first writer's key is the key.
+    /// `fs::rename` on Windows replaces what it finds, and a hard link needs a file system that
+    /// has them, which a redirected profile or a removable disk may not.
+    fn publish_new(temp: &Path, file: &Path) -> std::io::Result<()> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            let wide = |path: &Path| {
+                path.as_os_str()
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect::<Vec<u16>>()
+            };
+            let (from, to) = (wide(temp), wide(file));
+            // SAFETY: both strings are NUL-terminated and live for the call. No flags: the move
+            // fails rather than replacing a key another Yavin published first.
+            let ok = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) };
+            if ok == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            fs::hard_link(temp, file)
+        }
     }
 
     impl TrustKeyStore for Dpapi {
         fn key(&self, root: &Path) -> Result<(TrustKey, Option<String>), String> {
             let file = root.join(KEY_FILE);
             let mut note = None;
-            match read(&file) {
-                Ok(Some(key)) => return Ok((key, None)),
-                Ok(None) => {}
-                Err(why) if file.exists() => {
-                    // Not unwrappable here: kept aside (never deleted), a new key made. Every
+            match read_patiently(&file) {
+                Ok(key) => return Ok((key, None)),
+                // Nothing to read: a key is made below.
+                Err(KeyProblem::Missing) => {}
+                // It may read next time, so the file is left alone and nothing is made in its
+                // place: a key made now would leave every record unverifiable for good, over
+                // something that could be a scan holding the file for a moment (EXT-9).
+                Err(KeyProblem::Transient(why)) => {
+                    return Err(format!("Yavin's trust key cannot be read just now ({why}). Extensions with code do not run until it can be; nothing has been changed."));
+                }
+                Err(KeyProblem::Damaged(why)) => {
+                    // A key set aside by an earlier start may be the real one, kept aside over
+                    // a failure that has since passed: it goes back rather than being replaced.
+                    if let Some((aside, key)) = kept_aside(root) {
+                        match fs::rename(&aside, &file) {
+                            Ok(()) => {
+                                return Ok((
+                                    key,
+                                    Some(format!(
+                                        "Yavin's trust key file could not be used ({why}); the key kept as {} reads, and is in use again.",
+                                        aside.display()
+                                    )),
+                                ));
+                            }
+                            Err(e) => {
+                                return Err(format!(
+                                    "Yavin's trust key file could not be used ({why}); the key kept as {} reads, but could not be put back ({e}).",
+                                    aside.display()
+                                ));
+                            }
+                        }
+                    }
+                    // Nothing to go back to: kept aside (never deleted), a new key made. Every
                     // record made under the old one now fails, closed.
                     let aside: PathBuf = root.join(format!(
                         "{KEY_FILE}.unreadable-{}.bak",
@@ -390,11 +556,10 @@ pub mod dpapi {
                         aside.display()
                     ));
                 }
-                Err(why) => return Err(why),
             }
             fs::create_dir_all(root).map_err(|e| format!("the key cannot be kept ({e})"))?;
             let sealed = protect(&random()?)?;
-            // Made once: written beside, then linked into place only if no key is there yet --
+            // Made once: written beside, then moved into place only if no key is there yet --
             // so two Yavins starting together agree on the first one made.
             // A name of this attempt's own (another process, or another thread here, may be
             // making one at the same moment).
@@ -403,14 +568,21 @@ pub mod dpapi {
             let temp = root.join(format!("{KEY_FILE}.new-{}-{attempt}", std::process::id()));
             ide_workspace::durable::write_durably(&temp, &sealed)
                 .map_err(|e| format!("the key cannot be kept ({e})"))?;
-            let linked = fs::hard_link(&temp, &file);
+            let published = publish_new(&temp, &file);
             let _ = fs::remove_file(&temp);
-            if let Err(e) = linked {
-                if e.kind() != std::io::ErrorKind::AlreadyExists {
+            if let Err(e) = published {
+                // Someone else published one first: theirs is the key. Any other refusal is
+                // this machine saying the key cannot be kept at all.
+                if !matches!(
+                    e.kind(),
+                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+                ) && e.raw_os_error() != Some(183)
+                {
                     return Err(format!("the key cannot be kept ({e})"));
                 }
             }
-            let key = read(&file)?.ok_or("the key was not kept")?;
+            let key = read_patiently(&file)
+                .map_err(|problem| format!("the key was not kept ({})", problem.why()))?;
             Ok((key, note))
         }
     }
