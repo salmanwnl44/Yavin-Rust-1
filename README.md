@@ -29,7 +29,9 @@ See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the full design and milestone histo
 ```sh
 npm ci                 # install dependencies
 pwsh scripts/setup-search.ps1   # once per checkout: fetches the bundled ripgrep (checksum-pinned);
-                                # the desktop build and `cargo check` fail without it
+                                # the desktop build and `cargo check` fail without it, naming it
+node scripts/build-extension-host.mjs   # once per checkout: builds the extension host binary;
+                                        # extensions do not run without it (the build succeeds)
 npm run dev            # browser UI preview (no native filesystem)
 npm run tauri dev      # full desktop app with native filesystem access
 npm run build          # strict TypeScript check + production frontend bundle
