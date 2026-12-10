@@ -4,6 +4,7 @@
  * response format. Optional fields are absent when a provider does not supply them: nothing is
  * invented (no download counts or ratings that a registry does not publish).
  */
+import type { InstalledExtension } from "./provenance.ts";
 
 /** One published version of an extension. */
 export interface MarketplaceVersion {
@@ -119,6 +120,8 @@ export interface ExtensionMarketplaceProvider {
   readonly id: string;
   /** Shown in the Extensions view ("Yavin Extensions"). */
   readonly label: string;
+  /** Where it serves from (its registry's address), to compare with an installed copy's origin. */
+  readonly location?: string;
   search(request: SearchRequest, signal?: AbortSignal): Promise<SearchResult>;
   getExtension(id: string, signal?: AbortSignal): Promise<MarketplaceExtension>;
   getVersions(id: string): Promise<MarketplaceVersion[]>;
@@ -128,9 +131,11 @@ export interface ExtensionMarketplaceProvider {
     signal?: AbortSignal,
   ): Promise<MarketplaceExtension[]>;
   download(id: string, version: string): Promise<ExtensionPackage>;
-  checkForUpdates(
-    installed: readonly { id: string; version: string }[],
-  ): Promise<ExtensionUpdate[]>;
+  /**
+   * Which of these have a newer version here. Each says where it was installed from (EXT-22):
+   * a provider answers only for the copies that came from it, never for another marketplace's.
+   */
+  checkForUpdates(installed: readonly InstalledExtension[]): Promise<ExtensionUpdate[]>;
   /** The readme or changelog (Markdown), when the provider has it. */
   getDocument(id: string, kind: "readme" | "changelog"): Promise<string | null>;
   /** The icon as a `data:` URL, when the provider has one. */

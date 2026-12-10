@@ -34,6 +34,38 @@ export interface IndexVerification {
 export type RegistryTrust =
   { kind: "checked"; verification: IndexVerification } | { kind: "unreachable"; error: string };
 
+/**
+ * A trust state read back from where it was kept (the cached index's entry, EXT-22), strictly:
+ * anything that is not one is no state at all, and the index is fetched and checked again. A
+ * status this Yavin does not know is kept as it is -- it is described as "not checked", which
+ * refuses, rather than taken for a verified index.
+ */
+export function asRegistryTrust(value: unknown): RegistryTrust | null {
+  if (!value || typeof value !== "object") return null;
+  const raw = value as Record<string, unknown>;
+  if (raw.kind === "unreachable")
+    return typeof raw.error === "string" ? { kind: "unreachable", error: raw.error } : null;
+  if (raw.kind !== "checked" || !raw.verification || typeof raw.verification !== "object")
+    return null;
+  const v = raw.verification as Record<string, unknown>;
+  if (typeof v.status !== "string" || typeof v.sha256 !== "string") return null;
+  const line = (one: unknown) => (typeof one === "string" ? one : null);
+  const count = (one: unknown) => (typeof one === "number" ? one : null);
+  return {
+    kind: "checked",
+    verification: {
+      status: v.status as IndexVerification["status"],
+      registryId: line(v.registryId),
+      keyId: line(v.keyId),
+      sequence: count(v.sequence),
+      issuedAt: line(v.issuedAt),
+      expiresAt: line(v.expiresAt),
+      sha256: v.sha256,
+      anchorsRevision: count(v.anchorsRevision) ?? 0,
+    },
+  };
+}
+
 export interface RegistryTrustDescription {
   tone: "good" | "warning" | "error";
   title: string;

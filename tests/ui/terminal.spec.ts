@@ -5679,10 +5679,14 @@ test("EXT-22 one coherent story: where a copy came from is the inventory's; an u
   await desktop(page);
   const view = await extensionsView(page);
   const badge = page.getByTitle("Extensions & Plugins (Ctrl+Shift+X)", { exact: true });
+  // The address this fixture's registry serves from: a copy recorded as coming from somewhere
+  // else is not this registry's to offer updates for (provenance.ts), which the marketplace
+  // tests cover on their own. What is checked here is that the copy's own record is what the
+  // page shows and what the update is matched against.
   await copyState(page, "acme.updater", {
     provenance: {
       kind: "registry",
-      location: "https://example.test/registry/",
+      location: "https://registry.test/yavin/",
       sha256: "ab".repeat(32),
     },
   });
@@ -5693,9 +5697,10 @@ test("EXT-22 one coherent story: where a copy came from is the inventory's; an u
   await expect(details.getByTestId("extension-source")).toHaveText("Yavin Extensions");
   await details.getByRole("button", { name: "Install version 1.0.0" }).click();
   await expect(details.getByRole("region", { name: "Versions" })).toContainText("Installed");
-  // Installed: where this copy came from and its package's digest -- not what is browsed.
+  // Installed: where this copy came from and its package's digest -- read from the inventory,
+  // which is the only place the digest exists.
   await expect(details.getByTestId("extension-source")).toHaveText(
-    "A registry: https://example.test/registry/",
+    "A registry: https://registry.test/yavin/",
   );
   await expect(details.getByTestId("extension-package-sha256")).toHaveText("ab".repeat(32));
   await expect(details).toContainText("its installed files are checked against it.");

@@ -33,7 +33,7 @@ export const MARKETPLACE_SOURCE = enumSetting<"yavin" | "openvsx">({
   id: "extensions.marketplace.source",
   title: "Marketplace",
   description:
-    "Which marketplace the Extensions view browses. Open VSX lists VS Code extensions: they can be browsed, but Yavin cannot install or run them yet.",
+    "Which marketplace the Extensions view browses. Open VSX lists VS Code extensions: Yavin installs what it supports of one -- its themes, snippets, languages and grammars, and its code, which runs in Yavin's sandbox with only the permissions you allow.",
   section: SECTION,
   default: "yavin",
   options: [

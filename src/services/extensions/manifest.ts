@@ -245,32 +245,101 @@ const oneLine = (value: unknown, max: number): value is string =>
 export const isSemver = (value: unknown): value is string =>
   typeof value === "string" && SEMVER.test(value);
 
-const parts = (version: string) => version.split(/[-+]/)[0].split(".").map(Number);
+/** A version's three numbers and its pre-release identifiers; build metadata is not compared. */
+const parts = (version: string) => {
+  const [core, pre = ""] = version.split("+")[0].split(/-(.*)/s);
+  const [major, minor, patch] = core.split(".").map(Number);
+  return {
+    major: major ?? 0,
+    minor: minor ?? 0,
+    patch: patch ?? 0,
+    pre: pre ? pre.split(".") : [],
+  };
+};
 
-/** Whether `version` satisfies `range`: `*`, an exact version, `^x.y.z`, `~x.y.z` or `>=x.y.z`. */
-export function satisfies(version: string, range: string): boolean | null {
-  const trimmed = range.trim();
-  if (trimmed === "*") return true;
-  const match = /^(\^|~|>=)?(.+)$/.exec(trimmed);
+/**
+ * -1, 0 or 1 by the precedence the semantic-versioning specification defines: the three numbers
+ * first; then a pre-release, which sorts before its release, identifier by identifier -- numbers
+ * compared as numbers (so `rc.9` comes before `rc.10`, which comparing the text gets backwards),
+ * a number before a word, and the longer list of identifiers above the shorter when the ones
+ * they share are equal. Build metadata takes no part in it.
+ */
+export function comparePrecedence(a: string, b: string): number {
+  const x = parts(a);
+  const y = parts(b);
+  for (const [one, other] of [
+    [x.major, y.major],
+    [x.minor, y.minor],
+    [x.patch, y.patch],
+  ])
+    if (one !== other) return one < other ? -1 : 1;
+  if (!x.pre.length || !y.pre.length)
+    return x.pre.length === y.pre.length ? 0 : x.pre.length ? -1 : 1;
+  for (let i = 0; i < Math.min(x.pre.length, y.pre.length); i++) {
+    const one = x.pre[i];
+    const other = y.pre[i];
+    if (one === other) continue;
+    const numbers = [/^\d+$/.test(one), /^\d+$/.test(other)];
+    if (numbers[0] !== numbers[1]) return numbers[0] ? -1 : 1;
+    if (numbers[0]) return Number(one) < Number(other) ? -1 : 1;
+    return one < other ? -1 : 1;
+  }
+  return x.pre.length === y.pre.length ? 0 : x.pre.length < y.pre.length ? -1 : 1;
+}
+
+/** Whether `version` satisfies one comparator: `*`, `^x.y.z`, `~x.y.z`, `>=x.y.z`, `=x.y.z`… */
+function comparatorHolds(version: string, comparator: string): boolean | null {
+  if (comparator === "*") return true;
+  const match = /^(\^|~|>=|<=|>|<|=)?(.+)$/.exec(comparator);
   if (!match || !isSemver(match[2])) return null;
-  const [major, minor, patch] = parts(version);
-  const [wantMajor, wantMinor, wantPatch] = parts(match[2]);
-  const atLeast =
-    major !== wantMajor
-      ? major > wantMajor
-      : minor !== wantMinor
-        ? minor > wantMinor
-        : patch >= wantPatch;
+  const want = match[2];
+  const order = comparePrecedence(version, want);
+  const { major, minor, patch } = parts(want);
+  const below = (limit: string) => comparePrecedence(version, limit) < 0;
   switch (match[1]) {
     case ">=":
-      return atLeast;
+      return order >= 0;
+    case ">":
+      return order > 0;
+    case "<=":
+      return order <= 0;
+    case "<":
+      return order < 0;
+    // A caret allows what does not change the leftmost non-zero number: `^1.2.3` is 1.x,
+    // `^0.2.3` is 0.2.x, and `^0.0.3` is that patch alone -- every 0.0.x is its own break.
     case "^":
-      return atLeast && major === wantMajor && (wantMajor !== 0 || minor === wantMinor);
+      return (
+        order >= 0 &&
+        below(major ? `${major + 1}.0.0` : minor ? `0.${minor + 1}.0` : `0.0.${patch + 1}`)
+      );
     case "~":
-      return atLeast && major === wantMajor && minor === wantMinor;
+      return order >= 0 && below(`${major}.${minor + 1}.0`);
     default:
-      return major === wantMajor && minor === wantMinor && patch === wantPatch;
+      return order === 0;
   }
+}
+
+/**
+ * Whether `version` satisfies `range`: `*`, an exact version, `^x.y.z`, `~x.y.z`, a comparator
+ * (`>=`, `>`, `<=`, `<`, `=`), several of them together (`>=1.2.0 <2.0.0`: all must hold), or
+ * alternatives separated by `||` (any may hold). null when the range cannot be read at all,
+ * which is reported rather than guessed at. A pre-release version is compared by precedence
+ * like any other, so a range need not name one for it to be matched.
+ */
+export function satisfies(version: string, range: string): boolean | null {
+  let satisfied = false;
+  for (const alternative of range.split("||")) {
+    const comparators = alternative.trim().split(/\s+/).filter(Boolean);
+    if (!comparators.length) return null;
+    let all = true;
+    for (const comparator of comparators) {
+      const holds = comparatorHolds(version, comparator);
+      if (holds === null) return null;
+      all = all && holds;
+    }
+    satisfied = satisfied || all;
+  }
+  return satisfied;
 }
 
 /** The contribution points this Yavin understands; anything else is reported, not fatal. */

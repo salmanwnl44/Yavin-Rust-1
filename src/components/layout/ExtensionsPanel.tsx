@@ -23,6 +23,7 @@ import {
   registryRefusal,
   registryTrust,
 } from "../../services/extensions/marketplace/registryTrust";
+import { asInstalled } from "../../services/extensions/marketplace/provenance";
 import { viewPlaceholder } from "../../services/extensions/marketplace/status";
 import { describeIntegrity } from "../../services/extensions/integrity";
 import { native } from "../../services/native";
@@ -363,9 +364,7 @@ export function ExtensionsPanel({
   }, [wantsRecommendations, installedKey, marketplace, market.providerId, attempt]);
 
   const checkUpdates = () =>
-    void marketplace
-      .checkForUpdates(installed.map((one) => ({ id: one.id, version: one.manifest.version })))
-      .catch(() => undefined);
+    void marketplace.checkForUpdates(installed.map(asInstalled)).catch(() => undefined);
 
   // The command palette steering the view.
   const nonce = command?.nonce;
@@ -646,7 +645,9 @@ export function ExtensionsPanel({
         ? "Downloading…"
         : operation?.phase === "verifying"
           ? "Verifying…"
-          : "Installing…";
+          : operation?.phase === "reviewing"
+            ? "Waiting for your review…"
+            : "Installing…";
     const refusedNow = registryRefusal(trustNow, false);
     return (
       <ExtensionCard

@@ -62,6 +62,7 @@ export interface DisplayStatus {
 const PHASE: Record<Operation["phase"], string> = {
   downloading: "Downloading…",
   verifying: "Verifying the package…",
+  reviewing: "Waiting for your review…",
   installing: "Installing…",
   removing: "Removing…",
 };

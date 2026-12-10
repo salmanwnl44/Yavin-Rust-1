@@ -13,7 +13,7 @@
  */
 import { native } from "../../native.ts";
 import { createIndexProvider } from "./indexProvider.ts";
-import { registryTrust } from "./registryTrust.ts";
+import { asRegistryTrust, registryTrust } from "./registryTrust.ts";
 
 export const YAVIN_REGISTRY_PROVIDER = "yavin";
 
@@ -48,6 +48,15 @@ export function createYavinRegistryProvider(
         sha256: version.sha256,
         size: version.size,
       }),
+      // The index is only ever shown with what the native side said about it: a cached index
+      // keeps that verification and the view gets it back, instead of nothing at all.
+      cachedState: () => registryTrust.get(registryUrl),
+      restoreState: (state) => {
+        const trust = asRegistryTrust(state);
+        if (!trust) return false;
+        registryTrust.set(registryUrl, trust);
+        return true;
+      },
     },
     options,
   );

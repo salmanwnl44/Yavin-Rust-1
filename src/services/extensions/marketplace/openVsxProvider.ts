@@ -1,5 +1,5 @@
 /**
- * Open VSX (EXT-03), browse-only: an Open VSX registry -- open-vsx.org, or a private mirror at
+ * Open VSX (EXT-03): an Open VSX registry -- open-vsx.org, or a private mirror at
  * the address Settings name -- as an ExtensionMarketplaceProvider. Every request is native
  * (`src-tauri/src/openvsx.rs`: the URL built and encoded there, HTTPS, bounded, redirects only
  * to the registry or its known file host); this side validates every answer before anything
@@ -15,10 +15,12 @@
  */
 import { native } from "../../native.ts";
 import { canonicalId } from "../identity.ts";
-import { compatibilityOf, compareVersions } from "./versions.ts";
+import { isOriginOf } from "./provenance.ts";
+import { compatibilityOf, compareVersions, latestCompatible } from "./versions.ts";
 import {
   MarketplaceError,
   type ExtensionMarketplaceProvider,
+  type ExtensionUpdate,
   type MarketplaceExtension,
   type MarketplaceVersion,
   type SearchResult,
@@ -30,6 +32,8 @@ export const OPEN_VSX_URL = "https://open-vsx.org/";
 const MAX_PAGE = 50;
 /** Versions shown for one extension (Open VSX lists every one it has). */
 const MAX_VERSIONS = 100;
+/** Installed copies one update check asks about (one request each). */
+const MAX_UPDATE_CHECKS = 50;
 
 /** The native Open VSX requests (a test supplies its own). */
 export interface OpenVsxNative {
@@ -254,8 +258,31 @@ export function createOpenVsxProvider(
         },
       };
     },
-    // An installed extension is a Yavin one: Open VSX has no update a Yavin can run.
-    checkForUpdates: async () => [],
+    /**
+     * The newer versions this registry has of the copies installed from it (EXT-22). Only those:
+     * an id Open VSX also publishes is not the same extension as one from Yavin's registry, so a
+     * copy that came from elsewhere is never offered an update here. Open VSX has no request for
+     * several extensions at once, so each is asked for on its own, and one it no longer
+     * publishes is left out rather than failing the check.
+     */
+    async checkForUpdates(installed) {
+      const mine = installed
+        .filter((one) => one.origin?.kind === "openvsx" && isOriginOf(registryUrl, one.origin))
+        .slice(0, MAX_UPDATE_CHECKS);
+      const found = await Promise.all(
+        mine.map(async ({ id, version }) => {
+          const extension = await getExtension(id).catch((error: unknown) => {
+            if (notFound(error)) return null;
+            throw error;
+          });
+          const latest = extension ? latestCompatible(extension, { api: options.api }) : null;
+          return latest && compareVersions(latest.version, version) > 0
+            ? { id, installed: version, available: latest.version }
+            : null;
+        }),
+      );
+      return found.filter((one): one is ExtensionUpdate => one !== null);
+    },
     async getDocument(id, kind) {
       const extension = known.get(id) ?? (await getExtension(id));
       try {
