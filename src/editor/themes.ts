@@ -8,6 +8,8 @@
 export interface EditorTheme {
   id: string;
   label: string;
+  /** What this theme's id was before ids named the theme (`ext:<extension id>:<index>`). */
+  legacyId?: string;
 }
 
 export const BUILTIN_THEMES: readonly EditorTheme[] = [
@@ -15,8 +17,11 @@ export const BUILTIN_THEMES: readonly EditorTheme[] = [
   { id: "yavin-light", label: "Yavin Light" },
 ];
 export const DEFAULT_THEME = "yavin-dark";
-/** An extension theme's id: `ext:<extension id>:<index>`. */
-export const EXTENSION_THEME = /^ext:[a-z0-9][a-z0-9.-]{2,100}:\d{1,2}$/;
+/**
+ * An extension theme's id: `ext:<extension id>:<label slug>` (`extensions/declarative.ts`), or
+ * the index an older Yavin saved there.
+ */
+export const EXTENSION_THEME = /^ext:[a-z0-9][a-z0-9.-]{2,100}:[a-z0-9][a-z0-9-]{0,60}$/;
 
 /**
  * The Monaco name of theme `id`. Monaco takes only letters, digits and `-` in a theme's name, so an
@@ -40,7 +45,9 @@ export function followContributedThemes(store: {
 }): () => void {
   const follow = () =>
     editorThemes.setContributed(
-      store.getSnapshot().themes.map((one) => ({ id: one.id, label: one.label })),
+      store
+        .getSnapshot()
+        .themes.map((one) => ({ id: one.id, label: one.label, legacyId: one.legacyId })),
     );
   follow();
   return store.subscribe(follow);
@@ -50,14 +57,25 @@ export const editorThemes = {
   list: (): readonly EditorTheme[] => [...BUILTIN_THEMES, ...contributed],
   has: (id: string) =>
     BUILTIN_THEMES.some((one) => one.id === id) || contributed.some((one) => one.id === id),
-  /** The theme to show for `id`: itself while it exists, else Yavin Dark. */
-  resolve: (id: string) => (editorThemes.has(id) ? id : DEFAULT_THEME),
+  /**
+   * The theme to show for `id`: itself while it exists, else the theme that carried `id` before
+   * extension themes were named rather than numbered, else Yavin Dark.
+   */
+  resolve: (id: string) =>
+    editorThemes.has(id)
+      ? id
+      : (contributed.find((one) => one.legacyId === id)?.id ?? DEFAULT_THEME),
   /** Extensions' themes now (already defined in the editor). */
   setContributed(themes: readonly EditorTheme[]) {
     // Nothing changed, nothing to hear: an editor told of a change re-applies its options.
     const same =
       themes.length === contributed.length &&
-      themes.every((one, i) => one.id === contributed[i].id && one.label === contributed[i].label);
+      themes.every(
+        (one, i) =>
+          one.id === contributed[i].id &&
+          one.label === contributed[i].label &&
+          one.legacyId === contributed[i].legacyId,
+      );
     if (same) return;
     contributed = themes;
     for (const listener of [...listeners])

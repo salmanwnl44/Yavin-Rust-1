@@ -407,3 +407,27 @@ test("a registry change that leaves the icon themes as they were redraws no icon
   registry.set([]);
   assert.equal(heard, 1, "a theme gone: heard");
 });
+
+test("a theme deselected while its file is being read is not applied when the read returns", async () => {
+  const themes = createIconThemes();
+  /** The reads in flight, each answered when the test says so. */
+  const reads: ((text: string) => void)[] = [];
+  themes.follow(
+    fakeRegistry([
+      { extensionId: "acme.icons", id: "acme", label: "Acme Icons", path: THEME_PATH },
+    ]),
+    () => new Promise<string>((resolve) => void reads.push(resolve)),
+  );
+  themes.select("ext:acme.icons:acme");
+  // Back to Yavin's own icons before the file arrives: the answer is no longer wanted.
+  themes.select(YAVIN_ICONS);
+  reads[0](THEME);
+  await settle();
+  assert.equal(themes.shown(), null, "the read in flight does not install the theme");
+  // And the theme can be chosen again: it is read anew, and applies.
+  themes.select("ext:acme.icons:acme");
+  assert.equal(reads.length, 2, "read again");
+  reads[1](THEME);
+  await settle();
+  assert.equal(themes.shown()?.id, "ext:acme.icons:acme");
+});
