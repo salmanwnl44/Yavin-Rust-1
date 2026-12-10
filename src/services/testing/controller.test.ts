@@ -37,6 +37,68 @@ function fixedRunner(
 }
 
 const VITEST = ["vitest.config.ts"];
+const CARGO = ["Cargo.toml"];
+
+test("LANG-9: a runner that exits unhappily with nothing to show for it is a failed run", async () => {
+  // What a toolchain that refused the arguments looks like: a non-zero exit, and the reason only
+  // on the output. Before this it was reported as a successful run of nothing at all.
+  const { run } = fixedRunner("error: unexpected argument '--format' found\n", 1);
+  const controller = createTestController({ markerNames: CARGO, run });
+  await controller.runAll();
+  const state = controller.getState();
+  assert.equal(state.phase, "failed");
+  assert.match(state.error ?? "", /exited with code 1 without running any tests/);
+  assert.match(state.error ?? "", /unexpected argument/, "the runner's own words are kept");
+});
+
+test("LANG-9: a project with no tests yet still passes", async () => {
+  // The case the rule must not swallow: nothing ran because there is nothing to run, and the
+  // runner was content about it.
+  const { run } = fixedRunner("", 0);
+  const controller = createTestController({ markerNames: CARGO, run });
+  await controller.runAll();
+  const state = controller.getState();
+  assert.equal(state.phase, "done");
+  assert.equal(state.error, null);
+  assert.equal(state.report?.summary.total, 0);
+});
+
+test("LANG-9: a run with failing tests keeps reporting the tests, not the exit code", async () => {
+  // A test runner exits non-zero when tests fail, and that is a run that worked: the report is
+  // what the user needs, and inventing a runner failure over it would hide it.
+  const { run } = fixedRunner(
+    reportJson("/work/a.test.ts", [{ name: "adds", status: "failed" }]),
+    1,
+  );
+  const controller = createTestController({ markerNames: VITEST, run });
+  await controller.runAll();
+  const state = controller.getState();
+  assert.equal(state.phase, "failed");
+  assert.equal(state.error, null, "a test failure is not a runner refusal");
+  assert.equal(state.report?.summary.failed, 1);
+});
+
+test("LANG-9: a compile failure is still a compile failure, with its diagnostics", async () => {
+  const { run } = fixedRunner(
+    JSON.stringify({ reason: "build-finished", success: false }) +
+      "\n" +
+      JSON.stringify({
+        reason: "compiler-message",
+        message: {
+          level: "error",
+          message: "cannot find value `x`",
+          spans: [{ file_name: "src/lib.rs", line_start: 3, column_start: 5, is_primary: true }],
+        },
+      }),
+    101,
+  );
+  const controller = createTestController({ markerNames: CARGO, run });
+  await controller.runAll();
+  const state = controller.getState();
+  assert.equal(state.phase, "failed");
+  assert.equal(state.error, null, "the diagnostics explain it, not a refusal message");
+  assert.equal(state.report?.compiled, false);
+});
 
 test("with no detectable framework, a run fails with a clear message and never calls the runner", async () => {
   const { run, calls } = fixedRunner("");
