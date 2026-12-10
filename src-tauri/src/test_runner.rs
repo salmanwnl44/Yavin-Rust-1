@@ -683,11 +683,38 @@ fn resolve_python(root: &Path) -> Option<PathBuf> {
     None
 }
 
-/// A unique temporary path for pytest's JSON report, in the OS temp dir (never the workspace).
-fn pytest_report_path() -> PathBuf {
+/// A temporary path for pytest's JSON report, in a folder of this run's own inside the OS temp
+/// dir (never the workspace).
+///
+/// The folder is created here, and `create_dir` fails if anything is already at that name: a
+/// name made of the process id and a counter is a name someone else can work out and put a link
+/// at first, and pytest writing its report through that link would write wherever the link
+/// pointed, as whoever runs Yavin. The name also carries a number this process picked at
+/// random, so it is not worth guessing. On Windows the temp folder belongs to the user alone,
+/// which is most of the protection; on a shared `/tmp` it is all of it.
+fn pytest_report_path() -> Option<PathBuf> {
+    use std::hash::{BuildHasher, Hasher};
     static NEXT: AtomicU64 = AtomicU64::new(0);
+    static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let seed = *SEED.get_or_init(|| {
+        std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish()
+    });
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("yavin-pytest-{}-{}.json", std::process::id(), n))
+    let folder = std::env::temp_dir().join(format!(
+        "yavin-pytest-{}-{seed:016x}-{n}",
+        std::process::id()
+    ));
+    report_in(folder)
+}
+
+/// The report's path inside `folder`, which this call creates: `create_dir` fails if anything
+/// is at that name already -- a folder, a file, or a link someone put there to be written
+/// through -- and then there is no report file and the run's own output is used instead.
+fn report_in(folder: PathBuf) -> Option<PathBuf> {
+    std::fs::create_dir(&folder).ok()?;
+    Some(folder.join("report.json"))
 }
 
 /// Run a resolved program with an authorized argv in `root`, honouring the cancel flag and the
@@ -713,6 +740,10 @@ fn execute(
     let from_file = result_file.and_then(|path| {
         let contents = std::fs::read_to_string(path).ok();
         let _ = std::fs::remove_file(path);
+        // The folder was made for this report alone (`pytest_report_path`), so it goes with it.
+        if let Some(folder) = path.parent() {
+            let _ = std::fs::remove_dir(folder);
+        }
         contents.filter(|text| !text.trim().is_empty())
     });
     match answer {
@@ -775,12 +806,15 @@ pub async fn run_test(
             Grammar::Playwright => (authorize_playwright(&args, validate)?, None),
             Grammar::Pytest => {
                 // Fixed JSON-report base; the plugin writes to a native temp file we read back.
+                // No folder of its own: the run goes ahead and its output is read from the
+                // process's own stdout, as it is when the plugin is missing.
                 let report = pytest_report_path();
-                let mut argv: Vec<String> = ["-m", "pytest", "--json-report", "--json-report-file"]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect();
-                argv.push(report.to_string_lossy().into_owned());
+                let mut argv: Vec<String> = vec!["-m".to_string(), "pytest".to_string()];
+                if let Some(report) = report.as_deref() {
+                    argv.push("--json-report".to_string());
+                    argv.push("--json-report-file".to_string());
+                    argv.push(report.to_string_lossy().into_owned());
+                }
                 argv.push("-p".to_string());
                 argv.push("no:cacheprovider".to_string());
                 // `--` first: every selector after it is a selector, whatever it looks like.
@@ -789,7 +823,7 @@ pub async fn run_test(
                     argv.push("--".to_string());
                     argv.extend(selectors);
                 }
-                (argv, Some(report))
+                (argv, report)
             }
         };
         Ok((root, argv, result_file))
@@ -1723,6 +1757,35 @@ mod real_tests {
         )
         .unwrap_err();
         assert!(error.contains("Could not run vitest"), "{error}");
+    }
+
+    /// A name that is already taken is not written to. The report's folder is made by the call
+    /// that returns its path, so a name worked out in advance and claimed first -- on a shared
+    /// temp folder, by a link pointing somewhere worth overwriting -- yields no report path at
+    /// all, and pytest is run without `--json-report-file`.
+    #[test]
+    fn a_report_folder_is_never_one_that_was_already_there() {
+        let base = std::env::temp_dir().join(format!("yavin-report-in-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let fresh = report_in(base.join("new")).expect("a name nothing holds");
+        assert!(fresh.parent().unwrap().is_dir());
+        assert_eq!(fresh.file_name().unwrap(), "report.json");
+
+        // Taken by a folder, and taken by a file: neither is used.
+        assert_eq!(report_in(base.join("new")), None, "a folder already there");
+        std::fs::write(base.join("file"), b"").unwrap();
+        assert_eq!(report_in(base.join("file")), None, "a file already there");
+
+        // And two calls never name one folder.
+        let one = pytest_report_path().expect("made");
+        let two = pytest_report_path().expect("made");
+        assert_ne!(one.parent(), two.parent());
+        for path in [one, two] {
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

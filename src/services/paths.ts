@@ -10,16 +10,25 @@
 import { unprefixed } from "./resource.ts";
 
 /**
- * A comparison key for a folder: `/` separators, no extended-length prefix, lowercased, no
- * trailing separator, and `/` rather than empty for a root. Lowercased on every platform,
+ * A comparison key for a folder: `/` separators, no extended-length prefix, ASCII case folded,
+ * no trailing separator, and `/` rather than empty for a root. Folded on every platform,
  * unlike a `ResourceId` (`resource.ts`): these keys are what the session and trust files were
- * written with, and changing the rule would orphan what they remember.
+ * written with.
+ *
+ * Only ASCII case, because `toLowerCase` maps characters Windows keeps apart onto one key --
+ * U+212A KELVIN SIGN onto `k`, `İ` onto `i` and a combining dot -- and a trust decision keyed
+ * that way covered a folder the user never saw. A folder whose path has non-ASCII capitals
+ * (`Café`) keys differently than it did before this rule, so it is asked about once more.
  *
  * The native `normalise` must produce exactly the same keys. Both are checked against
  * `folderKeys.fixtures.json`, so the two cannot drift apart without a test failing.
  */
 export function folderKey(path: string): string {
-  return unprefixed(path).toLowerCase().replace(/\/+$/, "") || "/";
+  return (
+    unprefixed(path)
+      .replace(/[A-Z]/g, (letter) => letter.toLowerCase())
+      .replace(/\/+$/, "") || "/"
+  );
 }
 
 /** The last segment, for naming a folder without showing its whole path. */

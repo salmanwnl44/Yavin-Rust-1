@@ -882,6 +882,8 @@ pub fn reveal_in_os_explorer(path: &str) -> Result<(), String> {
     {
         use std::process::Command;
         let canonical = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        // One process created at a time, Yavin-wide: see `process::creating_a_process`.
+        let _creating = crate::process::creating_a_process();
         if p.is_dir() {
             Command::new("explorer")
                 .arg(&canonical)

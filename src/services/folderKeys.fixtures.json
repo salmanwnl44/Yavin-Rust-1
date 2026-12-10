@@ -52,8 +52,9 @@
     "key": "/work/project-two"
   },
   {
+    "comment": "The ASCII letters fold; the Ü does not.",
     "input": "/Work/Ünïcode",
-    "key": "/work/ünïcode"
+    "key": "/work/Ünïcode"
   },
   {
     "input": "C:\\Work\\..\\Other",
@@ -68,11 +69,25 @@
     "key": "./project"
   },
   {
+    "comment": "Only ASCII case is folded: Greek capitals are kept as they are, because folding the rest of Unicode mapped folders Windows keeps apart onto one key.",
     "input": "/Work/ΟΔΟΣ",
-    "key": "/work/οδος"
+    "key": "/work/ΟΔΟΣ"
   },
   {
     "input": "/Work/İ",
-    "key": "/work/i̇"
+    "key": "/work/İ"
+  },
+  {
+    "comment": "U+212A KELVIN SIGN is not k: a folder named with it is not the folder named k.",
+    "input": "C:/Kafka",
+    "key": "c:/Kafka"
+  },
+  {
+    "input": "C:/kafka",
+    "key": "c:/kafka"
+  },
+  {
+    "input": "C:/Café",
+    "key": "c:/café"
   }
 ]

@@ -64,6 +64,10 @@ pub fn open_in_browser(url: &str) -> Result<(), String> {
     {
         // `explorer` treats an http(s) argument as "open this URL in the default browser" --
         // the same mechanism `reveal_in_os_explorer` already relies on for opening a path.
+        // One process created at a time, Yavin-wide: see `process::creating_a_process`. A
+        // process started here inherits nothing of its own, but it would inherit another
+        // thread's pipes if it were created in the moment those are marked inheritable.
+        let _creating = ide_workspace::process::creating_a_process();
         Command::new("explorer")
             .arg(url)
             .spawn()

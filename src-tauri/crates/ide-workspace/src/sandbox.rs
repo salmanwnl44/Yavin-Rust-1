@@ -1190,8 +1190,11 @@ mod imp {
         // SAFETY: zeroed output structure.
         let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
 
-        // Inheritable only for this call, and only these three (the handle list): a process
-        // another thread starts meanwhile could inherit them, never Yavin's other handles.
+        // Inheritable only for this call, and only these three (the handle list). The flag is
+        // process-wide for as long as it is set, so this is the one moment in which another
+        // thread's child could inherit these pipes; `creating_a_process` is what keeps any
+        // other thread of Yavin's from creating one in it.
+        let creating = crate::process::creating_a_process();
         if !set_inheritable(&inherited, true) {
             return Err(unavailable("its pipes could not be handed over"));
         }
@@ -1217,6 +1220,7 @@ mod imp {
         // SAFETY: reads this thread's last error before anything else can change it.
         let error = unsafe { GetLastError() };
         set_inheritable(&inherited, false);
+        drop(creating);
         drop(attributes);
         if created == 0 {
             return Err(match error {
