@@ -1,7 +1,7 @@
 import { cancelRepoOperations, closeRepo, gitExec, openRepo, repoState } from "./backend.ts";
 import type { GitOperation, RepoInfo } from "./backend.ts";
 import { describeGitError, gitFailureText } from "./parsers/errors.ts";
-import { buildPatch, parseUnifiedDiff } from "./diffHunks.ts";
+import { buildFilePatch, parseFileDiffs } from "./diffHunks.ts";
 import { relativePath } from "../resource.ts";
 
 /**
@@ -274,21 +274,28 @@ export class Repository {
     return this.runWithInput(args, patch);
   }
 
-  /** Stages only the given hunks (indexes into `diffText`'s hunks) into the index. */
+  /**
+   * Stages only the given hunks (indexes into `diffText`'s hunks) into the index.
+   *
+   * Read one file at a time and numbered right through the patch, the same as the diff
+   * view numbers the hunks it offers (GIT-10). A diff of one file is the usual case, but
+   * when Git decides a rename is too dissimilar to pair up it prints a deletion and an
+   * addition instead, and then the hunk clicked is in the file the view thinks it is.
+   */
   stageHunks(diffText: string, hunkIndexes: number[]): Promise<string> {
-    const patch = buildPatch(parseUnifiedDiff(diffText), new Set(hunkIndexes));
+    const patch = buildFilePatch(parseFileDiffs(diffText), new Set(hunkIndexes));
     return this.applyPatch(patch, { cached: true, reverse: false });
   }
 
   /** Unstages only the given hunks, indexed into an already-*staged* diff. */
   unstageHunks(stagedDiffText: string, hunkIndexes: number[]): Promise<string> {
-    const patch = buildPatch(parseUnifiedDiff(stagedDiffText), new Set(hunkIndexes));
+    const patch = buildFilePatch(parseFileDiffs(stagedDiffText), new Set(hunkIndexes));
     return this.applyPatch(patch, { cached: true, reverse: true });
   }
 
   /** Reverts only the given hunks, indexed into an *unstaged* diff, in the working tree. */
   discardHunks(diffText: string, hunkIndexes: number[]): Promise<string> {
-    const patch = buildPatch(parseUnifiedDiff(diffText), new Set(hunkIndexes));
+    const patch = buildFilePatch(parseFileDiffs(diffText), new Set(hunkIndexes));
     return this.applyPatch(patch, { cached: false, reverse: true });
   }
 
@@ -585,9 +592,11 @@ export class Repository {
    * repo-relative, exactly as `parseCommitDetails`'s own `CommitFileChange.path`
    * reports it (no `relativeToRoot` conversion needed, unlike `diff()`'s absolute-path
    * callers). Reuses the identical unified-diff format `diff()` produces -- the
-   * output is parsed by the same `parseUnifiedDiff`/`DiffEditor` pipeline, no new
-   * parser is introduced. Merge commits produce Git's own combined-diff format,
-   * which this method does not special-case (see the plan's own deferred-scope note).
+   * output is parsed by the same `parseFileDiffs`/`DiffEditor` pipeline, no new
+   * parser is introduced. Merge commits produce Git's own combined-diff format, which
+   * this method does not special-case: the parser now refuses it and the view says the
+   * merge cannot be shown line by line, instead of reading each parent's marker column
+   * as file content (GIT-10).
    */
   commitFileDiff(hash: string, path: string, oldPath?: string): Promise<string> {
     if (!hash.trim()) throw new Error("Commit hash required");
