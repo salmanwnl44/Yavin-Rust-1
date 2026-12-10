@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { realRepo } from "./testing/realGit.ts";
+import { parseGitEntries } from "./parsers/status.ts";
+import { isDiscardable } from "./changeGroups.ts";
 
 /**
  * Real Git, real `Repository`: Discard restores the bytes the index holds (GIT-04).
@@ -99,6 +101,99 @@ test("discard with nothing to discard refuses rather than reaching git", async (
   const r = realRepo();
   try {
     await assert.rejects(() => r.repository.discardWorktree([]), /Nothing/);
+  } finally {
+    r.dispose();
+  }
+});
+
+/**
+ * The states Discard covers (GIT-11.1). `git restore --worktree` puts the index's version of a
+ * path back whatever the working tree did to it, so a file deleted on disk comes back and a
+ * file that changed type is a file again -- the same one command, no special case per state.
+ */
+
+test("discard brings back a tracked file deleted from disk, byte for byte", async () => {
+  const r = realRepo();
+  try {
+    // Bytes that are not UTF-8, so this also proves the restore is not a text round trip.
+    const committed = Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x0a]);
+    const file = join(r.root, "gone.bin");
+    writeFileSync(file, committed);
+    r.git("add", "-A");
+    r.git("commit", "-qm", "a file to delete");
+    rmSync(file);
+    assert.match(r.git("status", "--porcelain"), /^ D gone.bin/m, "deleted, not staged");
+
+    await r.repository.discardWorktree([file]);
+
+    assert.ok(existsSync(file), "the file is back on disk");
+    assert.deepEqual([...readFileSync(file)], [...committed]);
+    assert.equal(r.git("status", "--porcelain").trim(), "", "nothing left to report for it");
+  } finally {
+    r.dispose();
+  }
+});
+
+test("discard turns a tracked file that became a symlink back into the file", async (t) => {
+  const r = realRepo();
+  try {
+    const file = join(r.root, "config.txt");
+    writeFileSync(join(r.root, "elsewhere.txt"), "somewhere else\n");
+    writeFileSync(file, "the committed file\n");
+    r.git("add", "-A");
+    r.git("commit", "-qm", "a file to retype");
+    rmSync(file);
+    try {
+      symlinkSync("elsewhere.txt", file);
+    } catch {
+      // Making a symlink on Windows needs a privilege this machine may not grant. The state
+      // itself is what is under test, so without one there is nothing to assert.
+      t.skip("this machine does not allow creating a symlink");
+      return;
+    }
+    assert.match(r.git("status", "--porcelain"), /^ T config.txt/m, "a type change, unstaged");
+
+    await r.repository.discardWorktree([file]);
+
+    assert.ok(!lstatSync(file).isSymbolicLink(), "a regular file again, not a link");
+    assert.equal(readFileSync(file, "utf8"), "the committed file\n");
+    assert.equal(r.git("status", "--porcelain").trim(), "");
+  } finally {
+    r.dispose();
+  }
+});
+
+test("what Discard All selects restores every tracked change and leaves an untracked file alone", async () => {
+  const r = realRepo();
+  try {
+    const modified = join(r.root, "modified.txt");
+    const deleted = join(r.root, "deleted.txt");
+    const untracked = join(r.root, "mine.txt");
+    writeFileSync(modified, "committed\n");
+    writeFileSync(deleted, "committed too\n");
+    r.git("add", "-A");
+    r.git("commit", "-qm", "two tracked files");
+    writeFileSync(modified, "edited\n");
+    rmSync(deleted);
+    writeFileSync(untracked, "work nobody asked Git about\n");
+
+    // The panel's own selection, over real status output: the tracked changes and no others.
+    const entries = parseGitEntries(await r.repository.status(), r.root);
+    const chosen = entries.filter(isDiscardable).map((entry) => entry.path);
+    // Git spells the root with forward slashes, `join` with the platform's own separator.
+    const slashed = (path: string) => path.replace(/\\/g, "/");
+    assert.deepEqual(chosen.map(slashed).sort(), [deleted, modified].map(slashed).sort());
+
+    await r.repository.discardWorktree(chosen);
+
+    assert.equal(readFileSync(modified, "utf8"), "committed\n");
+    assert.equal(readFileSync(deleted, "utf8"), "committed too\n");
+    assert.equal(
+      readFileSync(untracked, "utf8"),
+      "work nobody asked Git about\n",
+      "the untracked file is exactly where it was",
+    );
+    assert.equal(r.git("status", "--porcelain").trim(), "?? mine.txt");
   } finally {
     r.dispose();
   }

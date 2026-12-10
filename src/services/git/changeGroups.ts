@@ -13,9 +13,19 @@ import type { ChangesSort } from "./changesSort.ts";
 export const hasStagedPart = (e: GitEntry) => !e.conflict && !e.untracked && e.index !== " ";
 /** Whether the working tree still has changes the index does not (untracked counts). */
 export const hasUnstagedPart = (e: GitEntry) => !e.conflict && (e.untracked || e.worktree !== " ");
-/** What "Discard" restores: tracked files modified in the working tree. Untracked, deleted,
- * added, renamed-only, staged-only and conflicted files are never touched by it. */
-export const isDiscardable = (e: GitEntry) => e.worktree === "M" && !e.conflict;
+/**
+ * What "Discard" restores: a tracked file whose working tree differs from the index in a way
+ * `git restore --worktree` can put back -- modified ("M"), deleted from disk ("D", the file
+ * comes back) or changed type ("T", a file that became a symlink or the other way round). One
+ * command covers all three; nothing here is a per-state special case.
+ *
+ * Left out, because restoring is not what they need: an untracked file has nothing in the
+ * index to go back to, a staged-only change (added, renamed, or modified and fully staged) has
+ * nothing left in the working tree to restore and is unstaged instead, and a conflicted file
+ * is resolved by taking a side, never discarded.
+ */
+export const isDiscardable = (e: GitEntry) =>
+  !e.conflict && !e.untracked && (e.worktree === "M" || e.worktree === "D" || e.worktree === "T");
 
 export type ChangeGroup = "conflicts" | "staged" | "unstaged" | "all";
 

@@ -21,7 +21,7 @@ export interface ChangeMenuActions {
  * The right-click menu of a changed file: what can be done with it, in the group it was
  * clicked in -- a Staged row offers Unstage, an Unstaged one Stage and Discard, a conflict
  * Ours and Theirs. Items that do not apply are left out rather than disabled, except Discard,
- * which says why it cannot (the file is not modified in the working tree).
+ * which says why it cannot (there is no working-tree change for it to restore).
  */
 export function buildChangeMenu(
   entry: GitEntry,
@@ -72,7 +72,7 @@ export function buildChangeMenu(
           ? undefined
           : entry.untracked
             ? "An untracked file has nothing to go back to"
-            : "Only modified files can be discarded",
+            : "There is no working-tree change here for Discard to restore",
         onClick: actions.discard,
       });
     if (entry.untracked) items.push({ label: "Add to .gitignore", onClick: actions.ignore });

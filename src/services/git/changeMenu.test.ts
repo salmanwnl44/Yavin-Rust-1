@@ -53,6 +53,20 @@ test("each group's rows offer what applies there", () => {
   assert.ok(flat.includes("Unstage"));
 });
 
+test("Discard is live for a file deleted or retyped in the working tree", () => {
+  for (const worktree of ["D", "T"]) {
+    const item = buildChangeMenu(entry(" ", worktree), "unstaged", actions, false).find(
+      (one) => one.label === "Discard Changes",
+    )!;
+    assert.equal(item.disabled, false, `${worktree}: a state Discard restores`);
+    assert.equal(item.reason, undefined);
+  }
+  // A staged-only change offers no Discard at all: it is not in the Unstaged group, and the
+  // single list leaves the item out rather than disabling it.
+  const stagedOnly = buildChangeMenu(entry("A", " "), "all", actions, false);
+  assert.ok(!labels(stagedOnly).includes("Discard Changes"));
+});
+
 test("a conflict offers its sides; an untracked file offers .gitignore, not Discard", () => {
   const conflict = labels(
     buildChangeMenu(entry("U", "U", { conflict: true }), "conflicts", actions, false),
