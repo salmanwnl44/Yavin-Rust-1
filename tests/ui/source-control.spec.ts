@@ -14,6 +14,13 @@ interface Scenario {
   probe: "ready" | "missing" | "invalid";
   /** What `recovery_report` returns at startup; nothing to report when absent. */
   recovery?: unknown;
+  /** What `git_stale_lock` finds: a leftover `index.lock`, or none when absent (GIT-03). */
+  lock?: {
+    present: boolean;
+    removable: boolean;
+    ageSeconds: number;
+    reason: string;
+  } | null;
 }
 
 const diverged = "# branch.head main\n# branch.upstream origin/main\n# branch.ab +2 -3\n";
@@ -166,6 +173,13 @@ async function panel(page: Page, scenario: Partial<Scenario> = {}) {
               (window as unknown as { __pendingFetch?: unknown }).__pendingFetch = undefined;
             }
             return null;
+          }
+          // A leftover index.lock: what the scenario says is there, and removing it (GIT-03).
+          if (command === "git_stale_lock")
+            return state.lock ?? { present: false, removable: false, ageSeconds: 0, reason: "" };
+          if (command === "git_remove_stale_lock") {
+            state.lock = null;
+            return "Removed the leftover lock file. Try the operation again.";
           }
           if (command === "write_file_guarded") {
             const w = window as unknown as { __writes?: string[]; __failWrite?: string[] };
@@ -1610,4 +1624,46 @@ test("a menu action that asks twice keeps its second question open (Push to…)"
       ),
     )
     .toBe(true);
+});
+
+test("a leftover lock is offered for removal after an operation Git refused", async ({ page }) => {
+  const region = await panel(page, {
+    status: "M  a.ts\0",
+    // Git's own refusal, and a lock file old enough for the native side to call leftover.
+    fail: { commit: "fatal: Unable to create '.git/index.lock': File exists." },
+    lock: { present: true, removable: true, ageSeconds: 420, reason: "" },
+  });
+  await region.getByLabel("Commit message").fill("a commit");
+  await region.getByRole("button", { name: COMMIT_BUTTON }).click();
+
+  const status = region.getByRole("status");
+  await expect(status).toContainText("Another Git process is using this repository");
+  const remove = region.getByRole("button", { name: "Remove stale lock" });
+  await expect(remove).toBeVisible();
+
+  // What it says before doing it: how old the file is, and what the risk is.
+  const said = answerConfirm(page, true);
+  await remove.click();
+  await expect(status).toContainText("Try the operation again");
+  await expect(remove).toHaveCount(0, { timeout: 10_000 });
+  expect(said[0]).toContain("7 minutes ago");
+  expect(said[0]).toContain("could corrupt");
+});
+
+test("a lock something is holding is explained instead of offered", async ({ page }) => {
+  const region = await panel(page, {
+    status: "M  a.ts\0",
+    fail: { commit: "fatal: Unable to create '.git/index.lock': File exists." },
+    lock: {
+      present: true,
+      removable: false,
+      ageSeconds: 1,
+      reason: "The lock was taken moments ago, so something is probably still using it.",
+    },
+  });
+  await region.getByLabel("Commit message").fill("a commit");
+  await region.getByRole("button", { name: COMMIT_BUTTON }).click();
+
+  await expect(region.getByRole("status")).toContainText("moments ago");
+  await expect(region.getByRole("button", { name: "Remove stale lock" })).toHaveCount(0);
 });

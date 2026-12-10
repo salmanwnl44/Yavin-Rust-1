@@ -105,6 +105,8 @@ pub const COMMANDS: &[&str] = &[
     "git_close_repo",
     "git_exec",
     "git_cancel_repo",
+    "git_stale_lock",
+    "git_remove_stale_lock",
     "git_probe_worktree",
     "open_external_url",
     "available_checkers",

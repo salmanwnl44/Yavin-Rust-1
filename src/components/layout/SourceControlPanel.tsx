@@ -697,6 +697,7 @@ export function SourceControlPanel({
   const notice = snapshot?.notice ?? "";
   const cancelled = snapshot?.cancelled ?? false;
   const stale = snapshot?.stale ?? false;
+  const staleLock = snapshot?.staleLock ?? null;
   // A worktree whose folder was deleted, moved or emptied of its Git link is not shown as if
   // it were current: no status, no actions, just what happened and how to move on.
   const unusable = !!activeRepo && activeRepo.status !== "ready";
@@ -1555,6 +1556,33 @@ export function SourceControlPanel({
                     </button>
                   )}
                 </div>
+
+                {staleLock && (
+                  <button
+                    disabled={busy}
+                    onClick={() => {
+                      const minutes = Math.round(staleLock.ageSeconds / 60);
+                      const age =
+                        staleLock.ageSeconds < 90
+                          ? `${staleLock.ageSeconds} seconds`
+                          : `${minutes} minute${minutes === 1 ? "" : "s"}`;
+                      if (
+                        !window.confirm(
+                          `Remove the leftover lock file? Git left it behind ${age} ago, and ` +
+                            `nothing Yavin started is using this repository. If another Git ` +
+                            `program is running against it, removing the lock could corrupt ` +
+                            `what that program is doing.`,
+                        )
+                      )
+                        return;
+                      void activeRepo?.store.removeStaleLock();
+                    }}
+                    title="Remove the index.lock file Git left behind, so operations can run again"
+                    className="flex w-full items-center justify-center gap-1.5 rounded bg-border-strong py-1 text-[11px] text-ink transition-colors hover:bg-surface-hover"
+                  >
+                    <span>Remove stale lock</span>
+                  </button>
+                )}
 
                 {recovery && (
                   <button

@@ -471,3 +471,69 @@ test("a refresh that does find something new still notifies, with only that chan
   assert.equal(after.entries, before.entries, "unchanged fields keep their identity");
   assert.equal(after.branch, before.branch);
 });
+
+test("a lock that Git left behind is offered for removal, and a held one is explained", async () => {
+  const calls: string[] = [];
+  const repo = fakeRepository(calls, {
+    status: () => Promise.resolve(""),
+  }) as Repository & {
+    staleLock: () => Promise<{
+      present: boolean;
+      removable: boolean;
+      ageSeconds: number;
+      reason: string;
+    }>;
+    removeStaleLock: () => Promise<string>;
+  };
+  let lock = { present: true, removable: true, ageSeconds: 300, reason: "" };
+  let removed = 0;
+  repo.staleLock = () => {
+    calls.push("staleLock");
+    return Promise.resolve(lock);
+  };
+  repo.removeStaleLock = () => {
+    calls.push("removeStaleLock");
+    removed++;
+    return Promise.resolve("Removed the leftover lock file. Try the operation again.");
+  };
+  const store = new RepoStore(repo);
+
+  // Git's own words when index.lock is there. The offer appears because the native side
+  // says the file is old and nothing of Yavin's is running.
+  await store.guarded("commit", false, () =>
+    Promise.reject(new Error("fatal: Unable to create '.git/index.lock': File exists.")),
+  );
+  assert.deepEqual(store.getSnapshot().staleLock, { ageSeconds: 300 });
+  assert.ok(calls.includes("staleLock"));
+
+  // Accepting it removes the file and says so; the offer goes with it.
+  assert.equal(await store.removeStaleLock(), true);
+  assert.equal(removed, 1);
+  assert.equal(store.getSnapshot().staleLock, null);
+  assert.match(store.getSnapshot().notice, /Try the operation again/);
+
+  // A lock something is holding is not offered: the reason is added to what Git said, so
+  // "wait" and "this is rubbish, clear it" do not look the same.
+  lock = {
+    present: true,
+    removable: false,
+    ageSeconds: 1,
+    reason: "The lock was taken moments ago, so something is probably still using it.",
+  };
+  await store.guarded("commit", false, () =>
+    Promise.reject(new Error("fatal: Unable to create '.git/index.lock': File exists.")),
+  );
+  assert.equal(store.getSnapshot().staleLock, null, "nothing offered");
+  assert.match(store.getSnapshot().notice, /moments ago/);
+  assert.equal(await store.removeStaleLock(), false, "and nothing to accept");
+  assert.equal(removed, 1);
+});
+
+test("a failure that is not about the lock never asks about one", async () => {
+  const calls: string[] = [];
+  const repo = fakeRepository(calls);
+  const store = new RepoStore(repo);
+  await store.guarded("commit", false, () => Promise.reject(new Error("nothing to commit")));
+  assert.equal(store.getSnapshot().staleLock, null);
+  assert.ok(!calls.includes("staleLock"));
+});

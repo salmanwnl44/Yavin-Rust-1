@@ -155,6 +155,7 @@ export type GitErrorCategory =
   | "identity"
   | "hook"
   | "stale"
+  | "locked"
   | "unclassified";
 
 // Machine-checkable counterpart of `failures` above, for consumers (e.g. an AI tool
@@ -163,6 +164,10 @@ export type GitErrorCategory =
 const categories: [RegExp, GitErrorCategory][] = [
   [/^Cancelled$/, "cancelled"],
   [/Another Git operation is already running/i, "busy"],
+  // Git's own words when `index.lock` is there: a command of its own is running, or one
+  // was killed and left the file behind. Told apart from "busy" (which is Yavin refusing a
+  // second operation of its own) because only this one can be a leftover to remove.
+  [/index\.lock|Another git process/i, "locked"],
   [/Save or close unsaved editors/i, "dirty"],
   [
     /could not read (Username|Password)|Authentication failed|terminal prompts disabled|invalid credentials|Permission denied \(publickey|Please make sure you have the correct access rights|Host key verification failed|authenticity of host/i,

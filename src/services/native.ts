@@ -398,6 +398,17 @@ interface Commands {
     result: ToolOutput;
   };
   git_cancel_repo: { args: { repoId: string }; result: void };
+  /**
+   * A leftover `index.lock` (GIT-03): what one looks like, and removing it. Git leaves the
+   * file behind when a command is killed, and until it goes every command that writes the
+   * index refuses. `git_stale_lock` only reports -- removing it is the separate, explicit
+   * act, which re-checks that it is still stale.
+   */
+  git_stale_lock: {
+    args: { repoId: string };
+    result: { present: boolean; removable: boolean; ageSeconds: number; reason: string };
+  };
+  git_remove_stale_lock: { args: { repoId: string }; result: string };
   git_repo_state: { args: { repoId: string }; result: string };
   git_watch_repo: {
     args: { repositoryId: string; worktreeRepoIds: string[] };
