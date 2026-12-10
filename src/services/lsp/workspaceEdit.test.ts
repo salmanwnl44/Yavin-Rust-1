@@ -234,3 +234,89 @@ test("a file operation failing part-way stops there and says what was done", asy
   );
   assert.equal(documents.get("/w/a.ts")!.text, "A\n");
 });
+
+test("a text edit to a file this edit renamed into lands in the moved document", async () => {
+  const { documents, host, operations } = setup({ "/w/a.ts": "const old = 1;\n" });
+  await documents.open("/w/a.ts");
+  // The order the server gave: the file moves first, and the text edit addresses where it
+  // moved to. The open document goes with the file, so that is what the edit belongs to.
+  const result = await applyWorkspaceEdit(
+    {
+      documentChanges: [
+        { kind: "rename", oldUri: "file:///w/a.ts", newUri: "file:///w/b.ts" },
+        {
+          textDocument: { uri: "file:///w/b.ts", version: null },
+          edits: [edit(0, 6, 9, "renamed")],
+        },
+      ],
+    },
+    host,
+  );
+  assert.equal(result.applied, true, result.failureReason);
+  assert.deepEqual(operations, ["rename /w/a.ts /w/b.ts"]);
+  assert.equal(documents.get("/w/a.ts"), undefined);
+  assert.equal(documents.get("/w/b.ts")!.text, "const renamed = 1;\n");
+  assert.deepEqual(result.changed, ["/w/b.ts"]);
+});
+
+test("the same rename and edit reaches the file at its new path when it was not open", async () => {
+  const { documents, host, disk } = setup({ "/w/a.ts": "const old = 1;\n" });
+  const result = await applyWorkspaceEdit(
+    {
+      documentChanges: [
+        { kind: "rename", oldUri: "file:///w/a.ts", newUri: "file:///w/b.ts" },
+        {
+          textDocument: { uri: "file:///w/b.ts", version: null },
+          edits: [edit(0, 6, 9, "renamed")],
+        },
+      ],
+    },
+    host,
+  );
+  assert.equal(result.applied, true, result.failureReason);
+  assert.equal(documents.get("/w/b.ts")!.text, "const renamed = 1;\n");
+  assert.ok(documents.get("/w/b.ts")!.dirty, "the edit is unsaved, like any other");
+  assert.equal(disk.get("/w/b.ts"), "const old = 1;\n", "nothing is written: saving is the user's");
+});
+
+test("text typed while the edit is being prepared is not overwritten", async () => {
+  const { documents, host } = setup({ "/w/a.ts": "const old = 1;\n", "/w/b.ts": "old;\n" });
+  await documents.open("/w/a.ts");
+  const open = host.open;
+  host.open = async (path) => {
+    // The user types in the first file while the second is being opened for the edit.
+    documents.edit("/w/a.ts", "const old = 1;\n// typed while opening\n");
+    return open(path);
+  };
+  const result = await applyWorkspaceEdit(
+    {
+      changes: {
+        "file:///w/a.ts": [edit(0, 6, 9, "renamed")],
+        "file:///w/b.ts": [edit(0, 0, 3, "renamed")],
+      },
+    },
+    host,
+  );
+  assert.equal(result.applied, false);
+  assert.match(result.failureReason!, /changed/);
+  assert.deepEqual(result.changed, []);
+  assert.equal(documents.get("/w/a.ts")!.text, "const old = 1;\n// typed while opening\n");
+  const b = documents.get("/w/b.ts");
+  assert.equal(b ? b.text : "old;\n", "old;\n", "the other file was left alone too");
+});
+
+test("a change that cannot be resolved refuses the edit and says which change it was", async () => {
+  const { documents, host } = setup({ "/w/a.ts": "one\n" });
+  const result = await applyWorkspaceEdit(
+    {
+      documentChanges: [
+        { textDocument: { uri: "file:///w/a.ts", version: null }, edits: [edit(0, 0, 3, "ONE")] },
+        { textDocument: { uri: "untitled:ghost", version: null }, edits: [edit(0, 0, 0, "x")] },
+      ],
+    },
+    host,
+  );
+  assert.equal(result.applied, false);
+  assert.equal(result.failedChange, 1);
+  assert.equal(documents.get("/w/a.ts"), undefined, "the edit that could have applied did not");
+});
