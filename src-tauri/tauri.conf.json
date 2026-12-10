@@ -42,7 +42,7 @@
         "upgradeCode": "7150e972-3adc-597c-95e0-96663d30edba"
       }
     },
-    "targets": "all",
+    "targets": ["msi"],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
