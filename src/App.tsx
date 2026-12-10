@@ -181,6 +181,7 @@ import { unsavedAction, unsavedQuestion } from "./services/unsavedPrompt";
 import type { UnsavedAction, UnsavedContext } from "./services/unsavedPrompt";
 import { deleteEach, deleteProblem, outermost } from "./services/explorerDelete";
 import { ExtensionError } from "./services/extensions/errors";
+import { asInstalled } from "./services/extensions/marketplace/provenance";
 import { registryRefusal, registryTrust } from "./services/extensions/marketplace/registryTrust";
 import { discoverInstalledOnce } from "./services/extensions/discovery";
 import { followContributedThemes } from "./editor/themes";
@@ -1808,9 +1809,9 @@ export default function App() {
       .then(() => {
         const installed = extensionRegistry.getSnapshot().extensions;
         if (installed.length && settings.get(MARKETPLACE_AUTO_CHECK, null))
-          return marketplace.checkForUpdates(
-            installed.map((one) => ({ id: one.id, version: one.manifest.version })),
-          );
+          // Each copy says where it was installed from: only that marketplace offers it an
+          // update (EXT-22).
+          return marketplace.checkForUpdates(installed.map(asInstalled));
       })
       .catch(() => undefined);
   }, []);

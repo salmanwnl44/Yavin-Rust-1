@@ -8,6 +8,7 @@
  * installer installs, the ExtensionRegistry knows what is installed, the extension host runs.
  */
 import { compatibilityOf, latestCompatible, type Compatibility } from "./versions.ts";
+import type { InstalledExtension } from "./provenance.ts";
 import {
   marketplaceErrorOf,
   type ExtensionMarketplaceProvider,
@@ -19,6 +20,9 @@ import {
 export interface MarketplaceSnapshot {
   providerId: string;
   providerLabel: string;
+  /** Where it serves from (its registry's address), or null; what an installed copy's origin is
+   *  compared with (EXT-22). */
+  providerLocation: string | null;
   /** Updates available, by extension id. */
   updates: Readonly<Record<string, ExtensionUpdate>>;
   /** When updates were last checked (ms), or null. */
@@ -32,11 +36,14 @@ export function createMarketplaceService(
   options: { api?: string; platform?: string; now?: () => number } = {},
 ) {
   let provider = initial;
+  /** Numbers the update checks, so only the current one's answers are published. */
+  let checks = 0;
   const now = options.now ?? (() => Date.now());
   const listeners = new Set<() => void>();
   let snapshot: MarketplaceSnapshot = {
     providerId: provider.id,
     providerLabel: provider.label,
+    providerLocation: provider.location ?? null,
     updates: {},
     checkedAt: null,
     updateError: null,
@@ -78,6 +85,7 @@ export function createMarketplaceService(
       publish({
         providerId: next.id,
         providerLabel: next.label,
+        providerLocation: next.location ?? null,
         updates: {},
         checkedAt: null,
         updateError: null,
@@ -105,18 +113,25 @@ export function createMarketplaceService(
     },
     latestCompatible: (extension: MarketplaceExtension) => latestCompatible(extension, compat),
     /** Asks the marketplace which installed extensions have a newer compatible version. */
-    async checkForUpdates(installed: readonly { id: string; version: string }[]) {
+    async checkForUpdates(installed: readonly InstalledExtension[]) {
+      const asked = provider;
+      const tag = ++checks;
+      // A check whose answers arrive after the marketplace changed, or after a newer check was
+      // started, is no longer the one the view is waiting for: its answers are another
+      // marketplace's, or stale, and are not published as this one's.
+      const current = () => tag === checks && asked === provider;
       try {
         const found = await provider.checkForUpdates(installed);
-        publish({
-          updates: Object.fromEntries(found.map((u) => [u.id, u])),
-          checkedAt: now(),
-          updateError: null,
-        });
+        if (current())
+          publish({
+            updates: Object.fromEntries(found.map((u) => [u.id, u])),
+            checkedAt: now(),
+            updateError: null,
+          });
         return found;
       } catch (error) {
         const failure = marketplaceErrorOf(error, "Unavailable", "The update check");
-        publish({ checkedAt: now(), updateError: failure.message });
+        if (current()) publish({ checkedAt: now(), updateError: failure.message });
         throw failure;
       }
     },

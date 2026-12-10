@@ -9,6 +9,7 @@ import {
   MarketplaceError,
   type MarketplaceExtension,
 } from "../../services/extensions/marketplace/types";
+import { isOriginOf } from "../../services/extensions/marketplace/provenance";
 import { compareVersions } from "../../services/extensions/marketplace/versions";
 import { EXTENSION_API } from "../../services/extensions/manifest";
 import { describeSignature } from "../../services/extensions/signature";
@@ -743,6 +744,20 @@ export function ExtensionDetails({
               </Section>
               {extension && (
                 <Section title="Versions">
+                  {/* EXT-22: the versions are the marketplace being browsed, which need not be
+                      where the installed copy came from -- two registries may publish the same
+                      id. What that means is said rather than left to look like its history. */}
+                  {entry?.provenance &&
+                    !isOriginOf(marketplace.getSnapshot().providerLocation, entry.provenance) && (
+                      <Row label="Another source">
+                        <span data-testid="extension-versions-elsewhere">
+                          These are the versions {marketplace.getSnapshot().providerLabel}{" "}
+                          publishes, not the ones this copy was installed from (
+                          {describeProvenance(entry.provenance)}). Installing one of them replaces
+                          this copy with what is published here under the same id.
+                        </span>
+                      </Row>
+                    )}
                   {extension.versions.map((v) => {
                     const fits = marketplace.compatibility(extension, v.version);
                     const current = manifest?.version === v.version;

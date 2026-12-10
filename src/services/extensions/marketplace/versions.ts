@@ -2,22 +2,14 @@
  * Versions and compatibility (IDE-09): which published versions Yavin's runtime can execute,
  * and why not. An incompatible version is never installed.
  */
-import { EXTENSION_API, isSemver, satisfies } from "../manifest.ts";
+import { comparePrecedence, EXTENSION_API, isSemver, satisfies } from "../manifest.ts";
 import type { MarketplaceExtension, MarketplaceVersion } from "./types.ts";
 
-/** -1, 0 or 1; a pre-release sorts before its release. */
-export function compareVersions(a: string, b: string): number {
-  const [coreA, preA = ""] = a.split("+")[0].split(/-(.*)/s);
-  const [coreB, preB = ""] = b.split("+")[0].split(/-(.*)/s);
-  const x = coreA.split(".").map(Number);
-  const y = coreB.split(".").map(Number);
-  for (let i = 0; i < 3; i++)
-    if ((x[i] ?? 0) !== (y[i] ?? 0)) return (x[i] ?? 0) < (y[i] ?? 0) ? -1 : 1;
-  if (preA === preB) return 0;
-  if (!preA) return 1;
-  if (!preB) return -1;
-  return preA < preB ? -1 : 1;
-}
+/**
+ * -1, 0 or 1 by semantic-versioning precedence: one implementation for the whole window
+ * (`comparePrecedence`), so a pre-release sorts before its release and `rc.10` above `rc.9`.
+ */
+export const compareVersions = comparePrecedence;
 
 /** The platform this window runs on, as registries name it. */
 export function currentPlatform(): string {

@@ -10,8 +10,12 @@
  *
  * Caching: the index is kept for `ttlMs` (in memory, and in `cache` -- the browser's storage --
  * keyed by schema, provider and registry), and dropped by `refresh()`. Packages are never
- * cached: the installer downloads them each time.
+ * cached: the installer downloads them each time. What the source learned when it fetched the
+ * index -- for Yavin's registry, whether the native side could authenticate it (EXT-20) -- is
+ * kept with the text and given back with it, so a cached index is never shown as one that was
+ * checked when it was not; a cached entry whose state cannot be read is fetched again.
  */
+import { isOriginOf } from "./provenance.ts";
 import { compatibilityOf, compareVersions, latestCompatible } from "./versions.ts";
 import {
   MarketplaceError,
@@ -26,7 +30,8 @@ import {
 } from "./types.ts";
 
 export const INDEX_SCHEMA = 1;
-const CACHE_VERSION = 1;
+// 2: the cached entry keeps the state the source learned with the index (its verification).
+const CACHE_VERSION = 2;
 
 interface IndexVersion extends MarketplaceVersion {
   package: string;
@@ -246,6 +251,13 @@ export interface IndexSource {
   packageSource(version: { package: string; sha256: string; size: number }): PackageSource;
   /** The cache key's registry part (its URL). */
   location: string;
+  /**
+   * What the source learned when it fetched the index (its verification), to keep with the
+   * cached text. A source that has such state must get it back before a cached index is used.
+   */
+  cachedState?(): unknown;
+  /** Puts a cached index's state back; false when it cannot be, and the index is fetched again. */
+  restoreState?(state: unknown): boolean;
 }
 
 export function createIndexProvider(
@@ -270,14 +282,18 @@ export function createIndexProvider(
     try {
       const raw = JSON.parse(options.cache?.getItem(cacheKey) ?? "null");
       if (
-        raw &&
-        raw.version === CACHE_VERSION &&
-        raw.schema === INDEX_SCHEMA &&
-        typeof raw.text === "string" &&
-        typeof raw.at === "number" &&
-        now() - raw.at < ttl
+        !raw ||
+        raw.version !== CACHE_VERSION ||
+        raw.schema !== INDEX_SCHEMA ||
+        typeof raw.text !== "string" ||
+        typeof raw.at !== "number" ||
+        now() - raw.at >= ttl
       )
-        return raw;
+        return null;
+      // The index is shown with what was learned when it was fetched, or not at all: an index
+      // the native side could not authenticate must not read as a verified one after a reload.
+      if (source.restoreState && !source.restoreState(raw.state)) return null;
+      return raw;
     } catch {
       /* Unreadable: fetched again. */
     }
@@ -304,7 +320,13 @@ export function createIndexProvider(
         try {
           options.cache?.setItem(
             cacheKey,
-            JSON.stringify({ version: CACHE_VERSION, schema: INDEX_SCHEMA, at, text }),
+            JSON.stringify({
+              version: CACHE_VERSION,
+              schema: INDEX_SCHEMA,
+              at,
+              text,
+              state: source.cachedState?.() ?? null,
+            }),
           );
         } catch {
           /* Full or blocked: kept in memory only. */
@@ -350,6 +372,7 @@ export function createIndexProvider(
   return {
     id: source.id,
     label: source.label,
+    location: source.location,
     index,
     async search(request: SearchRequest, signal?: AbortSignal) {
       const all = [...(await index(signal)).entries.values()].map((e) => e.extension);
@@ -398,7 +421,10 @@ export function createIndexProvider(
     },
     async checkForUpdates(installed) {
       const read = await index();
-      return installed.flatMap(({ id, version }) => {
+      return installed.flatMap(({ id, version, origin }) => {
+        // Another registry's copy, or an Open VSX one: a listing with the same id here is not a
+        // newer version of it, however its numbers compare (EXT-22).
+        if (!isOriginOf(source.location, origin)) return [];
         const found = read.entries.get(id);
         const latest = found ? latestCompatible(found.extension, compat) : null;
         return latest && compareVersions(latest.version, version) > 0

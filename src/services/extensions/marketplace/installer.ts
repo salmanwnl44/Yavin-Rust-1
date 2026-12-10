@@ -36,7 +36,13 @@ import type { ExtensionStorage } from "../storage.ts";
 import type { ExtensionMarketplaceService } from "./service.ts";
 import { MarketplaceError, marketplaceErrorOf, type PackageSource } from "./types.ts";
 
-export type OperationPhase = "downloading" | "verifying" | "installing" | "removing";
+export type OperationPhase =
+  | "downloading"
+  | "verifying"
+  /** Waiting for the user to review what the package asks to be allowed (EXT-07). */
+  | "reviewing"
+  | "installing"
+  | "removing";
 
 export interface Operation {
   kind: "install" | "update" | "uninstall";
@@ -84,6 +90,20 @@ export const nativeInstaller: InstallerNative = {
 
 const normal = (path: string) => path.replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase();
 
+/**
+ * One permission review at a time, in the order they were asked for (EXT-07): the window has
+ * one dialog, so a second review would replace the first's and a replaced dialog counts as a
+ * cancel. Each waits its turn instead; a review that fails does not hold up the ones behind it.
+ */
+function reviewQueue() {
+  let last: Promise<unknown> = Promise.resolve();
+  return <T>(ask: () => Promise<T>): Promise<T> => {
+    const mine = last.then(ask);
+    last = mine.catch(() => undefined);
+    return mine;
+  };
+}
+
 export function createExtensionInstaller(options: {
   service: ExtensionMarketplaceService;
   registry: ExtensionRegistry;
@@ -102,6 +122,7 @@ export function createExtensionInstaller(options: {
   refreshGrants?: () => Promise<unknown>;
 }) {
   const io = options.native ?? nativeInstaller;
+  const review = reviewQueue();
   const listeners = new Set<() => void>();
   let snapshot: InstallerSnapshot = { operations: {}, failures: {} };
   const publish = (next: Partial<InstallerSnapshot>) => {
@@ -219,20 +240,26 @@ export function createExtensionInstaller(options: {
         );
       }
 
-      // What it asks to be allowed (EXT-07), reviewed before it is put in place.
+      // What it asks to be allowed (EXT-07), reviewed before it is put in place. One review at
+      // a time: the window shows one dialog, and a second install's review would replace the
+      // first's, which counts as a cancel -- so the first install ended as cancelled, with
+      // nothing said. An install whose turn has not come says it is waiting for the review.
       const wants =
         read.ok && !read.manifest.permissions.legacy ? read.manifest.permissions.requested : [];
       let allow: readonly string[] = [];
       if (wants.length && options.consent) {
-        const answer = await options.consent({
-          id,
-          name,
-          version,
-          requested: wants,
-          previous: existing?.grants.granted.length
-            ? { version: existing.manifest.version, granted: existing.grants.granted }
-            : (existing?.grants.previous ?? null),
-        });
+        phase(id, "reviewing");
+        const answer = await review(() =>
+          options.consent!({
+            id,
+            name,
+            version,
+            requested: wants,
+            previous: existing?.grants.granted.length
+              ? { version: existing.manifest.version, granted: existing.grants.granted }
+              : (existing?.grants.previous ?? null),
+          }),
+        );
         if (answer === null) {
           await io.discard(staged.token).catch(() => undefined);
           throw new MarketplaceError("Cancelled", `${name} was not installed.`);
