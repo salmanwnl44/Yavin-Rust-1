@@ -16,6 +16,7 @@ import { createProfileRegistry } from "./terminalProfiles.ts";
 import { createTerminalSettings } from "./terminalSettings.ts";
 import { createSettingsRegistry } from "./settings/settings.ts";
 import { PREVIEW_SETTING_LIST } from "./previewFeatures.ts";
+import { AUTO_SAVE_SETTING_LIST } from "./autosave.ts";
 import { createKeybindingsStore } from "./settings/keybindings.ts";
 import { commandRegistry } from "./commandRegistry.ts";
 import { ICON_THEME_SETTING, iconThemes } from "./extensions/iconThemes.ts";
@@ -136,8 +137,8 @@ const LEGACY_GIT_KEY = "yavin.git.repos";
 
 /**
  * The window's settings (IDE-03): user and per-workspace preferences, each defined by the
- * subsystem it belongs to and applied there. Only the editor's for now; the terminal keeps its
- * own (`terminalSettings`, below).
+ * subsystem it belongs to and applied there -- the editor's, autosave's (ED-1.1) and the rest;
+ * the terminal keeps its own (`terminalSettings`, below).
  */
 export const settings = createSettingsRegistry([
   ...EDITOR_SETTING_LIST,
@@ -147,6 +148,7 @@ export const settings = createSettingsRegistry([
   ...HOST_RESOURCE_SETTING_LIST,
   ICON_THEME_SETTING,
   ...PREVIEW_SETTING_LIST,
+  ...AUTO_SAVE_SETTING_LIST,
 ]);
 
 /**
