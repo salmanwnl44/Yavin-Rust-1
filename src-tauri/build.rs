@@ -22,6 +22,26 @@ fn main() {
     let flavor = if test_flavor { "test" } else { "production" };
     println!("cargo:rustc-env=YAVIN_BUILD_FLAVOR={flavor}");
 
+    // A clone has neither the bundled search binary nor the extension host: both are fetched or
+    // built by a script, and without them Tauri's own resource check fails with a path and
+    // nothing else -- on the main crate only, after the others have checked fine, which reads
+    // like a broken checkout rather than a missing step. Each one says what to run (REL-1).
+    //
+    // Only the search binary: `resources/extension-host/*` is a glob and the README beside the
+    // host satisfies it, so a missing host does not fail the build -- shipping one that is only
+    // that placeholder is what `scripts/validate-artifact.mjs` refuses.
+    let search = "resources/search/rg.exe";
+    println!("cargo:rerun-if-changed={search}");
+    if !std::path::Path::new(search).exists() {
+        panic!(
+            "src-tauri/{search} is missing: the bundled search binary is not kept in the \
+             repository. Run this once per checkout, from the repository root:\n\n    \
+             powershell -File scripts/setup-search.ps1\n\nIt fetches ripgrep and checks it \
+             against the checksum pinned in that script. The extension host, built by `node \
+             scripts/build-extension-host.mjs`, is needed to run extensions but not to build.\n"
+        );
+    }
+
     // Every command the window may call is declared, so Tauri generates a permission for each
     // and the capability file decides which window holds them (SEC-04). Without a manifest
     // Tauri declares none, every registered command is callable from anywhere in the window,
