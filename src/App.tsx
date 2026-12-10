@@ -18,7 +18,7 @@ import {
   terminalCwdFor,
   watchFinishedCommands,
 } from "./services/terminalIde";
-import type { TerminalId } from "./services/terminalProtocol";
+import type { TerminalId, WorkspaceId } from "./services/terminalProtocol";
 import type { TerminalSessionView } from "./services/terminalService";
 import React, {
   useState,
@@ -204,6 +204,8 @@ import { createOverlayTracker } from "./services/localgit/overlays";
 import { fileUri, formatUri, resourceId } from "./services/resource";
 import { createBackupKeeper } from "./services/backups";
 import type { BackupIO, BackupKeeper } from "./services/backups";
+import { createAutoSaver } from "./services/autosave";
+import type { AutoSaver } from "./services/autosave";
 import { loadMinimapPreferences, saveMinimapPreferences } from "./services/minimapPreferences";
 import type { MinimapPreferences } from "./services/minimapPreferences";
 
@@ -415,6 +417,29 @@ export default function App() {
     report: (error) => console.warn("A backup of unsaved work could not be kept:", error),
   });
   const backups = backupsRef.current;
+  /**
+   * Autosave (ED-1.1): with `files.autoSave` on, a change reaches its file on its own, so the
+   * editor's memory is never the only copy. The policy is the service's -- which documents it
+   * declines to touch, and when -- and the window only tells it what it cannot read itself:
+   * the folder whose settings apply, and the read-only files the user chose to edit anyway.
+   */
+  const autoSaveContextRef = useRef<{
+    workspace: WorkspaceId | null;
+    editAnyway: ReadonlySet<string>;
+  }>({ workspace: null, editAnyway: new Set() });
+  const autoSaveFocusRef = useRef<ReturnType<typeof browserWindowFocus>>(undefined);
+  if (autoSaveFocusRef.current === undefined)
+    autoSaveFocusRef.current = isTauri() ? tauriWindowFocus() : browserWindowFocus();
+  const autoSaverRef = useRef<AutoSaver>(undefined);
+  autoSaverRef.current ??= createAutoSaver(documents, settings, autoSaveFocusRef.current, {
+    workspace: () => autoSaveContextRef.current.workspace,
+    unlocked: (doc) => autoSaveContextRef.current.editAnyway.has(doc.id),
+    report: (error) => setError(`Autosave could not write the file: ${String(error)}`),
+  });
+  // Like the backup keeper, it lives as long as the window does: StrictMode would stop one
+  // disposed from an effect and leave it stopped, and there is nothing after the window to
+  // autosave for.
+  const autoSaver = autoSaverRef.current;
   // The window redraws when what it shows about documents changes -- a tab's dirty marker, a
   // status, a document opened or closed -- not for every keystroke: the editor showing the
   // document subscribes to its text on its own (`CodeEditor`).
@@ -1618,6 +1643,7 @@ export default function App() {
   // The editor's settings as they resolve in this workspace (IDE-03): word wrap and zoom
   // included, so there is one store for each, not window state beside a setting.
   const settingsWorkspace = workspace.folders.length ? workspace.id : null;
+  autoSaveContextRef.current = { workspace: settingsWorkspace, editAnyway };
   const editorView = useEditorSettings(settings, settingsWorkspace, minimap);
   // Whether the editor's theme is light: a file icon theme's light variant (EXT-30) and
   // webviews' default colours (EXT-31) follow it.
@@ -2127,11 +2153,12 @@ export default function App() {
       // Whatever is still waiting for its timer is kept now, before anything else: this is the
       // last moment unsaved text can be copied anywhere (ED-1).
       void backups.flush();
+      void autoSaver.flush();
       void lsp.dispose();
     };
     window.addEventListener("pagehide", leave, { once: true });
     return () => window.removeEventListener("pagehide", leave);
-  }, [backups, lsp]);
+  }, [autoSaver, backups, lsp]);
 
   /** A place to go once its file is in front: set by navigation, taken by the effect below. */
   const [pendingLocation, setPendingLocation] = useState<{
