@@ -1451,6 +1451,27 @@ fn validate_shape(subcommand: &str, flags: &[&str], positionals: &[&str]) -> Res
             }
             _ => refuse("only the default history, --all, or a single branch name is allowed"),
         },
+        // A patch always arrives on stdin (`Repository.applyPatch`), so a positional here is a
+        // file this app never asked Git to read -- including one outside the repository.
+        "apply" if !positionals.is_empty() => {
+            refuse("a patch is given on standard input, not as a file to read")
+        }
+        // Only ever read: `symbolic-ref --short HEAD`. The second positional is the value, and
+        // giving one is what moves HEAD to another branch.
+        "symbolic-ref" => match positionals {
+            [name] if !name.is_empty() => Ok(()),
+            _ => refuse("only reading a symbolic ref (one name, no value) is allowed"),
+        },
+        // Switching goes to a branch this app named: `switch -- <name>`, or `switch -c <name>`
+        // to create one, with an optional start point. A new branch's name is `-c`'s own value,
+        // so that form leaves no positional. Never a refspec, a URL or an `ext::` transport.
+        "switch" => match positionals {
+            [] if flags.contains(&"-c") => Ok(()),
+            [name] if !name.is_empty() && !looks_like_refspec_or_url(name) => Ok(()),
+            _ => refuse(
+                "only a branch to switch to, or -c with an optional start point, is allowed",
+            ),
+        },
         _ => Ok(()),
     }
 }
@@ -3801,6 +3822,47 @@ mod tests {
                 validate_args(&a[0], &a[1..]).is_ok(),
                 "cat-file {allowed} must validate"
             );
+        }
+    }
+
+    /// Three subcommands used to reach Git with whatever positionals they were given, because
+    /// every shape rule was written for the others. A patch is always fed on stdin, so `apply`
+    /// naming a file is a file it was never asked to read; `symbolic-ref` is only ever read,
+    /// and a second positional is what writes one; and `switch` goes to a branch this app
+    /// named, never to a refspec or a URL (SEC-01).
+    #[test]
+    fn the_subcommands_with_no_shape_rule_of_their_own_have_one() {
+        for refused in [
+            vec!["apply", "--cached", "C:/Users/someone/secret.patch"],
+            vec!["apply", "../outside.patch"],
+            vec!["apply", "--cached", "-R", "x.patch"],
+            vec!["symbolic-ref", "HEAD", "refs/heads/elsewhere"],
+            vec!["symbolic-ref", "--short", "HEAD", "refs/heads/elsewhere"],
+            vec!["switch", "--", "+main:main"],
+            vec!["switch", "--", "https://evil.test/x"],
+            vec!["switch", "-c", "x", "ext::sh -c id"],
+            vec!["switch", "--", "a", "b", "c"],
+            vec!["switch", "--"],
+        ] {
+            let a = args(&refused);
+            assert!(
+                validate_args(&a[0], &a[1..]).is_err(),
+                "{refused:?} must be refused"
+            );
+        }
+        // Every shape the app itself produces still validates.
+        for allowed in [
+            vec!["apply", "--cached"],
+            vec!["apply", "--cached", "-R"],
+            vec!["apply"],
+            vec!["symbolic-ref", "--short", "HEAD"],
+            vec!["switch", "--", "main"],
+            vec!["switch", "-c", "feature/x"],
+            vec!["switch", "-c", "feature/x", "origin/main"],
+        ] {
+            let a = args(&allowed);
+            let result = validate_args(&a[0], &a[1..]);
+            assert!(result.is_ok(), "{allowed:?} must validate, got {result:?}");
         }
     }
 
