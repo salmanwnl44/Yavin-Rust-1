@@ -48,6 +48,9 @@ export function BranchBar({
   const repo = entry.store.repository;
   const sync = syncAction(entry, dirty);
   const state = divergence(branch);
+  // The upstream is configured but has no ref here (deleted on the remote, or never
+  // fetched): there is nothing to sync with, and the way out is to publish again (GIT-7).
+  const gone = state === "gone";
   const [filter, setFilter] = useState("");
   const [newBranch, setNewBranch] = useState("");
   const [chosenRemote, setChosenRemote] = useState(remotes[0] ?? "");
@@ -98,7 +101,7 @@ export function BranchBar({
           )}
           <ChevronIcon isExpanded={open} className="ml-auto size-3 shrink-0 text-ink-3" />
         </button>
-        {branch.upstream ? (
+        {branch.upstream && !gone ? (
           <button
             disabled={busy}
             onClick={() => sync.run(() => onToggle(true))}
@@ -263,11 +266,13 @@ export function BranchBar({
             </button>
             {branch.upstream && (
               <button
-                disabled={dirty || state === "diverged"}
+                disabled={dirty || state === "diverged" || gone}
                 title={
-                  state === "diverged"
-                    ? "Fast-forward pull is unavailable; choose Rebase or Merge instead."
-                    : undefined
+                  gone
+                    ? `${branch.upstream} no longer exists, so there is nothing to pull.`
+                    : state === "diverged"
+                      ? "Fast-forward pull is unavailable; choose Rebase or Merge instead."
+                      : undefined
                 }
                 onClick={() => void guarded("pull", () => repo.pull())}
                 className="flex-1 rounded bg-surface-hover py-1 text-[11px] text-ink-2 transition-colors hover:bg-border-strong disabled:opacity-40"
@@ -291,7 +296,13 @@ export function BranchBar({
               here first.
             </p>
           )}
-          {!branch.upstream &&
+          {gone && (
+            <p className="text-[11px] text-yellow">
+              {branch.upstream} no longer exists. Fetch if it may just be missing here, or publish
+              this branch again to re-create it.
+            </p>
+          )}
+          {(!branch.upstream || gone) &&
             !branch.detached &&
             (remotes.length === 0 ? (
               <p className="text-[11px] text-ink-3">

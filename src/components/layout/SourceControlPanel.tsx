@@ -687,6 +687,7 @@ export function SourceControlPanel({
     upstream: "",
     ahead: 0,
     behind: 0,
+    upstreamGone: false,
   };
   const branches = snapshot?.branches ?? [];
   const remotes = snapshot?.remotes ?? [];

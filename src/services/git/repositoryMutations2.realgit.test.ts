@@ -100,7 +100,7 @@ test("rebaseOnto replays the current branch's commits onto the named branch", as
   }
 });
 
-test("fetch defaults to prune, and each option is independently controllable", async () => {
+test("plain fetch keeps remote-tracking refs; only Fetch (Prune) deletes the stale ones", async () => {
   const remote = realRepo();
   const r = realRepo();
   try {
@@ -112,11 +112,13 @@ test("fetch defaults to prune, and each option is independently controllable", a
     remote.git("switch", "-q", "main");
     remote.git("branch", "-D", "doomed");
 
-    await r.repository.fetch(); // default: prune
-    assert.ok(!r.git("branch", "-r").includes("origin/doomed"), "pruned by default");
+    // Every Fetch button and menu item but "Fetch (Prune)" goes through this call: deleting
+    // the user's remote-tracking refs is the pruning action's own job, not plain Fetch's.
+    await r.repository.fetch();
+    assert.ok(r.git("branch", "-r").includes("origin/doomed"), "plain fetch must not prune");
 
-    await r.repository.fetch({ prune: false }); // plain "Fetch"
-    // Nothing to assert beyond "it ran"; re-create the stale ref and prove {allRemotes} works.
+    await r.repository.fetch({ prune: true });
+    assert.ok(!r.git("branch", "-r").includes("origin/doomed"), "Fetch (Prune) prunes");
   } finally {
     r.dispose();
     remote.dispose();
