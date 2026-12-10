@@ -100,9 +100,23 @@ const ALL_REFRESH_FIELDS: readonly RefreshField[] = [
  * always". A `kind` with no entry here (a future mutation this table hasn't been
  * taught about yet) falls back to a full refresh -- the safe default.
  *
- * `pushTags`/`deleteRemoteRef`/`createTag`/`deleteTag` invalidate nothing here: a
- * tag isn't part of `RepoSnapshot`, and a remote-only deletion doesn't change this
- * worktree's own entries/branch/branches until a later fetch/prune reflects it.
+ * `pushTags`/`createTag`/`deleteTag` invalidate nothing here: a tag isn't part of
+ * `RepoSnapshot` at all.
+ *
+ * `"branches"` is the field that fetches BOTH branch lists -- `refresh()` reads
+ * `repository.refs()` once and fills `branches` from `refs.local` and
+ * `remoteBranches` from `refs.remote` (see `fetchAndApply`). So every kind that
+ * moves a remote-tracking ref has to name it: `fetch`/`pull*` write
+ * `refs/remotes/**`, `push`/`pushTo`/`publish` move `refs/remotes/<remote>/<branch>`
+ * to what was just pushed, and `deleteRemoteRef` (`push --delete`) removes that ref
+ * here as well as on the server -- the reason it used to invalidate nothing was that
+ * "a remote-only deletion", which it is not. Without them the graph's scope picker
+ * kept offering the remote branches the repository had before the operation.
+ *
+ * `commit` names `"branches"` too: the first commit in an unborn repository creates
+ * `refs/heads/<name>`, so until it is re-read the branch list stays empty and the UI
+ * keeps saying there are no branches. `undoLastCommit` does not -- a soft reset moves
+ * a ref it did not create.
  */
 const INVALIDATES: Readonly<Record<string, readonly RefreshField[]>> = {
   stage: ["entries"],
@@ -115,7 +129,7 @@ const INVALIDATES: Readonly<Record<string, readonly RefreshField[]>> = {
   branch: ["entries", "branch", "branches"],
   deleteBranch: ["branches"],
   renameBranch: ["branch", "branches"],
-  commit: ["entries", "branch", "operationInProgress"],
+  commit: ["entries", "branch", "branches", "operationInProgress"],
   undoLastCommit: ["entries", "branch", "operationInProgress"],
   mergeBranch: ["entries", "branch", "operationInProgress"],
   rebaseOnto: ["entries", "branch", "operationInProgress"],
@@ -130,17 +144,17 @@ const INVALIDATES: Readonly<Record<string, readonly RefreshField[]>> = {
   stashDrop: ["stashes"],
   stashClear: ["stashes"],
   pushTags: [],
-  deleteRemoteRef: [],
+  deleteRemoteRef: ["branches"],
   createTag: [],
   deleteTag: [],
-  fetch: ["branch"],
-  pull: ["entries", "branch", "operationInProgress"],
-  pullFrom: ["entries", "branch", "operationInProgress"],
-  pullRebase: ["entries", "branch", "operationInProgress"],
-  pullMerge: ["entries", "branch", "operationInProgress"],
-  push: ["branch"],
-  pushTo: ["branch"],
-  publish: ["branch"],
+  fetch: ["branch", "branches"],
+  pull: ["entries", "branch", "branches", "operationInProgress"],
+  pullFrom: ["entries", "branch", "branches", "operationInProgress"],
+  pullRebase: ["entries", "branch", "branches", "operationInProgress"],
+  pullMerge: ["entries", "branch", "branches", "operationInProgress"],
+  push: ["branch", "branches"],
+  pushTo: ["branch", "branches"],
+  publish: ["branch", "branches"],
   addRemote: ["remotes"],
   removeRemote: ["remotes"],
 };

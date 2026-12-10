@@ -1,6 +1,6 @@
 import { currentGit } from "../workspaces.ts";
 import type { RepoEntry, RepositoryEntry } from "./registry.ts";
-import type { RefreshField } from "./store.ts";
+import type { RefreshField, RepoSnapshot } from "./store.ts";
 import { resetSharedGraphLoader } from "./hooks.ts";
 import { onGitChanged } from "../native.ts";
 import type { GitChangeEvent } from "../native.ts";
@@ -16,26 +16,29 @@ import type { GitChangeEvent } from "../native.ts";
  * the commit graph -- see `GRAPH_RESETS` below, a separate table, since the graph
  * isn't part of `RepoSnapshot`).
  *
- * `switch`, `commit`, `undoLastCommit`, `mergeBranch`, `rebaseOnto`, `abort`,
- * `continue`, `push`, `pushTo`, and `publish` are deliberately absent: Git's own
- * worktree-exclusivity guarantee means none of these can ever affect a sibling's
- * branch-name list (each moves an existing ref, or moves HEAD to one, never
- * creates/deletes one), and the push variants only update this worktree's own
- * remote-tracking refs to match what was already pushed -- no sibling's
- * `RepoSnapshot` field depends on that. `pushTags`/`deleteRemoteRef`/`createTag`/
- * `deleteTag` are likewise absent: none of them is part of `RepoSnapshot` at all.
+ * `switch`, `commit`, `undoLastCommit`, `mergeBranch`, `rebaseOnto`, `abort` and
+ * `continue` are deliberately absent: Git's own worktree-exclusivity guarantee
+ * means none of these can ever affect a sibling's branch-name list (each moves an
+ * existing ref, or moves HEAD to one, never creates/deletes one), and none of them
+ * writes a ref a sibling reads. `pushTags`/`createTag`/`deleteTag` are likewise
+ * absent: a tag is not part of `RepoSnapshot` at all.
  *
  * `addRemote`/`removeRemote` map to `"remotes"`: a remote lives in the shared
  * `.git/config`, not per-worktree, so every sibling's remote list goes stale too.
  *
- * `fetch`/`pull*` map to `"branch"`, not `"branches"`: fetch only ever writes
- * `refs/remotes/**`, never `refs/heads/**` (confirmed against `repository.ts` --
- * `branches()` is `for-each-ref refs/heads/`, which a fetch never touches; the
- * thing that actually changes is ahead/behind, computed from the remote-tracking
- * ref against HEAD's upstream, which lives in the `branch` field via
- * `branchInfo()`'s `status --porcelain=v2 --branch`). Only `branch` (create,
- * i.e. `switch -c`) genuinely adds a new name under `refs/heads/`, so it alone
- * invalidates siblings' `"branches"`.
+ * `fetch`/`pull*` map to `["branch", "branches"]`, and `push`/`pushTo`/`publish`/
+ * `deleteRemoteRef` to `["branches"]`. `branch` is ahead/behind, computed from the
+ * remote-tracking ref against HEAD's upstream (`branchInfo()`'s `status
+ * --porcelain=v2 --branch`). `"branches"` is there because it is the field that
+ * fetches the remote-tracking NAMES as well: `refresh()` reads `repository.refs()`
+ * once and fills `branches` from `refs.local` and `remoteBranches` from
+ * `refs.remote`, so a sibling never told to re-fetch `"branches"` keeps offering
+ * the remote branches the repository had before the ref moved. (The reasoning
+ * that used to stand here -- that a fetch only writes `refs/remotes/**`, never
+ * `refs/heads/**`, so `"branches"` cannot go stale -- is right about local branch
+ * names and wrong about the remote list fetched alongside them. `deleteRemoteRef`
+ * is `push --delete`, which removes `refs/remotes/<remote>/<branch>` here too, not
+ * only on the server.)
  *
  * The stash family maps to `"stashes"` only, never `"entries"`: `refs/stash` is
  * repository-shared, but `stash push/apply/pop`'s *working-tree* effect (which is
@@ -58,11 +61,16 @@ export const SIBLING_INVALIDATES: Readonly<Record<string, readonly RefreshField[
   stashPop: ["stashes"],
   stashDrop: ["stashes"],
   stashClear: ["stashes"],
-  fetch: ["branch"],
-  pull: ["branch"],
-  pullFrom: ["branch"],
-  pullRebase: ["branch"],
-  pullMerge: ["branch"],
+  fetch: ["branch", "branches"],
+  pull: ["branch", "branches"],
+  pullFrom: ["branch", "branches"],
+  pullRebase: ["branch", "branches"],
+  pullMerge: ["branch", "branches"],
+  // Each moves a remote-tracking ref every worktree of the repository reads.
+  push: ["branches"],
+  pushTo: ["branches"],
+  publish: ["branches"],
+  deleteRemoteRef: ["branches"],
   // A remote is shared repository config (`.git/config`), not per-worktree.
   addRemote: ["remotes"],
   removeRemote: ["remotes"],
@@ -167,6 +175,60 @@ export const PARTIAL_ON_FAILURE: ReadonlySet<string> = new Set([
   "skip",
 ]);
 
+/**
+ * How long after one of Yavin's own operations a watcher event for the same worktree
+ * is read as that operation's own echo rather than as news.
+ *
+ * The watcher cannot tell who wrote `.git`, so every mutation Yavin runs comes back
+ * as one or more `git-changed` events -- but only after `watcher.rs`'s 300 ms settle
+ * window has passed with no further writes, and the timestamp below is taken once the
+ * operation's own post-operation refresh has finished reading the result. 500 ms
+ * covers that 300 ms plus the refresh's own `git` processes, without being long
+ * enough to swallow much: a genuine external change inside the window is only lost
+ * if it left the resolved state below identical, and the periodic poll is the
+ * permanent backstop either way.
+ */
+export const ECHO_WINDOW_MS = 500;
+
+/**
+ * Per worktree root, what Yavin's own last operation left behind: when its
+ * post-operation refresh finished, and the ref-shaped state that refresh applied.
+ * Deliberately a timestamp plus a fingerprint rather than an "is Yavin operating"
+ * flag -- a flag would also swallow a genuine external change that landed while
+ * Yavin's own operation was running, which is the case the watcher exists for -- and
+ * deliberately not a second source of truth about refresh state: nothing reads it
+ * except `isOwnEcho` below, and a wrong answer only costs one extra silent refresh.
+ */
+const ownOperations = new Map<string, { at: number; fingerprint: string }>();
+
+/**
+ * The part of a snapshot the `.git` watcher can report: HEAD and the refs. Compared
+ * as text, which is all the echo check needs -- "has anything the watcher watches
+ * moved since Yavin resolved it itself?". `entries` is left out on purpose: the
+ * watcher never reports the working tree (it watches no path outside `.git` that
+ * `git status` reads), so a file saved between the two would otherwise make every
+ * event look like news.
+ */
+function refFingerprint(snapshot: RepoSnapshot): string {
+  return JSON.stringify([
+    snapshot.branch,
+    snapshot.branches,
+    snapshot.remoteBranches,
+    snapshot.stashes,
+    snapshot.operationInProgress,
+  ]);
+}
+
+function isOwnEcho(worktree: RepoEntry, now: number): boolean {
+  const own = ownOperations.get(worktree.root);
+  if (!own) return false;
+  const since = now - own.at;
+  if (since < 0 || since >= ECHO_WINDOW_MS) return false;
+  // Something has moved since that refresh applied (an earlier event's refresh, the
+  // poll): then this event is about state Yavin has not resolved itself, so it stands.
+  return own.fingerprint === refFingerprint(worktree.store.getSnapshot());
+}
+
 export interface Propagation {
   /** Fields every sibling worktree must re-fetch, or `undefined` for none. */
   siblingFields: readonly RefreshField[] | undefined;
@@ -248,13 +310,21 @@ export async function guardedAffecting(
     started = true;
     return operation();
   });
-  const effects = propagationFor(
-    kind,
-    ok,
-    started,
-    operationBefore,
-    entry.store.getSnapshot().operationInProgress,
-  );
+  const snapshot = entry.store.getSnapshot();
+  const effects = propagationFor(kind, ok, started, operationBefore, snapshot.operationInProgress);
+  // `guarded()` has already awaited its own post-operation refresh, so this snapshot is
+  // the state Yavin itself has just resolved from disk -- which is exactly what the
+  // watcher is about to report back (see `ECHO_WINDOW_MS`). Recorded only when the
+  // operation actually ran: a refusal (busy, dirty) wrote nothing for anyone to echo.
+  if (started) {
+    const at = Date.now();
+    // Nothing older than the window can ever answer `true` again, and a closed worktree
+    // never comes back to clear its own entry, so they go here rather than growing for
+    // the life of the window.
+    for (const [root, own] of ownOperations)
+      if (at - own.at >= ECHO_WINDOW_MS) ownOperations.delete(root);
+    ownOperations.set(entry.root, { at, fingerprint: refFingerprint(snapshot) });
+  }
 
   const repository = currentGit().repositoryFor(entry.repoId);
   if (repository && effects.siblingFields) {
@@ -290,7 +360,9 @@ export const WATCHER_INVALIDATES: Readonly<
     graphReset: false,
   },
   refs: { fields: ["branches"], graphReset: true },
-  remotes: { fields: ["branch"], graphReset: true },
+  // A fetch from anywhere wrote `refs/remotes/**`: ahead/behind moved, and so did the
+  // remote-tracking list -- `"branches"` is the field that fetches `remoteBranches`.
+  remotes: { fields: ["branch", "branches"], graphReset: true },
   stash: { fields: ["entries", "stashes"], graphReset: false },
 };
 
@@ -308,16 +380,34 @@ const PER_WORKTREE_KINDS: ReadonlySet<GitChangeEvent["kind"]> = new Set([
  * `RepositoryEntry`, do the right thing -- can be exercised directly in a test
  * with duck-typed fake worktrees, the same convention `store.test.ts` already
  * uses for a fake `Repository`, without needing the real registry populated.
+ *
+ * Every refresh this starts is `silent`: the watcher is the definition of a refresh
+ * nobody asked for, and `loading` spins the refresh icon, says "Refreshing…" and
+ * disables every control in the panel -- so any external `.git` write (a terminal
+ * commit, another checkout, a background fetch) used to kill the commit box and the
+ * row buttons for the length of a `git status`. `RepoStore.refresh`'s own contract
+ * already names the watcher as one of those refreshes; this makes the call say so.
+ *
+ * An event that is only the echo of Yavin's own just-finished operation is dropped
+ * whole, graph reset included (see `ECHO_WINDOW_MS`): that operation's own refresh
+ * and `guardedAffecting`'s propagation above have already applied everything the
+ * event could tell us. `now` is a parameter purely so the window can be tested
+ * without waiting it out.
  */
-export function applyGitChangeEvent(repository: RepositoryEntry, event: GitChangeEvent): void {
+export function applyGitChangeEvent(
+  repository: RepositoryEntry,
+  event: GitChangeEvent,
+  now: number = Date.now(),
+): void {
   const spec = WATCHER_INVALIDATES[event.kind];
+  // `filter`, not `find`: a per-worktree event naming a worktree this registry no longer
+  // tracks resolves to nothing to refresh, which is a silent no-op, not a throw.
+  const targets = PER_WORKTREE_KINDS.has(event.kind)
+    ? repository.worktrees.filter((w) => w.root === event.worktreeRoot)
+    : repository.worktrees;
 
-  if (PER_WORKTREE_KINDS.has(event.kind)) {
-    const worktree = repository.worktrees.find((w) => w.root === event.worktreeRoot);
-    void worktree?.store.refresh(spec.fields);
-  } else {
-    for (const worktree of repository.worktrees) void worktree.store.refresh(spec.fields);
-  }
+  if (targets.some((worktree) => isOwnEcho(worktree, now))) return;
+  for (const worktree of targets) void worktree.store.refresh(spec.fields, { silent: true });
   if (spec.graphReset) resetSharedGraphLoader(repository.repositoryId);
 }
 
