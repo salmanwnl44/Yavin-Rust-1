@@ -114,26 +114,49 @@ fn file_content_hash(path: &Path) -> Option<u64> {
 }
 
 /// Whether the file at `path` holds exactly `size` bytes hashing to `hash`. Reads the file
-/// only when the size already matches.
-fn has_content(path: &Path, size: u64, hash: u64) -> bool {
-    std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() == size)
-        && file_content_hash(path) == Some(hash)
+/// only when the size already matches, and only up to `budget` bytes: a file longer than that
+/// is taken at its size, for the reason recorded below.
+fn has_content_within(path: &Path, size: u64, hash: u64, budget: u64) -> bool {
+    if !std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() == size) {
+        return false;
+    }
+    size > budget || file_content_hash(path) == Some(hash)
 }
+
+fn has_content(path: &Path, size: u64, hash: u64) -> bool {
+    has_content_within(path, size, hash, crate::content::MAX_COMPARE_BYTES)
+}
+
+// Why a file too large to read is believed on its size alone (WS-4): attribution only labels
+// a watcher event -- this change is one Yavin itself made, or it came from outside. The
+// question is asked for a single path that an operation of Yavin's registered moments ago,
+// and the length matches what that operation wrote. Reading two 40 GB files to be sure would
+// hold every other change event behind it for minutes, and the worst a wrong guess does is
+// call an outside change Yavin's own, which is a notification not shown. The opposite guess
+// is the expensive one: re-reporting Yavin's own write as an outside change puts a "changed on
+// disk" warning over a file the user has just saved.
 
 fn is_absent(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Whether `path` and `source` hold the same thing: both folders, or both files with the same
-/// bytes.
+/// bytes -- or, past the budget, the same length.
 fn same_as(path: &Path, source: &Path) -> bool {
+    same_as_within(path, source, crate::content::MAX_COMPARE_BYTES)
+}
+
+fn same_as_within(path: &Path, source: &Path, budget: u64) -> bool {
     match (std::fs::metadata(path), std::fs::metadata(source)) {
         (Ok(ours), Ok(theirs)) if ours.is_dir() && theirs.is_dir() => true,
-        // Compared a chunk at a time: a 3 GB duplicate used to ask this thread for both
-        // files at once, and a machine without the memory ended the process (WS-4).
-        (Ok(ours), Ok(theirs)) if ours.is_file() && theirs.is_file() => {
-            crate::content::same_file_bytes(path, source)
-        }
+        // Compared a chunk at a time, and only so many chunks: a 3 GB duplicate used to ask
+        // this thread for both files at once, and a machine without the memory ended the
+        // process; reading both in full, even in chunks, held every other change event behind
+        // it. Past the budget the lengths decide, which `ASSUMED_ABOVE` explains (WS-4).
+        (Ok(ours), Ok(theirs)) if ours.is_file() && theirs.is_file() => matches!(
+            crate::content::same_file_bytes_within(path, source, budget),
+            crate::content::Sameness::Same | crate::content::Sameness::TooLarge
+        ),
         _ => false,
     }
 }
@@ -591,6 +614,49 @@ mod tests {
         (0..crate::content::CHUNK * 2 + 9)
             .map(|i| (i % 251) as u8)
             .collect()
+    }
+
+    /// WS-4: a file too large to compare is attributed on its length, and the comparison that
+    /// would have read it does not happen.
+    ///
+    /// The watcher thread answers one question here -- is this change one Yavin made? -- for a
+    /// path an operation registered moments ago. Reading both sides of a 40 GB duplicate to be
+    /// sure would hold every other change event behind it; the lengths matching is enough, and
+    /// the worst a wrong guess does is leave a notification unshown.
+    #[test]
+    fn a_file_past_the_budget_is_taken_at_its_length_rather_than_read() {
+        let dir = temp("budget");
+        let bytes = long_body();
+        let (source, copy, other) = (dir.join("s.bin"), dir.join("c.bin"), dir.join("o.bin"));
+        fs::write(&source, &bytes).unwrap();
+        fs::write(&copy, &bytes).unwrap();
+        let mut changed = bytes.clone();
+        *changed.last_mut().unwrap() ^= 0xff;
+        fs::write(&other, &changed).unwrap();
+
+        // Within the budget the bytes decide, as they always did.
+        let plenty = bytes.len() as u64;
+        assert!(same_as_within(&copy, &source, plenty));
+        assert!(!same_as_within(&other, &source, plenty));
+        assert!(has_content_within(
+            &copy,
+            bytes.len() as u64,
+            content_hash(&bytes),
+            plenty
+        ));
+
+        // Past it, the same length is taken as the same file, and a different length is not.
+        let tight = plenty - 1;
+        assert!(same_as_within(&copy, &source, tight));
+        assert!(
+            same_as_within(&other, &source, tight),
+            "the same length, unread: assumed to be ours"
+        );
+        assert!(has_content_within(&other, bytes.len() as u64, 0, tight));
+        fs::write(&other, &bytes[..9]).unwrap();
+        assert!(!same_as_within(&other, &source, tight));
+        assert!(!has_content_within(&other, bytes.len() as u64, 0, tight));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// WS-4: a file hashed in chunks is the file hashed whole, so an identity recorded from

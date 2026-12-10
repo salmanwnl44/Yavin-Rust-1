@@ -247,14 +247,30 @@ fn count_entries(folder: &Path, limit: u64) -> Option<u64> {
     Some(count)
 }
 
+/// How many bytes one tree comparison will read before it stops trying (WS-4).
+///
+/// Memory was the first problem and is fixed; time is the other one. What this decides is
+/// whether an interrupted copy's leftovers are Yavin's own, and therefore safe to remove.
+/// Proving that over a tree of virtual-machine images would read tens of gigabytes before the
+/// first window opens, so past this much it stops and does not claim to know. Unproven
+/// leftovers are kept and reported, never deleted: start-up stays quick, and the only cost is
+/// that the user is asked about a folder Yavin could have tidied by itself.
+const MAX_TREE_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Whether `copy` is exactly `source`: the same entries, every file byte-identical. Bounded
-/// like `count_entries`; past the bound it cannot be proven, so it is not.
+/// like `count_entries`, in entries and in bytes read; past either bound it cannot be proven,
+/// so it is not.
 fn same_tree(copy: &Path, source: &Path) -> bool {
+    same_tree_within(copy, source, MAX_TREE_BYTES)
+}
+
+fn same_tree_within(copy: &Path, source: &Path, mut budget: u64) -> bool {
     let (Ok(a), Ok(b)) = (fs::metadata(copy), fs::metadata(source)) else {
         return false;
     };
     if a.is_file() && b.is_file() {
-        return crate::content::same_file_bytes(copy, source);
+        return crate::content::same_file_bytes_within(copy, source, budget)
+            == crate::content::Sameness::Same;
     }
     if !(a.is_dir() && b.is_dir()) {
         return false;
@@ -286,9 +302,14 @@ fn same_tree(copy: &Path, source: &Path) -> bool {
             match (fs::metadata(&x), fs::metadata(&y)) {
                 (Ok(m), Ok(n)) if m.is_dir() && n.is_dir() => pending.push((x, y)),
                 (Ok(m), Ok(n)) if m.is_file() && n.is_file() => {
-                    if !crate::content::same_file_bytes(&x, &y) {
+                    // Each file spends what it reads, and a file that would spend more than is
+                    // left ends the comparison: what cannot be proven is not claimed.
+                    if crate::content::same_file_bytes_within(&x, &y, budget)
+                        != crate::content::Sameness::Same
+                    {
                         return false;
                     }
+                    budget = budget.saturating_sub(m.len());
                 }
                 _ => return false,
             }
@@ -1071,6 +1092,50 @@ mod tests {
 
     fn clean(path: &Path) -> String {
         crate::file_tree::clean_path_str(path)
+    }
+
+    /// WS-4: a tree too large to compare is not claimed to be Yavin's own copy, so its
+    /// leftovers are kept and reported rather than removed.
+    ///
+    /// This runs before the first window opens. Proving that an interrupted copy of a folder
+    /// of virtual-machine images is byte-for-byte the source would read tens of gigabytes
+    /// first. Past the budget it stops; the direction it stops in is the safe one, because
+    /// what this answer licenses is deleting the leftovers.
+    #[test]
+    fn a_tree_too_large_to_compare_is_not_claimed_to_be_our_own_copy() {
+        let dir = temp("tree-budget");
+        let (source, copy) = (dir.join("source"), dir.join("copy"));
+        fs::create_dir_all(source.join("inner")).unwrap();
+        fs::create_dir_all(copy.join("inner")).unwrap();
+        let bytes: Vec<u8> = (0..crate::content::CHUNK)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        for side in [&source, &copy] {
+            fs::write(side.join("a.bin"), &bytes).unwrap();
+            fs::write(side.join("inner/b.bin"), &bytes).unwrap();
+        }
+
+        // Enough budget for both files: identical, and provably so.
+        let plenty = (bytes.len() * 2) as u64;
+        assert!(same_tree_within(&copy, &source, plenty));
+
+        // Enough for one of them only: the second file cannot be read, so nothing is claimed.
+        assert!(
+            !same_tree_within(&copy, &source, bytes.len() as u64),
+            "what it could not read, it does not vouch for"
+        );
+
+        // A single large file is the same story.
+        let (one, two) = (dir.join("one.bin"), dir.join("two.bin"));
+        fs::write(&one, &bytes).unwrap();
+        fs::write(&two, &bytes).unwrap();
+        assert!(same_tree_within(&one, &two, bytes.len() as u64));
+        assert!(!same_tree_within(&one, &two, bytes.len() as u64 - 1));
+
+        // And a tree that differs is still different, budget or no budget.
+        fs::write(copy.join("inner/b.bin"), b"not the same").unwrap();
+        assert!(!same_tree_within(&copy, &source, plenty));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// WS-4: the recorded identity of a file is the same whether its bytes were hashed in
