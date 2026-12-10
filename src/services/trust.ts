@@ -1,3 +1,4 @@
+import { isTauri } from "@tauri-apps/api/core";
 import { native } from "./native.ts";
 
 /**
@@ -45,6 +46,21 @@ export function asTrustState(value: unknown): TrustState {
 
 export const readTrust = async (): Promise<TrustState> =>
   asTrustState(await native("workspace_trust"));
+
+/**
+ * Whether there is a desktop backend at all -- a browser preview has none, runs nothing, and so
+ * has nothing to gate. Anything else that cannot read the trust state is a failure to read it,
+ * which is not the same as a folder being trusted.
+ */
+export const hasBackend = (): boolean => isTauri();
+
+/** What the window shows when the trust state could not be read: Restricted, and undecided. */
+export const TRUST_UNAVAILABLE: TrustState = {
+  trusted: false,
+  decided: true,
+  root: null,
+  parent: null,
+};
 
 export const decideTrust = async (trusted: boolean, parent = false): Promise<TrustState> =>
   asTrustState(await native("set_workspace_trust", { trusted, parent }));

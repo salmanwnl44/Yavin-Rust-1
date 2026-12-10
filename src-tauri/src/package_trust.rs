@@ -197,12 +197,23 @@ pub(crate) fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
-/// Today, as days since 1970-01-01.
+/// The day this Yavin was built, as days since 1970-01-01 (`build.rs`).
+///
+/// A floor under the clock. Expiry is judged against today, and a clock put back far enough
+/// made expired things valid again -- a key past its `notAfter`, an index long out of date --
+/// while a clock before 1970 made today 0, which is before everything. Nothing was signed
+/// before this build existed, so a clock that claims an earlier day is not used.
+pub fn build_day() -> i64 {
+    env!("YAVIN_BUILD_DAY").parse().unwrap_or(0)
+}
+
+/// Today, as days since 1970-01-01, and never earlier than this build ({@link build_day}).
 pub fn today() -> i64 {
-    std::time::SystemTime::now()
+    let clock = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| (d.as_secs() / 86_400) as i64)
-        .unwrap_or(0)
+        .unwrap_or(0);
+    clock.max(build_day())
 }
 
 fn origin_ok(origin: &str) -> bool {

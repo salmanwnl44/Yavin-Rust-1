@@ -305,6 +305,10 @@ fn from_the_environment() -> Option<Result<RegistryAnchors, String>> {
 }
 
 /// What authenticating a registry's index found.
+/// How far ahead of this device's day an index may say it was issued: a day on either side of
+/// the date line, and the minutes between a publisher's clock and this one.
+pub const FUTURE_SKEW_DAYS: i64 = 2;
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum IndexStatus {
@@ -530,6 +534,13 @@ pub fn authenticate(
     }
     if today > expires {
         return finish(out, IndexStatus::Expired);
+    }
+    // An index issued in a future this device has not reached is not fresh, it is wrong: a clock
+    // put forward would otherwise make one acceptable long before it was meant to be, and a
+    // clock put back is what `package_trust::today` floors. A little skew is allowed, for the
+    // time zones and the minutes between a publisher's day and this one.
+    if issued > today + FUTURE_SKEW_DAYS {
+        return finish(out, IndexStatus::Malformed);
     }
     // Fresh enough for this release (EXT-24): not below the floor it pins -- the only floor a
     // device that has accepted nothing yet has, and one no registry response can lower.
