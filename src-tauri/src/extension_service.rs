@@ -91,7 +91,7 @@ const LEGACY_PREVIOUS: &str = ".previous";
 /// `indexSigned` (EXT-20), which a version-3 Yavin cannot read -- EXT-19 took such an inventory
 /// for damage and rebuilt over it. **Persisted values are pinned with the fields**: a new value
 /// of a persisted enum bumps the version too.
-const INVENTORY_VERSION: u32 = 4;
+const INVENTORY_VERSION: u32 = 5;
 /// The oldest inventory version this Yavin reads (and migrates).
 const OLDEST_INVENTORY: u32 = 1;
 const MAX_RECOVERIES: usize = 20;
@@ -243,6 +243,11 @@ pub struct Inventory {
     /// in an older inventory: the default profile alone, with what was disabled.
     #[serde(default)]
     pub profiles: Profiles,
+    /// What was decided *about* each extension -- the permissions allowed it and whether it is
+    /// switched on -- bound under this user's trust key, per id. Empty in an inventory written
+    /// before this was sealed, and in one with no key to seal it with.
+    #[serde(default)]
+    pub policy: BTreeMap<String, crate::extension_trust::TrustRecord>,
 }
 
 impl Default for Inventory {
@@ -256,6 +261,7 @@ impl Default for Inventory {
             recoveries: Vec::new(),
             grants: BTreeMap::new(),
             profiles: Profiles::default(),
+            policy: BTreeMap::new(),
         }
     }
 }
@@ -412,6 +418,25 @@ fn trust_facts<'a>(id: &'a str, copy: &'a Copy) -> crate::extension_trust::Trust
         files_sha256: copy.files_sha256.as_deref(),
         source: &copy.source,
         signature: copy.signature.as_ref(),
+    }
+}
+
+/// The facts a policy record of `id` binds (SEC-3): the permissions allowed to the copy they
+/// were allowed for, and whether the extension is switched on.
+fn policy_facts<'a>(
+    id: &'a str,
+    grant: Option<&'a Grant>,
+    enabled: bool,
+) -> crate::extension_trust::PolicyFacts<'a> {
+    crate::extension_trust::PolicyFacts {
+        id,
+        folder: grant.map(|g| g.folder.as_str()),
+        version: grant.map(|g| g.version.as_str()),
+        sha256: grant.and_then(|g| g.sha256.as_deref()),
+        capabilities: grant
+            .map(|g| g.capabilities.iter().map(String::as_str).collect())
+            .unwrap_or_default(),
+        enabled,
     }
 }
 
@@ -943,8 +968,9 @@ impl ExtensionService {
             let mut inventory = sanitized(loaded);
             self.recover(paths, &mut inventory);
             // A restored or rebuilt inventory is written at once: the next start reads it.
+            self.check_policies(paths, &mut inventory);
             if restored || inventory != before {
-                save(paths, &inventory)?;
+                self.save_sealed(paths, &mut inventory)?;
             }
             inner.inventory = Some(inventory);
         }
@@ -1315,6 +1341,7 @@ impl ExtensionService {
     /// Applies `change` to a copy of the inventory and makes it durable; the inventory in
     /// memory changes only when the write succeeded.
     fn write<R>(
+        &self,
         inner: &mut Inner,
         paths: &Paths,
         change: impl FnOnce(&mut Inventory) -> Result<R, String>,
@@ -1323,7 +1350,7 @@ impl ExtensionService {
         let mut next = current.clone();
         let result = change(&mut next)?;
         if &next != current {
-            save(paths, &next)?;
+            self.save_sealed(paths, &mut next)?;
             inner.inventory = Some(next);
         }
         Ok(result)
@@ -1354,7 +1381,7 @@ impl ExtensionService {
         match state {
             OpState::Committed => self.finish_locked(inner, paths, &op, true),
             _ => {
-                Self::write(inner, paths, |inv| {
+                self.write(inner, paths, |inv| {
                     inv.operations.remove(&op);
                     Ok(())
                 })?;
@@ -1383,7 +1410,7 @@ impl ExtensionService {
         self.settle(&mut inner, paths, id)?;
         let op = new_operation_id();
         let folder = paths.root.join(STAGING).join(&op);
-        Self::write(&mut inner, paths, |inv| {
+        self.write(&mut inner, paths, |inv| {
             inv.operations.insert(
                 op.clone(),
                 Operation {
@@ -1401,7 +1428,7 @@ impl ExtensionService {
         if let Err(e) = fs::create_dir_all(&folder) {
             // Not left recorded. Should this write fail too, the operation has no owner and the
             // next `settle` ends it.
-            let _ = Self::write(&mut inner, paths, |inv| {
+            let _ = self.write(&mut inner, paths, |inv| {
                 inv.operations.remove(&op);
                 Ok(())
             });
@@ -1479,7 +1506,7 @@ impl ExtensionService {
                 return Err(error);
             }
         };
-        Self::write(&mut inner, paths, |inv| {
+        self.write(&mut inner, paths, |inv| {
             let operation = inv.operations.get_mut(op).ok_or("InstallFailed")?;
             operation.state = OpState::Staged;
             operation.sha256 = Some(sha256.to_ascii_lowercase());
@@ -1543,7 +1570,7 @@ impl ExtensionService {
         };
         inner.running.remove(op);
         inner.waiting.remove(op);
-        let _ = Self::write(&mut inner, paths, |inv| {
+        let _ = self.write(&mut inner, paths, |inv| {
             if inv
                 .operations
                 .get(op)
@@ -1710,7 +1737,7 @@ impl ExtensionService {
             bound.trust = self.seal(root, &id, &bound);
             bound
         };
-        let switched = Self::write(&mut inner, paths, |inv| {
+        let switched = self.write(&mut inner, paths, |inv| {
             let record = match &before {
                 Some(old) if old.active.folder == folder => Record {
                     active: bound(&old.active),
@@ -1822,7 +1849,7 @@ impl ExtensionService {
                 folders_of(operation.before.as_ref()),
             )
         };
-        Self::write(inner, paths, |inv| {
+        self.write(inner, paths, |inv| {
             inv.operations.remove(op);
             if !keep {
                 match &operation.before {
@@ -1854,7 +1881,7 @@ impl ExtensionService {
         let (mut inner, paths) = self.lock()?;
         self.settle(&mut inner, paths, &id)?;
         self.reconcile(&mut inner, paths)?;
-        let record = Self::write(&mut inner, paths, |inv| {
+        let record = self.write(&mut inner, paths, |inv| {
             inv.disabled.remove(&id);
             inv.grants.remove(&id);
             profiles::forget_extension(&mut inv.profiles, &id);
@@ -1871,7 +1898,7 @@ impl ExtensionService {
         let store = self.secret_store(paths);
         if let Err(why) = store.forget_extension(&id) {
             if store.available() {
-                let _ = Self::write(&mut inner, paths, |inv| {
+                let _ = self.write(&mut inner, paths, |inv| {
                     note(
                         inv,
                         Some(&id),
@@ -1890,7 +1917,7 @@ impl ExtensionService {
         let id = canonical_id(requested)
             .ok_or_else(|| format!("InvalidRequest: \"{requested}\" is not an extension id."))?;
         let (mut inner, paths) = self.lock()?;
-        Self::write(&mut inner, paths, |inv| {
+        self.write(&mut inner, paths, |inv| {
             if enabled {
                 inv.disabled.remove(&id);
             } else {
@@ -1918,7 +1945,7 @@ impl ExtensionService {
         change: impl FnOnce(&mut Inventory) -> Result<(), String>,
     ) -> Result<ProfilesView, String> {
         let (mut inner, paths) = self.lock()?;
-        Self::write(&mut inner, paths, change)?;
+        self.write(&mut inner, paths, change)?;
         Ok(inner
             .inventory
             .as_ref()
@@ -1956,7 +1983,7 @@ impl ExtensionService {
         if store.available() {
             store.forget_profile(id)?;
         }
-        Self::write(&mut inner, paths, |inv| {
+        self.write(&mut inner, paths, |inv| {
             profiles::delete(&mut inv.profiles, id)
         })?;
         Ok(inner
@@ -2033,7 +2060,7 @@ impl ExtensionService {
             profiles::check_value(kind, value)
                 .map_err(|why| format!("InvalidSetting: {key} {why}."))?;
         }
-        Self::write(&mut inner, paths, |inv| {
+        self.write(&mut inner, paths, |inv| {
             profiles::set_setting(&mut inv.profiles, id, key, value)
         })?;
         Ok(inner
@@ -2055,7 +2082,7 @@ impl ExtensionService {
     ) -> Result<ProfilesView, String> {
         let (mut inner, paths) = self.lock()?;
         let declared = self.declared_settings(&mut inner, paths, id)?;
-        Self::write(&mut inner, paths, |inv| {
+        self.write(&mut inner, paths, |inv| {
             profiles::apply_settings(&mut inv.profiles, profile, id, &declared, changes)
         })?;
         Ok(inner
@@ -2187,7 +2214,7 @@ impl ExtensionService {
                 .count()
         });
         if notes > 0 {
-            Self::write(&mut inner, paths, |inv| {
+            self.write(&mut inner, paths, |inv| {
                 inv.recoveries
                     .retain(|r| extension.is_some_and(|id| r.id.as_deref() != Some(id)));
                 Ok(())
@@ -2241,6 +2268,140 @@ impl ExtensionService {
         self.trust_key(root)
             .ok()
             .map(|key| key.seal(&trust_facts(id, copy)))
+    }
+
+    /// Writes the inventory with what was decided about each extension sealed first (SEC-3).
+    /// Every write of permissions or of the disabled set goes through here, so the records and
+    /// what they describe are written together or not at all.
+    fn save_sealed(&self, paths: &Paths, inventory: &mut Inventory) -> Result<(), String> {
+        self.seal_policies(paths, inventory);
+        save(paths, inventory)
+    }
+
+    /// Seals what was decided about every extension this inventory knows of.
+    fn seal_policies(&self, paths: &Paths, inventory: &mut Inventory) {
+        let Ok(key) = self.trust_key(&paths.root) else {
+            // No key: no copy's own record verifies either, so nothing runs. A record made
+            // under no key would be a record anyone could make.
+            inventory.policy.clear();
+            return;
+        };
+        let ids: BTreeSet<String> = inventory
+            .extensions
+            .keys()
+            .chain(inventory.grants.keys())
+            .chain(inventory.disabled.iter())
+            .cloned()
+            .collect();
+        let sealed = ids
+            .iter()
+            .map(|id| {
+                let facts = policy_facts(
+                    id,
+                    inventory.grants.get(id),
+                    !inventory.disabled.contains(id),
+                );
+                (id.clone(), key.seal_policy(&facts))
+            })
+            .collect();
+        inventory.policy = sealed;
+    }
+
+    /// Checks what the inventory says was decided about each extension against its record
+    /// (SEC-3), and refuses what does not verify: the permissions are dropped, so the
+    /// extension is allowed nothing until the user allows it again, and it is switched off.
+    ///
+    /// An inventory with no records at all was written before they existed -- or had them
+    /// removed, which comes to the same thing and is why removing them is safe. Its
+    /// permissions cannot be told apart from permissions added to the file, so they are not
+    /// carried over; the extensions stay installed and switched on, and ask again.
+    fn check_policies(&self, paths: &Paths, inventory: &mut Inventory) {
+        let Ok(key) = self.trust_key(&paths.root) else {
+            return;
+        };
+        if inventory.policy.is_empty() {
+            if !inventory.grants.is_empty() {
+                inventory.grants.clear();
+                note(
+                    inventory,
+                    None,
+                    "What extensions were allowed to do is now kept with a tag only this Yavin can make, and what was allowed before this update could not be told from what anything else may have written. Extensions are allowed nothing until they ask again."
+                        .into(),
+                );
+            }
+            return;
+        }
+        let ids: BTreeSet<String> = inventory
+            .extensions
+            .keys()
+            .chain(inventory.grants.keys())
+            .chain(inventory.disabled.iter())
+            .cloned()
+            .collect();
+        // What to do with each, decided before anything is changed.
+        enum Refuse {
+            /// Only the switch does not match: the record says the other way, so that is what
+            /// the user chose, and it is put back -- off if they switched it off, on if they
+            /// switched it on.
+            Switch,
+            /// The permissions do not match (or the record is for another copy). The extension
+            /// is allowed nothing and asks again; its code is not in question, so it stays as
+            /// switched on or off as it is.
+            Permissions,
+            /// There is no record at all, though others have one: one was taken away. Nothing
+            /// here can say what was decided, so the extension is switched off as well.
+            Gone,
+        }
+        let refused: Vec<(String, Refuse)> = ids
+            .into_iter()
+            .filter_map(|id| {
+                let enabled = !inventory.disabled.contains(&id);
+                let grant = inventory.grants.get(&id);
+                let record = inventory.policy.get(&id)?;
+                let verifies = |enabled: bool| {
+                    key.verify_policy(&policy_facts(&id, grant, enabled), record)
+                        .is_ok()
+                };
+                if verifies(enabled) {
+                    None
+                } else if verifies(!enabled) {
+                    Some((id, Refuse::Switch))
+                } else {
+                    Some((id, Refuse::Permissions))
+                }
+            })
+            .chain(
+                // An id with no record of its own, while others have one.
+                inventory
+                    .extensions
+                    .keys()
+                    .filter(|id| !inventory.policy.contains_key(*id))
+                    .map(|id| (id.clone(), Refuse::Gone))
+                    .collect::<Vec<_>>(),
+            )
+            .collect();
+        for (id, refuse) in refused {
+            let said = match refuse {
+                Refuse::Switch => {
+                    if inventory.disabled.contains(&id) {
+                        inventory.disabled.remove(&id);
+                    } else {
+                        inventory.disabled.insert(id.clone());
+                    }
+                    format!("Whether {id} was switched on does not match what Yavin recorded; it is back as you left it.")
+                }
+                Refuse::Permissions => {
+                    inventory.grants.remove(&id);
+                    format!("What {id} was allowed to do does not match what Yavin recorded: it is allowed nothing until you decide again.")
+                }
+                Refuse::Gone => {
+                    inventory.grants.remove(&id);
+                    inventory.disabled.insert(id.clone());
+                    format!("What was decided about {id} is not in the inventory any more: it is switched off and allowed nothing until you decide again.")
+                }
+            };
+            note(inventory, Some(&id), said);
+        }
     }
 
     /// Test only: another credential store.
@@ -2352,7 +2513,7 @@ impl ExtensionService {
     pub fn list(&self, legacy_disabled: Option<Vec<String>>) -> Result<Listing, String> {
         let (mut inner, paths) = self.lock()?;
         if let Some(ids) = legacy_disabled {
-            Self::write(&mut inner, paths, |inv| {
+            self.write(&mut inner, paths, |inv| {
                 if !inv.disabled_imported {
                     inv.disabled
                         .extend(ids.iter().filter_map(|id| canonical_id(id)));
@@ -2410,6 +2571,7 @@ impl ExtensionService {
             }
             inventory = sanitized(inventory);
             self.recover(paths, &mut inventory);
+            self.check_policies(paths, &mut inventory);
             note(
                 &mut inventory,
                 None,
@@ -2420,7 +2582,7 @@ impl ExtensionService {
                     display(&replaced)
                 ),
             );
-            save(paths, &inventory)?;
+            self.save_sealed(paths, &mut inventory)?;
             inner.inventory = Some(inventory);
             mark_set_aside(&paths.root, &found.file, "restored");
         }
@@ -2482,7 +2644,7 @@ impl ExtensionService {
                 "could not be used by this Yavin and was set aside at your request",
             )?;
             self.recover(paths, &mut inventory);
-            save(paths, &inventory)?;
+            self.save_sealed(paths, &mut inventory)?;
             inner.inventory = Some(inventory);
         }
         self.grants_revision.fetch_add(1, Ordering::SeqCst);
@@ -2558,7 +2720,7 @@ impl ExtensionService {
             capabilities: wanted,
             granted_at: now(),
         };
-        Self::write(&mut inner, paths, |inv| {
+        self.write(&mut inner, paths, |inv| {
             if grant.capabilities.is_empty() {
                 inv.grants.remove(&id);
             } else {
@@ -2701,7 +2863,7 @@ impl ExtensionService {
             .map(|mut n| std::mem::take(&mut *n))
             .unwrap_or_default();
         if !notes.is_empty() {
-            Self::write(inner, paths, |inv| {
+            self.write(inner, paths, |inv| {
                 for text in &notes {
                     note(inv, None, text.clone());
                 }
@@ -2750,7 +2912,7 @@ impl ExtensionService {
             reason: reason.to_string(),
         };
         let mut shadows: BTreeMap<String, Vec<Shadowed>> = BTreeMap::new();
-        Self::write(inner, paths, |inv| {
+        self.write(inner, paths, |inv| {
             for (id, mut found) in copies {
                 if let Some(record) = inv.extensions.get(&id) {
                     let used = folders_of(Some(record));
@@ -2857,7 +3019,7 @@ impl ExtensionService {
                 Ok(text) => {
                     entry.manifest = Some(text);
                     if record.broken.is_some() {
-                        Self::write(inner, paths, |inv| {
+                        self.write(inner, paths, |inv| {
                             if let Some(r) = inv.extensions.get_mut(&id) {
                                 r.broken = None;
                             }
@@ -2876,7 +3038,7 @@ impl ExtensionService {
                                 reason: why.clone(),
                                 at: now(),
                             };
-                            Self::write(inner, paths, |inv| {
+                            self.write(inner, paths, |inv| {
                                 if let Some(r) = inv.extensions.get_mut(&id) {
                                     r.active = previous.clone();
                                     r.previous = None;
@@ -2901,7 +3063,7 @@ impl ExtensionService {
                         None => {
                             let reason = format!("The installed {id} {} cannot be used: {why}. Reinstall or uninstall it.", record.active.version);
                             if record.broken.as_deref() != Some(reason.as_str()) {
-                                Self::write(inner, paths, |inv| {
+                                self.write(inner, paths, |inv| {
                                     if let Some(r) = inv.extensions.get_mut(&id) {
                                         r.broken = Some(reason.clone());
                                     }
@@ -3114,11 +3276,14 @@ fn parse_inventory(text: &str, version: u32) -> Option<Inventory> {
     let inventory = serde_json::from_str::<Inventory>(text).ok()?;
     match version {
         INVENTORY_VERSION => Some(inventory),
+        // Version 5 (SEC-3) adds `policy`, which an older inventory has none of: what was
+        // allowed before cannot be told from what anything else may have written into the
+        // file, so it is not carried over and the extensions ask again (`check_policies`).
         // Version 4 (EXT-21) adds nothing; version 3 (EXT-19) adds only `trust`, which no
         // older copy has: such a copy is unauthenticated and its code does not run until it
         // is reinstalled. No record is made for it here -- a migration never vouches for
         // files it did not check.
-        2 | 3 => Some(Inventory {
+        2..=4 => Some(Inventory {
             version: INVENTORY_VERSION,
             ..inventory
         }),
