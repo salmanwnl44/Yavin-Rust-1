@@ -195,6 +195,112 @@ fn the_key_is_kept_protected_reused_and_replaced_when_unreadable() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A read that fails in a way that passes -- something else holding the file for a moment -- is
+/// waited out, and the key is the same key. The file is not touched and nothing is kept aside.
+#[cfg(windows)]
+#[test]
+fn a_key_held_for_a_moment_is_waited_for_not_replaced() {
+    let dir = scratch("held");
+    let store = dpapi::Dpapi;
+    let (key, _) = store.key(&dir).unwrap();
+    let file = dir.join(KEY_FILE);
+    let sealed = std::fs::read(&file).unwrap();
+
+    // Twice refused with a sharing violation, then the bytes: what a scan looks like.
+    let tries = std::sync::atomic::AtomicU32::new(0);
+    let read = dpapi::read_with(
+        |_| match tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+            0 | 1 => Err(std::io::Error::from_raw_os_error(32)),
+            _ => Ok(sealed.clone()),
+        },
+        &file,
+    );
+    assert_eq!(
+        read.err(),
+        Some(dpapi::KeyProblem::Transient(
+            "the key file cannot be read just now (The process cannot access the file because it is being used by another process. (os error 32))".into()
+        )),
+        "a held file is not damaged"
+    );
+
+    // The store itself waits and ends up with the same key, and the file is as it was.
+    let (again, note) = store.key(&dir).unwrap();
+    assert_eq!(again.id, key.id);
+    assert!(note.is_none(), "{note:?}");
+    assert_eq!(std::fs::read(&file).unwrap(), sealed, "unchanged");
+    assert_eq!(aside_count(&dir), 0, "nothing was set aside");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A key file that cannot be read at all, start after start, leaves everything as it is: no new
+/// key, nothing set aside. Extensions with code do not run until it can be read.
+#[cfg(windows)]
+#[test]
+fn a_key_that_cannot_be_read_changes_nothing() {
+    let dir = scratch("locked");
+    let store = dpapi::Dpapi;
+    let (key, _) = store.key(&dir).unwrap();
+    let file = dir.join(KEY_FILE);
+    let sealed = std::fs::read(&file).unwrap();
+    // Held open with no sharing at all: reading it fails the way a locked file does.
+    let held = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&file)
+            .unwrap()
+    };
+
+    let failed = match store.key(&dir) {
+        Err(why) => why,
+        Ok((_, note)) => panic!("the key cannot be read, yet one was given ({note:?})"),
+    };
+    assert!(failed.contains("cannot be read just now"), "{failed}");
+    assert!(failed.contains("nothing has been changed"), "{failed}");
+    drop(held);
+    assert_eq!(std::fs::read(&file).unwrap(), sealed, "unchanged");
+    assert_eq!(aside_count(&dir), 0, "nothing was set aside");
+    assert_eq!(store.key(&dir).unwrap().0.id, key.id, "and it reads again");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A key set aside by an earlier start, next to a damaged file: it goes back, and what was
+/// sealed under it verifies again.
+#[cfg(windows)]
+#[test]
+fn a_key_kept_aside_comes_back_rather_than_being_replaced() {
+    let dir = scratch("restore");
+    let store = dpapi::Dpapi;
+    let (key, _) = store.key(&dir).unwrap();
+    let sig = signature();
+    let record = key.seal(&facts(&sig));
+    let file = dir.join(KEY_FILE);
+    // What an earlier start did: the real key kept aside, a damaged file in its place.
+    std::fs::rename(
+        &file,
+        dir.join(format!("{KEY_FILE}.unreadable-1700000000000.bak")),
+    )
+    .unwrap();
+    std::fs::write(&file, b"not a DPAPI blob").unwrap();
+
+    let (back, note) = store.key(&dir).unwrap();
+    assert_eq!(back.id, key.id, "the key that was kept aside");
+    assert!(note.unwrap().contains("in use again"));
+    back.verify(&facts(&sig), &record)
+        .expect("what it sealed verifies again");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(windows)]
+fn aside_count(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".unreadable-"))
+        .count()
+}
+
 /// Two Yavins making the key at once agree on one.
 #[cfg(windows)]
 #[test]
