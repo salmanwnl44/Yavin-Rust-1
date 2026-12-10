@@ -9,5 +9,18 @@ fn main() {
         .as_str()
         .expect("tauri.conf.json has a version");
     println!("cargo:rustc-env=YAVIN_VERSION={version}");
+
+    // Which flavour this build is, decided by the features cargo was actually given rather than by
+    // a configuration file beside it: a test flavour accepts a loopback registry whose anchor comes
+    // from the environment (`test-registry`) or registers a server profile from a test
+    // (`c2-test-profiles`). Native code reads it as `env!("YAVIN_BUILD_FLAVOR")`; a window or About
+    // line spelling it as `concat!("yavin-build-flavor=", env!("YAVIN_BUILD_FLAVOR"))` puts the
+    // marker scripts/validate-artifact.mjs --binary looks for into the linked binary, so a release
+    // is checked against what was linked and not against what a configuration claims.
+    let test_flavor = std::env::var_os("CARGO_FEATURE_TEST_REGISTRY").is_some()
+        || std::env::var_os("CARGO_FEATURE_C2_TEST_PROFILES").is_some();
+    let flavor = if test_flavor { "test" } else { "production" };
+    println!("cargo:rustc-env=YAVIN_BUILD_FLAVOR={flavor}");
+
     tauri_build::build()
 }

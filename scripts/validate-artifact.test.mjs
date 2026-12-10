@@ -5,16 +5,36 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { readFileSync } from "node:fs";
 import {
   expectedInstallerName,
   missingResources,
   scanForSecrets,
   validateInstaller,
   locateInstaller,
+  markerProblems,
+  mergeConfig,
 } from "./validate-artifact.mjs";
+import { productionProblems } from "./release-version.mjs";
 
 test("expectedInstallerName encodes version and x64", () => {
   assert.equal(expectedInstallerName("2.2.0"), "Yavin IDE_2.2.0_x64_en-US.msi");
+  assert.equal(
+    expectedInstallerName("2.2.0", "Yavin IDE E2E"),
+    "Yavin IDE E2E_2.2.0_x64_en-US.msi",
+  );
+});
+
+test("the end-to-end installer cannot be taken for the one that ships", () => {
+  const conf = (name) => JSON.parse(readFileSync(new URL(name, import.meta.url), "utf8"));
+  const production = conf("../src-tauri/tauri.conf.json");
+  const e2e = mergeConfig(production, conf("../src-tauri/tauri.e2e.conf.json"));
+  assert.notEqual(production.productName, e2e.productName);
+  assert.notEqual(
+    expectedInstallerName(production.version, production.productName),
+    expectedInstallerName(e2e.version, e2e.productName),
+  );
+  assert.ok(e2e.mainBinaryName && e2e.mainBinaryName !== production.mainBinaryName);
 });
 
 test("missingResources flags an absent file, an empty glob folder, and a host that is only the placeholder", () => {
@@ -115,4 +135,60 @@ test("locateInstaller finds the version's installer and ignores others", () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("a binary built with a test-only feature or a debugging port is not shippable", () => {
+  const dir = mkdtempSync(join(tmpdir(), "yavin-bin-"));
+  try {
+    // A real binary is bytes, not text, and Windows holds wide string literals: each fixture puts
+    // the marker in a buffer the way a linker would, next to bytes that are not text at all.
+    const fixture = (name, marker, encoding) => {
+      const path = join(dir, name);
+      writeFileSync(
+        path,
+        Buffer.concat([
+          Buffer.from("MZ\u0000\u0000", "latin1"),
+          Buffer.alloc(64, 0),
+          Buffer.from(marker, encoding),
+          Buffer.alloc(64, 0xff),
+        ]),
+      );
+      return path;
+    };
+
+    const flavour = fixture("flavour.exe", "yavin-build-flavor=test", "latin1");
+    assert.match(markerProblems(flavour).join(), /test build flavour/);
+
+    const port = fixture("port.exe", "--remote-debugging-port=9339", "utf16le");
+    assert.match(markerProblems(port).join(), /remote debugging port/);
+
+    const hook = fixture("hook.exe", "YAVIN_TEST_REGISTRY_KEY", "latin1");
+    assert.match(markerProblems(hook).join(), /test-registry/);
+
+    const clean = fixture("clean.exe", "yavin-build-flavor=production", "latin1");
+    assert.deepEqual(markerProblems(clean), []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the configuration a build actually used is the one that is judged", () => {
+  const base = {
+    productName: "Yavin IDE",
+    identifier: "com.yavin.ide",
+    app: { windows: [{ title: "Yavin IDE" }] },
+  };
+  const overlay = {
+    productName: "Yavin IDE E2E",
+    identifier: "com.yavin.ide.e2e",
+    app: {
+      windows: [{ title: "Yavin IDE E2E", additionalBrowserArgs: "--remote-debugging-port=9339" }],
+    },
+  };
+  assert.deepEqual(productionProblems(base, ""), []);
+  const merged = mergeConfig(base, overlay);
+  assert.equal(merged.identifier, "com.yavin.ide.e2e");
+  const problems = productionProblems(merged, "").join();
+  assert.match(problems, /identifier is com\.yavin\.ide\.e2e/);
+  assert.match(problems, /remote debugging port/);
 });

@@ -1,10 +1,12 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Yavin IDE E2E",
+  "mainBinaryName": "yavin-ide-e2e",
   "identifier": "com.yavin.ide.e2e",
   "app": {
     "windows": [
       {
-        "title": "Yavin IDE",
+        "title": "Yavin IDE E2E",
         "width": 1280,
         "height": 800,
         "minWidth": 800,

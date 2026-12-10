@@ -7,6 +7,9 @@
 //   node scripts/release-version.mjs --release=v2.2.0   v<version>, and the version is above every
 //                                                 other release tag
 //
+// The same run also gates what a release build may turn on: no step the release job reaches may
+// build with a test-only feature under the product's own name.
+//
 // The installer's downgrade refusal compares this version (EXT-23): a release that reuses or
 // lowers it would replace a newer Yavin, or be replaced by an older one, without a word.
 import { execFileSync } from "node:child_process";
@@ -75,20 +78,63 @@ export function check(version, tags, release = null) {
 }
 
 /**
+ * Features no production build may enable: each one turns a path on that exists for the tests.
+ * `test-registry` accepts a loopback registry over plain HTTP and takes its trust anchor from the
+ * environment; `c2-test-profiles` registers a server profile from a test.
+ */
+export const TEST_FEATURES = ["test-registry", "c2-test-profiles"];
+
+/**
  * What in the production configuration only a test build may have (EXT-24): a remote debugging
- * port (the packaged tests' own config, tauri.e2e.conf.json, opens one), or the test registry
- * (`test-registry`: a loopback registry and a key from the environment) on by default.
+ * port (the packaged tests' own config, tauri.e2e.conf.json, opens one), a test-only feature on by
+ * default or named by the configuration itself, or an identifier that is not the product's.
  */
 export function productionProblems(tauriConf, cargoToml) {
   const problems = [];
   for (const window of tauriConf.app?.windows ?? [])
     if (/remote-debugging/.test(window.additionalBrowserArgs ?? ""))
-      problems.push("tauri.conf.json opens a remote debugging port: only the test config may.");
+      problems.push("the configuration opens a remote debugging port: only the test config may.");
   const defaults = /^default\s*=\s*\[([^\]]*)\]/m.exec(cargoToml)?.[1] ?? "";
-  if (defaults.includes("test-registry"))
-    problems.push("Cargo.toml enables test-registry by default: only test builds may.");
+  for (const feature of TEST_FEATURES) {
+    if (defaults.includes(feature))
+      problems.push(`Cargo.toml enables ${feature} by default: only test builds may.`);
+    // `build.features` reaches cargo as surely as the command line does, and no gate read it.
+    if ((tauriConf.build?.features ?? []).includes(feature))
+      problems.push(`the configuration builds with ${feature}: only the test config may.`);
+  }
   if (tauriConf.identifier !== "com.yavin.ide")
     problems.push(`the identifier is ${tauriConf.identifier}, not com.yavin.ide.`);
+  return problems;
+}
+
+/**
+ * Each build invocation in `text`, one chunk per invocation. A chunk stops where the next workflow
+ * step or the next statement starts, so a `--config` belonging to one build is never read as
+ * covering the next one.
+ */
+function buildCommands(text) {
+  return text
+    .split(/\);|\n\s*-\s+(?=name:|run:|uses:|if:|with:)/)
+    .filter((chunk) => /\btauri\b[\s",\]]*\bbuild\b/.test(chunk));
+}
+
+/**
+ * Builds in `text` -- a workflow or a build script, named by `source` -- that enable a test-only
+ * feature without a Tauri configuration of their own. Such a build writes a bundle under the
+ * production product name and identifier, so its installer is indistinguishable from a release;
+ * a build that passes its own `--config` gets its own name instead and cannot be confused with one.
+ */
+export function testFeatureProblems(source, text) {
+  const problems = [];
+  for (const command of buildCommands(text)) {
+    const features = TEST_FEATURES.filter((feature) =>
+      new RegExp(`\\b${feature}\\b`).test(command),
+    );
+    if (features.length && !/--config\b/.test(command))
+      problems.push(
+        `${source} builds with ${features.join(" and ")} and no --config of its own: a test feature needs a configuration that renames the bundle.`,
+      );
+  }
   return problems;
 }
 
@@ -142,6 +188,9 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
       readFileSync(join(app, "src-tauri", "Cargo.toml"), "utf8"),
     ),
   );
+  // Nothing the release job reaches may build with a test-only feature under the product's name.
+  for (const file of [join(".github", "workflows", "ci.yml"), join("scripts", "e2e-real-host.mjs")])
+    problems.push(...testFeatureProblems(file, readFileSync(join(app, file), "utf8")));
   for (const file of hardcoded(version, sources(join(app, "src"))))
     problems.push(`${file.slice(app.length)} spells out ${version}: read it from appVersion.ts.`);
   for (const file of crateVersioned(rustSources(join(app, "src-tauri", "src"))))

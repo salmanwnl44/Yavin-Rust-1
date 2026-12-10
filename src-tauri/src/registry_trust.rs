@@ -215,6 +215,9 @@ impl RegistryAnchors {
     }
 
     /// One registry with one key, active (tests; and a test-registry build's loopback registry).
+    /// Nothing a shipped build does needs it: the loopback registry it serves is compiled in
+    /// only for a `test-registry` build (see `from_the_environment`).
+    #[cfg_attr(not(any(test, feature = "test-registry")), allow(dead_code))]
     pub fn single(
         id: &str,
         base: &str,
@@ -266,21 +269,39 @@ pub fn anchors() -> Result<RegistryAnchors, String> {
     if let Some(anchors) = TEST_ANCHORS.with(|cell| cell.borrow().clone()) {
         return anchors;
     }
-    if cfg!(feature = "test-registry") {
-        if let (Ok(url), Ok(key)) = (
-            std::env::var("YAVIN_TEST_REGISTRY"),
-            std::env::var("YAVIN_TEST_REGISTRY_KEY"),
-        ) {
-            let raw: [u8; 32] = base64::engine::general_purpose::STANDARD
-                .decode(key.trim())
-                .ok()
-                .and_then(|bytes| bytes.try_into().ok())
-                .ok_or("YAVIN_TEST_REGISTRY_KEY is not a base64 Ed25519 key")?;
-            let base = crate::marketplace::registry(&url)?.base;
-            return RegistryAnchors::single("yavin-test", &base, "test", raw);
-        }
+    if let Some(anchors) = from_the_environment() {
+        return anchors;
     }
     RegistryAnchors::parse(BUILTIN)
+}
+
+/// The loopback registry a `test-registry` build pins. Compiled in only for that build: as a
+/// `cfg!` condition the names of both variables, and the code reading them, were compiled into
+/// every build and left for the optimiser to drop -- which it is not obliged to do. Now a
+/// release holds neither the names nor the path that reads them, and
+/// `scripts/validate-artifact.mjs` can look for those names in a built binary and mean it.
+#[cfg(feature = "test-registry")]
+fn from_the_environment() -> Option<Result<RegistryAnchors, String>> {
+    let (Ok(url), Ok(key)) = (
+        std::env::var("YAVIN_TEST_REGISTRY"),
+        std::env::var("YAVIN_TEST_REGISTRY_KEY"),
+    ) else {
+        return None;
+    };
+    Some((|| {
+        let raw: [u8; 32] = base64::engine::general_purpose::STANDARD
+            .decode(key.trim())
+            .ok()
+            .and_then(|bytes| bytes.try_into().ok())
+            .ok_or("YAVIN_TEST_REGISTRY_KEY is not a base64 Ed25519 key")?;
+        let base = crate::marketplace::registry(&url)?.base;
+        RegistryAnchors::single("yavin-test", &base, "test", raw)
+    })())
+}
+
+#[cfg(not(feature = "test-registry"))]
+fn from_the_environment() -> Option<Result<RegistryAnchors, String>> {
+    None
 }
 
 /// What authenticating a registry's index found.

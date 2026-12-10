@@ -35,7 +35,9 @@ export function find(folder: string, name: string): string | null {
 
 export const host = () => find(INSTALL, "yavin-extension-host.exe");
 export const application = () => {
-  for (const name of ["Yavin IDE.exe", "yavin-ide.exe"]) {
+  // The end-to-end bundle renames its main binary (tauri.e2e.conf.json) so no file it installs can
+  // collide with a release's.
+  for (const name of ["yavin-ide-e2e.exe", "Yavin IDE.exe", "yavin-ide.exe"]) {
     const found = find(INSTALL, name);
     if (found) return found;
   }

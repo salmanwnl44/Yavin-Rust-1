@@ -3,7 +3,7 @@ name: Checks
 # EXT-24: each suite is its own job, so one failing never hides another (before, a failed UI step
 # skipped every Rust step). `release gate` fails unless every job required for this run passed --
 # a job skipped or cancelled counts as failed. Release tags (v*) also run the security mutation
-# proofs and the packaged-installer tests. No job here has any signing secret.
+# proofs, the end-to-end installer and the release installer. No job here has any signing secret.
 on:
   # Branches are checked through their pull request; a push runs the checks only on main and on
   # release tags. (Before, every push to a branch with a pull request ran everything twice.)
@@ -149,7 +149,10 @@ jobs:
       - name: Every security protection is caught by its tests when removed
         run: node scripts/security-mutations.mjs
 
-  packaged:
+  # The end-to-end bundle, built from tauri.e2e.conf.json with the test features. It carries its
+  # own product name, binary name and identifier, so its installer is named apart from a release's
+  # and can never be picked up as a release asset. Nothing here is uploaded.
+  e2e-installer:
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
     timeout-minutes: 120
@@ -165,17 +168,54 @@ jobs:
       - run: npm ci
       - run: ./scripts/setup-search.ps1
         shell: pwsh
-      - name: The installer, built, extracted and driven end to end (test identifier)
+      - name: The end-to-end installer, built, extracted and driven end to end (test identifier)
         run: npm run test:real-host
-      # The installer the run just built: expected name (version + x64), a sane size, and its
-      # SHA-256 for the record. A fast metadata/security gate on top of the end-to-end run; it adds
-      # no second build (it reads the bundle the job already produced).
-      - name: The built installer is well-formed (name, architecture, size, checksum)
-        run: node scripts/validate-artifact.mjs --installer auto
+      # Judged against the configuration that built it, this bundle must be refused: it opens a
+      # debugging port and carries the test identifier. A run where it passed would mean the two
+      # bundles had converged again and the test one could ship.
+      - name: The end-to-end installer is refused as a release
+        shell: pwsh
+        run: |
+          node scripts/validate-artifact.mjs --config src-tauri/tauri.e2e.conf.json --installer auto
+          if ($LASTEXITCODE -eq 0) { throw "the end-to-end installer passed the release gate" }
+          exit 0
+
+  # The installer a release ships: the production configuration, no extra features. Validated as
+  # bytes (the linked binary and the packaged file), not only as metadata, because a configuration
+  # and a feature list can say one thing while the build did another.
+  installer:
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: package-lock.json
+      # The toolchain and its components come from rust-toolchain.toml.
+      - run: rustup toolchain install
+      - run: npm ci
+      - run: ./scripts/setup-search.ps1
+        shell: pwsh
+      - name: Everything a release may carry is in place before packaging
+        run: node scripts/validate-artifact.mjs
+      - run: npx tauri build --bundles msi
+      # The installer the run just built: expected name (version + x64), a sane size, its SHA-256
+      # for the record, and no byte in the binary or the package that only a test build has.
+      - name: The built installer is well-formed and is not a test build
+        run: node scripts/validate-artifact.mjs --binary auto --installer auto
+      - name: Keep the release installer
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: yavin-ide-installer-${{ github.sha }}
+          path: src-tauri/target/release/bundle/msi/*.msi
+          retention-days: 14
 
   release-gate:
     if: always()
-    needs: [version, typescript, ui, rust, registry, mutations, packaged]
+    needs: [version, typescript, ui, rust, registry, mutations, e2e-installer, installer]
     runs-on: ubuntu-latest
     steps:
       - name: Every required job passed
@@ -190,7 +230,7 @@ jobs:
             const release = process.env.REF.startsWith("refs/tags/v") || process.env.EVENT === "workflow_dispatch";
             const required = process.env.EVENT === "schedule"
               ? ["registry"]
-              : ["version", "typescript", "ui", "rust", "registry", ...(release ? ["mutations", "packaged"] : [])];
+              : ["version", "typescript", "ui", "rust", "registry", ...(release ? ["mutations", "e2e-installer", "installer"] : [])];
             const failed = required.filter((job) => needs[job]?.result !== "success");
             for (const job of required) console.log(`${job}: ${needs[job]?.result ?? "missing"}`);
             if (failed.length) { console.error(`required and not passed: ${failed.join(", ")}`); process.exit(1); }
