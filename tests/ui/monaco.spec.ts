@@ -60,8 +60,14 @@ async function fixture(
         __failWrite: false,
         __saveTarget: null as string | null,
         __emit: (event: string, payload: unknown) => {
-          for (const id of listeners[event] ?? []) callbacks[id]?.({ event, id, payload });
+          const heard = listeners[event] ?? [];
+          for (const id of heard) callbacks[id]?.({ event, id, payload });
+          return heard.length;
         },
+        // How many listeners an event has right now. Tauri drops an event nobody is listening
+        // for, and so does this harness, so a test that emits before the window has registered
+        // its listener is testing nothing -- see `awaitingClose` below.
+        __listening: (event: string) => (listeners[event] ?? []).length,
         isTauri: true,
         __TAURI_INTERNALS__: {
           metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
@@ -683,6 +689,28 @@ test("a file that cannot be read says why and opens nothing", async ({ page }) =
   await expect(page.getByRole("tab", { name: /secret\.ts/ })).toHaveCount(0);
 });
 
+/**
+ * Waits until the window is actually listening for a close request.
+ *
+ * The guard that asks about unsaved work is registered only once something is dirty, and
+ * registering it means importing a chunk and awaiting `onCloseRequested`. A close request
+ * emitted before that lands is delivered to nobody -- Tauri drops an event with no listener,
+ * and so does the harness -- so the dialog is never asked for and the test fails ten seconds
+ * later saying the dialog does not exist. A dirty-looking tab is not enough to wait for: it is
+ * what *starts* the registration.
+ */
+const awaitingClose = async (page: Page) => {
+  await expect
+    .poll(() =>
+      page.evaluate(() =>
+        (window as unknown as { __listening: (e: string) => number }).__listening(
+          "tauri://close-requested",
+        ),
+      ),
+    )
+    .toBeGreaterThan(0);
+};
+
 test("closing the window asks before losing unsaved changes, and only then", async ({ page }) => {
   await fixture(page, { "/work/a.ts": "a" });
   await open(page, "a.ts");
@@ -690,13 +718,27 @@ test("closing the window asks before losing unsaved changes, and only then", asy
     page.evaluate(() =>
       (window as unknown as { __calls: string[] }).__calls.includes("plugin:window|destroy"),
     );
-  const closeWindow = () =>
-    page.evaluate(() =>
-      (window as unknown as { __emit: (e: string, p: unknown) => void }).__emit(
+  const closeWindow = async () => {
+    await awaitingClose(page);
+    const delivered = await page.evaluate(() =>
+      (window as unknown as { __emit: (e: string, p: unknown) => number }).__emit(
         "tauri://close-requested",
         {},
       ),
     );
+    // Said out loud, because a dropped close request otherwise fails ten seconds later as
+    // "the dialog does not exist", which sends the next reader looking in the wrong place.
+    expect(delivered, "the close request reached the window's guard").toBeGreaterThan(0);
+  };
+
+  // "and only then": with nothing unsaved there is no guard at all, so a close request is
+  // delivered to nobody. This is also what makes the count below worth asserting.
+  const beforeAnyEdit = await page.evaluate(() =>
+    (window as unknown as { __listening: (e: string) => number }).__listening(
+      "tauri://close-requested",
+    ),
+  );
+  expect(beforeAnyEdit, "nothing to lose, so nothing intercepts the close").toBe(0);
 
   await page.keyboard.type("x");
   await closeWindow();
@@ -722,12 +764,14 @@ test("ED-1 closing with unsaved work can save it, and that is what closes the wi
       (window as unknown as { __calls: string[] }).__calls.includes("plugin:window|destroy"),
     );
   await page.keyboard.type("x");
-  await page.evaluate(() =>
-    (window as unknown as { __emit: (e: string, p: unknown) => void }).__emit(
+  await awaitingClose(page);
+  const delivered = await page.evaluate(() =>
+    (window as unknown as { __emit: (e: string, p: unknown) => number }).__emit(
       "tauri://close-requested",
       {},
     ),
   );
+  expect(delivered, "the close request reached the window's guard").toBeGreaterThan(0);
   await page.getByRole("option", { name: /^Save\b/ }).click();
   // The file is written, and the window goes only then.
   await expect
