@@ -22,5 +22,15 @@ fn main() {
     let flavor = if test_flavor { "test" } else { "production" };
     println!("cargo:rustc-env=YAVIN_BUILD_FLAVOR={flavor}");
 
-    tauri_build::build()
+    // Every command the window may call is declared, so Tauri generates a permission for each
+    // and the capability file decides which window holds them (SEC-04). Without a manifest
+    // Tauri declares none, every registered command is callable from anywhere in the window,
+    // and the capability file governs only Tauri's own core commands.
+    println!("cargo:rerun-if-changed=src/commands.rs");
+    let manifest = tauri_build::AppManifest::new().commands(COMMANDS);
+    tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest))
+        .expect("the app manifest and the capability files agree")
 }
+
+// The one list, shared with `lib.rs`, which registers the same names.
+include!("src/commands.rs");
