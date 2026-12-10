@@ -46,19 +46,33 @@ export async function gitExec(
 }
 
 /**
- * Cancels the operation running or lock-queued for `repoId` -- the repository's, not one
- * specific call. Correct because `RepoStore` only ever has one mutation in flight at a
- * time, so "cancel this repository's operation" and "cancel the current operation" are the
- * same thing, without needing to plumb an id from `RepoStore.guarded()` through whatever
- * `Repository` method(s) its caller's closure happens to invoke.
- *
- * The reads in flight beside it -- the poll, the watcher's refresh, a blame, a graph page --
- * are not cancelled: the native side tells them apart by the same scope rule that decides
- * which lock a command takes, so pressing Cancel on a push no longer empties a blame
- * (GIT-03).
+ * Cancels every operation currently running or lock-queued for `repoId` -- the whole
+ * repository, not one specific call. Correct because `RepoStore` only ever has one
+ * mutation in flight at a time, so "cancel this repository's operations" and "cancel
+ * the current operation" are the same thing, without needing to plumb an id from
+ * `RepoStore.guarded()` through whatever `Repository` method(s) its caller's closure
+ * happens to invoke.
  */
 export function cancelRepoOperations(repoId: string): Promise<void> {
   return native("git_cancel_repo", { repoId });
+}
+
+/**
+ * What the leftover-lock offer needs: whether `index.lock` is there, and whether it is old
+ * enough -- with nothing of Yavin's running -- to be worth offering to remove (GIT-03).
+ */
+export function staleLock(repoId: string): Promise<{
+  present: boolean;
+  removable: boolean;
+  ageSeconds: number;
+  reason: string;
+}> {
+  return native("git_stale_lock", { repoId });
+}
+
+/** Removes a leftover `index.lock`, after the native side checks again that it is one. */
+export function removeStaleLock(repoId: string): Promise<string> {
+  return native("git_remove_stale_lock", { repoId });
 }
 
 export async function repoState(repoId: string): Promise<GitOperation> {

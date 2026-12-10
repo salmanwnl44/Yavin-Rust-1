@@ -1,4 +1,12 @@
-import { cancelRepoOperations, closeRepo, gitExec, openRepo, repoState } from "./backend.ts";
+import {
+  cancelRepoOperations,
+  closeRepo,
+  gitExec,
+  openRepo,
+  removeStaleLock,
+  repoState,
+  staleLock,
+} from "./backend.ts";
 import type { GitOperation, RepoInfo } from "./backend.ts";
 import { describeGitError, gitFailureText } from "./parsers/errors.ts";
 import { parseStashList } from "./parsers/stash.ts";
@@ -117,6 +125,19 @@ export class Repository {
    * ignored; one still-queued operation never acquires its lock or spawns at all. */
   cancel(): Promise<void> {
     return cancelRepoOperations(this.repoId);
+  }
+
+  /**
+   * Whether this worktree has a leftover `index.lock`, and whether it is old enough -- with
+   * nothing of Yavin's running -- to offer removing it (GIT-03). Reports only.
+   */
+  staleLock(): ReturnType<typeof staleLock> {
+    return staleLock(this.repoId);
+  }
+
+  /** Removes a leftover `index.lock`; the native side checks again that it is one. */
+  removeStaleLock(): Promise<string> {
+    return removeStaleLock(this.repoId);
   }
 
   private async run(args: string[]): Promise<string> {

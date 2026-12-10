@@ -1711,6 +1711,129 @@ pub async fn git_exec(
     result
 }
 
+/// How old `index.lock` has to be before Yavin will call it stale: long enough that a
+/// command Yavin itself started milliseconds ago is never mistaken for a leftover, short
+/// enough to be useful to someone staring at a repository they cannot commit to.
+const STALE_LOCK_AGE: Duration = Duration::from_secs(10);
+
+/// What `git_stale_lock` found: whether a lock file is there, and whether it looks like
+/// nothing is using it.
+#[derive(Serialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StaleLock {
+    /// Whether `index.lock` exists at all.
+    pub present: bool,
+    /// Whether it is old enough, and this repository quiet enough, to offer removing it.
+    pub removable: bool,
+    /// How many seconds old the file is, for the offer to say.
+    pub age_seconds: u64,
+    /// Why it is not removable, when it is not: shown as it is.
+    pub reason: String,
+}
+
+/// Looks at `index.lock` after a command failed because of it (GIT-03).
+///
+/// Git leaves that file behind when a command is killed -- Task Manager, a power cut, a
+/// crash -- and until it goes, every command that writes the index refuses with "Another
+/// git process seems to be running in this repository". Git does not clear it for the user
+/// and nothing in Yavin could either, so the repository stayed unusable until they found
+/// the file themselves.
+///
+/// This only reports. It calls the lock removable when the file is older than
+/// `STALE_LOCK_AGE` and Yavin has no job of its own registered against the repository --
+/// the two things it can actually check. It cannot know about a `git` someone else
+/// started, which is why removing it is a separate, explicit act (`git_remove_stale_lock`)
+/// and the offer says so.
+#[tauri::command]
+pub async fn git_stale_lock(
+    state: State<'_, Repos>,
+    jobs: State<'_, GitJobs>,
+    repo_id: String,
+) -> Result<StaleLock, String> {
+    let repo = repo_of(&state, &repo_id)?;
+    look_at_lock(&repo, jobs_running_for(&jobs, &repo_id)?)
+}
+
+/// Whether Yavin has a Git job of its own registered against this repository.
+fn jobs_running_for(jobs: &GitJobs, repo_id: &str) -> Result<bool, String> {
+    let map = jobs.0.lock().map_err(|e| e.to_string())?;
+    Ok(map.values().any(|entry| entry.repo_id == repo_id))
+}
+
+fn look_at_lock(repo: &Repo, busy: bool) -> Result<StaleLock, String> {
+    let lock = git_dir_of(repo)?.join("index.lock");
+    let age = match std::fs::metadata(&lock) {
+        Ok(data) => data
+            .modified()
+            .ok()
+            .and_then(|at| at.elapsed().ok())
+            .unwrap_or_default(),
+        Err(_) => {
+            return Ok(StaleLock {
+                present: false,
+                removable: false,
+                age_seconds: 0,
+                reason: "There is no lock file: whatever held the repository has let go of it."
+                    .into(),
+            })
+        }
+    };
+    let (removable, reason) = if busy {
+        (
+            false,
+            "Yavin is running a Git command in this repository; wait for it to finish.".to_string(),
+        )
+    } else if age < STALE_LOCK_AGE {
+        (
+            false,
+            "The lock was taken moments ago, so something is probably still using it.".to_string(),
+        )
+    } else {
+        (true, String::new())
+    };
+    Ok(StaleLock {
+        present: true,
+        removable,
+        age_seconds: age.as_secs(),
+        reason,
+    })
+}
+
+/// Removes a stale `index.lock`, having checked again that it is one (GIT-03).
+///
+/// The checks run here and not only in `git_stale_lock`, because between the offer being
+/// shown and the user accepting it a command may have started: what is removed has to be
+/// stale at the moment it is removed, not when it was described.
+#[tauri::command]
+pub async fn git_remove_stale_lock(
+    state: State<'_, Repos>,
+    jobs: State<'_, GitJobs>,
+    repo_id: String,
+) -> Result<String, String> {
+    let repo = repo_of(&state, &repo_id)?;
+    remove_lock(&repo, jobs_running_for(&jobs, &repo_id)?)
+}
+
+fn remove_lock(repo: &Repo, busy: bool) -> Result<String, String> {
+    if busy {
+        return Err(
+            "Yavin started a Git command in this repository; the lock is not stale.".into(),
+        );
+    }
+    let lock = git_dir_of(repo)?.join("index.lock");
+    let age = std::fs::metadata(&lock)
+        .map_err(|_| "There is no lock file to remove.".to_string())?
+        .modified()
+        .ok()
+        .and_then(|at| at.elapsed().ok())
+        .unwrap_or_default();
+    if age < STALE_LOCK_AGE {
+        return Err("The lock was taken moments ago; it is not stale.".into());
+    }
+    std::fs::remove_file(&lock).map_err(|error| format!("Cannot remove the lock file: {error}"))?;
+    Ok("Removed the leftover lock file. Try the operation again.".into())
+}
+
 /// Cancels the operation the user is waiting on in one repository -- what the Source
 /// Control panel's per-worktree Cancel button needs. `RepoStore` only ever has one
 /// operation in flight at a time, so "this repository's operation" and "the current
@@ -2472,6 +2595,62 @@ mod tests {
         assert!(refused.contains("operations in flight"), "{refused}");
         // And a read is still accepted while the operations are full.
         assert!(register_job(&jobs, "read-while-full", "/work", true).is_ok());
+    }
+
+    /// A leftover `index.lock` can be found, described and removed -- and only when it
+    /// really is leftover (GIT-03).
+    ///
+    /// Git leaves the file behind when a command is killed, and until it goes every
+    /// command that writes the index refuses. Yavin could say what was wrong and nothing
+    /// else, so the repository stayed unusable until the user went looking for the file.
+    #[test]
+    fn a_leftover_index_lock_is_offered_for_removal_only_when_it_is_old_and_nothing_is_running() {
+        let (dir, _git) = fixture();
+        let repo = open(&dir);
+        let lock = git_dir_of(&repo).unwrap().join("index.lock");
+
+        // No lock: nothing to offer, and nothing to remove.
+        let none = look_at_lock(&repo, false).unwrap();
+        assert!(!none.present);
+        assert!(!none.removable);
+        assert!(remove_lock(&repo, false).is_err(), "there is no file");
+
+        // A lock just taken: present, but too young to call stale -- something is probably
+        // using it, and this is the case where removing it would corrupt a live operation.
+        fs::write(&lock, b"").unwrap();
+        let fresh = look_at_lock(&repo, false).unwrap();
+        assert!(fresh.present);
+        assert!(!fresh.removable);
+        assert!(fresh.reason.contains("moments ago"), "{}", fresh.reason);
+        assert!(remove_lock(&repo, false).is_err(), "too young");
+        assert!(lock.exists(), "and it is still there");
+
+        // Old enough, but Yavin is running something: still not stale.
+        let old = std::time::SystemTime::now() - STALE_LOCK_AGE - Duration::from_secs(60);
+        let file = fs::File::options().write(true).open(&lock).unwrap();
+        file.set_modified(old).unwrap();
+        drop(file);
+        let busy = look_at_lock(&repo, true).unwrap();
+        assert!(busy.present);
+        assert!(!busy.removable);
+        assert!(busy.reason.contains("wait for it"), "{}", busy.reason);
+        assert!(remove_lock(&repo, true).is_err(), "Yavin is using it");
+        assert!(lock.exists());
+
+        // Old, and nothing of Yavin's running: offered, and removed when accepted.
+        let stale = look_at_lock(&repo, false).unwrap();
+        assert!(stale.removable, "{}", stale.reason);
+        assert!(stale.age_seconds >= STALE_LOCK_AGE.as_secs());
+        assert_eq!(stale.reason, "", "nothing to explain when it is offered");
+        let removed = remove_lock(&repo, false).unwrap();
+        assert!(removed.contains("Try the operation again"), "{removed}");
+        assert!(!lock.exists(), "the file is gone");
+
+        // And Git is usable again: the commit that the lock refused now runs.
+        fs::write(dir.join("a.txt"), "after the lock went\n").unwrap();
+        let staged = exec(&repo, &args(&["add", "--", "a.txt"]), None);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(staged.is_ok(), "{staged:?}");
     }
 
     #[test]
