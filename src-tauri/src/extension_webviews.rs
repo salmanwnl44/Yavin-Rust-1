@@ -320,13 +320,65 @@ pub fn csp(scripts: bool) -> String {
     format!(
         "default-src 'none'; {script}; style-src {ORIGIN} 'unsafe-inline'; img-src {ORIGIN} data: blob:; \
          font-src {ORIGIN} data:; media-src {ORIGIN} data: blob:; connect-src 'none'; frame-src 'none'; \
-         child-src 'none'; worker-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'"
+         child-src 'none'; worker-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'; \
+         webrtc 'block'"
     )
+}
+
+/// Markup that reaches the network without asking any of the policy's fetch directives:
+/// `rel=dns-prefetch`, `preconnect`, `prefetch` and `prerender` are resolved and connected to
+/// without a fetch, and `<meta http-equiv="refresh">` navigates. `connect-src 'none'` does not
+/// govern the first four at all, so a page's own markup is what has to go. The name a page
+/// would look up carries whatever the page put in it, which is why this runs on every panel and
+/// not only on one that may run scripts. A panel's own `<meta>` policy stays: it can only
+/// narrow what the page is served with, which is the point of it.
+fn without_network_markup(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let mut out = String::with_capacity(html.len());
+    let mut rest = 0;
+    let mut at = 0;
+    while let Some(found) = lower[at..].find('<') {
+        let start = at + found;
+        let Some(end) = lower[start..].find('>').map(|close| start + close + 1) else {
+            break;
+        };
+        at = end;
+        let tag = &lower[start..end];
+        let name_is = |name: &str| {
+            tag.get(1..1 + name.len()) == Some(name)
+                && tag[1 + name.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_whitespace() || c == '>' || c == '/')
+        };
+        let reaches_out = (name_is("link")
+            && [
+                "dns-prefetch",
+                "preconnect",
+                "prefetch",
+                "prerender",
+                "modulepreload",
+                "preload",
+            ]
+            .iter()
+            .any(|kind| tag.contains(kind)))
+            || (name_is("meta") && tag.contains("http-equiv") && tag.contains("refresh"));
+        if reaches_out {
+            out.push_str(&html[rest..start]);
+            // Left where it was, as a comment, so a page that reads its own markup still finds
+            // something there and the offsets of what follows do not shift meaning.
+            out.push_str("<!--yavin: removed-->");
+            rest = end;
+        }
+    }
+    out.push_str(&html[rest..]);
+    out
 }
 
 /// The panel's HTML with the bootstrap first: before any of the extension's own `<meta>`
 /// policies (a policy in a `<meta>` applies only to what follows it), after the doctype.
 pub fn with_bootstrap(html: &str, state: Option<&str>, scripts: bool) -> String {
+    let html = &without_network_markup(html);
     if !scripts {
         return html.to_string();
     }

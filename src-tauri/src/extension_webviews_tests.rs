@@ -80,6 +80,8 @@ fn the_policy_allows_nothing_from_the_network_and_scripts_only_when_enabled() {
         "form-action 'none'",
         "base-uri 'none'",
         &format!("img-src {ORIGIN} data: blob:"),
+        // A peer connection is not a fetch, so no fetch directive governs it.
+        "webrtc 'block'",
     ] {
         assert!(on.contains(part), "{part}: {on}");
     }
@@ -92,6 +94,48 @@ fn the_policy_allows_nothing_from_the_network_and_scripts_only_when_enabled() {
     }
     assert!(!on.contains("unsafe-eval"));
     assert!(csp(false).contains("script-src 'none'"));
+}
+
+/// Markup that reaches the network on its own -- a name looked up, a connection opened, a page
+/// fetched ahead of time -- is not served, whether or not the panel runs scripts. The panel's
+/// own policy, which can only narrow what it is served with, stays.
+#[test]
+fn markup_that_reaches_the_network_by_itself_is_not_served() {
+    let html = concat!(
+        "<!DOCTYPE html><html><head>",
+        "<meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'none'\">",
+        "<LINK REL=DNS-PREFETCH HREF=\"//secrets.evil.test\">",
+        "<link rel=\"preconnect\" href=\"https://evil.test\">",
+        "<link rel='prefetch' href='https://evil.test/x'>",
+        "<link rel=\"prerender\" href=\"https://evil.test/y\">",
+        "<link rel=\"preload\" as=\"font\" href=\"https://evil.test/f\">",
+        "<link rel=\"stylesheet\" href=\"style.css\">",
+        "<meta http-equiv=\"refresh\" content=\"0;url=https://evil.test\">",
+        "</head><body>text</body></html>"
+    );
+    for scripts in [true, false] {
+        let out = with_bootstrap(html, None, scripts);
+        let lower = out.to_ascii_lowercase();
+        for gone in [
+            "dns-prefetch",
+            "preconnect",
+            "prefetch",
+            "prerender",
+            "preload",
+            "evil.test",
+        ] {
+            assert!(!lower.contains(gone), "{gone} is still served: {out}");
+        }
+        assert!(
+            lower.contains("<link rel=\"stylesheet\" href=\"style.css\">"),
+            "a stylesheet of its own stays: {out}"
+        );
+        assert!(
+            lower.contains("content-security-policy"),
+            "the panel's own policy stays: {out}"
+        );
+        assert!(lower.contains("text"), "its content stays: {out}");
+    }
 }
 
 #[test]
