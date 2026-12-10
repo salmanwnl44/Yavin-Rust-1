@@ -114,12 +114,14 @@ test("create, restore, active, save, dispose -- and a session is restored only o
   await session.dispose();
   assert.equal(session.state(), "disposed");
   assert.equal(t.sessions.current(), null);
-  // Ending the session took a last record of the window as it stood.
-  assert.equal(t.written.length, 2);
+  // Ending the session asks for a last record of the window as it stood -- and here it stands
+  // as it was already written, so there is nothing to write. The record that only ending the
+  // session can catch is the one further down, where the cursor moved.
+  assert.equal(t.written.length, 1);
   // Nothing of a disposed session is saved.
   session.markDirty();
   await session.flush();
-  assert.equal(t.written.length, 2);
+  assert.equal(t.written.length, 1);
 });
 
 test("nothing is saved while a session restores: the half-built window never replaces the record", async () => {
@@ -148,9 +150,13 @@ test("a burst of changes is written once, with the last state; a later one is wr
   await wait(40);
   assert.equal(t.written.length, 1);
   assert.equal(t.written[0].files.length, 3);
+  // A change after the burst is written too. It has to be a change: a record the same as the
+  // one already written is not written again.
+  t.ui.now.tabs = [...t.ui.now.tabs, { key: "w", path: "C:/work/a/w.py", disk: true }];
   session.markDirty();
   await wait(40);
   assert.equal(t.written.length, 2);
+  assert.equal(t.written[1].files.length, 4);
 });
 
 test("flushing writes what is pending at once, nothing when nothing is; a failed save rejects nowhere", async () => {
