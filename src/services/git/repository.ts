@@ -2,7 +2,7 @@ import { cancelRepoOperations, closeRepo, gitExec, openRepo, repoState } from ".
 import type { GitOperation, RepoInfo } from "./backend.ts";
 import { describeGitError, gitFailureText } from "./parsers/errors.ts";
 import { parseStashList } from "./parsers/stash.ts";
-import { buildPatch, parseUnifiedDiff } from "./diffHunks.ts";
+import { buildFilePatch, parseFileDiffs } from "./diffHunks.ts";
 import { relativePath } from "../resource.ts";
 
 /**
@@ -343,19 +343,19 @@ export class Repository {
    * addition instead, and then the hunk clicked is in the file the view thinks it is.
    */
   stageHunks(diffText: string, hunkIndexes: number[]): Promise<string> {
-    const patch = buildPatch(parseUnifiedDiff(diffText), new Set(hunkIndexes));
+    const patch = buildFilePatch(parseFileDiffs(diffText), new Set(hunkIndexes));
     return this.applyPatch(patch, { cached: true, reverse: false });
   }
 
   /** Unstages only the given hunks, indexed into an already-*staged* diff. */
   unstageHunks(stagedDiffText: string, hunkIndexes: number[]): Promise<string> {
-    const patch = buildPatch(parseUnifiedDiff(stagedDiffText), new Set(hunkIndexes));
+    const patch = buildFilePatch(parseFileDiffs(stagedDiffText), new Set(hunkIndexes));
     return this.applyPatch(patch, { cached: true, reverse: true });
   }
 
   /** Reverts only the given hunks, indexed into an *unstaged* diff, in the working tree. */
   discardHunks(diffText: string, hunkIndexes: number[]): Promise<string> {
-    const patch = buildPatch(parseUnifiedDiff(diffText), new Set(hunkIndexes));
+    const patch = buildFilePatch(parseFileDiffs(diffText), new Set(hunkIndexes));
     return this.applyPatch(patch, { cached: false, reverse: true });
   }
 
@@ -652,7 +652,7 @@ export class Repository {
    * repo-relative, exactly as `parseCommitDetails`'s own `CommitFileChange.path`
    * reports it (no `relativeToRoot` conversion needed, unlike `diff()`'s absolute-path
    * callers). Reuses the identical unified-diff format `diff()` produces -- the
-   * output is parsed by the same `parseUnifiedDiff`/`DiffEditor` pipeline, no new
+   * output is parsed by the same `parseFileDiffs`/`DiffEditor` pipeline, no new
    * parser is introduced. Merge commits produce Git's own combined-diff format, which
    * this method does not special-case: the parser now refuses it and the view says the
    * merge cannot be shown line by line, instead of reading each parent's marker column

@@ -21,8 +21,15 @@ export { parseCommitDetails, parseGraphLog, parseRefLabels } from "./parsers/log
 
 export { Repository } from "./repository.ts";
 
-export type { DiffHunk, ParsedDiff } from "./diffHunks.ts";
-export { parseUnifiedDiff, buildPatch, splitFileDiffs } from "./diffHunks.ts";
+export type { DiffHunk, ParsedDiff, FileDiff, UnreadableDiff } from "./diffHunks.ts";
+export {
+  parseUnifiedDiff,
+  parseFileDiffs,
+  buildPatch,
+  buildFilePatch,
+  splitFileDiffs,
+  unreadableDiffReason,
+} from "./diffHunks.ts";
 
 export type { RepoSnapshot } from "./store.ts";
 export { RepoStore, DIRTY_BLOCKED } from "./store.ts";
