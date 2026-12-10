@@ -114,10 +114,12 @@ test("create, restore, active, save, dispose -- and a session is restored only o
   await session.dispose();
   assert.equal(session.state(), "disposed");
   assert.equal(t.sessions.current(), null);
+  // Ending the session took a last record of the window as it stood.
+  assert.equal(t.written.length, 2);
   // Nothing of a disposed session is saved.
   session.markDirty();
   await session.flush();
-  assert.equal(t.written.length, 1);
+  assert.equal(t.written.length, 2);
 });
 
 test("nothing is saved while a session restores: the half-built window never replaces the record", async () => {
@@ -402,4 +404,64 @@ test("ED-10 a change made while a save is on its way is saved when that save end
   assert.equal(written.length, 2);
   assert.equal(written[1].layout?.sidebarView, "search");
   assert.equal(a.state(), "active");
+});
+
+test("ED-10 the workspace being left is saved as it stands, though only the cursor had moved", async () => {
+  const t = coordinator();
+  const session = t.sessions.begin({ folder: "C:/work/a", workspaceId: A, saved: null });
+  await session.restore(async () => {});
+  t.ui.now.tabs = [{ key: "x", path: "C:/work/a/x.py", disk: true }];
+  t.ui.now.views.set("x", engineState(42, 3));
+  session.markDirty();
+  await wait(20);
+  assert.equal(t.written.length, 1);
+
+  // Moving the cursor and scrolling mark nothing: where the editor is is read when the
+  // snapshot is taken. Leaving the folder is the last chance to take it.
+  t.ui.now.views.set("x", engineState(118, 5, 100));
+  await session.dispose();
+  assert.equal(t.written.length, 2, "leaving the workspace takes a last record of it");
+  assert.deepEqual(
+    t.written[1].views?.map((view) => [view.line, view.topLine]),
+    [[118, 100]],
+  );
+});
+
+test("ED-10 a flush with a save already on its way writes what was pending before it resolves", async () => {
+  // The window closing flushes once and cannot wait for a debounce: a change made while the
+  // previous save was out has to be written by the time the flush resolves.
+  const ui = window();
+  const written: WorkspaceSession[] = [];
+  let release: (() => void) | null = null;
+  const sessions = createSessionCoordinator({
+    // The first write is held open; later ones finish at once.
+    write: (state) =>
+      new Promise<void>((resolve) => {
+        const done = () => {
+          written.push(state);
+          resolve();
+        };
+        if (written.length === 0 && !release) release = done;
+        else done();
+      }),
+    snapshot: (owner) => snapshotSession(owner, ui.parts()),
+    delay: 10_000,
+  });
+  const a = sessions.begin({ folder: "C:/work/a", workspaceId: A, saved: null });
+  await a.restore(async () => {});
+
+  a.markDirty();
+  const saving = a.flush();
+  await wait(0);
+  assert.equal(a.state(), "saving");
+  assert.equal(written.length, 0, "that save is still out");
+  ui.now.layout = { sidebarView: "search", sidebarOpen: true, panelOpen: true };
+  a.markDirty();
+
+  const closing = a.flush();
+  release!();
+  await closing;
+  assert.equal(written.length, 2);
+  assert.equal(written[1].layout?.sidebarView, "search");
+  await saving;
 });
