@@ -3028,6 +3028,15 @@ fn ext14_safe_mode_refuses_code_and_changes_nothing_else() {
     assert_eq!(during.extensions, before.extensions);
     assert_eq!(during.grants, before.grants);
     assert_eq!(during.disabled, before.disabled);
+    // An extension already running when safe mode went on is allowed nothing either: loading
+    // is not the only way in, and the window stopping the host is not something the native
+    // side can count on (SEC-04).
+    for capability in [Some("documents.read"), None] {
+        let refused = service
+            .authorize(&copy, capability)
+            .expect_err("nothing is allowed in safe mode");
+        assert_eq!(refused.code, "SafeMode", "{capability:?}: {refused:?}");
+    }
     // It only refuses: what was allowed stays allowed once it is off.
     service.set_safe_mode(false);
     assert_eq!(service.host_copy("acme.one").unwrap(), copy);
