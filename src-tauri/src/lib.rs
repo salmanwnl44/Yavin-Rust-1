@@ -13,6 +13,37 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::{env, path::Path, sync::Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
+/// What this build was linked as: `production`, or `test` when cargo was given a feature that
+/// only a test build has (`build.rs` decides from the features themselves). It is here as a
+/// static the linker keeps, so the flavour is a run of bytes inside the binary that
+/// `scripts/validate-artifact.mjs --binary` can look for: an installer is then checked against
+/// what was linked rather than against what a configuration file beside it claims.
+#[used]
+static BUILD_FLAVOR_MARKER: &[u8] =
+    concat!("yavin-build-flavor=", env!("YAVIN_BUILD_FLAVOR")).as_bytes();
+
+/// The flavour, for anything that reports what is running.
+pub fn build_flavor() -> &'static str {
+    env!("YAVIN_BUILD_FLAVOR")
+}
+
+#[cfg(test)]
+mod build_flavor_tests {
+    /// The flavour the binary carries is the one cargo was actually given its features as: a
+    /// build with a test-only feature can never report itself as a production one.
+    #[test]
+    fn the_flavour_is_the_one_the_features_say() {
+        let expected = if cfg!(any(feature = "test-registry", feature = "c2-test-profiles")) {
+            "test"
+        } else {
+            "production"
+        };
+        assert_eq!(super::build_flavor(), expected);
+        let marker = String::from_utf8(super::BUILD_FLAVOR_MARKER.to_vec()).unwrap();
+        assert_eq!(marker, format!("yavin-build-flavor={expected}"));
+    }
+}
+
 mod backups;
 mod c2_capability;
 mod checkers;
