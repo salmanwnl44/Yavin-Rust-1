@@ -647,12 +647,64 @@ export class Repository {
     return this.run([op, flag]);
   }
 
-  /** One page of commit-graph history, oldest-first-within-page, for `graph/incremental.ts`. */
   /**
-   * `scope` widens the graph past its default (whatever HEAD reaches): `"all"` for every
-   * ref (`--all`), or a branch name to show that branch's history instead of HEAD's.
+   * The commits a graph scope starts from, as commit ids (GIT-9).
+   *
+   * A page of history is `git log --skip N -n M`, and Git answers that by walking from the
+   * scope's tips every time. If a ref moves between two pages -- a fetch lands, a commit is
+   * made, a branch is deleted -- the second page is a window into a different walk than the
+   * first, so commits are skipped or repeated. Naming the tips as ids pins the walk to the
+   * commits the scope had when the first page was asked for, and the ids are also what tells
+   * the loader that the history moved and the pages it has are no longer one list.
+   *
+   * Sorted, so the value does not depend on the order Git happened to list refs in.
    */
-  graphLog(skip: number, limit: number, scope?: "all" | string): Promise<string> {
+  async scopeTips(scope?: "all" | string): Promise<string[]> {
+    if (scope && scope !== "all") {
+      const tip = (await this.run(["rev-parse", "--verify", scope]).catch(() => "")).trim();
+      return tip ? [tip] : [];
+    }
+    if (!scope) {
+      // An unborn branch has no tip, and no history to page through either.
+      const head = (await this.run(["rev-parse", "--verify", "HEAD"]).catch(() => "")).trim();
+      return head ? [head] : [];
+    }
+    // Every ref `--all` would walk, and HEAD as well: a detached HEAD is history the user is
+    // looking at, and `--all` on its own does not include it.
+    const out = await this.run([
+      "for-each-ref",
+      "--format=%(objectname)",
+      "refs/heads/",
+      "refs/remotes/",
+      "refs/tags/",
+    ]);
+    const tips = new Set(
+      out
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean),
+    );
+    const head = (await this.run(["rev-parse", "--verify", "HEAD"]).catch(() => "")).trim();
+    if (head) tips.add(head);
+    return [...tips].sort();
+  }
+
+  /**
+   * One page of commit-graph history, oldest-first-within-page, for `graph/incremental.ts`.
+   *
+   * `tips` are the commit ids the walk starts from, from `scopeTips`, so every page of one
+   * history is a window into the same walk (GIT-9). When they are empty -- there are too many
+   * of them to put on a command line, or resolving them failed -- the walk falls back to the
+   * symbolic form `scope` describes: `--all` for every ref, a branch name for that branch,
+   * and whatever HEAD reaches by default. That is what Yavin did before the ids were resolved
+   * at all, so the fallback is the old behaviour rather than a new one.
+   */
+  graphLog(
+    skip: number,
+    limit: number,
+    tips: readonly string[] = [],
+    scope?: "all" | string,
+  ): Promise<string> {
     // `--decorate=full` so `%D` spells out refs/heads vs refs/remotes: the short form cannot
     // tell a local `feature/login` from a remote branch (see `parseRefLabels`).
     const args = [
@@ -664,12 +716,13 @@ export class Repository {
       "-n",
       String(limit),
     ];
-    if (scope === "all") args.push("--all");
+    if (tips.length === 0 && scope === "all") args.push("--all");
     args.push(
       "--pretty=format:%H\x1f%h\x1f%P\x1f%an\x1f%ae\x1f%ad\x1f%cr\x1f%s\x1f%D",
       "--date=format:%B %d, %Y at %I:%M %p",
     );
-    if (scope && scope !== "all") args.push(scope);
+    if (tips.length > 0) args.push(...tips);
+    else if (scope && scope !== "all") args.push(scope);
     return this.run(args);
   }
 

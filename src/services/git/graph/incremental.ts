@@ -6,6 +6,17 @@ import type { GraphLayout } from "./model.ts";
 
 export const GRAPH_PAGE_SIZE = 300;
 
+/**
+ * How many tips the walk will name on the command line before giving up and walking the scope
+ * symbolically instead (GIT-9).
+ *
+ * A repository with thousands of remote-tracking branches would otherwise build an argument
+ * list long enough for the operating system to refuse it. Past the cap the pages are a window
+ * into whatever the refs say at the time, as they were before this -- but the tips are still
+ * resolved and compared, so a history that moves under the loader is still noticed.
+ */
+export const MAX_GRAPH_TIPS = 256;
+
 /** `"auto"`: HEAD's own history (the default). `"all"`: every ref. A branch name: that
  * branch's history instead of HEAD's. Mirrors `Repository.graphLog`'s own `scope` param. */
 export type GraphScope = "auto" | "all" | string;
@@ -24,6 +35,11 @@ export interface GraphSnapshot {
 }
 
 const EMPTY_LAYOUT: GraphLayout = { nodes: [], edges: [], laneCount: 0 };
+
+/** Whether two resolved tip lists describe the same history. Both come sorted from
+ * `scopeTips`, so this is a straight comparison. */
+const sameTips = (a: readonly string[], b: readonly string[]): boolean =>
+  a.length === b.length && a.every((tip, at) => tip === b[at]);
 
 /** Git's message for `git log` on a branch that has no commits yet. */
 export const isUnbornHistory = (error: unknown): boolean =>
@@ -62,6 +78,13 @@ export class GraphLoader {
   // `skip`/accumulated commits are now stale -- discards its result on resolution
   // instead of appending onto the freshly-cleared snapshot.
   private generation = 0;
+  /**
+   * The commit ids the loaded pages were walked from, so the loader can tell that the history
+   * moved while it was paging through it (GIT-9). Null until the first page has been applied.
+   */
+  private tips: readonly string[] | null = null;
+  /** Set while a restart is under way, so a burst of `loadMore()` calls restarts once. */
+  private restarting = false;
   private readonly repository: Repository;
 
   // Not a parameter-property shorthand -- see the matching note in repository.ts.
@@ -94,6 +117,8 @@ export class GraphLoader {
     // shallow/shallowKnown deliberately survive a reset -- a repository's
     // shallow-ness doesn't change just because its history is being reloaded, and
     // there is no deepen operation Yavin exposes that would invalidate it.
+    // The tips belong to the pages that were loaded; a reload resolves them again.
+    this.tips = null;
     this.snapshot = {
       commits: [],
       layout: EMPTY_LAYOUT,
@@ -128,19 +153,57 @@ export class GraphLoader {
         ? this.repository.isShallow().catch(() => null)
         : Promise.resolve(null);
       const scope = this.snapshot.scope;
+      const asked = scope === "auto" ? undefined : scope;
+      // The tips first: a page has to be walked from the same commits as the pages before it,
+      // and if they have moved there is no point fetching a page that cannot be appended to
+      // what is already loaded (GIT-9). A failure to resolve them is not a failure of the
+      // page -- the walk then falls back to the symbolic scope, as it did before -- which is
+      // the same rule the shallow check follows, and for the same reason: the history is
+      // still perfectly showable.
+      const tips = await Promise.resolve()
+        .then(() => this.repository.scopeTips(asked))
+        .catch(() => null);
+      if (generation !== this.generation) return;
+      if (this.tips && tips && !sameTips(this.tips, tips)) {
+        // Not patched incrementally: a topologically ordered window cannot be repaired by
+        // adding to one end of it, and reloading from the top is what this loader does well.
+        if (!this.restarting) {
+          this.restarting = true;
+          this.loadingMore = false;
+          try {
+            await this.reset();
+          } finally {
+            this.restarting = false;
+          }
+        }
+        return;
+      }
+      const walkFrom = tips && tips.length <= MAX_GRAPH_TIPS ? tips : [];
       const [raw, checked] = await Promise.all([
-        this.repository.graphLog(skip, GRAPH_PAGE_SIZE, scope === "auto" ? undefined : scope),
+        this.repository.graphLog(skip, GRAPH_PAGE_SIZE, walkFrom, asked),
         shallowResult,
       ]);
       if (generation !== this.generation) return;
+      if (tips) this.tips = tips;
       const shallow = checked ?? this.snapshot.shallow;
       if (checked !== null) this.shallowKnown = true;
       const page = parseGraphLog(raw);
-      const commits = [...this.snapshot.commits, ...page];
+      // A commit that is already loaded is dropped rather than appended again: two rows with
+      // one hash would share a React key, and the graph's row lookup would keep only the
+      // second of them. The first occurrence is the one already on screen, so it stays.
+      const loaded = new Set(this.snapshot.commits.map((commit) => commit.fullHash));
+      const added = page.filter((commit) => {
+        if (loaded.has(commit.fullHash)) return false;
+        loaded.add(commit.fullHash);
+        return true;
+      });
+      const commits = [...this.snapshot.commits, ...added];
       this.patch({
         commits,
         layout: buildCommitGraph(commits),
-        hasMore: page.length === GRAPH_PAGE_SIZE,
+        // A page that added nothing cannot be paged past: asking again would return the same
+        // commits and the list would never grow.
+        hasMore: page.length === GRAPH_PAGE_SIZE && added.length > 0,
         loading: false,
         shallow,
       });
