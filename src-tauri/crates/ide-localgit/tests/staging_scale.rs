@@ -185,19 +185,19 @@ fn measure(files: usize) {
 }
 
 #[test]
-#[ignore]
+#[ignore = "scale: ten thousand files, far more than a push should wait for"]
 fn staging_scale_10k_files() {
     measure(10_000);
 }
 
 #[test]
-#[ignore]
+#[ignore = "scale: a hundred thousand files, far more than a push should wait for"]
 fn staging_scale_100k_files() {
     measure(100_000);
 }
 
 #[test]
-#[ignore]
+#[ignore = "scale: ten thousand branches, far more than a push should wait for"]
 fn listing_10k_branches() {
     let f = Fixture::new("stagescale-refs");
     write(&f.project.join("a.txt"), "a");

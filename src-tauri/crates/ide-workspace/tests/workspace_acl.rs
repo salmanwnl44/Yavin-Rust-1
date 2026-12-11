@@ -435,7 +435,7 @@ fn outward_reparse_exists(root: &Path) -> bool {
 /// Measurement (run with `--ignored`, size from `YAVIN_ACL_FILES`): builds a tree and times the
 /// grant and the revoke, to inform the latency budget. Not a CI test.
 #[test]
-#[ignore]
+#[ignore = "a measurement, not a pass or fail: times a grant and a revoke to inform the latency budget"]
 fn measure_acl_latency() {
     let files: usize = std::env::var("YAVIN_ACL_FILES")
         .ok()
@@ -900,7 +900,7 @@ fn say(key: &str, value: impl std::fmt::Display) {
 }
 
 #[test]
-#[ignore]
+#[ignore = "a child process a test in this file starts; never run on its own"]
 fn workspace_acl_probe() {
     let mut input = String::new();
     let _ = std::io::stdin().read_to_string(&mut input);

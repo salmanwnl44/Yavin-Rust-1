@@ -1,0 +1,199 @@
+# What a developer runs by hand, run on a schedule instead (REL-5.2).
+#
+# Before this, 26 `#[ignore]` tests and the 85 conformance mutations the README cites ran
+# nowhere: the only ignored test in CI is the terminal stream stress test, which `ci.yml`'s
+# `rust` job runs with `--include-ignored`.
+#
+# Deliberately NOT in `ci.yml`: a nightly group going red must not join `release-gate`'s
+# `needs` and retroactively block a tag, and a separate file keeps this out of the way of every
+# other flow that edits `ci.yml`.
+#
+# One job per group, so a network outage cannot fail the scale group.
+#
+# What this does not run, and why -- each says so in its own `#[ignore]` reason:
+#   * the `*_probe` tests in `ide-workspace/tests` are not tests. They are the child processes
+#     their own tests start inside the sandbox and the broker (`["sandbox_probe", "--exact",
+#     "--ignored"]`), so they already run as part of the ordinary suite. On their own, outside
+#     the container and with no parent driving them, they prove nothing.
+#   * `measure_acl_latency` and `checking_a_real_package_is_quick` are measurements, with no
+#     pass or fail to report.
+#   * `capture_real_task_tool_output` writes fixtures; it is a tool, not a check.
+name: nightly
+
+on:
+  schedule:
+    # Offset from ci.yml's 05:17 registry cron so the two do not compete for runners.
+    - cron: "47 6 * * *"
+  workflow_dispatch:
+  # A change to a file the conformance mutations mutate is covered on the pull request itself,
+  # by the fast half of them; the whole set stays nightly.
+  pull_request:
+    paths:
+      - "scripts/conformance-mutations.mjs"
+      - "scripts/conformance-mutations.json"
+      - "src-tauri/crates/ide-plugin-host/src/vscode.js"
+      - "src-tauri/crates/ide-plugin-host/src/web.js"
+      - "src-tauri/crates/ide-plugin-host/src/intl.js"
+      - "src-tauri/crates/ide-plugin-host/src/bootstrap.js"
+      - "src-tauri/crates/ide-plugin-host/src/runtime.rs"
+      - "src/services/extensions/host.ts"
+      - "src/services/extensions/iconThemes.ts"
+      - "src/services/extensions/webviews.ts"
+      - "src/services/extensions/permissions.ts"
+      - "src/services/extensions/window.ts"
+      - "src/services/extensions/documentEdit.ts"
+      - "src/services/extensions/manager.ts"
+      - "src/services/extensions/manifest.ts"
+      - "src/services/windowFocus.ts"
+      - ".github/workflows/nightly.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  # Ten thousand to a million objects per test: minutes and gigabytes, which is why they are not
+  # on the push path. Each test target is named, so a new `*_scale.rs` file has to be added here
+  # on purpose rather than drifting in unrun.
+  scale:
+    if: github.event_name != 'pull_request'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: rustup toolchain install
+      - run: ./scripts/setup-search.ps1
+        shell: pwsh
+      - run: cargo test --locked -p ide-localgit --test scale -- --ignored
+        working-directory: src-tauri
+      - run: cargo test --locked -p ide-localgit --test history_scale -- --ignored
+        working-directory: src-tauri
+      - run: cargo test --locked -p ide-localgit --test snapshot_scale -- --ignored
+        working-directory: src-tauri
+      - run: cargo test --locked -p ide-localgit --test staging_scale -- --ignored
+        working-directory: src-tauri
+      - run: cargo test --locked -p ide-localgit --test lg05_scale -- --ignored
+        working-directory: src-tauri
+      - run: cargo test --locked -p ide-localgit --test lg06_scale -- --ignored
+        working-directory: src-tauri
+      - run: cargo test --locked -p ide-localgit --test lg07_scale -- --ignored
+        working-directory: src-tauri
+      - run: cargo test --locked -p ide-localgit --test lg09_scale -- --ignored
+        working-directory: src-tauri
+
+  # Reaches open-vsx.org and the published registry. Its own job, so an outage upstream says
+  # "network" and leaves every other group's result standing.
+  network:
+    if: github.event_name != 'pull_request'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci
+      - run: rustup toolchain install
+      - run: ./scripts/setup-search.ps1
+        shell: pwsh
+      - run: "cargo test --locked -p yavin-ide --lib marketplace::tests::live_ -- --ignored"
+        working-directory: src-tauri
+      - run: "cargo test --locked -p yavin-ide --lib openvsx_tests::live_ -- --ignored"
+        working-directory: src-tauri
+      - run: "cargo test --locked -p yavin-ide --lib package_trust_tests::live_ -- --ignored"
+        working-directory: src-tauri
+
+  # Downloads real packages and runs their code in the sandboxed host: the slowest group, and
+  # the one most exposed to what a third party publishes.
+  downloaded-extension:
+    if: github.event_name != 'pull_request'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci
+      - run: rustup toolchain install
+      - run: ./scripts/setup-search.ps1
+        shell: pwsh
+      - run: node scripts/build-extension-host.mjs
+      - run: "cargo test --locked -p yavin-ide --lib openvsx_benchmark_tests:: -- --ignored"
+        working-directory: src-tauri
+      - run: "cargo test --locked -p yavin-ide --lib extension_host_real_tests::open_vsx_ -- --ignored"
+        working-directory: src-tauri
+
+  # The 85 mutations the README's Testing section cites, which ran in no workflow at all. Each
+  # breaks one conformance behaviour and requires the tests named for it to fail.
+  conformance:
+    if: github.event_name != 'pull_request'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci
+      - run: rustup toolchain install
+      - run: ./scripts/setup-search.ps1
+        shell: pwsh
+      - run: npx playwright install --with-deps chromium
+      - run: node scripts/conformance-mutations.mjs
+
+  # On a pull request that touches a mutated file: the node half, which needs neither a cargo
+  # build nor a browser. 41 of the 85.
+  conformance-fast:
+    if: github.event_name == 'pull_request'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci
+      - run: node scripts/conformance-mutations.mjs --kind node
+
+  # A nightly group that fails where nobody looks has not been reported. One issue per group,
+  # reopened and commented rather than duplicated, so the tracker holds one thread per group
+  # however many nights it takes to fix.
+  report:
+    if: always() && github.event_name != 'pull_request'
+    needs: [scale, network, downloaded-extension, conformance]
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Open or update one tracking issue per failed group
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RESULTS: >-
+            scale=${{ needs.scale.result }}
+            network=${{ needs.network.result }}
+            downloaded-extension=${{ needs['downloaded-extension'].result }}
+            conformance=${{ needs.conformance.result }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for pair in $RESULTS; do
+            group="${pair%%=*}"
+            result="${pair##*=}"
+            [ "$result" = "failure" ] || continue
+            title="nightly: the $group group is failing"
+            # The title goes to jq through the environment, never spliced into its filter.
+            number=$(TITLE="$title" gh issue list --state all --search "$title in:title" \
+              --json number,title --jq '.[] | select(.title == env.TITLE) | .number' | head -1)
+            body="The \`$group\` job failed on $(date -u +%Y-%m-%d). Run: $RUN"
+            if [ -n "$number" ]; then
+              gh issue reopen "$number" 2>/dev/null || true
+              gh issue comment "$number" --body "$body"
+            else
+              gh issue create --title "$title" --body "$body" --label "area:release,kind:bug"
+            fi
+          done

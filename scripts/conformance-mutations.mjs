@@ -4,7 +4,7 @@
 // rules as scripts/security-mutations.mjs: a pattern must match exactly once; a mutation that
 // does not build proves nothing and fails the run.
 //
-//   node scripts/conformance-mutations.mjs [--only EXT-27 B1] [--list]
+//   node scripts/conformance-mutations.mjs [--only EXT-27 B1] [--kind node] [--list]
 //
 // A mutation names its test run: `cargo` (arguments to `cargo test --locked`, in src-tauri),
 // `node` (test files, run with --experimental-strip-types --test), or `playwright` (arguments).
@@ -21,7 +21,21 @@ const { mutations } = JSON.parse(
 const only = process.argv.includes("--only")
   ? process.argv[process.argv.indexOf("--only") + 1]
   : null;
-const chosen = mutations.filter((m) => !only || m.id.startsWith(only));
+// `--kind node` (or cargo, playwright) selects the mutations one runner proves, so a pull
+// request can run the fast half without a cargo build or a browser while the whole set stays
+// nightly (REL-5.2).
+const kind = process.argv.includes("--kind")
+  ? process.argv[process.argv.indexOf("--kind") + 1]
+  : null;
+if (kind && !["cargo", "node", "playwright"].includes(kind)) {
+  console.error(`--kind takes cargo, node or playwright, not ${JSON.stringify(kind)}`);
+  process.exit(2);
+}
+const chosen = mutations.filter((m) => (!only || m.id.startsWith(only)) && (!kind || kind in m));
+if (!chosen.length) {
+  console.error("no mutation matched; a filter that selects nothing proves nothing");
+  process.exit(2);
+}
 if (process.argv.includes("--list")) {
   for (const m of chosen) console.log(`${m.id}: ${m.what}`);
   process.exit(0);

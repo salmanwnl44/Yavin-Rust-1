@@ -187,13 +187,13 @@ fn scale(files: usize) {
 }
 
 #[test]
-#[ignore]
+#[ignore = "scale: ten thousand files, far more than a push should wait for"]
 fn lg07_scale_10k_files() {
     scale(10_000);
 }
 
 #[test]
-#[ignore]
+#[ignore = "scale: a hundred thousand files, far more than a push should wait for"]
 fn lg07_scale_100k_files() {
     scale(100_000);
 }

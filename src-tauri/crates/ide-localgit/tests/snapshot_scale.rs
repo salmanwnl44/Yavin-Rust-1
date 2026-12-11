@@ -150,13 +150,13 @@ fn measure(files: usize) {
 }
 
 #[test]
-#[ignore]
+#[ignore = "scale: ten thousand files, far more than a push should wait for"]
 fn snapshot_scale_10k_files() {
     measure(10_000);
 }
 
 #[test]
-#[ignore]
+#[ignore = "scale: a hundred thousand files, far more than a push should wait for"]
 fn snapshot_scale_100k_files() {
     measure(100_000);
 }
