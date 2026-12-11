@@ -6,9 +6,11 @@
 //! the ports in LISTEN state with the owning process, so a dev server can be opened, copied or
 //! stopped without hunting for it in a task manager.
 //!
-//! The enumeration shells out rather than binding platform APIs: `netstat`/`tasklist` on
-//! Windows and `lsof` elsewhere are present on stock installs, and the risk in this feature is
-//! entirely in parsing their output -- which is what the tests below cover.
+//! On Windows the listener table comes from `GetExtendedTcpTable` and each owner's name from
+//! `QueryFullProcessImageNameW`: the rows arrive as numbers, so there is no text to parse, no
+//! locale to be wrong about, and no process to spawn on a view that refreshes often. Elsewhere
+//! the enumeration still shells out to `lsof` or `ss`, which are present on stock installs, and
+//! the risk there is entirely in parsing their output -- which is what the tests below cover.
 
 use ide_workspace::process::capture_within;
 use serde::Serialize;
@@ -28,8 +30,9 @@ pub struct ListeningPort {
     pub process: String,
 }
 
-/// Splits a `netstat` local-address column into address and port. IPv6 keeps its brackets in
-/// the output (`[::1]:5173`), and an address can itself contain colons, so the port is taken
+#[cfg(not(windows))]
+/// Splits an `lsof`/`ss` local-address column into address and port. IPv6 keeps its brackets
+/// in the output (`[::1]:5173`), and an address can itself contain colons, so the port is taken
 /// from the last one.
 pub fn split_address(field: &str) -> Option<(String, u16)> {
     let (address, port) = field.rsplit_once(':')?;
@@ -38,52 +41,7 @@ pub fn split_address(field: &str) -> Option<(String, u16)> {
     Some((address.to_string(), port))
 }
 
-/// Parses `netstat -ano -p TCP` (Windows). Only LISTENING rows are of interest; the rest are
-/// established connections, which are not something to open or stop.
-pub fn parse_netstat(text: &str) -> Vec<ListeningPort> {
-    let mut found = Vec::new();
-    for line in text.lines() {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        // Proto, Local Address, Foreign Address, State, PID
-        if fields.len() < 5 || !fields[0].eq_ignore_ascii_case("tcp") {
-            continue;
-        }
-        if !fields[3].eq_ignore_ascii_case("LISTENING") {
-            continue;
-        }
-        let Some((address, port)) = split_address(fields[1]) else {
-            continue;
-        };
-        let Ok(pid) = fields[4].parse::<u32>() else {
-            continue;
-        };
-        found.push(ListeningPort {
-            port,
-            address,
-            pid,
-            process: String::new(),
-        });
-    }
-    found
-}
-
-/// Parses `tasklist /FO CSV /NH` into pid -> image name.
-pub fn parse_tasklist(text: &str) -> HashMap<u32, String> {
-    let mut names = HashMap::new();
-    for line in text.lines() {
-        // "name.exe","1234","Console","1","12,345 K"
-        let fields: Vec<&str> = line.split("\",\"").collect();
-        if fields.len() < 2 {
-            continue;
-        }
-        let name = fields[0].trim_start_matches('"');
-        if let Ok(pid) = fields[1].trim_matches('"').parse::<u32>() {
-            names.insert(pid, name.to_string());
-        }
-    }
-    names
-}
-
+#[cfg(not(windows))]
 /// Parses `lsof -nP -iTCP -sTCP:LISTEN` (macOS and Linux).
 pub fn parse_lsof(text: &str) -> Vec<ListeningPort> {
     let mut found = Vec::new();
@@ -117,6 +75,7 @@ pub fn parse_lsof(text: &str) -> Vec<ListeningPort> {
     found
 }
 
+#[cfg(not(windows))]
 /// Parses `ss -ltnp` (Linux), the stand-in where `lsof` is not installed:
 /// `LISTEN 0 511 127.0.0.1:5173 0.0.0.0:* users:(("node",pid=23188,fd=23))`
 pub fn parse_ss(text: &str) -> Vec<ListeningPort> {
@@ -198,6 +157,193 @@ fn run(program: &str, args: &[&str]) -> Result<String, String> {
     Ok(output.stdout)
 }
 
+/// The listening TCP ports and their owners, read from the API rather than from a tool's text.
+///
+/// `GetExtendedTcpTable` with `TCP_TABLE_OWNER_PID_LISTENER` hands back the rows as numbers:
+/// a local address, a port and the owning pid, with no text to parse and no locale to be wrong
+/// about. It is called once per address family because it does not accept `AF_UNSPEC`, and a
+/// failure of one family does not hide the other -- a machine with IPv6 disabled should still
+/// show its IPv4 dev server.
+///
+/// The buffer is sized by the API itself: the first call is expected to answer
+/// `ERROR_INSUFFICIENT_BUFFER` with the size it wants, and because the table can grow between
+/// the two calls that is retried a few times rather than once.
+#[cfg(windows)]
+fn listeners() -> Result<Vec<ListeningPort>, String> {
+    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, MIB_TCP6TABLE_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
+        TCP_TABLE_OWNER_PID_LISTENER,
+    };
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+
+    /// Asks for one family's table, growing the buffer until it fits.
+    fn table(family: u32) -> Result<Vec<u8>, String> {
+        let mut size: u32 = 0;
+        for _ in 0..8 {
+            // SAFETY: the first call passes a null table pointer, which is how this API is
+            // asked for the size it needs; afterwards the pointer is a buffer of exactly
+            // `size` bytes that outlives the call, and `size` is updated by the API itself.
+            let want = unsafe {
+                GetExtendedTcpTable(
+                    std::ptr::null_mut(),
+                    &mut size,
+                    0,
+                    family,
+                    TCP_TABLE_OWNER_PID_LISTENER,
+                    0,
+                )
+            };
+            if want != ERROR_INSUFFICIENT_BUFFER && want != NO_ERROR {
+                return Err(format!("the listener table could not be read ({want})"));
+            }
+            if size == 0 {
+                return Ok(Vec::new());
+            }
+            let mut buffer = vec![0u8; size as usize];
+            // SAFETY: as above; the buffer is `size` bytes and is not aliased.
+            let got = unsafe {
+                GetExtendedTcpTable(
+                    buffer.as_mut_ptr().cast(),
+                    &mut size,
+                    0,
+                    family,
+                    TCP_TABLE_OWNER_PID_LISTENER,
+                    0,
+                )
+            };
+            match got {
+                NO_ERROR => return Ok(buffer),
+                // The table grew between the two calls: `size` now holds the new requirement.
+                ERROR_INSUFFICIENT_BUFFER => continue,
+                other => return Err(format!("the listener table could not be read ({other})")),
+            }
+        }
+        Err("the listener table kept growing while it was being read".to_string())
+    }
+
+    let mut found = Vec::new();
+    let mut failures = Vec::new();
+
+    match table(AF_INET as u32) {
+        Ok(buffer) if buffer.len() >= std::mem::size_of::<MIB_TCPTABLE_OWNER_PID>() => {
+            // SAFETY: the buffer is what this API filled for this table type, so it begins with
+            // the row count followed by that many rows; `rows` is read as a slice of exactly
+            // the count the API wrote, bounded below by the buffer's own length.
+            unsafe {
+                let header = buffer.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>();
+                let count = (*header).dwNumEntries as usize;
+                let rows = std::ptr::addr_of!((*header).table)
+                    .cast::<windows_sys::Win32::NetworkManagement::IpHelper::MIB_TCPROW_OWNER_PID>(
+                );
+                for at in 0..count {
+                    let row = &*rows.add(at);
+                    let address = u32::from_be(row.dwLocalAddr.to_be()).to_le_bytes();
+                    found.push(ListeningPort {
+                        // The port arrives in network order in the low half of a u32.
+                        port: u16::from_be((row.dwLocalPort & 0xffff) as u16),
+                        address: format!(
+                            "{}.{}.{}.{}",
+                            address[0], address[1], address[2], address[3]
+                        ),
+                        pid: row.dwOwningPid,
+                        process: String::new(),
+                    });
+                }
+            }
+        }
+        Ok(_) => {}
+        Err(why) => failures.push(why),
+    }
+
+    match table(AF_INET6 as u32) {
+        Ok(buffer) if buffer.len() >= std::mem::size_of::<MIB_TCP6TABLE_OWNER_PID>() => {
+            // SAFETY: as above, for the IPv6 table type.
+            unsafe {
+                let header = buffer.as_ptr().cast::<MIB_TCP6TABLE_OWNER_PID>();
+                let count = (*header).dwNumEntries as usize;
+                let rows = std::ptr::addr_of!((*header).table)
+                    .cast::<windows_sys::Win32::NetworkManagement::IpHelper::MIB_TCP6ROW_OWNER_PID>(
+                );
+                for at in 0..count {
+                    let row = &*rows.add(at);
+                    found.push(ListeningPort {
+                        port: u16::from_be((row.dwLocalPort & 0xffff) as u16),
+                        address: ipv6_text(&row.ucLocalAddr),
+                        pid: row.dwOwningPid,
+                        process: String::new(),
+                    });
+                }
+            }
+        }
+        Ok(_) => {}
+        Err(why) => failures.push(why),
+    }
+
+    // Both families failing is an error; one failing is not, so a machine without IPv6 still
+    // shows its ports instead of an error message.
+    if failures.len() == 2 {
+        return Err(failures.join(" "));
+    }
+    Ok(found)
+}
+
+/// The conventional text for a raw IPv6 address, with the longest run of zero groups collapsed.
+#[cfg(windows)]
+fn ipv6_text(bytes: &[u8; 16]) -> String {
+    std::net::Ipv6Addr::from(*bytes).to_string()
+}
+
+/// The file name of a running process, or `None` when it cannot be asked.
+///
+/// A process owned by another user, or by the system, cannot be opened even for a name -- and
+/// that is not a reason to fail the listing or to leave the port out. The caller treats a
+/// `None` as "unnamed", which is what the view already renders.
+#[cfg(windows)]
+fn process_name(pid: u32) -> Option<String> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    // SAFETY: the handle is checked before use and closed on every path out; the buffer is
+    // `len` wide characters and `len` is updated by the API to what it actually wrote.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut buffer = [0u16; 32768];
+        let mut len = buffer.len() as u32;
+        let ok = QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut len);
+        CloseHandle(handle);
+        if ok == 0 || len == 0 {
+            return None;
+        }
+        let path = String::from_utf16_lossy(&buffer[..len as usize]);
+        Some(
+            std::path::Path::new(&path)
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or(path),
+        )
+    }
+}
+
+#[cfg(windows)]
+fn with_names(mut ports: Vec<ListeningPort>) -> Vec<ListeningPort> {
+    // One call per distinct owner, not per row: a process listening on both families would
+    // otherwise be opened twice.
+    let mut names: HashMap<u32, String> = HashMap::new();
+    for port in &mut ports {
+        let name = names
+            .entry(port.pid)
+            .or_insert_with(|| process_name(port.pid).unwrap_or_default());
+        port.process = name.clone();
+    }
+    ports
+}
+
+#[cfg(not(windows))]
 fn with_names(mut ports: Vec<ListeningPort>) -> Vec<ListeningPort> {
     // Names are a separate call on Windows; a failure there leaves the ports listed without
     // names rather than failing the whole view, which is still useful.
@@ -212,13 +358,13 @@ fn with_names(mut ports: Vec<ListeningPort>) -> Vec<ListeningPort> {
     ports
 }
 
+#[cfg(windows)]
 fn detect() -> Result<Vec<ListeningPort>, String> {
-    if cfg!(windows) {
-        return Ok(tidy(with_names(parse_netstat(&run(
-            "netstat",
-            &["-ano", "-p", "TCP"],
-        )?))));
-    }
+    Ok(tidy(with_names(listeners()?)))
+}
+
+#[cfg(not(windows))]
+fn detect() -> Result<Vec<ListeningPort>, String> {
     // `lsof` is absent from minimal Linux images, where `ss` is the modern equivalent, so
     // whichever is present is used and only a failure of both is reported.
     match run("lsof", &["-nP", "-iTCP", "-sTCP:LISTEN"]) {
@@ -379,44 +525,7 @@ mod tests {
         assert!(is_ancestor(&parents, parent.unwrap(), std::process::id()));
     }
 
-    #[test]
-    fn netstat_listening_rows_become_ports_and_connections_are_ignored() {
-        let text = "\r
-Active Connections\r
-\r
-  Proto  Local Address          Foreign Address        State           PID\r
-  TCP    0.0.0.0:135            0.0.0.0:0              LISTENING       1084\r
-  TCP    127.0.0.1:5173         0.0.0.0:0              LISTENING       23188\r
-  TCP    192.168.1.5:52394      52.113.194.132:443     ESTABLISHED     7720\r
-  TCP    [::]:445               [::]:0                 LISTENING       4\r
-  UDP    0.0.0.0:5353           *:*                                    2260\r
-";
-        let ports = parse_netstat(text);
-        assert_eq!(
-            ports
-                .iter()
-                .map(|p| (p.address.as_str(), p.port, p.pid))
-                .collect::<Vec<_>>(),
-            vec![
-                ("0.0.0.0", 135, 1084),
-                ("127.0.0.1", 5173, 23188),
-                // IPv6 keeps its address, without the brackets netstat prints.
-                ("::", 445, 4),
-            ],
-            "only TCP rows in LISTENING state, and no UDP"
-        );
-    }
-
-    #[test]
-    fn tasklist_csv_maps_pids_to_names() {
-        let text = "\"node.exe\",\"23188\",\"Console\",\"1\",\"142,360 K\"\r
-\"svchost.exe\",\"1084\",\"Services\",\"0\",\"12,345 K\"\r
-";
-        let names = parse_tasklist(text);
-        assert_eq!(names.get(&23188).map(String::as_str), Some("node.exe"));
-        assert_eq!(names.get(&1084).map(String::as_str), Some("svchost.exe"));
-    }
-
+    #[cfg(not(windows))]
     #[test]
     fn lsof_rows_become_ports_with_their_command_name() {
         let text = "COMMAND   PID USER   FD   TYPE DEVICE SIZE/OFF NODE NAME
@@ -438,6 +547,7 @@ nginx    9012 root     6u  IPv6 0x5678      0t0  TCP *:8080 (LISTEN)
         );
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn an_address_and_port_are_split_on_the_last_colon() {
         assert_eq!(
@@ -448,6 +558,93 @@ nginx    9012 root     6u  IPv6 0x5678      0t0  TCP *:8080 (LISTEN)
         assert_eq!(split_address("*:80"), Some(("*".into(), 80)));
         assert_eq!(split_address("127.0.0.1"), None);
         assert_eq!(split_address("127.0.0.1:notaport"), None);
+    }
+
+    /// WS-9: the table is the real one, read for a port this test is holding open.
+    #[cfg(windows)]
+    #[test]
+    fn a_port_this_test_is_listening_on_is_in_the_table_with_this_pid() {
+        let held = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port is free");
+        let port = held
+            .local_addr()
+            .expect("a bound listener has an address")
+            .port();
+        let table = listeners().expect("the listener table can be read");
+        let mine = table
+            .iter()
+            .find(|row| row.port == port && row.pid == std::process::id())
+            .unwrap_or_else(|| panic!("port {port} held by pid {} is missing", std::process::id()));
+        assert_eq!(mine.address, "127.0.0.1", "the address it was bound to");
+        drop(held);
+    }
+
+    /// WS-9: and the same for a dual-stack bind, which is the IPv6 half of the table.
+    #[cfg(windows)]
+    #[test]
+    fn a_dual_stack_listener_is_reported_from_the_ipv6_table() {
+        let held = match std::net::TcpListener::bind("[::]:0") {
+            Ok(held) => held,
+            // A machine with IPv6 switched off is not a failure of this code.
+            Err(_) => return,
+        };
+        let port = held
+            .local_addr()
+            .expect("a bound listener has an address")
+            .port();
+        let table = listeners().expect("the listener table can be read");
+        let mine = table
+            .iter()
+            .find(|row| row.port == port && row.pid == std::process::id())
+            .expect("the dual-stack port is in the table");
+        assert!(
+            mine.address == "::" || mine.address == "0.0.0.0",
+            "a wildcard address, not {}",
+            mine.address
+        );
+        drop(held);
+    }
+
+    /// WS-9: a name is a courtesy, never a reason to drop a port or fail the listing.
+    #[cfg(windows)]
+    #[test]
+    fn a_process_that_cannot_be_opened_is_unnamed_rather_than_an_error() {
+        // Pid 4 is the System process: it exists and refuses to be opened, even for a name.
+        assert_eq!(process_name(4), None, "System cannot be opened for a name");
+        // And a pid that does not exist at all behaves the same way.
+        assert_eq!(process_name(0xffff_fffc), None);
+        let named = with_names(vec![
+            ListeningPort {
+                port: 1,
+                address: "127.0.0.1".into(),
+                pid: 4,
+                process: String::new(),
+            },
+            ListeningPort {
+                port: 2,
+                address: "127.0.0.1".into(),
+                pid: std::process::id(),
+                process: String::new(),
+            },
+        ]);
+        assert_eq!(named.len(), 2, "both ports are still listed");
+        assert_eq!(named[0].process, "", "the one that could not be opened");
+        assert!(
+            named[1].process.ends_with(".exe"),
+            "this test's own process is named: {}",
+            named[1].process
+        );
+    }
+
+    /// WS-9: this process's own name, which is what the view shows beside a port.
+    #[cfg(windows)]
+    #[test]
+    fn a_process_that_can_be_opened_gives_its_file_name_only() {
+        let name = process_name(std::process::id()).expect("this process can be opened");
+        assert!(
+            !name.contains('\\') && !name.contains('/'),
+            "the file name, not the path: {name}"
+        );
+        assert!(name.ends_with(".exe"), "an executable's name: {name}");
     }
 
     #[test]
