@@ -15,7 +15,7 @@ import {
 } from "../../services/git/hooks";
 import { useGitRevision } from "../../services/git/revision";
 import { guardedAffecting } from "../../services/git/sync";
-import { confirmAbort, confirmSkip } from "../../services/git/operationConfirm";
+import { abortRequest, skipRequest } from "../../services/git/operationConfirm";
 import type { RefreshField } from "../../services/git/store";
 import { RepositoriesSection } from "../git/RepositoriesSection";
 import { CommitComposer } from "../git/CommitComposer";
@@ -533,15 +533,24 @@ export function SourceControlPanel({
         );
         return;
       }
-      if (!window.confirm("Stage this file as resolved?")) return;
+      // The app's own dialog, not the platform's (ED-4.3). Staging a resolution can be
+      // unstaged again, so it still opens on its confirm button.
+      onDialog({
+        title: "Stage as resolved",
+        message: `Stage "${entry.path}" as resolved? Git stops treating it as conflicted; Unstage puts the conflict back.`,
+        confirmLabel: "Stage as Resolved",
+        // resolveFile stages and verifies no unmerged index stage is left (WS10).
+        submit: () =>
+          guarded("stage", () =>
+            activeRepo.store.repository.resolveFile(entry.path).then(() => ""),
+          ).then(() => undefined),
+      });
+      return;
     }
     void guarded(fullyStaged ? "unstage" : "stage", () =>
       fullyStaged
         ? activeRepo.store.repository.unstage(entry.path, entry.originalPath)
-        : entry.conflict
-          ? // resolveFile stages and verifies no unmerged index stage is left (WS10).
-            activeRepo.store.repository.resolveFile(entry.path).then(() => "")
-          : activeRepo.store.repository.stage(entry.path),
+        : activeRepo.store.repository.stage(entry.path),
     );
   };
 
@@ -557,12 +566,18 @@ export function SourceControlPanel({
     // actually succeed, so no confirm is offered for those; the classified notice
     // already explains why.
     const notice = activeRepo.store.getSnapshot().notice;
-    if (
-      notice.includes("commits not on any other branch") &&
-      window.confirm(`"${name}" has commits not on any other branch. Delete it anyway?`)
-    ) {
-      await guarded("deleteBranch", () => activeRepo.store.repository.deleteBranch(name, true));
-    }
+    if (!notice.includes("commits not on any other branch")) return;
+    // Asked through the app's own dialog (ED-4.3): the force delete runs from `submit`, so it
+    // can no longer run before the question has an answer.
+    onDialog({
+      title: "Delete branch anyway",
+      message: `"${name}" has commits not on any other branch. Deleting it leaves them reachable only through the reflog.`,
+      confirmLabel: "Delete Anyway",
+      submit: () =>
+        guarded("deleteBranch", () => activeRepo.store.repository.deleteBranch(name, true)).then(
+          () => undefined,
+        ),
+    });
   };
 
   /**
@@ -583,21 +598,32 @@ export function SourceControlPanel({
     return copies;
   };
 
-  const discard = async (entry: GitEntry) => {
+  const discard = (entry: GitEntry) => {
     if (!activeRepo) return;
-    const copy = needsRecoveryCopy(entry);
-    if (
-      !window.confirm(
-        copy
-          ? `Discard saved changes in ${entry.path}? A recovery copy will be kept until the next discard or workspace close.`
-          : `Restore deleted ${entry.path}? Git puts the file back as it was last staged. Nothing is thrown away, so there is nothing to undo.`,
-      )
-    )
-      return;
+    // Checked before the question rather than after it (ED-4.3): asking what to throw away and
+    // then refusing to do it is worse than not asking.
     if (dirty) {
       activeRepo.store.setNotice("Save or close unsaved editors before discarding saved changes.");
       return;
     }
+    const copy = needsRecoveryCopy(entry);
+    onDialog({
+      title: copy ? "Discard changes" : "Restore deleted file",
+      message: copy
+        ? `Discard saved changes in ${entry.path}? A recovery copy will be kept until the next discard or workspace close.`
+        : `Restore deleted ${entry.path}? Git puts the file back as it was last staged. Nothing is thrown away, so there is nothing to undo.`,
+      confirmLabel: copy ? "Discard Changes" : "Restore File",
+      // Only the one that throws bytes away opens on Cancel; putting a deleted file back
+      // loses nothing at all.
+      danger: copy,
+      submit: () => runDiscard(entry, copy),
+    });
+  };
+
+  /** The discard itself, once the question has been answered: the dialog waits on this, so a
+   *  failure is reported in place rather than only in the panel's status line. */
+  const runDiscard = async (entry: GitEntry, copy: boolean) => {
+    if (!activeRepo) return;
     await guarded("discard", async () => {
       // The copy first, so nothing is thrown away that cannot be put back; then Git restores
       // the file from the index, byte for byte, whatever its encoding or size. A deleted file
@@ -638,7 +664,7 @@ export function SourceControlPanel({
     });
   };
 
-  const discardAll = async (targetEntries: GitEntry[]) => {
+  const discardAll = (targetEntries: GitEntry[]) => {
     if (!activeRepo) return;
     const chosen = targetEntries.filter(isDiscardable);
     const untouched = targetEntries.length - chosen.length;
@@ -659,16 +685,30 @@ export function SourceControlPanel({
     const undo = !copies
       ? "Git puts the deleted files back; nothing is thrown away, so there is nothing to undo."
       : `A recovery copy${copies < chosen.length ? " of the files that are still on disk" : ""} is kept until the next discard or workspace close ("Undo last discard").`;
-    if (
-      !window.confirm(
-        `Discard saved changes in ${chosen.length} tracked file${chosen.length === 1 ? "" : "s"}? ${scope}Staged changes are kept. ${undo}`,
-      )
-    )
-      return;
+    // Before the question, not after it (ED-4.3): see `discard`.
     if (dirty) {
       activeRepo.store.setNotice("Save or close unsaved editors before discarding saved changes.");
       return;
     }
+    onDialog({
+      title: "Discard all changes",
+      message: `Discard saved changes in ${chosen.length} tracked file${chosen.length === 1 ? "" : "s"}? ${scope}Staged changes are kept. ${undo}`,
+      confirmLabel: "Discard All Changes",
+      // A batch that only puts deleted files back throws nothing away, so it is not `danger`.
+      danger: copies > 0,
+      submit: () => runDiscardAll(chosen, untouched, others, copies),
+    });
+  };
+
+  /** The batch itself, once the question has been answered. The counts it was asked about are
+   *  passed in, so what runs is what the question described and not a newer status. */
+  const runDiscardAll = async (
+    chosen: GitEntry[],
+    untouched: number,
+    others: string,
+    copies: number,
+  ) => {
+    if (!activeRepo) return;
     await guarded("discard", async () => {
       // The previous discard's copies go only when this one takes copies of its own: a batch
       // of deletions being put back must not cost the user an undo it cannot replace.
@@ -839,13 +879,18 @@ export function SourceControlPanel({
         );
         return;
       }
-      if (!window.confirm("Stage this file as resolved?")) return;
+      onDialog({
+        title: "Stage as resolved",
+        message: `Stage "${entry.path}" as resolved? Git stops treating it as conflicted; Unstage puts the conflict back.`,
+        confirmLabel: "Stage as Resolved",
+        submit: () =>
+          guarded("stage", () =>
+            activeRepo.store.repository.resolveFile(entry.path).then(() => ""),
+          ).then(() => undefined),
+      });
+      return;
     }
-    void guarded("stage", () =>
-      entry.conflict
-        ? activeRepo.store.repository.resolveFile(entry.path).then(() => "")
-        : activeRepo.store.repository.stage(entry.path),
-    );
+    void guarded("stage", () => activeRepo.store.repository.stage(entry.path));
   };
   const unstageOne = (entry: GitEntry) => {
     if (!activeRepo) return;
@@ -955,7 +1000,7 @@ export function SourceControlPanel({
             if (!busy && !loading) toggle();
           } else if (event.key === "Delete" && canDiscard) {
             event.preventDefault();
-            void discard(entry);
+            discard(entry);
           } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
             event.preventDefault();
             moveFocus(event.currentTarget, event.key === "ArrowDown" ? 1 : -1);
@@ -1051,7 +1096,7 @@ export function SourceControlPanel({
                   : `Discard changes in ${fileName}`
               }
               tabIndex={-1}
-              onClick={() => void discard(entry)}
+              onClick={() => discard(entry)}
               className="rounded p-0.5 text-ink-3 transition-colors hover:bg-red/15 hover:text-red"
             >
               <UndoIcon size={12} />
@@ -1221,7 +1266,7 @@ export function SourceControlPanel({
               }
               danger
               disabled={busy || discardableHere.length === 0}
-              onClick={() => void discardAll(discardableHere)}
+              onClick={() => discardAll(discardableHere)}
             >
               <UndoIcon size={11} />
             </IconAction>
@@ -1438,7 +1483,7 @@ export function SourceControlPanel({
                         onCommitted: () => commitBoxRef.current?.clear(),
                         onDialog,
                         onDiff,
-                        onDiscardAll: () => void discardAll(entries),
+                        onDiscardAll: () => discardAll(entries),
                         includeViewOptions: true,
                         changesSort,
                         onSortChanges: setChangesSort,
@@ -1527,8 +1572,13 @@ export function SourceControlPanel({
                           <button
                             disabled={busy || loading || dirty}
                             onClick={() =>
-                              confirmAbort(OPERATION_LABEL[operationInProgress], conflictCount) &&
-                              void guarded("abort", () => activeRepo.store.repository.abort())
+                              onDialog(
+                                abortRequest(
+                                  OPERATION_LABEL[operationInProgress],
+                                  conflictCount,
+                                  () => guarded("abort", () => activeRepo.store.repository.abort()),
+                                ),
+                              )
                             }
                             className="flex-1 rounded bg-surface-hover py-1 text-[11px] text-ink transition-colors hover:bg-border-strong disabled:opacity-40"
                           >
@@ -1541,8 +1591,11 @@ export function SourceControlPanel({
                             <button
                               disabled={busy || loading || dirty}
                               onClick={() =>
-                                confirmSkip(OPERATION_LABEL[operationInProgress]) &&
-                                void guarded("skip", () => activeRepo.store.repository.skip())
+                                onDialog(
+                                  skipRequest(OPERATION_LABEL[operationInProgress], () =>
+                                    guarded("skip", () => activeRepo.store.repository.skip()),
+                                  ),
+                                )
                               }
                               className="flex-1 rounded bg-surface-hover py-1 text-[11px] text-ink transition-colors hover:bg-border-strong disabled:opacity-40"
                             >
@@ -1582,7 +1635,7 @@ export function SourceControlPanel({
                               onCommitted: () => commitBoxRef.current?.clear(),
                               onDialog,
                               onDiff,
-                              onDiscardAll: () => void discardAll(entries),
+                              onDiscardAll: () => discardAll(entries),
                               onClone: cloneRepository,
                               onShowOutput,
                             })}
@@ -1645,16 +1698,19 @@ export function SourceControlPanel({
                         staleLock.ageSeconds < 90
                           ? `${staleLock.ageSeconds} seconds`
                           : `${minutes} minute${minutes === 1 ? "" : "s"}`;
-                      if (
-                        !window.confirm(
+                      onDialog({
+                        title: "Remove the leftover lock",
+                        message:
                           `Remove the leftover lock file? Git left it behind ${age} ago, and ` +
-                            `nothing Yavin started is using this repository. If another Git ` +
-                            `program is running against it, removing the lock could corrupt ` +
-                            `what that program is doing.`,
-                        )
-                      )
-                        return;
-                      void activeRepo?.store.removeStaleLock();
+                          `nothing Yavin started is using this repository. If another Git ` +
+                          `program is running against it, removing the lock could corrupt ` +
+                          `what that program is doing.`,
+                        confirmLabel: "Remove Lock",
+                        // What it could corrupt belongs to another program, which cannot be
+                        // asked and cannot be put back: this one opens on Cancel.
+                        danger: true,
+                        submit: () => activeRepo?.store.removeStaleLock().then(() => undefined),
+                      });
                     }}
                     title="Remove the index.lock file Git left behind, so operations can run again"
                     className="flex w-full items-center justify-center gap-1.5 rounded bg-border-strong py-1 text-[11px] text-ink transition-colors hover:bg-surface-hover"
@@ -1753,7 +1809,7 @@ export function SourceControlPanel({
                             title={discardAllTitle}
                             danger
                             disabled={busy || loading || discardable === 0}
-                            onClick={() => void discardAll(entries)}
+                            onClick={() => discardAll(entries)}
                           >
                             <UndoIcon size={12} />
                           </IconAction>
@@ -1776,7 +1832,7 @@ export function SourceControlPanel({
                             title={discardAllTitle}
                             danger
                             disabled={busy || loading || discardable === 0}
-                            onClick={() => void discardAll(entries)}
+                            onClick={() => discardAll(entries)}
                           >
                             <UndoIcon size={12} />
                           </IconAction>
@@ -1822,7 +1878,7 @@ export function SourceControlPanel({
                         openFile: onOpenFile ? () => onOpenFile(rowMenu.entry.path) : undefined,
                         stage: () => stageOne(rowMenu.entry),
                         unstage: () => unstageOne(rowMenu.entry),
-                        discard: () => void discard(rowMenu.entry),
+                        discard: () => discard(rowMenu.entry),
                         acceptSide: (side) => void acceptConflictSide(rowMenu.entry, side),
                         ignore: () => void ignoreFile(rowMenu.entry),
                         reveal: onReveal ? () => onReveal(rowMenu.entry.path) : undefined,
