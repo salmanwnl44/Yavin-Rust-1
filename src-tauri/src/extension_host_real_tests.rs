@@ -14,6 +14,36 @@ use std::time::{Duration, Instant};
 const WS: &str = "file://c:/work";
 const SAMPLE: &str = "yavin-samples.hello-world";
 
+/// Taken by every [`Yavin`] and held until it is dropped, so the tests here start real hosts one
+/// test at a time. There are about forty of them, some starting eight hosts at once, and the
+/// harness ran them all beside each other and beside this binary's seven hundred others: a host
+/// then had to start, hand shake, load an extension and answer within budgets measured in
+/// seconds, on a machine that had nothing to spare, and a load that finishes easily in a quiet
+/// moment came back `error` instead. Serialising them costs about twelve seconds, and the reason
+/// lives here, in the test file, rather than in a harness flag.
+static ONE_HOST_TEST: Mutex<()> = Mutex::new(());
+
+/// The budget a load is given. It is a ceiling that catches a host which has stopped, not a
+/// measurement of the machine: the host runs in a job with a hard CPU-rate cap, so when nothing
+/// is spare it gets a slice of a slice, and the three seconds this was is less than Yavin's own
+/// five-second default, let alone the sixty it accepts. It was the first thing a loaded machine
+/// missed.
+const LOAD_MS: u64 = 20_000;
+
+/// How long a test waits for the host to answer at all. Likewise a ceiling: a host that has
+/// truly stopped still fails the test, a minute later rather than fifteen seconds later.
+const ANSWER: Duration = Duration::from_secs(60);
+
+/// The resources a host is started with here: Yavin's own, with that load budget. The `init`
+/// limits alone cannot raise it -- the native layer caps what a window asks for at the host's
+/// resources, so a handshake asking for twenty seconds against the default five got five.
+fn resources() -> HostResources {
+    HostResources {
+        load_ms: LOAD_MS,
+        ..HostResources::default()
+    }
+}
+
 #[derive(Debug)]
 enum Event {
     Message(Value),
@@ -74,6 +104,8 @@ struct Yavin {
     /// The native authority, as the application has it (trust a switch here).
     authority: Arc<ServiceAuthority>,
     _scratch: Scratch,
+    /// Held for as long as this test has hosts of its own; see [`ONE_HOST_TEST`].
+    _one_test_at_a_time: std::sync::MutexGuard<'static, ()>,
 }
 
 /// A temporary extension root, removed afterwards.
@@ -129,6 +161,11 @@ impl Yavin {
         process: Option<Arc<crate::process_capability::ProcessCapability>>,
         c2: Option<Arc<ide_workspace::c2::C2Authority>>,
     ) -> Yavin {
+        // Before anything is built: a poisoned lock is taken anyway, so one failing test does
+        // not turn every other host test red for a reason of its own.
+        let one_test_at_a_time = ONE_HOST_TEST
+            .lock()
+            .unwrap_or_else(|held| held.into_inner());
         let scratch =
             std::env::temp_dir().join(format!("yavin-ext-e2e-{test}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&scratch);
@@ -182,12 +219,18 @@ impl Yavin {
             authority: ServiceAuthority::with(extensions.clone(), process, c2),
             extensions,
             _scratch: Scratch(scratch),
+            _one_test_at_a_time: one_test_at_a_time,
         }
     }
 
     fn start(&self) -> u32 {
         self.sessions
-            .start(&built_host(), self.sink.clone(), self.authority.clone())
+            .start_with(
+                &built_host(),
+                resources(),
+                self.sink.clone(),
+                self.authority.clone(),
+            )
             .expect("the real host starts")
     }
 
@@ -197,7 +240,7 @@ impl Yavin {
 
     /// `init` and its `ready`: the handshake.
     fn handshake(&self, session: u32, generation: u64, call_ms: u64) {
-        self.send(session, json!({"type": "init", "workspaceId": WS, "hostGeneration": generation, "workspaceFolder": "C:/work", "apiVersion": "2.0.0", "limits": {"memoryBytes": 32 * 1024 * 1024, "loadMs": 3000, "callMs": call_ms}}))
+        self.send(session, json!({"type": "init", "workspaceId": WS, "hostGeneration": generation, "workspaceFolder": "C:/work", "apiVersion": "2.0.0", "limits": {"memoryBytes": 32 * 1024 * 1024, "loadMs": LOAD_MS, "callMs": call_ms}}))
             .unwrap();
         let ready = self.next_message(session);
         assert_eq!(ready["type"], "ready", "{ready}");
@@ -205,7 +248,7 @@ impl Yavin {
 
     fn next(&self) -> (u32, Event) {
         self.events
-            .recv_timeout(Duration::from_secs(15))
+            .recv_timeout(ANSWER)
             .expect("the host answers in time")
     }
 
@@ -450,7 +493,10 @@ fn a_crashed_host_is_reported_and_a_restarted_one_works() {
     let yavin = Yavin::new("crash", &[]);
     let first = yavin.start();
     yavin.handshake(first, 5001, 2000);
-    assert_eq!(yavin.load(first, 5001, SAMPLE)["type"], "loaded");
+    // The message, not just its type: when this failed it said only that "error" is not
+    // "loaded", and the reason it was an error is the whole of what a reader needs.
+    let loaded = yavin.load(first, 5001, SAMPLE);
+    assert_eq!(loaded["type"], "loaded", "{loaded}");
     let pid = yavin.sessions.process_id(first).unwrap();
     kill(pid);
     let (code, _) = yavin.exit_of(first);
@@ -465,7 +511,8 @@ fn a_crashed_host_is_reported_and_a_restarted_one_works() {
     assert_ne!(second, first, "sessions are never reused");
     assert_ne!(yavin.sessions.process_id(second), Some(pid));
     yavin.handshake(second, 5002, 2000);
-    assert_eq!(yavin.load(second, 5002, SAMPLE)["type"], "loaded");
+    let reloaded = yavin.load(second, 5002, SAMPLE);
+    assert_eq!(reloaded["type"], "loaded", "{reloaded}");
     let activated = yavin
         .ask(
             second,
@@ -1335,18 +1382,19 @@ fn the_hosts_memory_is_capped_as_a_whole() {
             HostResources {
                 memory_mb: 256,
                 extension_memory_mb: 128,
-                ..HostResources::default()
+                ..resources()
             },
             yavin.sink.clone(),
             yavin.authority.clone(),
         )
         .unwrap();
     yavin
-        .send(session, json!({"type": "init", "workspaceId": WS, "hostGeneration": 13001, "workspaceFolder": "C:/work", "apiVersion": "2.0.0", "limits": {"memoryBytes": 128u64 << 20, "loadMs": 3000, "callMs": 5000}}))
+        .send(session, json!({"type": "init", "workspaceId": WS, "hostGeneration": 13001, "workspaceFolder": "C:/work", "apiVersion": "2.0.0", "limits": {"memoryBytes": 128u64 << 20, "loadMs": LOAD_MS, "callMs": 5000}}))
         .unwrap();
     assert_eq!(yavin.next_message(session)["type"], "ready");
     for id in ids {
-        assert_eq!(yavin.load(session, 13001, id)["type"], "loaded");
+        let loaded = yavin.load(session, 13001, id);
+        assert_eq!(loaded["type"], "loaded", "{loaded}");
         assert_eq!(
             yavin.ask(session, 13001, id, "a", "activate", json!({})).0["ok"],
             true
@@ -1420,7 +1468,11 @@ fn concurrent_starts_leave_one_host_running() {
                     yavin.authority.clone(),
                     &program,
                 );
-                scope.spawn(move || sessions.start(program, sink, authority).unwrap())
+                scope.spawn(move || {
+                    sessions
+                        .start_with(program, resources(), sink, authority)
+                        .unwrap()
+                })
             })
             .collect();
         started.into_iter().map(|h| h.join().unwrap()).collect()
@@ -1516,7 +1568,7 @@ impl Yavin {
             &window.owner,
             workspace.map(str::to_string),
             &built_host(),
-            HostResources::default(),
+            resources(),
             window.sink.clone(),
             self.authority.clone(),
         )?;
@@ -1942,14 +1994,7 @@ fn concurrent_starts_are_one_per_window() {
                 window,
                 scope.spawn(move || {
                     sessions
-                        .start_for(
-                            &owner,
-                            None,
-                            program,
-                            HostResources::default(),
-                            sink,
-                            authority,
-                        )
+                        .start_for(&owner, None, program, resources(), sink, authority)
                         .unwrap()
                 }),
             ));
@@ -2049,14 +2094,7 @@ fn exiting_ends_every_window_once_and_starts_nothing_after() {
                 &program,
             );
             scope.spawn(move || {
-                sessions.start_for(
-                    &owner,
-                    None,
-                    program,
-                    HostResources::default(),
-                    sink,
-                    authority,
-                )
+                sessions.start_for(&owner, None, program, resources(), sink, authority)
             })
         };
         yavin.sessions.stop_all();
