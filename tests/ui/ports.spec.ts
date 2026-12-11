@@ -165,34 +165,78 @@ test("Yavin itself, what started it and the system offer nothing to stop", async
 test("Stop ends one process and the tree kill is a second, labelled action", async ({ page }) => {
   await desktop(page, EVERY_KIND);
   const ports = await showPorts(page);
-  page.on("dialog", (dialog) => void dialog.accept());
 
   // A free-standing service: both actions are offered, and they are not the same command.
+  // Each is confirmed through its own request, and the button says which of the two acts it
+  // performs -- "Stop" and "Stop Everything It Started" are not the same thing (ED-4.3).
   await ports.getByRole("button", { name: "Stop the process on port 8080", exact: true }).click();
+  await page
+    .getByRole("dialog", { name: "Stop the process" })
+    .getByRole("button", { name: "Stop", exact: true })
+    .click();
   await expect
     .poll(async () => (await calls(page, "stop_listening_process")).map((c) => c.args.pid))
     .toEqual([2000]);
   expect(await calls(page, "stop_listening_process_tree")).toEqual([]);
 
   await ports.getByRole("button", { name: "Stop port 8080 and everything it started" }).click();
+  await page
+    .getByRole("dialog", { name: "Stop the process and its children" })
+    .getByRole("button", { name: "Stop Everything It Started" })
+    .click();
   await expect
     .poll(async () => (await calls(page, "stop_listening_process_tree")).map((c) => c.args.pid))
     .toEqual([2000]);
+});
+
+test("ED-4.3 a reflexive Enter stops nothing, for either of the two questions", async ({
+  page,
+}) => {
+  await desktop(page, EVERY_KIND);
+  const ports = await showPorts(page);
+
+  // This was the last `window.confirm` in `src/`, and the most destructive question in the
+  // product: by WS-9.2 the tree action ends processes the user never named, and its own text
+  // says the unsaved work in them is lost. A platform confirm cannot put focus on Cancel --
+  // its default button is OK -- so a reflexive Enter did it. Both are the app's dialog now.
+  for (const [button, title, label] of [
+    ["Stop the process on port 8080", "Stop the process", "Stop"],
+    [
+      "Stop port 8080 and everything it started",
+      "Stop the process and its children",
+      "Stop Everything It Started",
+    ],
+  ]) {
+    await ports.getByRole("button", { name: button, exact: button.endsWith("8080") }).click();
+    const dialog = page.getByRole("dialog", { name: title });
+    await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(dialog).toHaveCount(0);
+    // Named so a failure says which of the two questions was answered by the Enter.
+    expect(await calls(page, "stop_listening_process"), label).toEqual([]);
+    expect(await calls(page, "stop_listening_process_tree"), label).toEqual([]);
+  }
 });
 
 test("the single-process stop says that what it started keeps running", async ({ page }) => {
   await desktop(page, EVERY_KIND);
   const ports = await showPorts(page);
 
-  const asked: string[] = [];
-  page.on("dialog", (dialog) => {
-    asked.push(dialog.message());
-    void dialog.dismiss();
-  });
   // A dev server started in one of Yavin's terminals: Yavin's, but not a feature's own
-  // process, so it is stopped from here -- one process at a time by default.
-  await ports.getByRole("button", { name: "Stop the process on port 5173", exact: true }).click();
-  await ports.getByRole("button", { name: "Stop port 5173 and everything it started" }).click();
+  // process, so it is stopped from here -- one process at a time by default. Each question
+  // names what is still running afterwards, which is the only difference between them that
+  // matters, and each is dismissed rather than answered.
+  const asked: string[] = [];
+  for (const [button, title] of [
+    ["Stop the process on port 5173", "Stop the process"],
+    ["Stop port 5173 and everything it started", "Stop the process and its children"],
+  ]) {
+    await ports.getByRole("button", { name: button, exact: button.endsWith("5173") }).click();
+    const dialog = page.getByRole("dialog", { name: title });
+    asked.push((await dialog.textContent()) ?? "");
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await expect(dialog).toHaveCount(0);
+  }
 
   expect(asked[0]).toContain("Anything it started keeps running");
   expect(asked[1]).toContain("every process it started");

@@ -2512,14 +2512,14 @@ test("stopping a process asks first and names what it will end", async ({ page }
   await desktop(page, { ports: [{ port: 5173, address: "127.0.0.1", pid: 1, process: "node" }] });
   await showGlobalPorts(page);
 
-  let asked = "";
-  page.on("dialog", (dialog) => {
-    asked = dialog.message();
-    void dialog.dismiss();
-  });
+  // The question is Yavin's own dialog, not the platform's (ED-4.3): the platform one could
+  // not say which of the two stops it was about, and a webview confirm is not dismissible by
+  // keyboard the way the rest of the app is.
   await page.getByRole("button", { name: "Stop the process on port 5173" }).click();
-  expect(asked).toContain("node");
-  expect(asked).toContain("5173");
+  const asking = page.getByRole("dialog", { name: "Stop the process" });
+  await expect(asking).toContainText("node");
+  await expect(asking).toContainText("5173");
+  await asking.getByRole("button", { name: "Cancel" }).click();
   // Dismissed, so nothing was stopped.
   expect(await countCalls(page, "stop_listening_process")).toBe(0);
 });
@@ -2528,8 +2528,11 @@ test("confirming the stop ends the process holding that port", async ({ page }) 
   await desktop(page, { ports: [{ port: 5173, address: "127.0.0.1", pid: 1, process: "node" }] });
   await showGlobalPorts(page);
 
-  page.on("dialog", (dialog) => void dialog.accept());
   await page.getByRole("button", { name: "Stop the process on port 5173" }).click();
+  await page
+    .getByRole("dialog", { name: "Stop the process" })
+    .getByRole("button", { name: "Stop", exact: true })
+    .click();
   await expect
     .poll(async () => (await calls(page, "stop_listening_process")).map((c) => c.args.port))
     .toContain(5173);
