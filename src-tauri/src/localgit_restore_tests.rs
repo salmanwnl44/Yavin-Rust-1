@@ -14,7 +14,9 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::AtomicBool;
 
 pub(crate) struct Setup {
-    pub(crate) dir: PathBuf,
+    /// REL-5.6: a guard, so the folder goes away when the test ends however it ends. Before
+    /// that, `yavin-lg-restore-*` was the single biggest leak in `%TEMP%`.
+    pub(crate) dir: crate::test_scratch::Scratch,
     pub(crate) project: PathBuf,
     pub(crate) recovery: PathBuf,
     pub(crate) repo: Mutex<Repository>,
@@ -28,6 +30,7 @@ pub(crate) fn setup(label: &str) -> Setup {
         .unwrap()
         .join(format!("yavin-lg-restore-{label}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
+    let dir = crate::test_scratch::Scratch::new(dir);
     let project = dir.join("project");
     fs::create_dir_all(&project).unwrap();
     let recovery = dir.join("recovery");

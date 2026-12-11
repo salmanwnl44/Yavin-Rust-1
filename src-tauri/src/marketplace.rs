@@ -1210,7 +1210,7 @@ pub(crate) mod tests {
         assert_eq!(verification.registry_id.as_deref(), Some("yavin-official"));
         let index: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(index["schema"], 1);
-        let service = ExtensionService::new(root.clone(), Vec::new());
+        let service = ExtensionService::new(root.to_path_buf(), Vec::new());
         let mut installed = 0;
         for extension in index["extensions"].as_array().unwrap() {
             let id = extension["id"].as_str().unwrap();

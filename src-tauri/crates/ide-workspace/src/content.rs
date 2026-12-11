@@ -148,9 +148,10 @@ fn fill(reader: &mut impl Read, buffer: &mut [u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_scratch::Scratch;
     use std::io::Write;
 
-    fn temp_dir(label: &str) -> std::path::PathBuf {
+    fn temp_dir(label: &str) -> Scratch {
         let dir = std::env::temp_dir().join(format!(
             "yavin-content-{label}-{}-{:?}",
             std::process::id(),
@@ -160,7 +161,7 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        dir
+        Scratch::new(dir)
     }
 
     fn write(path: &Path, bytes: &[u8]) {

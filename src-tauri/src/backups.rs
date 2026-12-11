@@ -146,13 +146,12 @@ pub fn backup_clear(app: AppHandle, workspace: String, key: String) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_scratch::Scratch;
 
-    fn temp_folder(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir()
-            .join(format!("yavin-backups-{}", std::process::id()))
-            .join(name);
+    fn temp_folder(name: &str) -> Scratch {
+        let dir = std::env::temp_dir().join(format!("yavin-backups-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        dir
+        Scratch::new(dir)
     }
 
     fn backup(workspace: &str, key: &str, text: &str) -> Backup {

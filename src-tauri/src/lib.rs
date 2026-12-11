@@ -83,6 +83,10 @@ mod terminal;
 mod terminal_shell;
 mod terminal_stream;
 mod test_runner;
+// REL-5.6: the guard that removes a test's temporary folder however the test ends -- one
+// definition for the whole crate, which every test family here uses.
+#[cfg(test)]
+mod test_scratch;
 mod trust;
 mod vsix;
 mod window_focus;
@@ -1392,15 +1396,13 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+    use crate::test_scratch::Scratch;
 
-    fn temp_folder(name: &str) -> PathBuf {
-        let dir = env::temp_dir()
-            .join(format!("yavin-open-{}", std::process::id()))
-            .join(name);
+    fn temp_folder(name: &str) -> Scratch {
+        let dir = env::temp_dir().join(format!("yavin-open-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("src")).unwrap();
-        dir
+        Scratch::new(dir)
     }
 
     /// What the UI is told the workspace root is, for a folder chosen spelled as `spelling`,
@@ -1718,7 +1720,7 @@ mod tests {
     fn a_file_created_with_content_is_one_operation_and_never_replaces_anything() {
         let root = temp_folder("create-content-root");
         let dir = temp_folder("create-content-files");
-        let manager = WorkspaceManager::new(dir.clone()).unwrap();
+        let manager = WorkspaceManager::new(&dir).unwrap();
         let watch = recording_watch(&root);
         let target = file_tree::clean_path_str(dir.join("new").join("a.ts"));
 

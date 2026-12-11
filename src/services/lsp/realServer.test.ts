@@ -17,6 +17,25 @@ import { until } from "./testing.ts";
 import { lspPath } from "./uris.ts";
 
 /**
+ * REL-5.6: removes the test's folder, retrying briefly.
+ *
+ * A file a language server has just read can stay locked on Windows for a moment after the
+ * process that read it has gone, and a single `rm` that swallows that failure leaves the folder
+ * behind for ever -- which is what `yavin-lsp-*` was doing in the temporary folder.
+ */
+async function discard(dir: string) {
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    try {
+      await rm(dir, { recursive: true, force: true });
+      return;
+    } catch {
+      await new Promise((resume) => setTimeout(resume, 50));
+    }
+  }
+  console.error(`could not remove ${dir}`);
+}
+
+/**
  * The client and manager against a real language server: `typescript-language-server` (a
  * pinned dev dependency, with the project's own TypeScript), run as a process with the same
  * Content-Length framing the native side does. What the fake server cannot show: that a real
@@ -204,7 +223,7 @@ test(
         await manager.dispose();
       }
     } finally {
-      await rm(dir, { recursive: true, force: true }).catch(() => {});
+      await discard(dir);
     }
   },
 );

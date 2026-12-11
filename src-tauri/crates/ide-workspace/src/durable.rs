@@ -281,8 +281,9 @@ pub fn write_json(file: &Path, value: &impl Serialize) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_scratch::Scratch;
 
-    fn temp(label: &str) -> PathBuf {
+    fn temp(label: &str) -> Scratch {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().canonicalize().unwrap().join(format!(
             "yavin-durable-{label}-{}-{}",
@@ -291,7 +292,7 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        dir
+        Scratch::new(dir)
     }
 
     fn names(dir: &Path) -> Vec<String> {

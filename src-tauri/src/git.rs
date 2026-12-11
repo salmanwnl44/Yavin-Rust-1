@@ -2021,6 +2021,7 @@ pub fn git_cancel_repo(jobs: State<'_, GitJobs>, repo_id: String) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_scratch::Scratch;
     use std::{
         fs,
         sync::atomic::AtomicU64,
@@ -2032,23 +2033,24 @@ mod tests {
     /// run in parallel, and Windows' clock resolution is coarser than a nanosecond --
     /// two threads calling `SystemTime::now()` can observe the same value. Mixing in
     /// a process-wide monotonic counter closes that collision window.
-    fn temp_dir() -> PathBuf {
+    fn temp_dir() -> Scratch {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!(
+        let dir = std::env::temp_dir().join(format!(
             "yavin_git_native_test_{}_{sequence}",
             std::time::SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
-        ))
+        ));
+        Scratch::new(dir)
     }
 
     /// A throwaway repository with one commit, returning its directory and a git runner.
-    fn fixture() -> (PathBuf, impl Fn(&[&str]) -> bool) {
+    fn fixture() -> (Scratch, impl Fn(&[&str]) -> bool) {
         let dir = temp_dir();
         fs::create_dir_all(&dir).unwrap();
-        let at = dir.clone();
+        let at = dir.to_path_buf();
         let git = move |args: &[&str]| {
             Command::new("git")
                 .current_dir(&at)
@@ -2090,8 +2092,8 @@ mod tests {
         let (dir, _git) = fixture();
         let repos = Repos::default();
         let jobs = GitJobs::default();
-        let first = register_repo(&repos, dir.clone()).unwrap();
-        let second = register_repo(&repos, dir.clone()).unwrap();
+        let first = register_repo(&repos, dir.to_path_buf()).unwrap();
+        let second = register_repo(&repos, dir.to_path_buf()).unwrap();
         assert_eq!(
             first.repo_id, second.repo_id,
             "the second open is the same handle"
@@ -2484,7 +2486,10 @@ mod tests {
     /// A main worktree plus two linked worktrees, each on its own branch (Git itself
     /// refuses two worktrees on the same branch -- see the plan's empirical
     /// verification), for the cross-worktree locking tests below.
-    fn fixture_with_two_linked_worktrees() -> (PathBuf, Repo, Repo) {
+    ///
+    /// All three folders come back, not just the repository's: a linked worktree's folder is
+    /// beside it rather than inside it, and each is removed when the test ends (REL-5.6).
+    fn fixture_with_two_linked_worktrees() -> ([Scratch; 3], Repo, Repo) {
         let (dir, git) = fixture();
         let a = temp_dir();
         let b = temp_dir();
@@ -2502,12 +2507,13 @@ mod tests {
             "-b",
             "worktree-b"
         ]));
-        (dir, open(&a), open(&b))
+        let (repo_a, repo_b) = (open(&a), open(&b));
+        ([dir, a, b], repo_a, repo_b)
     }
 
     #[test]
     fn stash_pushes_from_different_worktrees_of_the_same_repository_do_not_corrupt_shared_state() {
-        let (dir, repo_a, repo_b) = fixture_with_two_linked_worktrees();
+        let ([dir, _a, _b], repo_a, repo_b) = fixture_with_two_linked_worktrees();
         let (root_a, root_b) = (repo_a.root.clone(), repo_b.root.clone());
         fs::write(root_a.join("a.txt"), "change from A\n").unwrap();
         fs::write(root_b.join("a.txt"), "change from B\n").unwrap();
@@ -2568,7 +2574,7 @@ mod tests {
 
     #[test]
     fn worktree_local_operations_across_different_worktrees_are_not_serialized() {
-        let (dir, repo_a, repo_b) = fixture_with_two_linked_worktrees();
+        let ([dir, _a, _b], repo_a, repo_b) = fixture_with_two_linked_worktrees();
         let (root_a, root_b) = (repo_a.root.clone(), repo_b.root.clone());
         fs::write(root_b.join("a.txt"), "change from B\n").unwrap();
 
@@ -2926,7 +2932,7 @@ mod tests {
     /// never checked out anywhere -- everything Section H.1's execution-context
     /// proof needs, built once so each assertion below stays about the invariant,
     /// not fixture plumbing.
-    fn fixture_for_execution_context_proof() -> (PathBuf, PathBuf, Repo, Repo) {
+    fn fixture_for_execution_context_proof() -> (Scratch, Scratch, Repo, Repo) {
         let (dir, git) = fixture();
         fs::write(dir.join("b.txt"), "base\n").unwrap();
         assert!(git(&["add", "b.txt"]));
@@ -3189,7 +3195,7 @@ mod tests {
 
     #[test]
     fn watch_repo_reports_correctly_classified_and_attributed_events() {
-        let (dir, repo_a, repo_b) = fixture_with_two_linked_worktrees();
+        let ([dir, _a, _b], repo_a, repo_b) = fixture_with_two_linked_worktrees();
         let repos = repos_for(&[&repo_a, &repo_b]);
         let watches = GitWatches::default();
         let events: Arc<std::sync::Mutex<Vec<GitChangeEvent>>> =
@@ -3249,7 +3255,7 @@ mod tests {
             .map(|p| clean_path_str(&p))
             .unwrap();
         let repo = Repo {
-            root: dir.clone(),
+            root: dir.to_path_buf(),
             repository_id: repository_id.clone(),
             lock: Mutex::new(()),
             git_dir: OnceLock::new(),
@@ -3635,7 +3641,7 @@ mod tests {
 
     #[test]
     fn deleting_a_branch_checked_out_in_another_worktree_is_refused_even_with_force() {
-        let (dir, repo_a, _repo_b) = fixture_with_two_linked_worktrees();
+        let ([dir, _a, _b], repo_a, _repo_b) = fixture_with_two_linked_worktrees();
         // From the main worktree, try to delete the branch checked out in the linked
         // "worktree-a" -- Git must refuse this unconditionally, even with -D.
         let safe = exec(&repo_a, &args(&["branch", "-d", "worktree-b"]), None);
@@ -3862,7 +3868,7 @@ mod tests {
 
     #[test]
     fn a_merge_conflict_is_correctly_isolated_from_a_sibling_worktrees_own_state() {
-        let (dir, repo_a, repo_b) = fixture_with_two_linked_worktrees();
+        let ([dir, _a, _b], repo_a, repo_b) = fixture_with_two_linked_worktrees();
         // Deliberately conflict A against its OWN prior commit on worktree-a's branch,
         // not against worktree-b's branch -- Git's worktree-exclusivity guarantee
         // (already established) means A can never merge B's own checked-out branch

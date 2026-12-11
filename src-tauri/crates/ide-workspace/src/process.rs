@@ -665,6 +665,7 @@ mod tests {
     fn a_captured_tool_runs_in_the_folder_it_was_given_however_that_folder_is_spelled() {
         let directory = std::env::temp_dir().join("yavin-lang03-cwd");
         std::fs::create_dir_all(&directory).expect("a directory to run in");
+        let _scratch = crate::test_scratch::Scratch::new(directory.clone());
         let canonical = std::fs::canonicalize(&directory).expect("its canonical form");
         assert!(
             canonical.to_string_lossy().starts_with(r"\\?\"),
