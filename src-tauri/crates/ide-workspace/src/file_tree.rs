@@ -330,10 +330,48 @@ impl WorkspaceManager {
 
     /// Deletes a file or directory inside the workspace. Protects the root directory.
     /// A symbolic link or junction is removed itself, never its target.
-    pub fn delete_path<P: AsRef<Path>>(&self, path: P, recursive: bool) -> Result<(), String> {
+    ///
+    /// `permanent` says which of two different acts this is (ED-4.1). Without it the entry
+    /// goes to the Recycle Bin, where the user can put it back; with it the entry is gone for
+    /// good. Where there is no recycle bin -- a network share, some removable volumes -- the
+    /// recycling delete is refused and says why, rather than quietly deleting the entry for
+    /// good: being able to get the file back is the whole point of going through the bin.
+    pub fn delete_path<P: AsRef<Path>>(
+        &self,
+        path: P,
+        recursive: bool,
+        permanent: bool,
+    ) -> Result<(), String> {
+        self.delete_entry(path, recursive, permanent, recycle)
+    }
+
+    /// `delete_path`, with the move to the Recycle Bin supplied. A test stands in for a
+    /// filesystem that has no bin by supplying one that refuses (the reason is the `Err`).
+    fn delete_entry<P: AsRef<Path>>(
+        &self,
+        path: P,
+        recursive: bool,
+        permanent: bool,
+        recycle: impl FnOnce(&Path) -> Result<(), String>,
+    ) -> Result<(), String> {
         let validated = self.validate_entry(path)?;
         let metadata = fs::symlink_metadata(&validated)
             .map_err(|_| format!("Path does not exist: {}", validated.display()))?;
+
+        if !permanent {
+            // What `recursive: false` means must not depend on which act this is: the shell
+            // recycles a whole tree, so an unasked-for recursive delete is refused here.
+            if metadata.is_dir() && !recursive && !is_empty_dir(&validated)? {
+                return Err(format!("Directory is not empty: {}", validated.display()));
+            }
+            return recycle(&validated).map_err(|reason| {
+                format!(
+                    "{} was not moved to the Recycle Bin: {reason}. Nothing was deleted; \
+                     delete it permanently if you mean to lose it for good.",
+                    validated.display()
+                )
+            });
+        }
 
         if metadata.file_type().is_symlink() {
             // Directory links and Windows junctions need remove_dir.
@@ -350,6 +388,32 @@ impl WorkspaceManager {
             fs::remove_file(&validated).map_err(|e| e.to_string())
         }
     }
+}
+
+/// Whether a directory holds nothing.
+fn is_empty_dir(path: &Path) -> Result<bool, String> {
+    Ok(fs::read_dir(path)
+        .map_err(|e| e.to_string())?
+        .next()
+        .is_none())
+}
+
+/// Moves an entry to the Recycle Bin, or says why it could not (ED-4.1).
+///
+/// The `trash` crate asks the Windows shell to delete the entry with `FOF_ALLOWUNDO` and
+/// `FOF_WANTNUKEWARNING`, which is what makes this a move rather than a delete: where the
+/// entry cannot be recycled -- no bin on the drive, too large for the bin, a path too deep
+/// for it -- the shell refuses the item instead of destroying it, and that refusal arrives
+/// here as an error. Only the final component is resolved against the filesystem, so a
+/// symbolic link or a junction is recycled itself and its target is left alone, the same
+/// discipline `validate_entry` keeps.
+fn recycle(entry: &Path) -> Result<(), String> {
+    trash::delete(entry).map_err(|error| match error {
+        // The description is the one sentence worth showing; the rest of the variant is
+        // repetition of what the caller already says.
+        trash::Error::Os { description, .. } | trash::Error::Unknown { description } => description,
+        other => format!("{other:?}"),
+    })
 }
 
 /// Reads file content with size limit (10MB) and binary detection guards.
@@ -1100,7 +1164,9 @@ mod tests {
         let rejected = mgr.validate_path(system_path);
         assert!(rejected.is_err());
 
-        assert!(mgr.delete_path(&tmp_dir, true).is_err());
+        // The root is refused whichever act is asked for.
+        assert!(mgr.delete_path(&tmp_dir, true, false).is_err());
+        assert!(mgr.delete_path(&tmp_dir, true, true).is_err());
         assert!(mgr
             .rename_path(&tmp_dir, &tmp_dir.join("new_root"))
             .is_err());
@@ -1306,6 +1372,145 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The Recycle Bin's item for `path`, if the bin holds one: its name and the folder it
+    /// came from, as the bin itself records them.
+    #[cfg(any(windows, target_os = "linux"))]
+    fn bin_item(path: &Path) -> Option<trash::TrashItem> {
+        let parent = clean_path_str(path.parent().unwrap());
+        let name = path.file_name().unwrap();
+        trash::os_limited::list()
+            .unwrap()
+            .into_iter()
+            .find(|item| item.name == name && clean_path_str(&item.original_parent) == parent)
+    }
+
+    /// ED-4.1: a delete the user can take back. Not that the call returned `Ok` -- that was
+    /// true of the delete that lost the file for good -- but that the file is in the bin,
+    /// under the name and in the folder it had, and that putting it back brings its text.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn a_deleted_file_can_be_put_back_from_the_recycle_bin() {
+        let tmp_dir = unique_temp_dir("recycle");
+        let mgr = WorkspaceManager::new(&tmp_dir).unwrap();
+        let file = mgr.root().join("notes.txt");
+        fs::write(&file, "the only copy").unwrap();
+
+        mgr.delete_path(&file, false, false).unwrap();
+        assert!(
+            fs::symlink_metadata(&file).is_err(),
+            "the file left the workspace"
+        );
+
+        let item = bin_item(&file).expect("the deleted file is in the Recycle Bin");
+        trash::os_limited::restore_all([item]).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "the only copy");
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    /// A folder and everything in it comes back together.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn a_deleted_folder_comes_back_with_what_was_inside_it() {
+        let tmp_dir = unique_temp_dir("recycle-dir");
+        let mgr = WorkspaceManager::new(&tmp_dir).unwrap();
+        let folder = mgr.root().join("src");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("main.rs"), "fn main() {}").unwrap();
+
+        mgr.delete_path(&folder, true, false).unwrap();
+        assert!(fs::symlink_metadata(&folder).is_err());
+
+        let item = bin_item(&folder).expect("the deleted folder is in the Recycle Bin");
+        trash::os_limited::restore_all([item]).unwrap();
+        assert_eq!(
+            fs::read_to_string(folder.join("main.rs")).unwrap(),
+            "fn main() {}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    /// The other act: gone, and not in the bin either.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn a_permanent_delete_leaves_nothing_in_the_recycle_bin() {
+        let tmp_dir = unique_temp_dir("permanent");
+        let mgr = WorkspaceManager::new(&tmp_dir).unwrap();
+        let file = mgr.root().join("notes.txt");
+        fs::write(&file, "gone for good").unwrap();
+
+        mgr.delete_path(&file, false, true).unwrap();
+        assert!(fs::symlink_metadata(&file).is_err());
+        assert!(
+            bin_item(&file).is_none(),
+            "a permanent delete does not go through the bin"
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    /// ED-4.1: the bug this exists to remove is the silent fall-through to a delete the user
+    /// cannot undo. Where there is no recycle bin the delete is refused, and the file stays.
+    #[test]
+    fn a_delete_with_no_recycle_bin_is_refused_and_deletes_nothing() {
+        let tmp_dir = unique_temp_dir("no-bin");
+        let mgr = WorkspaceManager::new(&tmp_dir).unwrap();
+        let file = mgr.root().join("notes.txt");
+        fs::write(&file, "the only copy").unwrap();
+
+        let refusal = mgr
+            .delete_entry(&file, false, false, |_| {
+                Err("the Recycle Bin is not available on this drive".into())
+            })
+            .unwrap_err();
+
+        assert!(
+            refusal.contains("the Recycle Bin is not available on this drive"),
+            "the refusal names the reason: {refusal}"
+        );
+        assert!(
+            refusal.contains("Nothing was deleted"),
+            "the refusal says nothing was deleted: {refusal}"
+        );
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "the only copy",
+            "the unrecoverable delete was not taken instead"
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    /// `recursive` means the same thing for both acts.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn a_folder_with_something_in_it_is_not_recycled_unasked() {
+        let tmp_dir = unique_temp_dir("recycle-shallow");
+        let mgr = WorkspaceManager::new(&tmp_dir).unwrap();
+        let folder = mgr.root().join("src");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("main.rs"), "fn main() {}").unwrap();
+
+        assert!(mgr.delete_path(&folder, false, false).is_err());
+        assert_eq!(
+            fs::read_to_string(folder.join("main.rs")).unwrap(),
+            "fn main() {}"
+        );
+        assert!(bin_item(&folder).is_none());
+
+        // An empty one goes, either way.
+        let empty = mgr.root().join("empty");
+        fs::create_dir(&empty).unwrap();
+        mgr.delete_path(&empty, false, false).unwrap();
+        assert!(fs::symlink_metadata(&empty).is_err());
+        if let Some(item) = bin_item(&empty) {
+            let _ = trash::os_limited::purge_all([item]);
+        }
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 
     fn unique_temp_dir(label: &str) -> PathBuf {
@@ -1603,9 +1808,33 @@ mod tests {
             .unwrap()
             .file_type()
             .is_symlink());
-        mgr.delete_path(&renamed, true).unwrap();
+        mgr.delete_path(&renamed, true, true).unwrap();
         assert!(fs::symlink_metadata(&renamed).is_err());
         assert_eq!(fs::read_to_string(target.join("keep.txt")).unwrap(), "keep");
+
+        // The same of a delete to the Recycle Bin (ED-4.1): the link goes, its target and
+        // everything inside the target stay.
+        let second = tmp_dir.join("second");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &second).unwrap();
+        #[cfg(windows)]
+        assert!(std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&second)
+            .arg(&target)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        mgr.delete_path(&second, true, false).unwrap();
+        assert!(fs::symlink_metadata(&second).is_err());
+        assert!(target.is_dir(), "the link's target survives");
+        assert_eq!(fs::read_to_string(target.join("keep.txt")).unwrap(), "keep");
+        #[cfg(any(windows, target_os = "linux"))]
+        if let Some(item) = bin_item(&second) {
+            let _ = trash::os_limited::purge_all([item]);
+        }
+
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 
@@ -1657,7 +1886,7 @@ mod tests {
         assert!(!file_path.exists());
         assert!(renamed.exists());
 
-        mgr.delete_path(&renamed, false).unwrap();
+        mgr.delete_path(&renamed, false, true).unwrap();
         assert!(!renamed.exists());
 
         let _ = fs::remove_dir_all(&tmp_dir);

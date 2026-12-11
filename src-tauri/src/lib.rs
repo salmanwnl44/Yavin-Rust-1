@@ -789,12 +789,16 @@ fn rename_path(
     })
 }
 
+/// Deletes a workspace entry. `permanent` is a permanent delete rather than a move to the
+/// Recycle Bin (ED-4.1): the window asks for that one through its own confirmation, and
+/// nothing on the way here downgrades a recycling delete into it.
 #[tauri::command(async)]
 fn delete_path(
     state: State<'_, Workspace>,
     watch: State<'_, Watch>,
     path: String,
     recursive: bool,
+    permanent: bool,
 ) -> Result<(), String> {
     with_workspace(&state, |manager| {
         let target = manager.validate_entry(&path)?;
@@ -803,7 +807,7 @@ fn delete_path(
         let pre = DiskState::observe_tree(&target);
         let plan = vec![Planned::new(target, Expectation::Absent, DiskState::Absent).pre(pre)];
         expecting(&watch, OperationKind::Delete, plan, || {
-            manager.delete_path(&path, recursive)
+            manager.delete_path(&path, recursive, permanent)
         })
     })
 }

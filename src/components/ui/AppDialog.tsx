@@ -32,6 +32,12 @@ export interface DialogRequest {
     stop?: () => void;
   };
   confirmLabel?: string;
+  /**
+   * The confirmation cannot be taken back (a permanent delete, discarding work with no Save
+   * on offer). Focus starts on Cancel rather than the confirm button, so a reflexive Enter
+   * does not do it, and the confirm button is styled as destructive.
+   */
+  danger?: boolean;
   afterClose?: () => void;
   /** It closed without a choice: Escape, Cancel, the backdrop, or another dialog replaced it. */
   onCancel?: () => void;
@@ -40,6 +46,7 @@ export interface DialogRequest {
 export function AppDialog({ request, onClose }: { request: DialogRequest; onClose: () => void }) {
   const ref = useRef<HTMLDialogElement>(null);
   const confirm = useRef<HTMLButtonElement>(null);
+  const cancel = useRef<HTMLButtonElement>(null);
   const filterRef = useRef<HTMLInputElement>(null);
   const [value, setValue] = useState(request.input ?? "");
   const [filter, setFilter] = useState("");
@@ -103,10 +110,12 @@ export function AppDialog({ request, onClose }: { request: DialogRequest; onClos
 
   useEffect(() => {
     ref.current?.showModal();
-    // Without a text input or a picker, Enter confirms and Escape cancels a plain message.
-    if (request.input === undefined && !request.options) confirm.current?.focus();
+    // Without a text input or a picker, Enter confirms and Escape cancels a plain message --
+    // unless the confirmation cannot be taken back, which opens on Cancel instead.
+    if (request.input === undefined && !request.options)
+      (request.danger ? cancel.current : confirm.current)?.focus();
     else if (request.options) filterRef.current?.focus();
-  }, [request.input, request.options]);
+  }, [request.input, request.options, request.danger]);
 
   const choose = (choice: string) => {
     if (busy) return;
@@ -252,6 +261,7 @@ export function AppDialog({ request, onClose }: { request: DialogRequest; onClos
         <div className="flex justify-end gap-3">
           {request.submit && (
             <button
+              ref={cancel}
               type="button"
               // While the work runs, Cancel stops the work rather than the dialog: the dialog
               // has to stay to say what came of it. Without something to stop, it is the way
@@ -273,7 +283,7 @@ export function AppDialog({ request, onClose }: { request: DialogRequest; onClos
               ref={confirm}
               type="submit"
               disabled={busy}
-              className="rounded bg-indigo-600 px-4 py-2"
+              className={`rounded px-4 py-2 ${request.danger ? "bg-red-700" : "bg-indigo-600"}`}
             >
               {busy ? "Working…" : request.submit ? (request.confirmLabel ?? "Continue") : "Close"}
             </button>

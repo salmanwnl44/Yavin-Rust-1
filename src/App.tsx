@@ -1594,11 +1594,15 @@ export default function App() {
     }
   };
   /** Deletes entries (Module 03 operations), closing what was open inside them. */
-  const deleteEntries = async (selected: { path: string; isDir: boolean }[]) => {
+  const deleteEntries = async (
+    selected: { path: string; isDir: boolean }[],
+    /** Gone for good, rather than to the Recycle Bin (ED-4.1). */
+    permanent: boolean,
+  ) => {
     // Every entry is tried, and the window is brought up to date for whatever was deleted,
     // whether or not something else failed (ED-4).
     const outcome = await deleteEach(outermost(selected, isWithin), async (entry) => {
-      await native("delete_path", { path: entry.path, recursive: entry.isDir });
+      await native("delete_path", { path: entry.path, recursive: entry.isDir, permanent });
       explorer.removed(entry.path);
       documents.removed(entry.path);
     });
@@ -1662,7 +1666,9 @@ export default function App() {
     renameFile: (from, to) => renameEntry(from, to),
     deleteFile: async (path, options) => {
       try {
-        await deleteEntries([{ path, isDir: Boolean(options?.recursive) }]);
+        // A server's edit deletes to the Recycle Bin: nobody confirmed anything here, so
+        // the one delete the user can take back is the only one to make on their behalf.
+        await deleteEntries([{ path, isDir: Boolean(options?.recursive) }], false);
       } catch (error) {
         if (!options?.ignoreIfNotExists) throw error;
       }
@@ -2456,8 +2462,10 @@ export default function App() {
   );
   const activeKeyRef = useRef<string | null>(null);
 
-  // Deletes one entry or a whole Explorer selection behind a single confirmation.
-  const handleDelete = (entries: { path: string; isDir: boolean }[]) => {
+  // Deletes one entry or a whole Explorer selection behind a single confirmation. A delete
+  // goes to the Recycle Bin; `permanent` is the other act, which the user asks for by itself
+  // (Shift+Delete, or the menu entry) and confirms in its own words (ED-4.1).
+  const handleDelete = (entries: { path: string; isDir: boolean }[], permanent = false) => {
     if (!entries.length) return;
     if (documents.anySaving()) {
       reportError("Wait for file saves to finish before deleting files.");
@@ -2470,14 +2478,19 @@ export default function App() {
       entries.length === 1
         ? `“${only.path.split("/").pop()}”${only.isDir ? " and everything inside it" : ""}`
         : `these ${entries.length} items and everything inside them`;
+    const what = entries.length > 1 ? "items" : only.isDir ? "folder" : "file";
     setDialog({
-      title: entries.length > 1 ? "Delete items" : only.isDir ? "Delete folder" : "Delete file",
-      confirmLabel: "Delete",
+      title: permanent ? `Permanently delete ${what}` : `Delete ${what}`,
+      confirmLabel: permanent ? "Delete Permanently" : "Move to Recycle Bin",
+      // Only the unrecoverable act opens on Cancel; a delete to the bin can be taken back.
+      danger: permanent,
       message:
-        `Permanently delete ${subject}? This cannot be undone.` +
+        (permanent
+          ? `Permanently delete ${subject}? This cannot be undone.`
+          : `Move ${subject} to the Recycle Bin?`) +
         (dirty ? "\n\nUnsaved changes in open editors will be discarded." : ""),
       // The user agreed to lose their edits in the confirmation.
-      submit: () => deleteEntries(entries),
+      submit: () => deleteEntries(entries, permanent),
     });
   };
   const handleDuplicate = (path: string) =>
