@@ -17,6 +17,7 @@ import {
   prepareReplacer,
   replaceHits,
   replaceHitsWith,
+  searchNotices,
   searchWorkspace,
   withoutReadOnlyFiles,
   type SearchResult,
@@ -323,6 +324,80 @@ test("the status line says exactly why results are missing", async () => {
     describeSearchResult({ ...EMPTY_RESULT, unreadable: true, truncated: true }),
     "No matches found in the files that could be searched",
   );
+});
+
+test("WS-5.2 a search stopped at its deadline keeps its matches and says it was cut short", () => {
+  // The native side hands over whole records only, and the seconds it ran before it stopped.
+  const stopped = parseSearch(
+    { stdout: `${match}\n`, stderr: "", code: 1, truncated: false, stoppedAfterSeconds: 120 },
+    "/work",
+  );
+  assert.deepEqual(stopped.hits, [
+    { path: "/work/a.ts", line: 1, text: "a needle\n", start: 2, end: 8 },
+  ]);
+  assert.equal(stopped.stoppedAfterSeconds, 120);
+  // Some results are missing -- but not because of the output limit, which has its own word.
+  assert.equal(stopped.truncated, true);
+  assert.equal(stopped.limit, null);
+  assert.match(describeSearchResult(stopped), /stopped after 120 seconds/);
+
+  // A cut-short search is not a failure: there is no summary record to say ripgrep finished,
+  // and the exit code is whatever being killed left behind.
+  const nothing = parseSearch(
+    { stdout: "", stderr: "", code: 2, truncated: false, stoppedAfterSeconds: 120 },
+    "/work",
+  );
+  assert.equal(nothing.hits.length, 0);
+  // Nor is it empty: "No matches found" would say the search had looked everywhere.
+  assert.notEqual(describeSearchResult(nothing), "No matches found");
+  assert.match(describeSearchResult(nothing), /stopped after 120 seconds/);
+
+  // The deadline and the output limit are two different things, each with its own message.
+  assert.deepEqual(searchNotices(stopped), [
+    "Stopped after 120 seconds — narrow the search with a folder or a file pattern.",
+  ]);
+  assert.deepEqual(searchNotices({ ...EMPTY_RESULT, truncated: true, limit: "output" }), [
+    "Results truncated at the output limit — narrow the search with a folder or a file pattern.",
+  ]);
+  assert.equal(searchNotices({ ...stopped, limit: "output" }).length, 2);
+  assert.deepEqual(searchNotices(EMPTY_RESULT), []);
+});
+
+test("WS-5.2 a workspace search whose deadline passes reports its matches, not an error", async () => {
+  nativeSearch(DISK, {
+    answer: (options) =>
+      options.filesOnly
+        ? undefined
+        : { stdout: `${match}\n`, stderr: "", code: 1, truncated: false, stoppedAfterSeconds: 120 },
+  });
+  const result = await searchWorkspace("C:/work", request("needle"), {}, false, live());
+  assert.deepEqual(where(result), ["C:/work/a.ts:1:2"]);
+  assert.equal(result.stoppedAfterSeconds, 120);
+  assert.match(describeSearchResult(result), /stopped after 120 seconds/);
+  // A file listing cut short is the same: what it named is used, and the result says so.
+  nativeSearch(DISK, {
+    answer: (options) =>
+      options.filesOnly
+        ? {
+            stdout: ".\\src\\a.ts\0",
+            stderr: "",
+            code: 1,
+            truncated: false,
+            stoppedAfterSeconds: 120,
+          }
+        : undefined,
+  });
+  const listed = await searchWorkspace(
+    "C:/work",
+    request("needle"),
+    { "C:/work/src/a.ts": "a needle here\n" },
+    false,
+    live(),
+  );
+  assert.equal(listed.stoppedAfterSeconds, 120);
+  // The names it did write are used: the unsaved a.ts is searched as the editor holds it, and
+  // the disk result for the file it never named stands.
+  assert.deepEqual(where(listed), ["C:/work/lib/c.rs:1:3", "C:/work/src/a.ts:1:2"]);
 });
 
 test("cancelling before it starts asks nothing; while it runs, cancels it natively and drops its answer", async () => {

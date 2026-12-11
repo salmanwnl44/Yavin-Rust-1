@@ -14,6 +14,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
+    time::Duration,
 };
 use tauri::{Manager, State};
 
@@ -215,25 +216,112 @@ pub fn search_captures(
     captures_of(&query, case_sensitive, &texts)
 }
 
-/// Runs ripgrep (`binary`) in `folder` for `options`, until it ends or `cancelled` is set.
+/// How long a search may run before it is stopped, and the number the window tells the user
+/// (WS-5.2). Search's own, not the runner's: a search of a very large tree is legitimate work
+/// where a two-minute Git command has hung, and the two deadlines move for different reasons.
+/// The message names this many seconds, so there is one place to change.
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// A search's output, and whether it ran out of time (WS-5.2).
+///
+/// `stopped_after_seconds` is set only when the search was stopped at its deadline: then
+/// `output` holds the records it had written by then -- whole records, never half of one --
+/// and the search is a success with less in it, not a failure. A search killed after two
+/// minutes of work has usually found most of what the user was looking for, and reporting it
+/// as an error threw all of that away and said "no results" for a search that had plenty.
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchOutput {
+    #[serde(flatten)]
+    output: ToolOutput,
+    stopped_after_seconds: Option<u64>,
+}
+
+/// What separates one of a search's records from the next: a `--json` search writes one record
+/// per line, a file listing (`--files --null`) a NUL after each name.
+fn record_separator(options: &SearchOptions) -> char {
+    if options.files_only {
+        '\0'
+    } else {
+        '\n'
+    }
+}
+
+/// Cuts `output` back to the end of its last whole record, for output that was stopped
+/// part-way through one.
+///
+/// Nothing at all is kept when there is no whole record: half of a JSON record is not a
+/// smaller answer but an unparseable one, and the reader that meets it discards the entire
+/// search rather than the one record. (The runner keeps a cut first line, which is the right
+/// choice for output a person reads; a record a parser reads is different.)
+fn to_last_record(output: &mut String, separator: char) {
+    match output.rfind(separator) {
+        Some(at) => output.truncate(at + separator.len_utf8()),
+        None => output.clear(),
+    }
+}
+
+/// Runs `search` (ripgrep) until it ends, `timeout` passes or `cancelled` is set, reading its
+/// output as records ending in `separator`.
+fn capture_search(
+    search: Command,
+    buffer: Option<String>,
+    cancelled: Arc<AtomicBool>,
+    timeout: Duration,
+    separator: char,
+) -> Result<SearchOutput, String> {
+    use ide_workspace::process::{capture_with, Caps, CaptureError};
+    let caps = Caps {
+        // Records, not text: output cut at the byte its limit fell on leaves half a JSON
+        // record that nothing can read. A file listing's names are NUL-separated, so its
+        // last name is cut back by the window instead (`parseFileList`).
+        line_oriented: separator == '\n',
+        ..Caps::default()
+    };
+    match capture_with(search, buffer, cancelled, Some(timeout), caps) {
+        Ok(output) => Ok(SearchOutput {
+            output,
+            stopped_after_seconds: None,
+        }),
+        Err(CaptureError::Cancelled) => Err("Cancelled".to_string()),
+        // Out of time, not failed: what it had written is the answer, and the window says it
+        // is a short one. The runner hands over the buffers as they stood when it killed the
+        // search, so the last record is as likely as not to be half-written.
+        Err(CaptureError::TimedOut(mut partial)) => {
+            to_last_record(&mut partial.stdout, separator);
+            Ok(SearchOutput {
+                output: *partial,
+                stopped_after_seconds: Some(timeout.as_secs()),
+            })
+        }
+        Err(CaptureError::Failed(error)) => Err(error),
+    }
+}
+
+/// Runs ripgrep (`binary`) in `folder` for `options`, until it ends, its deadline passes or
+/// `cancelled` is set.
 fn run_search(
     binary: &std::path::Path,
     folder: &std::path::Path,
     options: SearchOptions,
     cancelled: Arc<AtomicBool>,
-) -> Result<ToolOutput, String> {
+) -> Result<SearchOutput, String> {
+    run_search_within(binary, folder, options, cancelled, SEARCH_TIMEOUT)
+}
+
+/// `run_search` with the deadline given, so a test can watch one pass without waiting out
+/// search's own.
+fn run_search_within(
+    binary: &std::path::Path,
+    folder: &std::path::Path,
+    options: SearchOptions,
+    cancelled: Arc<AtomicBool>,
+    timeout: Duration,
+) -> Result<SearchOutput, String> {
     let mut cmd = Command::new(binary);
     cmd.current_dir(folder).args(search_args(&options));
-    use ide_workspace::process::{capture_classified, CaptureError, DEFAULT_TIMEOUT};
-    capture_classified(cmd, options.buffer, cancelled, DEFAULT_TIMEOUT).map_err(|error| match error {
-        CaptureError::Cancelled => "Cancelled".to_string(),
-        // Its own words: the shared runner's are written for Git.
-        CaptureError::TimedOut(_) => format!(
-            "The search was stopped after {} seconds. Narrow it with a folder or a file pattern and search again.",
-            DEFAULT_TIMEOUT.as_secs()
-        ),
-        CaptureError::Failed(error) => error,
-    })
+    let separator = record_separator(&options);
+    capture_search(cmd, options.buffer, cancelled, timeout, separator)
 }
 
 #[tauri::command]
@@ -244,7 +332,7 @@ pub async fn search_project(
     workspace: String,
     id: String,
     options: SearchOptions,
-) -> Result<ToolOutput, String> {
+) -> Result<SearchOutput, String> {
     let folder = with_workspace(&state, |m| search_scope(m, &workspace, &options))?;
     let binary = if cfg!(debug_assertions) {
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/search/rg.exe")
@@ -407,7 +495,9 @@ mod search_tests {
     }
 
     fn run(root: &Path, request: SearchOptions) -> ToolOutput {
-        run_search(&ripgrep(), root, request, Arc::new(AtomicBool::new(false))).unwrap()
+        run_search(&ripgrep(), root, request, Arc::new(AtomicBool::new(false)))
+            .unwrap()
+            .output
     }
 
     /// The files with a match, relative and sorted.
@@ -688,6 +778,145 @@ mod search_tests {
                 "{hostile}: {stdout} {stderr}"
             );
         }
+    }
+
+    /// A stand-in for ripgrep that writes `records`, one per line, then `half` with no line
+    /// ending at all, and then never ends -- the shape of a search killed at its deadline with
+    /// output already in the pipe and one record only part-way written.
+    fn a_search_that_never_ends(root: &Path, name: &str, records: &[&str], half: &str) -> Command {
+        let script = root.join(format!("{name}.cmd"));
+        let mut text = String::from("@echo off\r\n");
+        for record in records {
+            text.push_str(&format!("echo {record}\r\n"));
+        }
+        // Written without a line ending, as a record cut off part-way through arrives.
+        text.push_str(&format!("<nul set /p ={half}\r\n"));
+        // Long enough that only the deadline can end it; the runner kills the whole tree.
+        text.push_str("ping -n 60 127.0.0.1 >nul\r\n");
+        std::fs::write(&script, text).unwrap();
+        let mut cmd = Command::new("cmd");
+        cmd.current_dir(root)
+            .args(["/c", &script.to_string_lossy()]);
+        cmd
+    }
+
+    fn records_of(output: &SearchOutput) -> Vec<serde_json::Value> {
+        output
+            .output
+            .stdout
+            .lines()
+            .map(|line| {
+                serde_json::from_str(line)
+                    .unwrap_or_else(|error| panic!("not a whole record: {line:?} ({error})"))
+            })
+            .collect()
+    }
+
+    /// WS-5.2: a search that runs out of time keeps the matches it found. It used to be an
+    /// error with no payload, so every match the machine had already paid for was thrown away
+    /// and the user was told the search had failed.
+    #[test]
+    fn a_search_stopped_at_its_deadline_returns_the_matches_it_found() {
+        let root = workspace("deadline");
+        let found = |path: &str| {
+            format!(
+                r#"{{"type":"match","data":{{"path":{{"text":"{path}"}},"lines":{{"text":"needle"}},"line_number":1,"submatches":[{{"start":0,"end":6}}]}}}}"#
+            )
+        };
+        let cmd = a_search_that_never_ends(
+            &root,
+            "slow",
+            &[&found("src/a.ts"), &found("src/b.rs")],
+            r#"{"type":"match","data":{"path":{"text":"src/c.cut"#,
+        );
+        let output = capture_search(
+            cmd,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            Duration::from_millis(1500),
+            '\n',
+        )
+        .expect("a search out of time is a smaller answer, not a failure");
+        // It says it was cut short, in search's own seconds.
+        assert_eq!(output.stopped_after_seconds, Some(1));
+        // And it is neither a failure nor empty: the matches it had are here.
+        let records = records_of(&output);
+        assert_eq!(records.len(), 2, "{:?}", output.output.stdout);
+        assert_eq!(records[0]["data"]["path"]["text"], "src/a.ts");
+        assert_eq!(records[1]["data"]["path"]["text"], "src/b.rs");
+        // Whole records only: the one the kill landed inside is gone, not half-reported.
+        assert!(
+            output.output.stdout.ends_with('\n') && !output.output.stdout.contains("src/c.cut"),
+            "{:?}",
+            output.output.stdout
+        );
+    }
+
+    /// A file listing's records are NUL-separated names, not lines: the form the request asks
+    /// for decides where its output may be cut.
+    #[test]
+    fn a_file_listing_is_cut_between_names_and_a_search_between_lines() {
+        let mut request = options("needle");
+        assert_eq!(record_separator(&request), '\n');
+        request.files_only = true;
+        assert_eq!(record_separator(&request), '\0');
+        // And a real listing out of time is a result too, whose names are whole ones.
+        let root = workspace("deadline-list");
+        let output = run_search_within(
+            &ripgrep(),
+            &root,
+            request,
+            Arc::new(AtomicBool::new(false)),
+            Duration::from_millis(1),
+        )
+        .expect("a listing out of time is a smaller answer, not a failure");
+        assert_eq!(output.stopped_after_seconds, Some(0));
+        let listed = &output.output.stdout;
+        assert!(
+            listed.is_empty() || listed.ends_with('\0'),
+            "{listed:?} ends part-way through a name"
+        );
+    }
+
+    /// Cutting back to the last whole record, for each of the two record forms.
+    #[test]
+    fn partial_output_is_cut_back_to_its_last_whole_record() {
+        let cut = |text: &str, separator: char| {
+            let mut text = text.to_string();
+            to_last_record(&mut text, separator);
+            text
+        };
+        assert_eq!(cut("{\"a\":1}\n{\"b\"", '\n'), "{\"a\":1}\n");
+        assert_eq!(cut("{\"a\":1}\n", '\n'), "{\"a\":1}\n");
+        assert_eq!(cut("a.ts\0b.t", '\0'), "a.ts\0");
+        // No whole record at all: nothing, rather than half of one for a parser to choke on.
+        assert_eq!(cut("{\"a\"", '\n'), "");
+        assert_eq!(cut("", '\n'), "");
+    }
+
+    /// The real search, through the deadline it is given: stopped, but not an error -- and a
+    /// search that finishes says nothing about a deadline at all.
+    #[test]
+    fn the_real_search_past_its_deadline_is_a_result_not_an_error() {
+        let root = workspace("deadline-rg");
+        let stopped = run_search_within(
+            &ripgrep(),
+            &root,
+            options("needle"),
+            Arc::new(AtomicBool::new(false)),
+            Duration::from_millis(1),
+        )
+        .expect("a search out of time is a smaller answer, not a failure");
+        assert_eq!(stopped.stopped_after_seconds, Some(0));
+        let finished = run_search(
+            &ripgrep(),
+            &root,
+            options("needle"),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        assert_eq!(finished.stopped_after_seconds, None);
+        assert_eq!(count(&finished.output), 4);
     }
 
     #[test]

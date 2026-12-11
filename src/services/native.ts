@@ -325,7 +325,7 @@ interface Commands {
   };
   search_project: {
     args: { workspace: string; id: string; options: SearchOptions };
-    result: ToolOutput;
+    result: SearchOutput;
   };
   /** The capture groups of each matched text, from the engine that searched (ED-3). */
   search_captures: {
@@ -824,6 +824,15 @@ export interface ToolOutput {
   stderr: string;
   code: number;
   truncated: boolean;
+}
+/**
+ * A search's output, and whether it ran out of time (WS-5.2). `stoppedAfterSeconds` is set
+ * only when the search was stopped at its own deadline: `stdout` then holds the records it had
+ * written by then -- whole records, never half of one -- so it is a success with less in it
+ * than asked for, never a failure and never "no results".
+ */
+export interface SearchOutput extends ToolOutput {
+  stoppedAfterSeconds?: number | null;
 }
 export interface SearchOptions {
   query: string;
