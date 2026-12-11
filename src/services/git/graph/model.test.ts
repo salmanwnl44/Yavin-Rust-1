@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildCommitGraph } from "./model.ts";
+import { appendCommitGraph, buildCommitGraph } from "./model.ts";
+import type { GraphChunk, GraphLayout } from "./model.ts";
 import type { RawCommit } from "../parsers/log.ts";
 
 /** A minimal commit fixture -- only `fullHash`/`parents` matter to the lane algorithm. */
@@ -18,7 +19,7 @@ function commit(fullHash: string, parents: string[]): RawCommit {
   };
 }
 
-const laneOf = (layout: ReturnType<typeof buildCommitGraph>, hash: string) =>
+const laneOf = (layout: GraphLayout, hash: string) =>
   layout.nodes.find((n) => n.commit.fullHash === hash)?.lane;
 
 test("linear history stays on a single lane", () => {
@@ -119,4 +120,58 @@ test("appending more history never changes already-rendered rows (stability)", (
   // the one legitimate change, not a jitter in anything already drawn.
   assert.equal(before.edges[1].toRow, null);
   assert.equal(after.edges[1].toRow, 2);
+});
+
+test("GIT-9.2: three pages laid out one at a time equal one pass over the concatenation", () => {
+  // A merge whose two sides reconverge two pages later, so the page boundaries fall in the
+  // middle of open lanes rather than between tidy independent chunks.
+  const page1 = [commit("M", ["A", "B"]), commit("A", ["A2"]), commit("B", ["B2"])];
+  const page2 = [commit("A2", ["X"]), commit("B2", ["X"])];
+  const page3 = [commit("X", ["R"]), commit("R", [])];
+
+  const chunked = [page1, page2, page3].reduce<GraphChunk | null>(
+    (carried, page) => appendCommitGraph(carried, page),
+    null,
+  )!;
+  const single = buildCommitGraph([...page1, ...page2, ...page3]);
+
+  assert.deepEqual(chunked.layout, single);
+});
+
+test("GIT-9.2: a parent that arrives before its child across a page boundary lays out the same", () => {
+  // The frontier walk's third ordering case: a limit can cut off the frontier tip a commit
+  // is reachable from, so its parent is already on screen when it finally loads.
+  const page1 = [commit("tip", ["fork"]), commit("fork", ["root"]), commit("root", [])];
+  const page2 = [commit("late", ["fork"])];
+
+  const chunked = appendCommitGraph(appendCommitGraph(null, page1), page2);
+  const single = buildCommitGraph([...page1, ...page2]);
+  assert.deepEqual(chunked.layout, single);
+
+  // `late` sits at row 3 and its parent at row 1: the edge points back up the list.
+  const upward = chunked.layout.edges.find((e) => e.fromRow === 3);
+  assert.equal(upward?.toRow, 1);
+  // No lane was waiting for `late`, so it opens one of its own -- a distinct color, whatever
+  // index the freed lanes let it reuse.
+  const colorOf = (hash: string) =>
+    chunked.layout.nodes.find((n) => n.commit.fullHash === hash)?.color;
+  assert.notEqual(colorOf("late"), colorOf("fork"));
+});
+
+test("GIT-9.2: resolving a dangling edge replaces it rather than mutating the drawn one", () => {
+  const first = appendCommitGraph(null, [commit("c2", ["c1"])]);
+  const drawn = first.layout.edges[0];
+  const second = appendCommitGraph(first, [commit("c1", [])]);
+
+  assert.equal(drawn.toRow, null, "the edge React was handed must not change underneath it");
+  assert.equal(first.layout.edges[0], drawn, "nor the array it came in");
+  assert.equal(second.layout.edges[0].toRow, 1);
+  assert.notEqual(second.layout.edges[0], drawn, "the resolved edge is a new object");
+  assert.notEqual(second.layout.edges, first.layout.edges);
+});
+
+test("GIT-9.2: a page of nothing leaves the layout it was given alone", () => {
+  const built = appendCommitGraph(null, [commit("c1", [])]);
+  const again = appendCommitGraph(built, []);
+  assert.deepEqual(again.layout, built.layout);
 });

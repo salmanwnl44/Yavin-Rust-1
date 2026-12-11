@@ -14,7 +14,7 @@ test("graphLog with no scope shows only HEAD's own history", async () => {
     r.git("commit", "--allow-empty", "-qm", "on other");
     r.git("switch", "-q", "main");
 
-    const commits = parseGraphLog(await r.repository.graphLog(0, 50));
+    const commits = parseGraphLog(await r.repository.graphLog(50));
     assert.deepEqual(
       commits.map((c) => c.subject),
       ["on main"],
@@ -33,7 +33,7 @@ test('graphLog({scope: "all"}) shows every branch\'s history', async () => {
     r.git("switch", "-q", "main");
 
     const tips = await r.repository.scopeTips("all");
-    const commits = parseGraphLog(await r.repository.graphLog(0, 50, tips, "all"));
+    const commits = parseGraphLog(await r.repository.graphLog(50, tips, "all"));
     assert.deepEqual(commits.map((c) => c.subject).sort(), ["on main", "on other"].sort());
   } finally {
     r.dispose();
@@ -50,7 +50,7 @@ test("graphLog(scope: <branch>) shows that branch's history instead of HEAD's", 
 
     const tips = await r.repository.scopeTips("other");
     assert.equal(tips.length, 1, "a branch scope is one tip");
-    const commits = parseGraphLog(await r.repository.graphLog(0, 50, tips, "other"));
+    const commits = parseGraphLog(await r.repository.graphLog(50, tips, "other"));
     assert.deepEqual(
       commits.map((c) => c.subject),
       ["on other", "on main"],
@@ -96,9 +96,9 @@ test("GIT-9: the tips a scope resolves to are the commits its pages are walked f
 
     // Walking from the ids gives the same history as the symbolic form it replaces.
     const byTips = parseGraphLog(
-      await r.repository.graphLog(0, 50, await r.repository.scopeTips("all"), "all"),
+      await r.repository.graphLog(50, await r.repository.scopeTips("all"), "all"),
     );
-    const bySymbol = parseGraphLog(await r.repository.graphLog(0, 50, [], "all"));
+    const bySymbol = parseGraphLog(await r.repository.graphLog(50, [], "all"));
     assert.deepEqual(byTips.map((c) => c.subject).sort(), bySymbol.map((c) => c.subject).sort());
   } finally {
     r.dispose();
@@ -159,7 +159,7 @@ test("graphLog can be scoped to a remote-tracking branch", async () => {
       r.git("fetch", "-q", "origin");
 
       const tips = await r.repository.scopeTips("origin/main");
-      const commits = parseGraphLog(await r.repository.graphLog(0, 50, tips, "origin/main"));
+      const commits = parseGraphLog(await r.repository.graphLog(50, tips, "origin/main"));
       assert.deepEqual(
         commits.map((c) => c.subject),
         ["theirs"],

@@ -155,6 +155,18 @@ export function git(cwd: string, ...args: string[]): string {
   return result.stdout;
 }
 
+/**
+ * Runs `git` with `input` on its standard input, in the same isolated environment `git()`
+ * uses. For `fast-import`, which is the only practical way to build a fixture thousands of
+ * commits deep: one `git commit` per commit is around fifty milliseconds of process startup
+ * on Windows, which is minutes for a history deep enough to page through.
+ */
+export function gitStdin(cwd: string, input: string, ...args: string[]): string {
+  const result = spawnSync("git", args, { cwd, input, encoding: "utf8", env: gitEnv() });
+  if (result.status !== 0) throw new Error(`git ${args.join(" ")}: ${result.stderr}`);
+  return result.stdout;
+}
+
 export interface RealRepo {
   root: string;
   repository: Repository;

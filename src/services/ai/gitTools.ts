@@ -76,7 +76,7 @@ export function createGitReadTools(registry: WorktreeRegistry) {
     getRecentCommits: (ref: WorktreeRef, args: { limit?: number } = {}) =>
       withEntry(ref, async (entry): Promise<RawCommit[]> => {
         const limit = Math.min(Math.max(1, args.limit ?? 20), MAX_COMMITS);
-        return parseGraphLog(await entry.store.repository.graphLog(0, limit));
+        return parseGraphLog(await entry.store.repository.graphLog(limit));
       }),
 
     getCommitDetails: (ref: WorktreeRef, args: { hash: string }) =>
