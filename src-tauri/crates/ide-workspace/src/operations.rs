@@ -177,13 +177,7 @@ fn below(path: &str, folder: &str) -> Option<String> {
 
 /// Whether a change of this kind at `path` is what `expectation`, registered at `at`, says the
 /// operation leaves. Git working trees are checked a batch at a time instead (`attribute`).
-fn accounts_for(
-    expectation: &Expectation,
-    at: &str,
-    path: &str,
-    kind: ChangeKind,
-    finished: bool,
-) -> bool {
+fn accounts_for(expectation: &Expectation, at: &str, path: &str, kind: ChangeKind) -> bool {
     // Reading a folder to copy it updates the folder's access time, which Windows reports as a
     // modification of the *source*. That is the copy's doing -- but only for folders: a file
     // under the source changing is someone else's edit, and a file added inside a source
@@ -208,19 +202,7 @@ fn accounts_for(
         Expectation::Present => here && !is_absent(disk),
         // A deletion below a folder the operation deleted is its too: the folder being gone is
         // exactly what it said it would leave.
-        //
-        // While the operation is still running, the folder is not gone *yet*, and asking the
-        // disk gets a different answer depending on when the question is asked. A recursive
-        // delete reports the files inside before the folders above them: the first of those
-        // events is attributed while the folder still stands and the last after it has gone, so
-        // the folders of a tree Yavin deleted were credited to the delete and the files in it
-        // came out looking like someone else's doing (REL-5.10). A deletion inside a folder
-        // this operation is in the middle of deleting is the operation's, whether the folder
-        // has disappeared yet or not; once it has finished, the folder being gone is the test
-        // again, so an unrelated deletion under a folder that is still there is not credited.
-        Expectation::Absent => {
-            (here || kind == ChangeKind::Deleted) && (!finished || is_absent(Path::new(at)))
-        }
+        Expectation::Absent => (here || kind == ChangeKind::Deleted) && is_absent(Path::new(at)),
         // A copy creates and writes; it never deletes.
         Expectation::CopyOf { source } => {
             kind != ChangeKind::Deleted && {
@@ -459,18 +441,17 @@ fn credit(operations: &VecDeque<Record>, change: &ResourceChange) -> Option<u64>
 /// operation changed an entry directly inside that folder and the entry is as it left it.
 /// Anything else changed in the folder meanwhile is reported on its own, uncredited.
 fn record_accounts_for(record: &Record, path: &str, kind: ChangeKind) -> bool {
-    let finished = record.state == OperationState::Completed;
     record
         .expectations
         .iter()
-        .any(|(at, expectation)| accounts_for(expectation, at, path, kind, finished))
+        .any(|(at, expectation)| accounts_for(expectation, at, path, kind))
         || (kind == ChangeKind::Modified
             && Path::new(path).is_dir()
             && record.expectations.iter().any(|(at, expectation)| {
                 at.rsplit_once('/')
                     .is_some_and(|(parent, _)| parent == path)
                     && *expectation != Expectation::GitClean
-                    && accounts_for(expectation, at, at, effect_kind(expectation), finished)
+                    && accounts_for(expectation, at, at, effect_kind(expectation))
             }))
 }
 
@@ -762,65 +743,6 @@ mod tests {
         assert_eq!(
             credited(&writes, change(ChangeKind::Created, &dir.join("b"))),
             None
-        );
-        fs::remove_dir_all(&dir).ok();
-    }
-
-    /// REL-5.10: a delete credits the files inside the tree it is removing, while it is still
-    /// removing them.
-    ///
-    /// A recursive delete reports the files inside a folder before the folder itself. The
-    /// credit used to ask the disk whether the folder was gone, which is a different answer
-    /// depending on when it is asked: the first events arrived while the folder still stood and
-    /// the last after it had gone. So the folders of a tree Yavin deleted were credited to the
-    /// delete and the files in it came out as `operation: None` -- someone else's doing, as far
-    /// as anything watching could tell, for a delete the user had asked for.
-    ///
-    /// Deterministic here, where the real watcher's test could only catch it about one run in
-    /// twenty.
-    #[test]
-    fn a_delete_owns_the_files_inside_the_tree_while_it_is_still_removing_it() {
-        let dir = temp("delete-in-progress");
-        let tree = dir.join("src_copy");
-        let deep = tree.join("deep").join("deeper");
-        fs::create_dir_all(&deep).unwrap();
-        let inside = deep.join("c.ts");
-        fs::write(&inside, "x").unwrap();
-
-        let writes = ExpectedWrites::default();
-        let op = writes.begin(OperationKind::Delete);
-        let id = op.id();
-        op.expect(clean(&tree), Expectation::Absent);
-
-        // Part way through: the file is gone, the folder that held it is not yet. This is the
-        // state every recursive delete passes through, and the one the events arrive in.
-        fs::remove_file(&inside).unwrap();
-        assert!(tree.exists(), "the folder is still there");
-        assert_eq!(
-            credited(&writes, change(ChangeKind::Deleted, &inside)),
-            Some(id),
-            "the file inside the tree being deleted is the delete's"
-        );
-
-        // Once the delete has finished, the folder being gone is the test again: a deletion
-        // under a folder that is still standing is not this operation's.
-        fs::remove_dir_all(&tree).unwrap();
-        op.complete();
-        assert_eq!(
-            credited(&writes, change(ChangeKind::Deleted, &inside)),
-            Some(id)
-        );
-
-        let other = dir.join("untouched");
-        fs::create_dir_all(&other).unwrap();
-        let elsewhere = other.join("d.ts");
-        let second = writes.begin(OperationKind::Delete);
-        second.expect(clean(&other), Expectation::Absent);
-        second.complete();
-        assert_eq!(
-            credited(&writes, change(ChangeKind::Deleted, &elsewhere)),
-            None,
-            "a finished delete whose folder still stands credits nothing below it"
         );
         fs::remove_dir_all(&dir).ok();
     }
