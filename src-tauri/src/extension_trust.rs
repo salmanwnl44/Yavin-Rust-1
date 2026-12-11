@@ -26,7 +26,11 @@
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+// Owned paths are needed only where a key file is set aside and put back, which is the
+// DPAPI path: Windows-only, like the protection it names.
+#[cfg(windows)]
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::package_trust::SignatureRecord;
@@ -34,6 +38,10 @@ use crate::package_trust::SignatureRecord;
 /// The trust record format: part of what is tagged, so a record of another format never verifies.
 pub const RECORD_SCHEMA: u32 = 1;
 /// The key file, in the extensions folder.
+///
+/// Off Windows there is no key file: nothing there protects a key at rest in a way worth
+/// writing one for yet, so `Dpapi` has a stub and this names nothing (REL-10).
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const KEY_FILE: &str = "trust-key.dpapi";
 /// What the tag is of (domain separation from any other use of the key).
 const DOMAIN: &str = "Yavin.ExtensionTrust";
@@ -121,6 +129,8 @@ pub struct TrustKey {
 }
 
 impl TrustKey {
+    /// Off Windows the only callers are the tests: no platform store hands bytes back.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn from_bytes(bytes: [u8; 32]) -> TrustKey {
         let id = crate::extension_package::hex(&Sha256::digest(bytes))[..16].to_string();
         TrustKey { id, bytes }

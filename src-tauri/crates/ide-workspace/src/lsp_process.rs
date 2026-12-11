@@ -646,6 +646,9 @@ pub fn resolve_program(
 mod tests {
     use super::*;
     use crate::test_scratch::Scratch;
+    // Read by the Windows-only job-object test, which is the only test here that starts a
+    // grandchild and has to hear its pid back.
+    #[cfg(windows)]
     use std::io::{BufRead, BufReader};
     use std::sync::mpsc;
 

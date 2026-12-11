@@ -42,6 +42,13 @@
 //! `postMessage`, and links that do not navigate. The window relays messages, bounded, to the
 //! extension that owns the panel (`services/extensions/webviews.ts`).
 
+// Off Windows none of the serving path below has a caller: `attach` is an empty stub there,
+// because the WebView2 interception this module exists to perform has no equivalent yet
+// (REL-10, #126). The code is unused rather than wrong, and will be wanted whole when a
+// Linux or macOS build gets its own interception -- so it is kept, and said once here rather
+// than as thirteen separate attributes.
+#![cfg_attr(not(windows), allow(dead_code))]
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
