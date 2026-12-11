@@ -256,6 +256,23 @@ test("typing does not rewrite the session", async ({ page }) => {
     page.evaluate(() => (window as unknown as { __sessionWrites?: number }).__sessionWrites ?? 0);
   // Opening the file is a change to the session; let every write it leads to be written.
   await expect.poll(writes).toBeGreaterThan(0);
+  // Drain what the session still owes, rather than waiting out the debounce and hoping.
+  // Going hidden is the one moment the app takes a snapshot and awaits the write it starts
+  // (`session.ts`: `markDirty()` then `flush()`), which leaves the session clean with no timer
+  // pending. Waiting instead for a quiet window does not: a write owed from opening is
+  // debounced by 400ms, a starved timer can fire it long after any fixed wait, and the record
+  // it writes then carries the cursor -- which moved -- so it is not the record already on
+  // disk and the write is really made. A count of writes cannot tell that one apart from a
+  // write typing caused, and it was blamed on typing under load.
+  await page.evaluate(() => {
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => "hidden",
+    });
+    document.dispatchEvent(new Event("visibilitychange"));
+    // An own property shadows the prototype's getter; deleting it gives the real one back.
+    delete (document as unknown as Record<string, unknown>).visibilityState;
+  });
   // -1 so the first reading is never mistaken for a settled one.
   let before = -1;
   await expect
@@ -271,5 +288,6 @@ test("typing does not rewrite the session", async ({ page }) => {
     .toBe(true);
   await editor.pressSequentially("typing");
   await page.waitForTimeout(600);
+  // Nothing was owed, so a write here is one typing caused.
   expect(await writes()).toBe(before);
 });
