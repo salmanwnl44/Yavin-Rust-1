@@ -553,6 +553,9 @@ fn strategy_for_version(version: &str) -> TestStrategy {
 /// One compiled Cargo **test** binary, from `cargo test --no-run --message-format=json`.
 #[derive(Serialize, Debug, PartialEq, Eq, Clone)]
 #[serde(rename_all = "camelCase")]
+// Reached only by this module's tests since WS-12.1 removed the command; #67 wires Cargo
+// debugging in M5 and restores a caller.
+#[allow(dead_code)]
 pub struct CargoTestBinary {
     pub package: String,
     pub target: String,
@@ -565,6 +568,9 @@ pub struct CargoTestBinary {
 /// never a failing test, and no debugger is started).
 #[derive(Serialize, Debug)]
 #[serde(tag = "outcome", rename_all = "camelCase")]
+// Reached only by this module's tests since WS-12.1 removed the command; #67 wires Cargo
+// debugging in M5 and restores a caller.
+#[allow(dead_code)]
 pub enum CargoTestExecutables {
     Compiled { binaries: Vec<CargoTestBinary> },
     CompileFailed { diagnostics: Vec<String> },
@@ -572,6 +578,9 @@ pub enum CargoTestExecutables {
 
 /// The package name from a Cargo `package_id` — either new-style
 /// `path+file:///…#name@version` / `…#name` or old-style `name version (source)`.
+// Reached only by this module's tests since WS-12.1 removed the command; #67 wires Cargo
+// debugging in M5 and restores a caller.
+#[allow(dead_code)]
 fn package_name(package_id: &str) -> String {
     if let Some(hash) = package_id.rfind('#') {
         let (before, after) = (&package_id[..hash], &package_id[hash + 1..]);
@@ -598,6 +607,9 @@ fn package_name(package_id: &str) -> String {
 /// or the compiler diagnostics when the build failed. A test binary is a `compiler-artifact` with
 /// `profile.test == true` and a non-null `executable`; ordinary binaries (no test profile) are
 /// skipped. Non-JSON noise, blank lines and a truncated final line are tolerated.
+// Reached only by this module's tests since WS-12.1 removed the command; #67 wires Cargo
+// debugging in M5 and restores a caller.
+#[allow(dead_code)]
 fn parse_cargo_test_artifacts(output: &str) -> CargoTestExecutables {
     let mut binaries: Vec<CargoTestBinary> = Vec::new();
     let mut diagnostics: Vec<String> = Vec::new();
@@ -651,81 +663,6 @@ fn parse_cargo_test_artifacts(output: &str) -> CargoTestExecutables {
     } else {
         CargoTestExecutables::Compiled { binaries }
     }
-}
-
-/// How long `cargo test --no-run` may take (a cold compile of a large workspace is minutes).
-const CARGO_BUILD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
-
-/// Resolve a workspace's compiled Cargo test executables natively (WS6 Part 3), for debugging a
-/// Rust test through lldb-dap. Runs `cargo test --no-run --message-format=json` (optionally for one
-/// validated package), parses the build metadata, and **confines every executable to the workspace**
-/// — a path is never guessed, never taken from the renderer, and never outside the workspace. A
-/// build failure returns structured diagnostics and no executable, so the caller does not start a
-/// debugger.
-#[tauri::command]
-pub async fn cargo_test_executable(
-    app: AppHandle,
-    state: State<'_, Workspace>,
-    trust: State<'_, Trust>,
-    package: Option<String>,
-) -> Result<CargoTestExecutables, String> {
-    require_trust(&app, &state, &trust)?;
-    if let Some(pkg) = &package {
-        if !is_cargo_ident(pkg) {
-            return Err(format!("Invalid Cargo package name: {pkg:?}."));
-        }
-    }
-    let root = with_workspace(&state, |manager| Ok(manager.root().to_path_buf()))?;
-    let program = resolve_program("cargo", false, &root, std::env::var_os("PATH"))
-        .ok_or_else(|| "No cargo found on PATH. Install the Rust toolchain.".to_string())?;
-
-    let mut argv: Vec<String> = ["test", "--no-run", "--message-format", "json"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-    if let Some(pkg) = &package {
-        argv.push("-p".to_string());
-        argv.push(pkg.clone());
-    }
-
-    let run_root = root.clone();
-    let output = tauri::async_runtime::spawn_blocking(move || {
-        let mut command = Command::new(program);
-        command.current_dir(&run_root).args(&argv);
-        capture_classified(
-            command,
-            None,
-            Arc::new(AtomicBool::new(false)),
-            CARGO_BUILD_TIMEOUT,
-        )
-    })
-    .await
-    .map_err(|e| e.to_string())?;
-
-    let output = match output {
-        Ok(out) => out,
-        Err(CaptureError::TimedOut(_)) => return Err("The cargo build timed out.".to_string()),
-        Err(CaptureError::Cancelled) => return Err("The cargo build was cancelled.".to_string()),
-        Err(CaptureError::Failed(error)) => return Err(format!("Could not run cargo: {error}")),
-    };
-
-    // Cargo writes the JSON artifacts to stdout; compiler messages may be on either stream.
-    let parsed = parse_cargo_test_artifacts(&format!("{}\n{}", output.stdout, output.stderr));
-    if let CargoTestExecutables::Compiled { binaries } = &parsed {
-        // Every executable must lie inside the workspace (its `target/`); a path that does not is
-        // not handed back.
-        for binary in binaries {
-            with_workspace(&state, |manager| manager.validate_path(&binary.executable)).map_err(
-                |_| {
-                    format!(
-                        "A compiled test executable is outside the workspace: {}",
-                        binary.executable
-                    )
-                },
-            )?;
-        }
-    }
-    Ok(parsed)
 }
 
 /// A Playwright project/browser name: one line, bounded, with no control characters. Unlike a
@@ -1133,9 +1070,9 @@ pub fn cancel_test(state: State<'_, Workspace>, runs: State<'_, TestRuns>) -> Re
 /// Windows is the extended-length form (`\\?\C:\...`); a runner matches a selector against the
 /// paths it lists itself (`C:/...`), and that form matches none of them, so a single-file run
 /// selected nothing. The plain form of the same file is given instead, wherever it names the same
-/// file (`ide_workspace::process::process_cwd`).
+/// file (`ide_workspace::paths::plain_form`).
 fn plain_selector(path: PathBuf) -> String {
-    ide_workspace::process::process_cwd(path)
+    ide_workspace::paths::plain_form(path)
         .to_string_lossy()
         .into_owned()
 }

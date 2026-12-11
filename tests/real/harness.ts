@@ -10,7 +10,7 @@ import { readdirSync, realpathSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { chromium, expect, type Browser, type Locator, type Page } from "@playwright/test";
 
-// Its real, long form (EXT-24): a temporary folder can be named in 8.3 form (C:UsersSALMAN~1...),
+// Its real, long form (EXT-24): a temporary folder can be named in 8.3 form (C:\Users\SOMEUS~1\...),
 // while Windows reports a running process by its long path -- the same file, spelled two ways.
 export const INSTALL = process.env.YAVIN_E2E_INSTALL
   ? realpathSync.native(process.env.YAVIN_E2E_INSTALL)

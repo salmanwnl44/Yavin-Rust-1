@@ -359,7 +359,7 @@ fn a_malformed_trust_store_verifies_nothing() {
 /// The pinned key verifies a real package open-vsx.org signed (network; run by hand:
 /// `cargo test package_trust -- --ignored`).
 #[test]
-#[ignore]
+#[ignore = "uses the network"]
 fn live_open_vsx_signature_verifies_under_the_pinned_key() {
     let base = "https://open-vsx.org/api/redhat/vscode-yaml/2.1.2026101708/file/redhat.vscode-yaml-2.1.2026101708";
     let get = |url: &str| {

@@ -446,6 +446,17 @@ pub mod dpapi {
     /// longer than a scan holds a small file and short enough not to delay a start that is
     /// never going to work.
     fn read_patiently(file: &Path) -> Result<TrustKey, KeyProblem> {
+        read_patiently_with(read, file)
+    }
+
+    /// `read_patiently`, with the read it retries, so a test can exercise the waiting itself
+    /// and not only the classification: whether a failure that passes is waited out, and
+    /// whether one that does not is given up on rather than waited on for ever.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn read_patiently_with(
+        read: impl Fn(&Path) -> Result<TrustKey, KeyProblem>,
+        file: &Path,
+    ) -> Result<TrustKey, KeyProblem> {
         let mut waited = 0;
         loop {
             match read(file) {

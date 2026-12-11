@@ -22,7 +22,9 @@
 //! The map of sessions is locked only to look one up, add one or remove one; every session
 //! has its own locks, so one terminal never waits on another.
 
-use crate::terminal_stream::{Delivery, End, OutputStream, Sink, StreamStats, LIMITS};
+#[cfg(test)]
+use crate::terminal_stream::StreamStats;
+use crate::terminal_stream::{Delivery, End, OutputStream, Sink, LIMITS};
 use crate::{with_workspace, Workspace};
 use ide_terminal_protocol::{
     require_current, Generation, LiveState, SubscriptionId, TerminalAckRequest,
@@ -35,7 +37,7 @@ use ide_terminal_protocol::{
 // The form a working directory has to take for a process to start in it, and the form a tool
 // is given one in as an argument. It lives with the process runner now, because the launchers
 // that need it are not only this one (LANG-03).
-use ide_workspace::process::process_cwd;
+use ide_workspace::paths::plain_form;
 use portable_pty::{native_pty_system, Child, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use serde::Serialize;
 use std::{
@@ -832,6 +834,10 @@ pub fn ack(terminals: &Terminals, request: TerminalAckRequest) -> Result<(), Ter
 }
 
 /// What a session's output stream is doing; for development and tests, never content.
+///
+/// Not a command any more (WS-12.1): it was registered in release while nothing in the window
+/// called it. `terminal_tests.rs` still reads it, so it is gated to the tests that do.
+#[cfg(test)]
 pub fn stats(terminals: &Terminals, id: &TerminalId) -> Option<StreamStats> {
     terminals.find(id).map(|session| session.stream.stats())
 }
@@ -1138,8 +1144,8 @@ fn default_cwd() -> PathBuf {
 fn resolve_cwd(requested: Option<&str>, fallback: PathBuf) -> Result<PathBuf, TerminalError> {
     let Some(requested) = requested.filter(|path| !path.is_empty()) else {
         // The fallback is usually the workspace root, which is canonical and so, on Windows,
-        // in the extended-length form a shell cannot start in (see `process_cwd`).
-        return Ok(process_cwd(fallback));
+        // in the extended-length form a shell cannot start in (see `plain_form`).
+        return Ok(plain_form(fallback));
     };
     let invalid = |message: String| TerminalError::new(TerminalErrorCause::InvalidCwd, message);
     if requested.contains(['\0', '\r', '\n']) {
@@ -1161,7 +1167,7 @@ fn resolve_cwd(requested: Option<&str>, fallback: PathBuf) -> Result<PathBuf, Te
     }
     // Deliberately NOT canonicalised: that would produce the extended-length form. The path
     // has already been shown to be a real directory, which is what actually needed checking.
-    Ok(process_cwd(path))
+    Ok(plain_form(path))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1271,14 +1277,6 @@ pub fn terminal_ack(
     request: TerminalAckRequest,
 ) -> Result<(), String> {
     ack(&terminals, request).map_err(String::from)
-}
-
-#[tauri::command]
-pub fn terminal_stats(
-    terminals: State<'_, Terminals>,
-    session_id: TerminalId,
-) -> Option<StreamStats> {
-    stats(&terminals, &session_id)
 }
 
 /// A profile's environment with its references filled in (TERM-3).
