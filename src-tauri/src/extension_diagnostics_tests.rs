@@ -1,11 +1,12 @@
 //! EXT-14: the catalog, redaction, bounds, rotation, ownership and the report.
 
 use super::*;
+use crate::test_scratch::Scratch;
 
-fn temp(name: &str) -> PathBuf {
+fn temp(name: &str) -> Scratch {
     let dir = std::env::temp_dir().join(format!("yavin-ext14-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    dir
+    Scratch::new(dir)
 }
 
 #[test]
@@ -131,7 +132,7 @@ fn redaction_removes_paths_credentials_and_environment() {
 #[test]
 fn records_are_bounded_deduplicated_and_rotated() {
     let dir = temp("bounds");
-    let log = Diagnostics::in_folder(Some(dir.clone()));
+    let log = Diagnostics::in_folder(Some(dir.to_path_buf()));
     // A flood of the same thing: one record, counted.
     for _ in 0..1000 {
         log.record(
@@ -174,7 +175,7 @@ fn records_are_bounded_deduplicated_and_rotated() {
         );
     }
     // Read back after a restart: bounded too.
-    let again = Diagnostics::in_folder(Some(dir.clone()));
+    let again = Diagnostics::in_folder(Some(dir.to_path_buf()));
     assert!(again.visible("main", None).len() <= MAX_RECORDS);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -255,12 +256,13 @@ fn a_diagnostics_file_that_cannot_be_written_changes_nothing_else() {
     // A file where its folder should be: every write fails -- recording still works in memory.
     let dir = temp("blocked");
     std::fs::write(&dir, "not a folder").unwrap();
-    let log = Diagnostics::in_folder(Some(dir.clone()));
+    let log = Diagnostics::in_folder(Some(dir.to_path_buf()));
     let record = log.record(Event::new("HostCrashed", "host").extension("acme.a"));
     assert_eq!(record.code, "HostCrashed");
     assert_eq!(log.visible("main", None).len(), 1);
     assert_eq!(log.clear("main", None), 1);
-    let _ = std::fs::remove_file(dir);
+    // By reference: the guard has to outlive the lines below, which make the folder for real.
+    let _ = std::fs::remove_file(&dir);
     // A code that is not a word is not kept as one.
     let odd = log.record(Event::new("Not a code: with C:\\path", "host"));
     assert_eq!(odd.code, "Unknown");

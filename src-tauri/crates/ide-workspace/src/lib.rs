@@ -29,6 +29,11 @@ pub mod recovery;
 pub mod resource_events;
 pub mod sandbox;
 pub mod shared_store;
+// REL-5.6: the guard that removes a test's temporary folder however the test ends. One
+// definition for this crate's unit tests; the integration tests in `tests/` are separate
+// crates and have their own in `tests/common/mod.rs`.
+#[cfg(test)]
+mod test_scratch;
 pub mod watcher;
 pub mod workspace_acl;
 pub mod workspace_identity;

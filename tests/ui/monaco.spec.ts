@@ -850,22 +850,22 @@ test("the editor's right-click menu ends with the Command Palette", async ({ pag
     "Command Palette…",
   ]);
   expect(labels.at(-1)).toBe("Command Palette…");
-  // The click, retried -- not the assertion. Monaco dismisses its context menu on blur, and a
-  // click is a sequence of move, down and up: on a busy machine the menu can go between the
-  // down and the up, so the action never fires while Playwright still counts the click as
-  // delivered. The palette opens on the very next evaluation when the action does run, so a
-  // timeout here never means "slow", it means the click was lost. Reopening the menu and
-  // clicking again recovers that; an action that genuinely does nothing still fails, because
-  // the palette never appears however many times it is clicked.
-  const palette = page.getByRole("combobox", { name: "Search files or commands" });
-  for (let attempt = 0; ; attempt++) {
-    await items.filter({ hasText: "Command Palette…" }).click();
-    if (await palette.isVisible()) break;
-    if (attempt === 2) break;
-    await page.locator("[data-editor=monaco] .view-lines").click({ button: "right" });
-    await expect(items.filter({ hasText: "Command Palette…" })).toBeVisible();
-  }
-  await expect(palette).toBeFocused();
+  // Reached by keyboard, not by a click. A click on a menu item waits for its box to be
+  // "visible, enabled and stable", and Monaco repositions and animates the menu, so under CI
+  // load that wait is what expires -- and a click is move, down and up, any of which the menu
+  // can be dismissed between, leaving the action unfired while Playwright counts the click as
+  // delivered. Arrow keys address the item by position instead, so there is no box to settle.
+  //
+  // ArrowUp from a freshly opened menu wraps to the last item, which is the subject of this
+  // test: that the Command Palette is what "ends with" means. Asserting the selection landed
+  // there before Enter is what keeps this honest -- if the keys went to the editor instead,
+  // nothing is focused and the test fails rather than quietly passing.
+  await page.keyboard.press("ArrowUp");
+  await expect(page.locator(".monaco-menu .action-item.focused .action-label")).toHaveText(
+    "Command Palette…",
+  );
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("combobox", { name: "Search files or commands" })).toBeFocused();
 });
 
 test("WS10 inline merge-conflict resolution: sides are highlighted and Accept rewrites just that region", async ({

@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_scratch::Scratch;
 use ed25519_dalek::{Signer, SigningKey};
 
 const BASE: &str = "https://registry.example/yavin/";
@@ -417,25 +418,6 @@ fn the_pinned_anchors_read_and_bind_the_official_registry() {
     }
 }
 
-/// A folder for one test, removed when the test ends however it ends.
-///
-/// A test that tidies up on its last line tidies up only when it passes, and a suite that
-/// leaves a folder behind for every failure eventually fills the disk it runs on.
-struct Scratch(std::path::PathBuf);
-
-impl std::ops::Deref for Scratch {
-    type Target = std::path::Path;
-    fn deref(&self) -> &std::path::Path {
-        &self.0
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 fn seen_dir(label: &str) -> Scratch {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(
@@ -444,7 +426,7 @@ fn seen_dir(label: &str) -> Scratch {
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     let _ = std::fs::remove_dir_all(&dir);
-    Scratch(dir)
+    Scratch::new(dir)
 }
 
 /// A verified index from `acme`, at `sequence`, whose digest says which one it was.
@@ -753,11 +735,11 @@ fn install(service: &ExtensionService, source: PackageSource, version: &str) -> 
     service.finish(&staged.token, "acme.hello", true)
 }
 
-fn scratch(name: &str) -> std::path::PathBuf {
+fn scratch(name: &str) -> Scratch {
     let dir = std::env::temp_dir().join(format!("yavin-ext20-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    dir
+    Scratch::new(dir)
 }
 
 /// A signed registry's package installs, its record says so -- the registry (its base URL),
