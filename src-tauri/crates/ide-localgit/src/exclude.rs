@@ -102,6 +102,12 @@ pub struct Rules {
 
 impl Rules {
     /// The rules at a folder's root, before its own `.yavinignore`.
+    #[expect(
+        clippy::expect_used,
+        reason = "BUILTIN_PATTERNS is a constant in this file, and the builder rejects only a \
+                  pattern it cannot parse: a failure here is a bug in those constants, not \
+                  anything a workspace holds"
+    )]
     pub fn for_folder(root: &Path) -> Rules {
         let mut builder = GitignoreBuilder::new(root);
         for pattern in BUILTIN_PATTERNS {

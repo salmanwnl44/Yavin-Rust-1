@@ -5,6 +5,7 @@
 //! and need no codec.
 
 use crate::error::{LgError, Result};
+use crate::fixed::le_bytes;
 use crate::id::{hash_object, ObjectId, ObjectKind};
 use std::collections::BTreeMap;
 
@@ -187,7 +188,7 @@ impl Tree {
                             .ok_or_else(|| bad("truncated size".into()))?;
                         at += 8;
                         Stored::No {
-                            size: u64::from_le_bytes(size.try_into().expect("8 bytes")),
+                            size: u64::from_le_bytes(le_bytes(size, 0)),
                         }
                     } else {
                         Stored::Yes

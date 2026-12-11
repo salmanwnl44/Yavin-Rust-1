@@ -251,6 +251,10 @@ impl OperationState {
     }
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "OPERATION_REF is a constant in this file and is a valid ref name"
+)]
 fn operation_ref() -> RefName {
     RefName::new(OPERATION_REF).expect("a valid ref name")
 }
