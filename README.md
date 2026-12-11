@@ -84,7 +84,9 @@ npm run format:check           # Prettier
 - Subprocesses (LSP, DAP, terminal) share one **process-containment** mechanism (Windows Job Object / Unix process groups).
 - Code execution (LSP, tasks, debugging, terminal) is gated behind **Workspace Trust**; extension code runs in a separate sandboxed host; the C2 contained-server capability is **disabled** by default.
 
-Deeper references live in [`ARCHITECTURE.md`](ARCHITECTURE.md), [`PROCESS_CAPABILITY_DESIGN.md`](PROCESS_CAPABILITY_DESIGN.md), [`MENUS.md`](MENUS.md), and the `C2_*` / audit documents.
+Every menu and its commands: [`docs/menus.md`](docs/menus.md), generated from the command registry so it cannot drift.
+
+Deeper references live in [`ARCHITECTURE.md`](ARCHITECTURE.md), [`PROCESS_CAPABILITY_DESIGN.md`](PROCESS_CAPABILITY_DESIGN.md), [`MENUS.md`](MENUS.md) (the original menu plan, kept as history), and the `C2_*` / audit documents.
 
 ---
 
