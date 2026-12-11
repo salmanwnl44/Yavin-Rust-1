@@ -15,3 +15,7 @@ extensions/yavin.d.ts
 
 # Local working notes, never committed.
 .audit/
+
+# The menu reference is generated (scripts/build-menus.mjs); build-menus.test.mjs compares the
+# committed bytes with what the generator produces, so Prettier must not pad its tables.
+docs/menus.md
