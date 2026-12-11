@@ -79,6 +79,10 @@ pub struct RefsState {
 
 impl RefsState {
     /// A new store: HEAD on the unborn `refs/heads/main`, no refs.
+    #[expect(
+        clippy::expect_used,
+        reason = "`refs/heads/main` is a literal here and is a valid ref name"
+    )]
     pub fn initial() -> RefsState {
         RefsState {
             revision: 0,
@@ -95,6 +99,11 @@ impl RefsState {
         }
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "the value is built just above out of strings, numbers and maps of them, which \
+                  serde_json always serialises"
+    )]
     pub fn to_json(&self) -> String {
         let head = match &self.head {
             Head::Symbolic(name) => json!({ "symbolic": name.as_str() }),

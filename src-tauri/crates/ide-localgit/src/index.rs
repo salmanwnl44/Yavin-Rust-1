@@ -23,6 +23,7 @@
 use crate::branches::{index_state, index_update, resolve_head};
 use crate::error::{LgError, Result};
 use crate::id::ObjectId;
+use crate::locking::lock;
 use crate::object::{EntryKind, EntryName, FolderId, Root, Stored, Tree, TreeEntry};
 use crate::repository::{Repository, WriteTxn};
 use crate::scan::TreeLookup;
@@ -371,10 +372,10 @@ pub fn stage(
     control: &Control,
     paths: &[StagePath],
 ) -> Result<StageResult> {
-    crate::operation::ensure_idle(&repo.lock().unwrap())?;
+    crate::operation::ensure_idle(&lock(repo))?;
     let snapshot = staging_snapshot(engine, repo, request, control)?;
     let source = effective_folders(&snapshot)?;
-    let mut repo = repo.lock().unwrap();
+    let mut repo = lock(repo);
     let (changed, unchanged, unstored) = set_paths(
         &mut repo,
         engine.folders(),
@@ -466,10 +467,10 @@ pub fn stage_hunks(
     hunks: &[usize],
     expected: (Option<ObjectId>, Option<ObjectId>),
 ) -> Result<StageResult> {
-    crate::operation::ensure_idle(&repo.lock().unwrap())?;
+    crate::operation::ensure_idle(&lock(repo))?;
     let snapshot = staging_snapshot(engine, repo, request, control)?;
     let source = effective_folders(&snapshot)?;
-    let mut repo = repo.lock().unwrap();
+    let mut repo = lock(repo);
     let folder = folder_of(engine.folders(), &folder)?;
     let names = names_of(path)?;
     let path = names.join("/");
@@ -523,6 +524,10 @@ pub fn stage_hunks(
     let blob = txn.put_blob(&merged)?;
     txn.commit()?;
     // Staged as a file with the chosen content; the workspace's file keeps the rest.
+    #[expect(
+        clippy::expect_used,
+        reason = "`names` is a path split on '/', which always yields at least one component"
+    )]
     let entry = TreeEntry {
         name: EntryName::new(names.last().expect("a file has a name"))?,
         kind: EntryKind::File {

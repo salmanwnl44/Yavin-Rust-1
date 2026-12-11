@@ -162,6 +162,11 @@ impl ObjectHasher {
 }
 
 /// The id of an object whose whole payload is in memory.
+#[expect(
+    clippy::expect_used,
+    reason = "the hasher is told the length of the very payload it is then given, so the two \
+              cannot disagree"
+)]
 pub fn hash_object(kind: ObjectKind, payload: &[u8]) -> ObjectId {
     let mut hasher = ObjectHasher::new(kind, payload.len() as u64);
     hasher

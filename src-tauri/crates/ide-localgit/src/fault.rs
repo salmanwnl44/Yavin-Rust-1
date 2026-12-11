@@ -6,6 +6,13 @@
 //! would) and reopen the store. Without the `fault-injection` feature (or `cfg(test)`) every
 //! point compiles to nothing.
 
+// REL-3.2: this module is test scaffolding -- a fault point *is* a panic, and the rest of it
+// is armed and read from tests. The crate's deny does not fit it, and the crate root cannot
+// exempt it with `cfg_attr(feature = "fault-injection", ...)`: the integration tests build the
+// crate with that feature on, so such an exemption would switch the lint off for the real code
+// as well. An attribute on this module alone exempts exactly this file.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 /// Where a crash can be simulated, in the order a commit passes them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FaultPoint {

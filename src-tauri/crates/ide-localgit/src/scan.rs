@@ -30,6 +30,7 @@ use crate::error::{LgError, Result};
 use crate::exclude::{is_git, IgnoreFile, Rules, YAVINIGNORE};
 use crate::fault::read_hook;
 use crate::id::{hash_blob_stream, hash_object, ObjectId, ObjectKind};
+use crate::locking::lock;
 use crate::object::{EntryKind, EntryName, LinkKind, Stored, Tree, TreeEntry};
 use crate::repository::WriteTxn;
 use rayon::prelude::*;
@@ -283,7 +284,7 @@ fn join(rel: &str, name: &str) -> String {
 
 impl<'r> Walk<'_, 'r> {
     fn problem(&self, problem: Problem) {
-        self.problems.lock().unwrap().push(problem);
+        lock(&self.problems).push(problem);
     }
 
     fn check_cancel(&self) -> Result<()> {
@@ -296,7 +297,7 @@ impl<'r> Walk<'_, 'r> {
 
     fn sink_has(&self, id: &ObjectId) -> bool {
         match self.sink {
-            Some(sink) => sink.lock().unwrap().has(id),
+            Some(sink) => lock(sink).has(id),
             None => true,
         }
     }
@@ -316,9 +317,9 @@ impl<'r> Walk<'_, 'r> {
     fn remember_tree(&self, tree: Tree) -> Result<ObjectId> {
         let id = tree.id();
         if let Some(sink) = self.sink {
-            sink.lock().unwrap().put_tree(&tree)?;
+            lock(sink).put_tree(&tree)?;
         }
-        self.trees.lock().unwrap().insert(id, tree);
+        lock(&self.trees).insert(id, tree);
         Ok(id)
     }
 
@@ -393,6 +394,10 @@ impl<'r> Walk<'_, 'r> {
         (self.tick)();
         let full = dirty.is_none_or(|node| node.deep);
         if !full {
+            #[expect(
+                clippy::expect_used,
+                reason = "`full` is false only when `dirty` is Some, by the `is_none_or` above"
+            )]
             let node = dirty.expect("not full");
             if !node.relist {
                 if let Some(base) = base {
@@ -741,14 +746,14 @@ impl<'r> Walk<'_, 'r> {
                 let needs_storing = now.len <= self.max_blob && !self.sink_has(&cached.id);
                 if cached.trusted_for(&now) && !needs_storing {
                     self.counters.cache_hits.fetch_add(1, Ordering::Relaxed);
-                    self.cache_out.lock().unwrap().insert(rel.into(), *cached);
+                    lock(&self.cache_out).insert(rel.into(), *cached);
                     return Ok(Some(entry(cached.id, now.len)));
                 }
             }
         }
         match self.read(abs)? {
             ReadOutcome::Read { id, identity } => {
-                self.cache_out.lock().unwrap().insert(
+                lock(&self.cache_out).insert(
                     rel.into(),
                     CacheEntry {
                         identity,
@@ -842,7 +847,7 @@ impl<'r> Walk<'_, 'r> {
                 continue;
             }
             if let (Some(bytes), Some(sink)) = (bytes, self.sink) {
-                sink.lock().unwrap().put_blob(&bytes)?;
+                lock(sink).put_blob(&bytes)?;
             }
             return Ok(ReadOutcome::Read {
                 id,
@@ -883,7 +888,7 @@ impl<'r> Walk<'_, 'r> {
         };
         let id = hash_object(ObjectKind::Blob, text.as_bytes());
         if let Some(sink) = self.sink {
-            sink.lock().unwrap().put_blob(text.as_bytes())?;
+            lock(sink).put_blob(text.as_bytes())?;
         }
         Ok(Some(TreeEntry {
             name,

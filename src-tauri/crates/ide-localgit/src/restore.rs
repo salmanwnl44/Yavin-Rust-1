@@ -508,6 +508,11 @@ pub fn plan(
             Some(path) => {
                 // Walk to the path's parent in both trees; folders missing on disk are made.
                 let names: Vec<&str> = path.split('/').collect();
+                #[expect(
+                    clippy::expect_used,
+                    reason = "`names` is a path split on '/', which always yields at least one \
+                              component"
+                )]
                 let (last, parents) = names.split_last().expect("a path has a name");
                 let mut disk = Some(tree_of(lookup, &disk_tree)?);
                 let mut target = Some(tree_of(lookup, &target_tree)?);
