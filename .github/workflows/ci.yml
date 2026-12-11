@@ -126,6 +126,43 @@ jobs:
       - run: cargo test -p yavin-ide --lib --locked terminal_stream::tests::stress -- --include-ignored
         working-directory: src-tauri
 
+  # The first job in this workflow to compile Yavin's `cfg(unix)` code at all (REL-5.3).
+  #
+  # Every other Rust job runs on `windows-latest`, so the Unix branches -- process-group
+  # termination through `libc`, the zsh/bash/fish handling, the Unix directory flush -- were
+  # never built by anything. A compile break in them is cheap to prevent here and expensive to
+  # find later, when someone is trying to make a macOS or Linux build work (#126).
+  #
+  # `check` and `clippy`, not `test`: running the suites off Windows needs platform backends
+  # that do not exist yet, and "it compiles" is the whole claim this job makes.
+  rust-unix:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      # The toolchain and its components come from rust-toolchain.toml.
+      - run: rustup toolchain install
+      # The GTK and WebKit development packages tauri links against on Linux. Without them the
+      # `-sys` crates' build scripts fail at pkg-config, long before any of Yavin's own code is
+      # looked at.
+      - name: Install the Linux webview dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
+      # A placeholder, not the real ripgrep: it exists only so that `build.rs`'s resource check
+      # passes. Nothing in this job runs it. Shipping the right binary per target is #126's
+      # work; a `build.rs` escape hatch would have been the wrong answer, because an
+      # environment variable that skips the check here would skip it for a release build too.
+      - name: Placeholder search binary for build.rs
+        run: |
+          mkdir -p src-tauri/resources/search
+          touch src-tauri/resources/search/rg.exe
+      - run: cargo check --workspace --locked
+        working-directory: src-tauri
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        working-directory: src-tauri
+
   registry:
     runs-on: ubuntu-latest
     steps:
@@ -224,7 +261,7 @@ jobs:
 
   release-gate:
     if: always()
-    needs: [version, typescript, ui, rust, registry, mutations, e2e-installer, installer]
+    needs: [version, typescript, ui, rust, rust-unix, registry, mutations, e2e-installer, installer]
     runs-on: ubuntu-latest
     steps:
       - name: Every required job passed
@@ -239,7 +276,7 @@ jobs:
             const release = process.env.REF.startsWith("refs/tags/v") || process.env.EVENT === "workflow_dispatch";
             const required = process.env.EVENT === "schedule"
               ? ["registry"]
-              : ["version", "typescript", "ui", "rust", "registry", ...(release ? ["mutations", "e2e-installer", "installer"] : [])];
+              : ["version", "typescript", "ui", "rust", "rust-unix", "registry", ...(release ? ["mutations", "e2e-installer", "installer"] : [])];
             const failed = required.filter((job) => needs[job]?.result !== "success");
             for (const job of required) console.log(`${job}: ${needs[job]?.result ?? "missing"}`);
             if (failed.length) { console.error(`required and not passed: ${failed.join(", ")}`); process.exit(1); }
