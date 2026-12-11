@@ -136,10 +136,10 @@ use ports::{list_listening_ports, stop_listening_process, stop_listening_process
 use session::{forget_workspace, read_session, save_workspace_session, Sessions};
 use terminal::{
     terminal_ack, terminal_close, terminal_close_all, terminal_kill, terminal_open,
-    terminal_resize, terminal_shells, terminal_stats, terminal_subscribe, terminal_unsubscribe,
-    terminal_write, Terminals,
+    terminal_resize, terminal_shells, terminal_subscribe, terminal_unsubscribe, terminal_write,
+    Terminals,
 };
-use test_runner::{cancel_test, cargo_test_executable, run_test, TestRuns};
+use test_runner::{cancel_test, run_test, TestRuns};
 use trust::{forget_trusted_folder, set_workspace_trust, trusted_folders, workspace_trust, Trust};
 use workbench::{cancel_search, search_captures, search_project, write_file_guarded};
 
@@ -1275,7 +1275,6 @@ pub fn run() {
             cancel_checker,
             run_test,
             cancel_test,
-            cargo_test_executable,
             list_listening_ports,
             stop_listening_process,
             stop_listening_process_tree,
@@ -1292,7 +1291,6 @@ pub fn run() {
             terminal_subscribe,
             terminal_unsubscribe,
             terminal_ack,
-            terminal_stats,
             lsp_servers,
             lsp_start,
             lsp_choose_program,
@@ -1330,12 +1328,6 @@ pub fn run() {
             ext_host_send,
             ext_host_stop,
             ext_host_stop_all,
-            process_capability::process_request_consent,
-            process_capability::process_revoke,
-            process_capability::process_grants,
-            c2_capability::c2_request_consent,
-            c2_capability::c2_revoke,
-            c2_capability::c2_grants,
             marketplace::marketplace_default_registry,
             marketplace::marketplace_get_text,
             marketplace::marketplace_index,

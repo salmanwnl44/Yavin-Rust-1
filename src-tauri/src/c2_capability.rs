@@ -19,13 +19,12 @@
 //! reviewed profile and the human approvals in `PROCESS_CAPABILITY_DESIGN.md` §24 are in place.
 
 use crate::extension_permissions::Denial;
-use crate::extension_service::{ExtensionService, HostCopy};
+use crate::extension_service::HostCopy;
 use ide_workspace::c2::{C2Authority, LaunchIdentity};
-use ide_workspace::grants::{Approver, DialogApprover, Grant, Scope};
+use ide_workspace::grants::{Approver, Grant, Scope};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::Path;
-use tauri::{AppHandle, Manager, State};
 
 /// The launch identity a C2 grant binds to, built **only** from the native loaded copy: its id,
 /// version and package hash. Never anything a request supplies.
@@ -54,6 +53,9 @@ pub struct C2GrantView {
     pub profile_id: String,
 }
 
+/// No command calls this since WS-12.1 unregistered the consent commands: the layer stays,
+/// tested, and #30 restores its callers with the first production profile.
+#[allow(dead_code)]
 fn views_of(grants: Vec<Grant>) -> Vec<C2GrantView> {
     grants
         .into_iter()
@@ -69,6 +71,9 @@ fn views_of(grants: Vec<Grant>) -> Vec<C2GrantView> {
 
 /// Records consent for the loaded copy to run `profile` over the **native** workspace. Refuses with
 /// a structured error if there is no open workspace (a C2 server must read a specific one).
+/// No command calls this since WS-12.1 unregistered the consent commands: the layer stays,
+/// tested, and #30 restores its callers with the first production profile.
+#[allow(dead_code)]
 fn do_request_consent(
     authority: &C2Authority,
     copy: &HostCopy,
@@ -83,6 +88,9 @@ fn do_request_consent(
 
 /// Revokes a C2 grant, but only after verifying it exists as a C2 grant in the native authority
 /// (an unknown or non-C2 id is refused -- the renderer cannot revoke by guessing an id).
+/// No command calls this since WS-12.1 unregistered the consent commands: the layer stays,
+/// tested, and #30 restores its callers with the first production profile.
+#[allow(dead_code)]
 fn do_revoke(authority: &C2Authority, grant_id: u64) -> Result<(), String> {
     let is_c2 = authority
         .grants()
@@ -127,52 +135,6 @@ pub fn call_server(
         Ok(resp) => Ok(json!({ "data": resp.data, "error": resp.error })),
         Err(e) => Err(Denial::new(e.code, e.message)),
     }
-}
-
-/// The workspace Yavin has open now, read from the native manager (never from a request).
-fn open_workspace(app: &AppHandle) -> Option<String> {
-    let state = app.state::<crate::Workspace>();
-    let open = state.0.lock().ok()?;
-    open.as_ref()
-        .map(|manager| manager.root().display().to_string())
-}
-
-/// EXT-33 E5: the window asks the user to allow a contained server to read the workspace. The
-/// window only triggers this; identity is the loaded copy's, the workspace is Yavin's open one, and
-/// the decision is the native dialog's -- so an extension cannot approve itself and the renderer
-/// cannot forge approval, name a program, choose a SID or pick a workspace.
-#[tauri::command]
-pub async fn c2_request_consent(
-    app: AppHandle,
-    authority: State<'_, C2Authority>,
-    service: State<'_, ExtensionService>,
-    id: String,
-    profile: String,
-) -> Result<(), String> {
-    // `id` is only a lookup key: the actual installed copy is resolved natively and must be loaded.
-    let copy = service.host_copy(&id)?;
-    let workspace = open_workspace(&app);
-    do_request_consent(
-        &authority,
-        &copy,
-        workspace.as_deref(),
-        &profile,
-        &DialogApprover,
-    )
-}
-
-/// EXT-33 E5: the window revokes a C2 grant. The grant is selected by id and verified to exist as a
-/// C2 grant natively; revocation ends the server, removes the workspace ACE and verifies cleanup
-/// (returning an error if it cannot be verified -- never a silent success).
-#[tauri::command]
-pub async fn c2_revoke(authority: State<'_, C2Authority>, grant_id: u64) -> Result<(), String> {
-    do_revoke(&authority, grant_id)
-}
-
-/// EXT-33 E5: the C2 grants in force, for a management view (minimal display fields only).
-#[tauri::command]
-pub async fn c2_grants(authority: State<'_, C2Authority>) -> Result<Vec<C2GrantView>, String> {
-    Ok(views_of(authority.grants().grants()?))
 }
 
 #[cfg(all(test, windows, feature = "c2-test-profiles"))]

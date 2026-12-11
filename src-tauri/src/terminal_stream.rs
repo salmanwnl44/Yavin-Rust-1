@@ -231,6 +231,7 @@ impl State {
 /// What a stream is doing, for development and tests. Never terminal content.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[allow(dead_code)] // Read by this module's tests and by `terminal::stats`, both test-only.
 pub struct StreamStats {
     pub generation: Generation,
     /// Output held for subscribers: pending plus sealed and not yet sent to all.
@@ -569,6 +570,7 @@ impl OutputStream {
         Ok(())
     }
 
+    #[allow(dead_code)] // Its callers are tests: no command reports stream statistics (WS-12.1).
     pub fn stats(&self) -> StreamStats {
         let state = self.lock();
         StreamStats {
