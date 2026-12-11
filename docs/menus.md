@@ -6,6 +6,10 @@ Every command the menu bar shows, read from the registry in `src/App.tsx`. The c
 offers the same commands (bar the few it is told to leave out), and an extension may contribute
 more at runtime, which a generated document cannot know about.
 
+A command marked *only when … is on* is registered behind a flag, so a default build does not
+show it at all -- it is absent from the menus, the palette and the shortcuts rather than
+present and inert.
+
 Shortcuts are written for Windows: `Ctrl` here is `⌘` on macOS.
 
 ## File
@@ -78,7 +82,7 @@ Shortcuts are written for Windows: `Ctrl` here is `⌘` on macOS.
 | Command Palette… | `Ctrl+Shift+p` | `view.commands` |
 | Primary Sidebar | `Ctrl+b` | `view.sidebar` |
 | Bottom Panel | — | `view.panel` |
-| AI Assistant Panel | — | `view.ai` |
+| AI Assistant Panel (only when `showAI` is on) | — | `view.ai` |
 | Word Wrap | `Alt+z` | `view.wrap` |
 | Toggle Markdown Preview | `Ctrl+Shift+v` | `view.markdownPreview` |
 | Open Markdown Preview to the Side | — | `view.markdownPreviewSide` |

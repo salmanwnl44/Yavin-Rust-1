@@ -41,6 +41,32 @@ export function readMenuNames(source) {
 }
 
 /**
+ * The flag a command is registered behind, or null when it is always there.
+ *
+ * A command inside `...(flag ? [...] : [])` exists only when that flag is on, and a document that
+ * lists it unqualified overstates the product -- which is the fault this file exists to prevent.
+ * The AI panel command is the one today, behind an off-by-default flag (#16), so the menu bar does
+ * not show it and neither should the reference.
+ *
+ * Each conditional spread's real extent is found by counting parentheses from its own `(`, rather
+ * than by guessing at line shapes: a command is behind the flag when its literal starts inside
+ * that extent.
+ */
+export function guardOf(source, at) {
+  for (const found of source.matchAll(/\n\s*\.\.\.\(\s*([A-Za-z$_][\w$.]*)\s*\?/g)) {
+    const from = source.indexOf("(", found.index);
+    let depth = 0;
+    let to = from;
+    for (; to < source.length; to++) {
+      if (source[to] === "(") depth++;
+      else if (source[to] === ")" && --depth === 0) break;
+    }
+    if (at > from && at < to) return found[1];
+  }
+  return null;
+}
+
+/**
  * Every command the window registers, in registry order.
  *
  * Reads each object literal that has a `menu:` field, taking the string fields beside it. A
@@ -77,10 +103,12 @@ export function readCommands(source) {
     const at = source.slice(0, found.index).split("\n").length + 1;
     if (!id) throw new Error(`the command in the \`${menu}\` menu at App.tsx:${at} has no id`);
     if (!label) throw new Error(`\`${id}\` (App.tsx:${at}) has no label a menu could show`);
+    const flag = guardOf(source, open);
     commands.push({
       id,
       menu,
       label,
+      flag,
       shortcut: field(body, "shortcut"),
       // A command the palette does not list is still in its menu; one behind a preview flag is
       // marked, because the document would otherwise promise something a build may not show.
@@ -161,7 +189,10 @@ export function shortcutText(shortcut) {
 export function render(menuNames, commands) {
   const escape = (text) => text.replace(/\|/g, "\\|");
   const row = (command) => {
-    const label = escape(command.label) + (command.preview ? " (preview)" : "");
+    const label =
+      escape(command.label) +
+      (command.preview ? " (preview)" : "") +
+      (command.flag ? ` (only when \`${command.flag}\` is on)` : "");
     const shortcut = shortcutText(command.shortcut);
     return `| ${label} | ${shortcut ? `\`${shortcut}\`` : "—"} | \`${command.id}\` |`;
   };
@@ -173,6 +204,10 @@ export function render(menuNames, commands) {
     "Every command the menu bar shows, read from the registry in `src/App.tsx`. The command palette",
     "offers the same commands (bar the few it is told to leave out), and an extension may contribute",
     "more at runtime, which a generated document cannot know about.",
+    "",
+    "A command marked *only when … is on* is registered behind a flag, so a default build does not",
+    "show it at all -- it is absent from the menus, the palette and the shortcuts rather than",
+    "present and inert.",
     "",
     "Shortcuts are written for Windows: `Ctrl` here is `⌘` on macOS.",
     "",
