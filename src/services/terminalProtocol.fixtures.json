@@ -320,11 +320,6 @@
       "message": "This view stopped taking the terminal's output and was detached."
     },
     {
-      "wire": "TransportFailed: The terminal's output could not be delivered to this view.",
-      "code": "TransportFailed",
-      "message": "The terminal's output could not be delivered to this view."
-    },
-    {
       "wire": "SessionEnded: That terminal has ended.",
       "code": "SessionEnded",
       "message": "That terminal has ended."
