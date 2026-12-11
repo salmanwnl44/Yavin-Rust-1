@@ -139,6 +139,13 @@ export function vscodeWorld() {
     closed: [] as string[],
   };
   const webviewWarnings: string[] = [];
+  // A clock the test moves itself, for the webview store's rate limits. Frozen unless a test
+  // advances it, so a burst is one burst however long the machine takes to dispatch it.
+  let webviewNow = 1_700_000_000_000;
+  const webviewClock = {
+    now: () => webviewNow,
+    advance: (ms: number) => void (webviewNow += ms),
+  };
   const webviews = createWebviewStore(
     {
       open: async (request) => {
@@ -149,7 +156,7 @@ export function vscodeWorld() {
       close: async (token) => void webviewNative.closed.push(token),
     },
     (text) => webviewWarnings.push(text),
-    { readyGraceMs: 10 },
+    { readyGraceMs: 10, now: webviewClock.now },
   );
   const fileListeners = new Set<(changes: readonly FileChange[]) => void>();
   const selectionListeners = new Set<(change: SelectionChange) => void>();
@@ -352,6 +359,7 @@ export function vscodeWorld() {
     webviews,
     webviewNative,
     webviewWarnings,
+    webviewClock,
     sentEvents,
     finds,
     found,
