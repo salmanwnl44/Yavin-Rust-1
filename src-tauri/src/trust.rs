@@ -159,6 +159,18 @@ pub struct TrustState {
 ///
 /// Two windows that build one each still share the lock and the generation counter, which live
 /// beside the file, so there is nothing to coordinate here.
+/// Looks for another window's write to trusted folders, and reads them again if there was one
+/// (WS-6.4). True when something new was taken on.
+///
+/// Built on the lazy accessor below, so a window that has not yet had reason to touch the file
+/// starts watching it as soon as the supervisor's first tick builds it -- and a window whose
+/// config folder cannot be found does not keep trying every two seconds for ever, because
+/// that is what `OnceLock` already decides.
+pub fn written_elsewhere(app: &AppHandle) -> bool {
+    let state = app.state::<Trust>();
+    store(app, &state).is_ok_and(|store| store.reload_if_written_elsewhere())
+}
+
 fn store<'a>(
     app: &AppHandle,
     trust: &'a State<'_, Trust>,

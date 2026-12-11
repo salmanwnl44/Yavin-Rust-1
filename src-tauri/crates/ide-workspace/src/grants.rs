@@ -369,6 +369,16 @@ pub struct GrantAuthority {
 }
 
 impl GrantAuthority {
+    /// Reads the grants again if another window has written since this authority last looked,
+    /// and says whether it took anything on. For the change supervisor's tick (WS-6.4).
+    ///
+    /// Every read here already re-reads when the count has moved, so this buys timeliness and
+    /// nothing else: it is what lets a window that is only sitting there find out that another
+    /// window revoked something, rather than finding out the next time it is asked.
+    pub fn reload_if_written_elsewhere(&self) -> bool {
+        self.grants.reload_if_written_elsewhere()
+    }
+
     /// An authority persisting to `file` (in the app's config folder). Grants are read on first
     /// use; an unreadable or corrupt store yields no grants (fail closed).
     pub fn new(file: PathBuf) -> GrantAuthority {

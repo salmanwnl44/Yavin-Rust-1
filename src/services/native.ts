@@ -888,6 +888,53 @@ function onNativeEvent<T>(
 export const onResourceChanges = (handler: (batch: ResourceChangeBatch) => void) =>
   onNativeEvent("resource-changes", asResourceChangeBatch, handler);
 
+/**
+ * Which shared store another Yavin window has written (WS-6.4).
+ *
+ * Every window is its own process, and these files are shared between them. A window that reads
+ * one is never stale -- the native side re-reads under the lock when the count beside the file
+ * has moved -- but a window that is only sitting there has no reason to read, so what it is
+ * showing is whatever it last had reason to ask for. This is the reason.
+ */
+export type SharedStore = "session" | "trust" | "grants";
+
+const SHARED_STORES: readonly string[] = ["session", "trust", "grants"];
+
+export const asSharedStoreChange = (payload: unknown): SharedStore | null => {
+  const store = (payload as { store?: unknown } | null)?.store;
+  // An unknown name is ignored rather than passed on: a newer native side may watch a store
+  // this renderer knows nothing about, and the answer to being told about it is to do nothing.
+  return typeof store === "string" && SHARED_STORES.includes(store) ? (store as SharedStore) : null;
+};
+
+/** Another window has written a store this one is showing; what it holds must be read again. */
+export const onSharedStoreChanged = (handler: (store: SharedStore) => void) =>
+  onNativeEvent("shared-store-changed", asSharedStoreChange, handler);
+
+/**
+ * Re-reads something when another window writes `store`, and hands the result on.
+ *
+ * The event carries no contents, only a name, so the refresh is a read through the commands
+ * this renderer already uses. Sending the contents in the event would be a second way of saying
+ * the same thing, and the two could disagree -- the read cannot, because it is the same read
+ * that produced what is on screen now.
+ *
+ * `subscribe` is a parameter so this can be tested without a native side; nothing else passes
+ * it. A read that fails leaves what is shown as it was: the next event, or the next thing the
+ * person does, asks again, and nothing is worse off for one refresh not having happened.
+ */
+export function refreshWhenWritten<T>(
+  store: SharedStore,
+  read: () => Promise<T>,
+  refreshed: (value: T) => void,
+  subscribe: (handler: (store: SharedStore) => void) => () => void = onSharedStoreChanged,
+): () => void {
+  return subscribe((written) => {
+    if (written !== store) return;
+    void read().then(refreshed, () => {});
+  });
+}
+
 /** The watcher starting, or failing to keep watching. */
 export const onWatcherStatus = (handler: (status: WatcherStatus) => void) =>
   onNativeEvent("watcher-status", asWatcherStatus, handler);

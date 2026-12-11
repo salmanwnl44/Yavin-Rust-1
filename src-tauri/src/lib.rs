@@ -78,6 +78,7 @@ mod ports;
 mod process_capability;
 mod registry_trust;
 mod session;
+mod store_events;
 mod terminal;
 mod terminal_shell;
 mod terminal_stream;
@@ -1105,6 +1106,11 @@ pub fn run() {
             }
         })
         .on_window_event(|window, event| {
+            // WS-6.4: focus is when a person looks at what this window is showing, so it is
+            // when being a tick behind would be seen. The tick carries the rest of the time.
+            if let tauri::WindowEvent::Focused(true) = event {
+                store_events::look_now(window.app_handle());
+            }
             if let tauri::WindowEvent::Destroyed = event {
                 window
                     .state::<ExtHostSessions>()
@@ -1115,6 +1121,7 @@ pub fn run() {
             }
         })
         .manage(ExtensionService::default())
+        .manage(store_events::Stores::default())
         .manage(extension_webviews::Webviews::default())
         .manage(Recovery::default())
         .manage(LocalGit::default())
@@ -1122,6 +1129,9 @@ pub fn run() {
             recover_at_startup(app.handle());
             // The window's focus as the OS says it (EXT-27), followed from the UI thread.
             window_focus::follow(app.handle());
+            // WS-6.4: what another window may write under this window's feet, and the tick that
+            // notices. Registered here because this is where the state it reaches through is.
+            store_events::watch_the_shared_stores(app.handle());
             // The extension inventory (EXT-02): Yavin's extensions folder, and in development
             // builds the repository's samples.
             if let Ok((root, development)) = extension_service::paths_of(app.handle()) {

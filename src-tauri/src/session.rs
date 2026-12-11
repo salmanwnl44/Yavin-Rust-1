@@ -336,6 +336,18 @@ fn why(error: StoreError) -> String {
 
 /// The shared store over the session file, built on first use: the app config directory is
 /// not known until there is an `AppHandle`.
+/// Looks for another window's write to session, and reads them again if there was one
+/// (WS-6.4). True when something new was taken on.
+///
+/// Built on the lazy accessor below, so a window that has not yet had reason to touch the file
+/// starts watching it as soon as the supervisor's first tick builds it -- and a window whose
+/// config folder cannot be found does not keep trying every two seconds for ever, because
+/// that is what `OnceLock` already decides.
+pub fn written_elsewhere(app: &AppHandle) -> bool {
+    let state = app.state::<Sessions>();
+    store(app, &state).is_ok_and(|store| store.reload_if_written_elsewhere())
+}
+
 fn store<'a>(
     app: &AppHandle,
     sessions: &'a State<'_, Sessions>,

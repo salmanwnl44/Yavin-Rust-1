@@ -81,7 +81,7 @@ import {
 } from "./services/documents";
 import type { DocumentIO, DocumentService, TextDocument } from "./services/documents";
 import { languageLabel } from "./services/language";
-import { native, onResourceChanges, onWatcherStatus } from "./services/native";
+import { native, onResourceChanges, onWatcherStatus, refreshWhenWritten } from "./services/native";
 import { createWatchTracker } from "./services/resourceEvents";
 import {
   asRecoveryHealth,
@@ -1152,6 +1152,20 @@ export default function App() {
   useEffect(() => () => extensionPrompts.cancelAll(), [extensionPrompts]);
   /** The language servers (set once they exist, below); the watcher tells them about files. */
   const lspRef = useRef<ReturnType<typeof createLspManager> | null>(null);
+  // WS-6.4: another Yavin window is another process over the same files. When one writes the
+  // recent list or a trust decision, this window is told which store moved and reads it again,
+  // so the list and the badge are what is actually on disk rather than what they were when
+  // this window last had reason to ask. (`grants` is watched natively too, and nothing here
+  // shows them yet, so there is nothing to refresh for it.)
+  useEffect(() => {
+    const stopSession = refreshWhenWritten("session", readSession, rememberSession);
+    const stopTrust = refreshWhenWritten("trust", readTrust, setTrust);
+    return () => {
+      stopSession();
+      stopTrust();
+    };
+  }, [rememberSession]);
+
   useEffect(() => {
     const log = createOutputChannel("Workspace");
     const stopChanges = onResourceChanges((batch) => {
