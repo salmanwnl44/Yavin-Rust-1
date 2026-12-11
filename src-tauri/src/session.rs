@@ -26,6 +26,14 @@ use tauri::{AppHandle, Manager, State};
 const MAX_FOLDERS: usize = 15;
 /// Editor tabs remembered per folder. Beyond this, reopening costs more than it restores.
 const MAX_FILES: usize = 50;
+/// Tabs for documents never saved anywhere, remembered per folder (ED-1.2). A cap of its own,
+/// so scratch buffers cannot crowd out the files; fewer than the files, because each also
+/// costs a record in the backup store that holds its text.
+const MAX_UNTITLED: usize = 20;
+/// The longest name an untitled tab may carry, and the longest a view mode may be. Both are
+/// drawn or compared as short words; anything longer is a hand-edited file, not a session.
+const MAX_TAB_NAME: usize = 255;
+const MAX_VIEW_MODE: usize = 32;
 /// Unfolded directories remembered per folder, so one enormous tree cannot bloat the file.
 const MAX_EXPANDED: usize = 500;
 /// Explorer entries remembered as selected per folder.
@@ -48,6 +56,25 @@ pub struct FileView {
     pub scroll_left: f64,
 }
 
+/// An editor tab for a document that was never saved anywhere (ED-1.2): the key the UI had
+/// for it and the name its tab showed, and nothing else. The text is the backup store's
+/// (`backups.rs`), which pairs with this entry by `key`; the session file holds no content.
+#[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct UntitledTab {
+    pub key: String,
+    pub name: String,
+}
+
+/// How one Markdown document was being shown (ED-1.2). `file` is the tab's key: a file's path,
+/// or an untitled document's key. Which modes exist is the UI's vocabulary, not this module's.
+#[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct MarkdownView {
+    pub file: String,
+    pub mode: String,
+}
+
 /// The side bar and panel around the editor (IDE-06). Visibility and which view only -- never
 /// what a view holds (a terminal's output, a debug session, a task's run).
 #[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
@@ -68,7 +95,7 @@ pub struct WorkspaceSession {
     pub workspace_id: Option<String>,
     /// Open editor tabs, in tab order.
     pub files: Vec<String>,
-    /// The tab that was in front, if any of `files` was.
+    /// The tab that was in front: one of `files`, or one of `untitled`'s keys.
     pub active: Option<String>,
     /// Directories the explorer had unfolded.
     pub expanded: Vec<String>,
@@ -89,22 +116,46 @@ pub struct WorkspaceSession {
     /// The side bar and panel (IDE-06).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub layout: Option<WindowLayout>,
+    /// Tabs for documents never saved anywhere, in tab order (ED-1.2).
+    pub untitled: Vec<UntitledTab>,
+    /// How each Markdown document was shown (ED-1.2), one per open tab at most.
+    pub markdown: Vec<MarkdownView>,
+    /// Read-only files the user chose to edit anyway (ED-1.2), by tab key.
+    pub edit_anyway: Vec<String>,
 }
 
 impl WorkspaceSession {
-    /// Within the caps, and consistent: an active tab or a view of a file that is not open is
-    /// not kept, so the UI never has to defend against restoring what it cannot show.
+    /// Within the caps, and consistent: an active tab, a view, a Markdown mode or an
+    /// Edit-Anyway choice for a tab that is not open is not kept, so the UI never has to
+    /// defend against restoring what it cannot show.
     fn bound(&mut self) {
         self.files.truncate(MAX_FILES);
+        self.untitled.truncate(MAX_UNTITLED);
         self.expanded.truncate(MAX_EXPANDED);
         self.selected.truncate(MAX_SELECTED);
+        // Trimmed before anything is matched against them: a hand-edited file could otherwise
+        // make the scans below as long as it liked.
+        self.markdown.truncate(MAX_FILES + MAX_UNTITLED);
+        self.edit_anyway.truncate(MAX_FILES);
+        // An untitled tab with no key is no tab, and one key is one tab (ED-1.2).
+        let mut keys: Vec<String> = Vec::new();
+        self.untitled.retain(|tab| {
+            let keep =
+                !tab.key.is_empty() && tab.name.len() <= MAX_TAB_NAME && !keys.contains(&tab.key);
+            if keep {
+                keys.push(tab.key.clone());
+            }
+            keep
+        });
+        let files = self.files.clone();
+        // Every tab that is kept, by the key the UI will know it by.
+        let open: Vec<String> = files.iter().chain(keys.iter()).cloned().collect();
         if let Some(active) = &self.active {
-            if !self.files.iter().any(|file| file == active) {
+            if !open.iter().any(|one| one == active) {
                 self.active = None;
             }
         }
         let mut seen = Vec::new();
-        let files = &self.files;
         self.views.retain(|view| {
             let keep = files.contains(&view.file)
                 && view.line >= 1
@@ -112,6 +163,26 @@ impl WorkspaceSession {
                 && !seen.contains(&view.file);
             if keep {
                 seen.push(view.file.clone());
+            }
+            keep
+        });
+        let mut shown = Vec::new();
+        self.markdown.retain(|view| {
+            let keep = open.contains(&view.file)
+                && !view.mode.is_empty()
+                && view.mode.len() <= MAX_VIEW_MODE
+                && !shown.contains(&view.file);
+            if keep {
+                shown.push(view.file.clone());
+            }
+            keep
+        });
+        // Read-only is a property of a file on disk, so only a file can have been unlocked.
+        let mut unlocked = Vec::new();
+        self.edit_anyway.retain(|file| {
+            let keep = files.contains(file) && !unlocked.contains(file);
+            if keep {
+                unlocked.push(file.clone());
             }
             keep
         });
@@ -812,6 +883,140 @@ mod tests {
         assert_eq!(state.workspace_id, None);
         assert!(state.views.is_empty());
         assert_eq!(state.layout, None);
+        // ED-1.2's fields are absent too, and absent reads as none of them rather than failing.
+        assert!(state.untitled.is_empty());
+        assert!(state.markdown.is_empty());
+        assert!(state.edit_anyway.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // --- ED-1.2: untitled tabs, Markdown modes and Edit Anyway -------------------------------
+
+    fn untitled(key: &str, name: &str) -> UntitledTab {
+        UntitledTab {
+            key: key.to_string(),
+            name: name.to_string(),
+        }
+    }
+
+    #[test]
+    fn untitled_tabs_markdown_modes_and_edit_anyway_come_back_after_a_restart() {
+        let dir = temp("untitled");
+        let mut store = store_at(&dir);
+        let mut state = workspace("/work/a", &["/work/a/r.md", "/work/a/x.py"]);
+        state.untitled = vec![
+            untitled("untitled:2", "Untitled-2"),
+            untitled("untitled:1", "notes"),
+        ];
+        state.active = Some("untitled:2".into());
+        state.markdown = vec![MarkdownView {
+            file: "/work/a/r.md".into(),
+            mode: "preview".into(),
+        }];
+        state.edit_anyway = vec!["/work/a/x.py".into()];
+        store.session.remember(state.clone());
+        store.save().unwrap();
+
+        let back = store_at(&dir);
+        // Written whole and read whole: the tab in front was an untitled one, which before
+        // ED-1.2 the writer itself would have cleared for not being one of `files`.
+        assert_eq!(back.session.workspaces, vec![state]);
+        // And nothing of what was typed into them is in the file: that is the backup store's.
+        let text = fs::read_to_string(dir.join("session.json")).unwrap();
+        assert!(!text.contains("text"), "{text}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_untitled_tab_without_a_key_or_repeated_is_not_a_tab() {
+        let mut session = Session::default();
+        let mut state = workspace("/work/a", &["/work/a/x.py"]);
+        state.untitled = vec![
+            untitled("untitled:1", "Untitled-1"),
+            untitled("", "no key at all"),
+            untitled("untitled:1", "the same key again"),
+            untitled("untitled:2", &"n".repeat(MAX_TAB_NAME + 1)),
+        ];
+        session.remember(state);
+        assert_eq!(
+            session.workspaces[0].untitled,
+            vec![untitled("untitled:1", "Untitled-1")]
+        );
+    }
+
+    #[test]
+    fn a_mode_or_an_unlocked_file_for_a_tab_that_is_not_open_is_not_kept() {
+        let mut session = Session::default();
+        let mut state = workspace("/work/a", &["/work/a/r.md"]);
+        state.untitled = vec![untitled("untitled:1", "Untitled-1")];
+        state.markdown = vec![
+            MarkdownView {
+                file: "/work/a/r.md".into(),
+                mode: "preview".into(),
+            },
+            MarkdownView {
+                file: "untitled:1".into(),
+                mode: "split".into(),
+            },
+            // Closed since, said twice, and a mode long enough to be prose.
+            MarkdownView {
+                file: "/work/a/closed.md".into(),
+                mode: "preview".into(),
+            },
+            MarkdownView {
+                file: "/work/a/r.md".into(),
+                mode: "edit".into(),
+            },
+            MarkdownView {
+                file: "untitled:1".into(),
+                mode: "m".repeat(MAX_VIEW_MODE + 1),
+            },
+        ];
+        // Read-only is a property of a file on disk, so only a file can have been unlocked.
+        state.edit_anyway = vec![
+            "/work/a/r.md".into(),
+            "/work/a/r.md".into(),
+            "/work/a/closed.md".into(),
+            "untitled:1".into(),
+        ];
+        session.remember(state);
+        let kept = &session.workspaces[0];
+        assert_eq!(
+            kept.markdown
+                .iter()
+                .map(|view| (view.file.as_str(), view.mode.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("/work/a/r.md", "preview"), ("untitled:1", "split")]
+        );
+        assert_eq!(kept.edit_anyway, vec!["/work/a/r.md".to_string()]);
+    }
+
+    #[test]
+    fn untitled_tabs_are_capped_on_their_own_so_the_files_cannot_crowd_them_out() {
+        let dir = temp("untitled-caps");
+        let session = Session {
+            folders: vec!["/work/a".into()],
+            workspaces: vec![WorkspaceSession {
+                folder: "/work/a".into(),
+                files: (0..MAX_FILES + 20)
+                    .map(|n| format!("/work/{n}.ts"))
+                    .collect(),
+                untitled: (0..MAX_UNTITLED + 10)
+                    .map(|n| untitled(&format!("untitled:{n}"), &format!("Untitled-{n}")))
+                    .collect(),
+                ..Default::default()
+            }],
+        };
+        fs::write(
+            dir.join("session.json"),
+            serde_json::to_string(&session).unwrap(),
+        )
+        .unwrap();
+
+        let store = store_at(&dir);
+        let state = store.session.workspace("/work/a").unwrap();
+        assert_eq!(state.files.len(), MAX_FILES);
+        assert_eq!(state.untitled.len(), MAX_UNTITLED);
         let _ = fs::remove_dir_all(&dir);
     }
 

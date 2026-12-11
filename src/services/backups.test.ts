@@ -183,3 +183,48 @@ test("a backup that cannot be written is reported, never thrown at the editor", 
   assert.equal(documents.get("/work/a.ts")?.dirty, false);
   keeper.stop();
 });
+
+test("ED-1.2 a tab the session already put back takes the text, rather than a second tab", async () => {
+  const first = harness();
+  const note = first.documents.createUntitled({ name: "Untitled-1" });
+  first.documents.edit(note.key, "a thought");
+  await first.keeper.flush();
+  first.keeper.stop();
+
+  // The window comes back. The session knows an untitled tab called Untitled-1 was open and
+  // puts it back first (`restoreTabs`), numbering it afresh; the backup has to find that tab.
+  const documents = createDocumentService(fakeDisk().io);
+  const placeholder = documents.createUntitled({ name: "Untitled-1" });
+  const keeper = createBackupKeeper(documents, first.store.io, { workspace: () => "/work" });
+  const brought = await keeper.restore({
+    adopt: (record) => (record.key === note.key ? placeholder : null),
+  });
+
+  assert.equal(brought.length, 1);
+  assert.equal(brought[0]!.document.id, placeholder.id, "the session's tab, not a new one");
+  assert.equal(brought[0]!.document.text, "a thought");
+  assert.equal(
+    documents.all().filter((one) => one.source.kind === "untitled").length,
+    1,
+    "one document, so the window shows one tab",
+  );
+  keeper.stop();
+});
+
+test("ED-1.2 a record with no tab waiting still makes its own document", async () => {
+  const first = harness();
+  const note = first.documents.createUntitled({ name: "Untitled-1" });
+  first.documents.edit(note.key, "a thought");
+  await first.keeper.flush();
+  first.keeper.stop();
+
+  // A window with no session of its own -- the fallback workspace, or a first run after a
+  // crash -- offers nothing to adopt, and the text must still come back.
+  const documents = createDocumentService(fakeDisk().io);
+  const keeper = createBackupKeeper(documents, first.store.io, { workspace: () => "/work" });
+  const brought = await keeper.restore({ adopt: () => null });
+  assert.equal(brought.length, 1);
+  assert.equal(brought[0]!.document.text, "a thought");
+  assert.equal(brought[0]!.document.name, "Untitled-1");
+  keeper.stop();
+});

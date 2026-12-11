@@ -35,8 +35,14 @@ const loadCodeEditor = () => import("./CodeEditor");
 /** The Markdown preview, with the editor's chunk: it colours code with the editor's theme. */
 const MarkdownPreview = lazy(() => import("./MarkdownPreview"));
 
-/** How a Markdown document is shown: its editor, its preview, or both side by side. */
-export type MarkdownMode = "edit" | "preview" | "split";
+/**
+ * How a Markdown document is shown: its editor, its preview, or both side by side.
+ *
+ * The list is exported because the session writes a mode to a file the user may edit by hand
+ * (ED-1.2): what comes back is a string until it is found here.
+ */
+export const MARKDOWN_MODES = ["edit", "preview", "split"] as const;
+export type MarkdownMode = (typeof MARKDOWN_MODES)[number];
 
 /** A line above the editor about the document's state, with what can be done about it. */
 export interface DocumentNotice {

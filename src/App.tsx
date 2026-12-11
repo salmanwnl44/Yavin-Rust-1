@@ -35,7 +35,7 @@ import { TitleBar } from "./components/layout/TitleBar";
 import { ActivityBar } from "./components/layout/ActivityBar";
 import { LocalHistoryPanel } from "./components/localgit/LocalHistoryPanel"; // LG-08
 import { Sidebar } from "./components/layout/Sidebar";
-import { EditorArea } from "./components/layout/EditorArea";
+import { EditorArea, MARKDOWN_MODES } from "./components/layout/EditorArea";
 const TerminalPanel = lazy(() =>
   import("./components/layout/TerminalPanel").then((module) => ({
     default: module.TerminalPanel,
@@ -409,6 +409,15 @@ export default function App() {
     base: () => (explorerProviderRef.current?.projection() ? rootPath() : null),
   });
   const documents = documentsRef.current;
+  /**
+   * The untitled tabs the session put back for a folder, by the key it recorded (ED-1.2): how
+   * a backup record finds the tab waiting for its text. Held with the folder it belongs to, so
+   * a folder opened afterwards with no session of its own cannot adopt the previous one's tabs.
+   */
+  const restoredUntitled = useRef<{ folder: string; keys: ReadonlyMap<string, string> }>({
+    folder: "",
+    keys: new Map(),
+  });
   // Hot exit (ED-1): what is typed and not saved is kept outside the file, a second behind,
   // and offered back when the folder is opened again.
   const backupsRef = useRef<BackupKeeper>(undefined);
@@ -761,7 +770,18 @@ export default function App() {
     restoredFor.current = folder;
     const revision = workspaceRevision.current;
     void (async () => {
-      const brought = await backups.restore().catch(() => []);
+      // The session's untitled tabs (ED-1.2) are already open: a record matching one of them
+      // fills in the text it lost rather than opening a second tab for the same document.
+      const waiting = restoredUntitled.current;
+      const mine = waiting.folder === folderKey(folder) ? waiting.keys : null;
+      const brought = await backups
+        .restore({
+          adopt: (record) => {
+            const key = mine?.get(record.key);
+            return key ? (documents.get(key) ?? null) : null;
+          },
+        })
+        .catch(() => []);
       if (!brought.length || revision !== workspaceRevision.current) return;
       const tabsFor = brought.map((one) => ({
         id: one.document.key,
@@ -772,9 +792,13 @@ export default function App() {
         ...previous,
         ...tabsFor.filter((tab) => !previous.some((existing) => existing.id === tab.id)),
       ]);
-      setActiveTabId(tabsFor[0]!.id);
+      // The tab in front is the session's choice where it made one; a rescued document only
+      // takes the front when nothing else has, so the window is not left on the welcome page.
+      setActiveTabId((previous) =>
+        previous && previous !== "welcome" ? previous : tabsFor[0]!.id,
+      );
     })();
-  }, [backups, started, workspacePath]);
+  }, [backups, documents, started, workspacePath]);
 
   const restoreTabs = useCallback(
     async (state: WorkspaceSession, live: () => boolean = () => true) => {
@@ -801,27 +825,70 @@ export default function App() {
       };
       const opened: OpenTab[] = [];
       const seen = new Set<string>();
+      /** The document behind each reopened tab: what state kept by document id is keyed by. */
+      const byTab = new Map<string, TextDocument>();
       for (const doc of read) {
         if (!doc || seen.has(identity(doc.key))) continue;
         seen.add(identity(doc.key));
         opened.push({ id: doc.key, path: doc.key, name: doc.name });
+        byTab.set(doc.key, doc);
       }
-      if (!opened.length) return;
       // Where the editor was in each file: given to EditorViews, from which the editor restores
       // a document's view when it shows it. The session never touches the editor itself.
       for (const view of state.views ?? []) {
         const doc = opened.find((tab) => identity(tab.path) === identity(view.file));
         if (doc && !views.has(doc.id)) views.setViewState(doc.id, viewStateOf(view));
       }
+      const files = opened.length;
+      // Untitled tabs (ED-1.2): the session remembers that they were open, their names and
+      // their order, and puts the tabs back. The characters are the backup store's and arrive
+      // just after, matched to the key recorded here -- a fresh document service numbers its
+      // untitled documents afresh, so that key is only a name for the pairing.
+      const untitledKeys = new Map<string, string>();
+      for (const tab of state.untitled ?? []) {
+        const doc = documents.createUntitled({ name: tab.name });
+        untitledKeys.set(tab.key, doc.key);
+        opened.push({ id: doc.key, path: doc.key, name: doc.name });
+        byTab.set(doc.key, doc);
+      }
+      restoredUntitled.current = { folder: folderKey(state.folder), keys: untitledKeys };
+      if (!opened.length) return;
       setTabs((previous) => [
         ...previous,
         ...opened.filter((tab) => !previous.some((existing) => existing.path === tab.path)),
       ]);
-      setRecentFiles(opened.map((tab) => ({ name: tab.name, path: tab.path })).reverse());
-      const active = state.active
-        ? opened.find((tab) => identity(tab.path) === identity(state.active!))
-        : undefined;
-      if (active) setActiveTabId(active.id);
+      // Untitled documents were never anywhere to be opened from again.
+      setRecentFiles(
+        opened
+          .slice(0, files)
+          .map((tab) => ({ name: tab.name, path: tab.path }))
+          .reverse(),
+      );
+      /** The document a key in the record names, now that the tabs are back. */
+      const documentFor = (key: string): TextDocument | undefined => {
+        const untitled = untitledKeys.get(key);
+        if (untitled) return byTab.get(untitled);
+        const tab = opened.find((one) => identity(one.path) === identity(key));
+        return tab ? byTab.get(tab.id) : undefined;
+      };
+      // How each Markdown document was shown, and which read-only files the user had chosen to
+      // edit: the window keeps both by document id, which no file may hold, so the record
+      // names tabs and they are translated back here. A mode this build does not know is
+      // dropped rather than applied.
+      const modes = new Map<string, MarkdownMode>();
+      for (const entry of state.markdown ?? []) {
+        const doc = documentFor(entry.file);
+        const mode = MARKDOWN_MODES.find((one) => one === entry.mode);
+        if (doc && mode) modes.set(doc.id, mode);
+      }
+      if (modes.size) setMarkdownModes((previous) => new Map([...previous, ...modes]));
+      const unlocked = (state.editAnyway ?? []).flatMap((key) => {
+        const doc = documentFor(key);
+        return doc ? [doc.id] : [];
+      });
+      if (unlocked.length) setEditAnyway((previous) => new Set([...previous, ...unlocked]));
+      const active = state.active ? documentFor(state.active) : undefined;
+      if (active) setActiveTabId(active.key);
     },
     [documents, views],
   );
@@ -841,6 +908,8 @@ export default function App() {
     activeActivityTab,
     isSidebarOpen,
     isTerminalOpen,
+    markdownModes,
+    editAnyway,
   });
   sessionState.current = {
     tabs: sessionTabs,
@@ -848,22 +917,28 @@ export default function App() {
     activeActivityTab,
     isSidebarOpen,
     isTerminalOpen,
+    markdownModes,
+    editAnyway,
   };
   // What the window holds, for the session's snapshot (IDE-06, `workspaceSession.ts`): read when
-  // a snapshot is taken, never kept. Files only -- an untitled document has nothing on disk to
-  // reopen, and its content is DocumentService's (there is no hot exit yet).
+  // a snapshot is taken, never kept. References only -- a file's path, an untitled tab's key and
+  // name, how a document was shown -- never a document's text, which is DocumentService's and,
+  // when it was never saved, the backup store's (ED-1.2).
   useEffect(() => {
     provideSessionParts(
       () => {
         const now = sessionState.current;
+        const tabs = now.tabs.filter((tab) => tab.id !== "welcome");
+        /** What the window keeps by document id, said over again by tab key. */
+        const byTab = tabs.map((tab) => ({ tab, doc: documents.get(tab.path) }));
         return {
-          tabs: now.tabs
-            .filter((tab) => tab.id !== "welcome")
-            .map((tab) => ({
-              key: tab.id,
-              path: tab.path,
-              disk: documents.get(tab.path)?.source.kind === "disk",
-            })),
+          tabs: byTab.map(({ tab, doc }) => ({
+            key: tab.id,
+            path: tab.path,
+            name: tab.name,
+            disk: doc?.source.kind === "disk",
+            untitled: doc?.source.kind === "untitled",
+          })),
           active: now.activeTabId,
           explorer: explorerRef.current,
           // The document in front is asked of the editor itself: it saves its view state only
@@ -877,6 +952,13 @@ export default function App() {
             sidebarOpen: now.isSidebarOpen,
             panelOpen: now.isTerminalOpen,
           },
+          markdown: byTab.flatMap(({ tab, doc }) => {
+            const mode = doc && now.markdownModes.get(doc.id);
+            return mode ? [{ key: tab.id, mode }] : [];
+          }),
+          editAnyway: byTab.flatMap(({ tab, doc }) =>
+            doc && now.editAnyway.has(doc.id) ? [tab.id] : [],
+          ),
         };
       },
       // Kept in memory as well as written: a folder reopened later in the run restores from
@@ -908,6 +990,10 @@ export default function App() {
     activeActivityTab,
     isSidebarOpen,
     isTerminalOpen,
+    // How a Markdown document is shown, and the read-only files unlocked for editing: both are
+    // the session's now (ED-1.2), so both have to mark it when they change.
+    markdownModes,
+    editAnyway,
     writeSession,
   ]);
   /** The side bar and panel as the session left them. */

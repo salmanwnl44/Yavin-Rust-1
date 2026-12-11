@@ -8,13 +8,16 @@
  *   └─ SessionCoordinator          one session at a time, the window's
  *        └─ WorkspaceSessionHandle  created → restoring → active ⇄ saving → disposing → disposed
  *             │ remembers (serializable, `session.ts` WorkspaceSession):
- *             │   files, active, views (cursor/selection/scroll), explorer snapshot, layout
+ *             │   files, untitled tabs (key and name), active, views (cursor/selection/scroll),
+ *             │   Markdown view modes, Edit-Anyway choices, explorer snapshot, layout
  *             ▼
  *        native session.rs          the one session file: atomic, versioned, set aside if unreadable
  * ```
  *
  * A session remembers UI arrangement; it does not own subsystem runtime state. It never holds
- * document content (DocumentService), terminal sessions or their layout (TerminalService,
+ * document content (DocumentService) -- an untitled tab is remembered as a key and a name, and
+ * the characters come back from the backup store (`backups.ts`, ED-1) -- nor terminal sessions
+ * or their layout (TerminalService,
  * `terminalSettings`), tasks, debug sessions, Problems, Git, language servers, settings or
  * trust. Restoring goes through those owners: files are opened by DocumentService, the editor
  * restores its own view state from `EditorViews`, the Explorer store is seeded with the
@@ -27,7 +30,14 @@
  */
 import { fileUri, resourceId, type ResourceId } from "./resource.ts";
 import { folderKey } from "./paths.ts";
-import type { FileView, Session, WindowLayout, WorkspaceSession } from "./session.ts";
+import type {
+  FileView,
+  MarkdownView,
+  Session,
+  UntitledTab,
+  WindowLayout,
+  WorkspaceSession,
+} from "./session.ts";
 import type { WorkspaceId } from "./workspaceManager.ts";
 
 export type SessionState = "created" | "restoring" | "active" | "saving" | "disposing" | "disposed";
@@ -52,18 +62,35 @@ export class SessionError extends Error {
 
 /** What the window holds now, from which a snapshot is made (nothing live is kept). */
 export interface SessionParts {
-  /** Open editor tabs, in order: the document key, its file, and whether it is a file on disk. */
-  tabs: readonly { key: string; path: string; disk: boolean }[];
+  /** Open editor tabs, in order: the document key, its file, the name on it, and what it is. */
+  tabs: readonly {
+    key: string;
+    path: string;
+    name: string;
+    disk: boolean;
+    /** Never saved anywhere: remembered by key, and only its identity is (ED-1.2). */
+    untitled: boolean;
+  }[];
   /** The key of the tab in front. */
   active: string | null;
   explorer: { expanded: string[]; scroll: number; selected: string[]; focused: string | null };
   /** Where the editor was in a document, as the engine saved it (opaque, plain data). */
   viewState(key: string): unknown;
   layout: WindowLayout;
+  /** How a Markdown document was shown, by tab key; only those not in the default view (ED-1.2). */
+  markdown: readonly { key: string; mode: string }[];
+  /** Tab keys of read-only files the user chose to edit anyway (ED-1.2). */
+  editAnyway: readonly string[];
 }
 
 /** The most a session holds, matching the native caps (`session.rs`). */
 export const MAX_SESSION_FILES = 50;
+/**
+ * And the most untitled tabs it holds: a cap of its own, so that scratch buffers cannot crowd
+ * out the files (`MAX_UNTITLED` in `session.rs`). Fewer, because these are working notes
+ * rather than a project's files, and every one of them also costs a backup record.
+ */
+export const MAX_SESSION_UNTITLED = 20;
 
 const identity = (path: string): ResourceId | null => {
   try {
@@ -148,9 +175,13 @@ export function viewStateOf(view: FileView): unknown {
 }
 
 /**
- * What to remember of the window now: serializable data only. Files are the open tabs that
- * are files on disk -- an untitled or proposed document has nothing to reopen, and its text
- * is DocumentService's -- one per resource however its path is spelled, in tab order.
+ * What to remember of the window now: serializable data only.
+ *
+ * Files are the open tabs that are files on disk, one per resource however its path is spelled,
+ * in tab order. An untitled document has no path to reopen, so it is remembered by key and
+ * name alone (ED-1.2) -- enough to put its tab back where it was, while its text comes from
+ * the backup store, which is matched to the entry by that key. A proposed document is not kept
+ * at all: it is a suggestion about a file, not a document of the user's.
  */
 export function snapshotSession(
   owner: { folder: string; workspaceId: WorkspaceId },
@@ -158,22 +189,42 @@ export function snapshotSession(
 ): WorkspaceSession {
   const seen = new Set<ResourceId>();
   const files: string[] = [];
+  const untitled: UntitledTab[] = [];
   const keys = new Map<string, string>();
   for (const tab of parts.tabs) {
-    if (!tab.disk) continue;
+    if (files.length >= MAX_SESSION_FILES && untitled.length >= MAX_SESSION_UNTITLED) break;
+    if (tab.untitled) {
+      // Each list fills on its own, so a window full of files still remembers its scratch tabs.
+      if (untitled.length >= MAX_SESSION_UNTITLED) continue;
+      if (untitled.some((one) => one.key === tab.key)) continue;
+      untitled.push({ key: tab.key, name: tab.name });
+      continue;
+    }
+    if (!tab.disk || files.length >= MAX_SESSION_FILES) continue;
     const id = identity(tab.path);
     if (!id || seen.has(id)) continue;
     seen.add(id);
     files.push(tab.path);
     keys.set(tab.path, tab.key);
-    if (files.length >= MAX_SESSION_FILES) break;
   }
   const activeTab = parts.tabs.find((tab) => tab.key === parts.active);
-  const activeId = activeTab ? identity(activeTab.path) : null;
-  const active = activeId ? (files.find((file) => identity(file) === activeId) ?? null) : null;
+  let active: string | null = null;
+  if (activeTab?.untitled) {
+    active = untitled.some((one) => one.key === activeTab.key) ? activeTab.key : null;
+  } else if (activeTab) {
+    const activeId = identity(activeTab.path);
+    active = activeId ? (files.find((file) => identity(file) === activeId) ?? null) : null;
+  }
   const views = files
     .map((file) => fileViewOf(file, parts.viewState(keys.get(file)!)))
     .filter((view): view is FileView => view !== null);
+  /** The tabs that were kept, by the key the session knows them by. */
+  const open = new Set([...files, ...untitled.map((one) => one.key)]);
+  const markdown: MarkdownView[] = [];
+  for (const entry of parts.markdown) {
+    if (!open.has(entry.key) || markdown.some((one) => one.file === entry.key)) continue;
+    markdown.push({ file: entry.key, mode: entry.mode });
+  }
   return {
     folder: owner.folder,
     workspaceId: owner.workspaceId,
@@ -185,6 +236,10 @@ export function snapshotSession(
     focused: parts.explorer.focused,
     views,
     layout: { ...parts.layout },
+    untitled,
+    markdown,
+    // Only a file on disk can be read-only, so only a file can have been unlocked.
+    editAnyway: [...new Set(parts.editAnyway.filter((key) => files.includes(key)))],
   };
 }
 
