@@ -4930,6 +4930,7 @@ export default function App() {
                   request={panelRequest}
                   trusted={trust.trusted}
                   onManageTrust={() => setTrustDialog("manage")}
+                  onDialog={setDialog}
                   activeFile={activeTab?.path}
                   ide={terminalIde}
                   debugService={debug}

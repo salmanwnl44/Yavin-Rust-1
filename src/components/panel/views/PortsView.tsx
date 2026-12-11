@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { native } from "../../../services/native";
+import type { DialogRequest } from "../../ui/AppDialog";
 import type { ListeningPort, OwningFeature } from "../../../services/native";
 import { commandRegistry } from "../../../services/commandRegistry";
 import { EmptyView } from "./EmptyView";
@@ -78,7 +79,7 @@ function originOf(port: ListeningPort): string {
  * this workspace itself opened) is planned and not implemented yet. */
 type PortScope = "local" | "global";
 
-export function PortsView() {
+export function PortsView({ onDialog }: { onDialog: (request: DialogRequest) => void }) {
   // Default to Local so the machine-wide ("global") list is not shown directly on open.
   const [scope, setScope] = useState<PortScope>("local");
   const [ports, setPorts] = useState<ListeningPort[] | null>(null);
@@ -131,17 +132,40 @@ export function PortsView() {
    * Ends the process on a port. `tree` is the second, explicit action: it ends everything the
    * process started as well, which a dev server with worker children needs and nothing else
    * should get by accident (WS-9.2).
+   *
+   * Two requests rather than one with the flag written into its text (ED-4.3). These are the
+   * most destructive questions in the product -- by WS-9.2 the tree action ends processes the
+   * user never named -- and they differ in exactly the way that matters: what is still running
+   * afterwards. A question whose wording changes underneath it is also one no test can be
+   * written against. Both are `danger`, so focus starts on Cancel and a reflexive Enter stops
+   * nothing, which is what `window.confirm` could not offer: its default button is OK.
    */
-  const stop = async (port: ListeningPort, tree = false) => {
+  const stop = (port: ListeningPort, tree = false) => {
     const named = port.process || "the process";
-    if (
-      !window.confirm(
-        tree
-          ? `Stop ${named} listening on port ${port.port} and every process it started? Any unsaved work in them is lost.`
-          : `Stop ${named} listening on port ${port.port}? Any unsaved work in it is lost. Anything it started keeps running.`,
-      )
-    )
-      return;
+    const request: DialogRequest = tree
+      ? {
+          title: "Stop the process and its children",
+          message:
+            `Stop ${named} listening on port ${port.port}, and every process it started? ` +
+            "Any unsaved work in them is lost.",
+          confirmLabel: "Stop Everything It Started",
+          danger: true,
+          submit: () => end(port, true),
+        }
+      : {
+          title: "Stop the process",
+          message:
+            `Stop ${named} listening on port ${port.port}? Any unsaved work in it is lost. ` +
+            "Anything it started keeps running.",
+          confirmLabel: "Stop",
+          danger: true,
+          submit: () => end(port, false),
+        };
+    onDialog(request);
+  };
+
+  /** The kill itself, once the question has been answered. */
+  const end = async (port: ListeningPort, tree: boolean) => {
     try {
       await native(tree ? "stop_listening_process_tree" : "stop_listening_process", {
         port: port.port,
