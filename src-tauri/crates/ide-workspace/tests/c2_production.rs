@@ -6,11 +6,13 @@
 //! profile) does not exist in this configuration, so there is no code path that could register one.
 #![cfg(windows)]
 
+mod common;
+
+use common::Scratch;
 use ide_workspace::c2::{C2Authority, LaunchIdentity};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-fn unique(label: &str) -> PathBuf {
+fn unique(label: &str) -> Scratch {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(
         "yavin-c2prod-{label}-{}-{}",
@@ -18,16 +20,33 @@ fn unique(label: &str) -> PathBuf {
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&dir).unwrap();
-    dir
+    Scratch::new(dir)
 }
 
-fn production_authority() -> C2Authority {
+/// An authority and the two folders its state lives in: the folders go away when the test ends,
+/// so the authority is held together with them rather than on its own.
+struct Authority {
+    authority: C2Authority,
+    _folders: [Scratch; 2],
+}
+
+impl std::ops::Deref for Authority {
+    type Target = C2Authority;
+    fn deref(&self) -> &C2Authority {
+        &self.authority
+    }
+}
+
+fn production_authority() -> Authority {
+    let grants = unique("grants");
+    let journal = unique("journal");
     // The only production constructor. `with_profiles` is `#[cfg(feature = "c2-test-profiles")]`,
     // so it is not even compiled here.
-    C2Authority::new(
-        unique("grants").join("grants.json"),
-        unique("journal").join("acl-journal.json"),
-    )
+    let authority = C2Authority::new(grants.join("grants.json"), journal.join("acl-journal.json"));
+    Authority {
+        authority,
+        _folders: [grants, journal],
+    }
 }
 
 fn identity() -> LaunchIdentity {

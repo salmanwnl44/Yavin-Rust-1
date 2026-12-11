@@ -1108,9 +1108,10 @@ fn recover_instance(root: &Path, folder: &Path, report: &mut RecoveryReport) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_scratch::Scratch;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    fn temp(label: &str) -> PathBuf {
+    fn temp(label: &str) -> Scratch {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().canonicalize().unwrap().join(format!(
             "yavin-recovery-{label}-{}-{}",
@@ -1119,7 +1120,7 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        dir
+        Scratch::new(dir)
     }
 
     fn clean(path: &Path) -> String {

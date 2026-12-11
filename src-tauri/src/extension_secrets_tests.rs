@@ -315,6 +315,7 @@ fn a_store_that_is_unavailable_or_corrupted_fails_closed_and_says_nothing_secret
 fn the_windows_credential_manager_keeps_reads_and_deletes_a_secret() {
     let root = std::env::temp_dir().join(format!("yavin-ext13-credman-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
+    let root = crate::test_scratch::Scratch::new(root);
     let store = SecretStore::new(platform(), &root);
     let a = owner("acme.credman-test");
     let scope = installation("default");

@@ -5,6 +5,9 @@
 //! dedicated test container are used, and the grant is always revoked.
 #![cfg(windows)]
 
+mod common;
+
+use common::Scratch;
 use ide_workspace::sandbox::{self, cpu_rate_for, SandboxPolicy};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -24,7 +27,7 @@ fn policy() -> SandboxPolicy {
     }
 }
 
-fn temp(label: &str) -> PathBuf {
+fn temp(label: &str) -> Scratch {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(
         "yavin-acl-{label}-{}-{}",
@@ -33,7 +36,7 @@ fn temp(label: &str) -> PathBuf {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    dir
+    Scratch::new(dir)
 }
 
 /// Runs the probe in the sandbox with `dir` on stdin; returns its `probe key value` lines.
