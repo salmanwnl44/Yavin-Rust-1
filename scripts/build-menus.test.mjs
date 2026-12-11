@@ -7,7 +7,14 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { readCommands, readMenuNames, render, shortcutText, generate } from "./build-menus.mjs";
+import {
+  readCommands,
+  readMenuNames,
+  render,
+  shortcutText,
+  generate,
+  guardOf,
+} from "./build-menus.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -37,7 +44,15 @@ test("a command written out as an object literal is read", () => {
     },
   `);
   assert.deepEqual(found, [
-    { id: "file.save", menu: "File", label: "Save", shortcut: "Mod+s", preview: false, indent: 6 },
+    {
+      id: "file.save",
+      menu: "File",
+      label: "Save",
+      shortcut: "Mod+s",
+      flag: null,
+      preview: false,
+      indent: 6,
+    },
   ]);
 });
 
@@ -145,4 +160,71 @@ test("the commands the registry builds from literal data are in the document", (
   assert.match(document, /\| Copy Line Up \| `Shift\+Alt\+ArrowUp` \| `selection\.copyLineUp` \|/);
   assert.match(document, /\| Go to Definition \| `F12` \| `lsp\.definition` \|/);
   assert.match(document, /\| Save \| `Ctrl\+s` \| `file\.save` \|/);
+});
+
+test("a command registered behind a flag is marked, not listed as if it were always there", () => {
+  // The AI panel command lives in `...(showAI ? [...] : [])` and the flag is off by default (#16),
+  // so a reference that listed it plainly would promise a menu entry the product does not show --
+  // the exact drift this file guards against. The first version of this generator did just that.
+  const found = readCommands(`
+    ...(showAI
+      ? [
+          {
+            id: "view.ai",
+            menu: "View" as const,
+            label: "AI Assistant Panel",
+          },
+        ]
+      : []),
+  `);
+  assert.equal(found.length, 1);
+  assert.equal(found[0].flag, "showAI");
+  const document = render(
+    ["View"],
+    [{ id: "view.ai", menu: "View", label: "AI Assistant Panel", flag: "showAI", preview: false }],
+  );
+  assert.match(document, /AI Assistant Panel \(only when `showAI` is on\)/);
+});
+
+test("a flag's extent is its own parentheses, so the command after it is not marked", () => {
+  // Counting parentheses rather than guessing at line shapes: the command that follows the spread
+  // is outside it and unconditional.
+  // Written the way the registry writes commands: one field per line, which is all the reader
+  // reads -- a command squeezed onto one line is not found at all, and the count check catches it.
+  const source = `
+    ...(showAI
+      ? [
+          {
+            id: "view.ai",
+            menu: "View",
+            label: "AI",
+          },
+        ]
+      : []),
+    {
+      id: "file.save",
+      menu: "File",
+      label: "Save",
+    },
+  `;
+  const found = readCommands(source);
+  assert.deepEqual(
+    found.map((command) => [command.id, command.flag]),
+    [
+      ["view.ai", "showAI"],
+      ["file.save", null],
+    ],
+  );
+  assert.equal(guardOf(source, source.length - 1), null);
+});
+
+test("the live registry has exactly the conditional commands we think it has", () => {
+  const found = readCommands(readFileSync(join(root, "src", "App.tsx"), "utf8")).filter(
+    (command) => command.flag,
+  );
+  assert.deepEqual(
+    found.map((command) => `${command.id} <- ${command.flag}`),
+    ["view.ai <- showAI"],
+    "a new flag-gated command needs a line here and a regenerated document",
+  );
 });
