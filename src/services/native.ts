@@ -411,6 +411,8 @@ interface Commands {
   // Read through `asRecoveryHealth` (services/recovery.ts), never trusted as typed.
   recovery_health: { args: undefined; result: unknown };
   stop_listening_process: { args: { port: number; pid: number }; result: void };
+  /** WS-9.2: the second, explicit action -- the process and everything it started. */
+  stop_listening_process_tree: { args: { port: number; pid: number }; result: void };
   git_exec: {
     args: { repoId: string; args: string[]; id: string; input?: string };
     result: ToolOutput;
@@ -814,6 +816,23 @@ interface Commands {
   };
 }
 
+/**
+ * What a listening process is relative to Yavin (WS-9.2). The Ports view picks its actions
+ * from this: a process Yavin started is stopped through the feature that owns it, and what
+ * started Yavin is not stopped at all.
+ */
+export type PortOwner =
+  | "unknown"
+  | "system"
+  | "yavin"
+  | "startedYavin"
+  | "yavinFeature"
+  | "startedByYavin"
+  | "freeStanding";
+
+/** Which part of Yavin holds a process, as the live registries answer it (WS-9.2). */
+export type OwningFeature = "debugSession" | "terminal" | "languageServer" | "extensionHost";
+
 /** A local TCP port something is listening on, as the Ports view shows it. */
 export interface ListeningPort {
   port: number;
@@ -822,6 +841,10 @@ export interface ListeningPort {
   pid: number;
   /** Empty when the owning process could not be named -- normal for system-owned ports. */
   process: string;
+  /** WS-9.2: what it is relative to Yavin, decided before anything is offered. */
+  owner: PortOwner;
+  /** Which part of Yavin owns it, for the two owners that are Yavin's own. */
+  feature?: OwningFeature | null;
 }
 
 export interface ToolOutput {

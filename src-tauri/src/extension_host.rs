@@ -1031,6 +1031,17 @@ impl ExtHostSessions {
         }
     }
 
+    /// The pid of every extension host still live (WS-9.2), for the Ports view's kill guard.
+    /// The hosts are taken out from under the live lock before any is asked for its id, which
+    /// locks that host's own process.
+    pub fn pids(&self) -> Vec<u32> {
+        let hosts: Vec<Arc<ServerProcess>> = {
+            let live = held(&self.live);
+            live.0.values().map(|host| host.process.clone()).collect()
+        };
+        hosts.iter().filter_map(|host| host.id()).collect()
+    }
+
     /// The owner a window is now: its label and its current page (EXT-11).
     pub fn owner_of(&self, window: &str) -> HostOwner {
         HostOwner {

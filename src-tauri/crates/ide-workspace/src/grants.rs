@@ -4,8 +4,10 @@
 //! through a real approval ([`Approver`] -- a native dialog in production), never from anything
 //! the renderer or an extension says: there is no API that turns an outside "approved" into a
 //! grant. Each grant binds to the extension's identity and installed copy, the program's path and
-//! SHA-256, a C1 profile, the scope, and (optionally) a workspace, plus a monotonic id for
-//! revocation. The authority re-validates every binding at launch; the broker independently
+//! SHA-256, a C1 profile, the scope, and (optionally) a workspace, plus an id for revocation that
+//! is never given to a second grant (the mark in the grants file, not a counter in a window, is
+//! what guarantees it). What authorises a launch, and what a registration is bound to, is that
+//! identity and not the number alone. The authority re-validates every binding at launch; the broker independently
 //! re-verifies the program's bytes (§7). A change to the copy, the program or the scope matches
 //! no grant, so the user is asked again.
 //!
@@ -14,22 +16,26 @@
 //! check-and-register at launch and the revoke, so a launch either registers before the revoke
 //! (and is then ended) or finds its grant gone (and is refused).
 //!
-//! Grants are persisted by Yavin alone, as JSON in the app's config folder, written atomically
-//! ([`crate::durable::write_json`]). If the store cannot be read, or an entry does not parse, the
-//! authority holds no grants and every launch is denied (fail closed). Grants are **separate**
-//! from Workspace Trust: trust is necessary (as for every class) but never, by itself, consent to
-//! run a program.
+//! Grants are persisted by Yavin alone, as JSON in the app's config folder, through
+//! [`crate::shared_store`]: every window on the machine shares that one file, so each change is
+//! made under an exclusive lock on the latest contents rather than by writing back a list read
+//! earlier. If the store cannot be read, or an entry does not parse, the authority holds no
+//! grants and every launch is denied (fail closed). Grants are **separate** from Workspace
+//! Trust: trust is necessary (as for every class) but never, by itself, consent to run a
+//! program.
 //!
 //! E2 implements the authority and its enforcement; it does not wire a window command or an
 //! extension-facing API (that is E4), and Yavin registers no C1 profiles yet.
 
 use crate::broker::{C1Broker, C1Code, C1Error, C1Output, LaunchObserver, SlotValue};
 use crate::sandbox::SandboxedChild;
+use crate::shared_store::{Codec, SharedStore, StoreError};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// The capability class a grant covers. C1 is the stdin→stdout filter (E1–E4). C2 is a contained
 /// server with read-only workspace access (E5): a C2 grant is always bound to a workspace. C3
@@ -113,10 +119,36 @@ pub trait Approver: Send + Sync {
     fn approve(&self, request: &ConsentRequest) -> bool;
 }
 
-/// A running launch the authority can end on revocation.
+/// What a revocation ends. [`SandboxedChild`] is the only one in production; it is a trait so
+/// that ending the right process -- and only the right one -- can be tested, which a sandboxed
+/// process a unit test cannot start would otherwise put out of reach.
+pub trait Revocable: Send + Sync {
+    /// Ends the process. Idempotent.
+    fn end(&self);
+}
+
+impl Revocable for SandboxedChild {
+    fn end(&self) {
+        self.kill()
+    }
+}
+
+/// A running launch the authority can end on revocation, and the launch it was authorised for.
+///
+/// The key is kept because a revocation is about one grant, not about a number: ending every
+/// launch registered under an id would, if a number ever named two grants, end the other
+/// grant's process.
 struct Live {
-    child: Arc<SandboxedChild>,
+    key: LaunchKey,
+    child: Arc<dyn Revocable>,
     flag: Arc<AtomicBool>,
+}
+
+/// Whether a launch registered for `key` belongs to `grant`, the grant being revoked. With no
+/// grant -- it is already gone from the file, or could not be read -- everything registered
+/// under the id is ended, because nothing whose grant has gone may keep running.
+fn ends_launch(grant: Option<&Grant>, key: &LaunchKey) -> bool {
+    grant.is_none_or(|g| g.authorises(key))
 }
 
 /// Holds one of an extension's [`MAX_PER_EXTENSION`] slots while a run is in flight; releases it
@@ -177,51 +209,222 @@ impl Drop for PerExtensionSlot<'_> {
 /// broker's). A formatter runs per save or keystroke (debounced); two allow a little overlap.
 pub const MAX_PER_EXTENSION: u32 = 2;
 
-struct Inner {
+/// How a write that gave up because another window was holding the grants file ends. It is
+/// there for the user -- "nothing happened, ask again" is the whole of what they need to know
+/// -- and it lets a caller tell this answer, which waiting may well mend, from the ones it
+/// will not.
+pub const NOTHING_CHANGED: &str = "nothing was changed, so it is safe to try again";
+
+/// The grants file's format. Version 0 was a bare JSON array of grants, with no mark saying
+/// what ids had been handed out; version 1 is an object that carries both.
+const GRANTS_VERSION: u32 = 1;
+
+/// How long one attempt waits for another window's save before it reports `Busy`. Shorter than
+/// the shared store's own default, because nothing written here is large: a whole second of
+/// being told no is already a window in trouble rather than one merely busy. What each call
+/// site below chooses for itself is how long it is prepared to go on asking.
+const ONE_ATTEMPT: Duration = Duration::from_secs(1);
+
+/// How long recording a new grant keeps trying. The user approved it a moment ago and is
+/// waiting on the answer, and if it will not land the honest thing is to say so and let them
+/// approve again -- which is safe, since a grant that was not written is not in force.
+const ADD_PATIENCE: Duration = Duration::from_secs(15);
+
+/// How long revoking keeps trying. Longer than adding, because the two are not alike: the
+/// processes are already ended and nobody is waiting on a dialog, while a revocation that is
+/// never written comes back the next time Yavin starts. Still bounded, so a shutdown that
+/// revokes every grant cannot hang on one of them.
+const REVOKE_PATIENCE: Duration = Duration::from_secs(30);
+
+/// How long a read keeps trying before it denies. A window saving steadily can keep a reader
+/// out too, so this is not nothing; but a denied launch is a save the user repeats, and
+/// denying is the fail-closed answer, so it is much shorter than either write.
+const READ_PATIENCE: Duration = Duration::from_secs(5);
+
+/// Keeps asking while the answer is `Busy`, up to `patience` in total.
+///
+/// Retrying `Busy` cannot apply a change twice or lose one: an attempt that comes back `Busy`
+/// never took the lock, so it never ran the closure and never wrote a byte. The rest --
+/// `NotWritable`, `Stale`, `Io` -- say something that waiting will not mend, and are raised at
+/// once.
+fn insisting<R>(
+    patience: Duration,
+    mut attempt: impl FnMut() -> Result<R, StoreError>,
+) -> Result<R, StoreError> {
+    let deadline = Instant::now() + patience;
+    loop {
+        match attempt() {
+            Err(StoreError::Busy) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5))
+            }
+            answer => return answer,
+        }
+    }
+}
+
+/// What the user is told when a change to the grants did not happen. `prefix` says which
+/// change it was.
+fn not_saved(prefix: &str, error: StoreError) -> String {
+    match error {
+        StoreError::Busy => format!(
+            "{prefix}: another window is saving the grants and did not finish in time; {NOTHING_CHANGED}."
+        ),
+        other => format!("{prefix}: {other}"),
+    }
+}
+
+/// What the grants file holds: the grants, and the mark that says which ids have been used.
+#[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Grants {
+    /// [`GRANTS_VERSION`], so a file this release wrote is told from the bare array before it.
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
     grants: Vec<Grant>,
+    /// One past the highest id ever handed out from this file. **Never lowered** -- not when
+    /// the grant that had it is revoked, not when the file is rewritten.
+    ///
+    /// It is in the file, and not in a window, because every window allocates from it and an
+    /// id must never name two grants. A window's own counter cannot do that: it starts again
+    /// at one in each new window, and the highest id among the grants still in the file falls
+    /// back as soon as the newest grant is revoked -- so the next window would hand the number
+    /// just freed to an entirely different grant. An id is what a revocation and the
+    /// registration a launch does are given, so two grants that answered to one number would
+    /// be indistinguishable to both.
+    #[serde(default)]
     next_id: u64,
+}
+
+impl Grants {
+    /// The id for a new grant, and the mark raised past it. Called inside the store's write
+    /// lock, so two windows granting at once cannot be given the same number.
+    ///
+    /// Above the mark and above every id in the file: the first keeps ids from coming round
+    /// again after a revocation, the second repairs a file whose mark was lost or written by an
+    /// older release.
+    fn allocate(&mut self) -> u64 {
+        let highest = self.grants.iter().map(|g| g.grant_id).max().unwrap_or(0);
+        let id = self.next_id.max(highest + 1);
+        self.next_id = id + 1;
+        id
+    }
+}
+
+/// Reads the grants file. Anything unreadable or unparseable is no grants at all (fail closed);
+/// a corrupt file is set aside by [`crate::durable`] before anything replaces it.
+fn parse_grants(text: &str, version: u32) -> Option<Grants> {
+    if version < GRANTS_VERSION {
+        // The format before the mark was kept: a bare array. The best this file can then say
+        // about what has been handed out is the highest id in it, so the mark starts there --
+        // and from the first grant this release records, it is kept properly.
+        let grants: Vec<Grant> = serde_json::from_str(text).ok()?;
+        let next_id = grants.iter().map(|g| g.grant_id).max().unwrap_or(0) + 1;
+        return Some(Grants {
+            version: GRANTS_VERSION,
+            grants,
+            next_id,
+        });
+    }
+    serde_json::from_str(text).ok()
+}
+
+fn encode_grants(file: &Grants) -> Result<Vec<u8>, String> {
+    let written = Grants {
+        version: GRANTS_VERSION,
+        ..file.clone()
+    };
+    serde_json::to_string_pretty(&written)
+        .map(String::into_bytes)
+        .map_err(|error| error.to_string())
+}
+
+fn grants_codec() -> Codec<Grants> {
+    Codec {
+        current: GRANTS_VERSION,
+        version_of: crate::durable::json_version,
+        parse: parse_grants,
+        encode: encode_grants,
+    }
+}
+
+struct Inner {
     live: HashMap<u64, Vec<Live>>,
     /// How many filters each extension is running now, for the per-extension cap.
     per_extension: HashMap<String, u32>,
-    loaded: bool,
+    /// Grants this window revoked and could not write away. The revocation stands here
+    /// whatever the file still says, so a grant whose removal would not save is not in force in
+    /// the window that revoked it -- it is back only after a restart, which is what the error
+    /// the user was shown says. An id lands here only when the write failed, which means the
+    /// grant is still in the file, so no other window will give the same id to a new grant.
+    unsaved_revocations: HashSet<u64>,
 }
 
 /// The native grant authority: it owns the grants, their persistence, and the live processes so a
 /// revocation can end them.
 pub struct GrantAuthority {
-    file: PathBuf,
+    /// The grants, as every window on the machine shares them.
+    grants: SharedStore<Grants>,
     inner: Mutex<Inner>,
 }
 
 impl GrantAuthority {
-    /// An authority persisting to `file` (in the app's config folder). Grants load lazily on first
+    /// An authority persisting to `file` (in the app's config folder). Grants are read on first
     /// use; an unreadable or corrupt store yields no grants (fail closed).
     pub fn new(file: PathBuf) -> GrantAuthority {
+        // The lock beside the grants has to be creatable before the first write, where
+        // `write_durably` used to be the one that made the folder.
+        if let Some(folder) = file.parent() {
+            let _ = std::fs::create_dir_all(folder);
+        }
         GrantAuthority {
-            file,
+            grants: SharedStore::new(file, grants_codec()).waiting_up_to(ONE_ATTEMPT),
             inner: Mutex::new(Inner {
-                grants: Vec::new(),
-                next_id: 1,
                 live: HashMap::new(),
                 per_extension: HashMap::new(),
-                loaded: false,
+                unsaved_revocations: HashSet::new(),
             }),
         }
     }
 
     fn with_inner<T>(&self, run: impl FnOnce(&mut Inner) -> T) -> Result<T, String> {
         let mut guard = self.inner.lock().map_err(|e| e.to_string())?;
-        if !guard.loaded {
-            // Fail closed: anything unreadable or unparseable means no grants.
-            let loaded: Vec<Grant> = std::fs::read_to_string(&self.file)
-                .ok()
-                .and_then(|text| serde_json::from_str(&text).ok())
-                .unwrap_or_default();
-            guard.next_id = loaded.iter().map(|g| g.grant_id).max().unwrap_or(0) + 1;
-            guard.grants = loaded;
-            guard.loaded = true;
-        }
         Ok(run(&mut guard))
+    }
+
+    /// The grants in force here: what the file holds now, less any revocation this window could
+    /// not write (see [`Inner::unsaved_revocations`]). Fails closed -- a file that cannot be
+    /// read, or that another window held past this read's patience, is an error, and every
+    /// caller denies on it.
+    fn in_force(&self) -> Result<Vec<Grant>, String> {
+        let stored = insisting(READ_PATIENCE, || self.grants.read())
+            .map_err(|e| format!("grants could not be read: {e}"))?;
+        let revoked = self.with_inner(|inner| inner.unsaved_revocations.clone())?;
+        Ok(stored
+            .grants
+            .iter()
+            .filter(|g| !revoked.contains(&g.grant_id))
+            .cloned()
+            .collect())
+    }
+
+    /// Whether the grant `grant_id` is in force **and is still the grant that authorises
+    /// `key`**, decided with the in-process lock already held: the check a launch registers
+    /// behind, so it cannot register after a revoke has decided what to end. Reading the file
+    /// here, under that lock, is what makes the two one step -- and a revoke in this window has
+    /// already refreshed what this read sees. Fails closed.
+    ///
+    /// The identity is checked and not only the number. Ids are not reused -- the mark in the
+    /// file is what guarantees that -- but this check does not depend on the counter being
+    /// right: a number that somehow named a different grant, with a different program or scope,
+    /// would still not pass for the one the launch was authorised against.
+    fn holds(&self, inner: &Inner, grant_id: u64, key: &LaunchKey) -> bool {
+        !inner.unsaved_revocations.contains(&grant_id)
+            && insisting(READ_PATIENCE, || self.grants.read()).is_ok_and(|file| {
+                file.grants
+                    .iter()
+                    .any(|g| g.grant_id == grant_id && g.authorises(key))
+            })
     }
 
     /// Records a grant, but **only** if `approver` approves (deny by default). The grant's
@@ -253,53 +456,52 @@ impl GrantAuthority {
         if !approver.approve(&consent) {
             return Err("not allowed.".into());
         }
-        self.with_inner(|inner| {
-            let grant_id = inner.next_id;
-            let record = Grant {
-                grant_id,
-                extension_id: grant.extension_id,
-                copy_id: grant.copy_id,
-                program_path: grant.program_path,
-                program_sha256: grant.program_sha256,
-                profile_id: grant.profile_id,
-                scope: grant.scope,
-                workspace: grant.workspace,
-            };
-            // Replace any prior grant for the same copy, profile, scope and workspace.
-            let mut candidate: Vec<Grant> = inner
-                .grants
-                .iter()
-                .filter(|g| {
+        let made = |grant_id: u64| Grant {
+            grant_id,
+            extension_id: grant.extension_id.clone(),
+            copy_id: grant.copy_id.clone(),
+            program_path: grant.program_path.clone(),
+            program_sha256: grant.program_sha256.clone(),
+            profile_id: grant.profile_id.clone(),
+            scope: grant.scope,
+            workspace: grant.workspace.clone(),
+        };
+        // Persist first; keep nothing in memory that is not durably stored (fail closed). The
+        // store gives this for free: nothing of what the closure decided is cached until the
+        // write has returned.
+        let record = insisting(ADD_PATIENCE, || {
+            self.grants.update(|file| {
+                // Decided on the file's own contents at the moment of the write, not on a copy
+                // read earlier: another window may have granted since, and its grant must
+                // neither be thrown away nor end up sharing this one's id. The id comes from
+                // the mark the file carries, which no revocation lowers, so no number is ever
+                // handed to a second grant.
+                let record = made(file.allocate());
+                // Replace any prior grant for the same copy, profile, scope and workspace.
+                file.grants.retain(|g| {
                     !(g.extension_id == record.extension_id
                         && g.copy_id == record.copy_id
                         && g.profile_id == record.profile_id
                         && g.scope == record.scope
                         && g.workspace == record.workspace)
-                })
-                .cloned()
-                .collect();
-            candidate.push(record.clone());
-            // Persist first; keep nothing in memory that is not durably stored (fail closed).
-            crate::durable::write_json(&self.file, &candidate)
-                .map_err(|e| format!("the grant could not be saved: {e}"))?;
-            inner.grants = candidate;
-            inner.next_id = grant_id + 1;
-            Ok(record)
-        })?
+                });
+                file.grants.push(record.clone());
+                record
+            })
+        })
+        .map_err(|e| not_saved("the grant could not be saved", e))?;
+        Ok(record)
     }
 
     /// The grant that authorises `key`, or [`C1Code::PermissionDenied`] if none does (deny by
     /// default; a changed copy, program, scope or workspace matches nothing).
     pub fn authorize(&self, key: &LaunchKey) -> Result<u64, C1Error> {
         let found = self
-            .with_inner(|inner| {
-                inner
-                    .grants
-                    .iter()
-                    .find(|g| g.authorises(key))
-                    .map(|g| g.grant_id)
-            })
-            .map_err(|e| denied(format!("grants could not be read: {e}")))?;
+            .in_force()
+            .map_err(denied)?
+            .iter()
+            .find(|g| g.authorises(key))
+            .map(|g| g.grant_id);
         found.ok_or_else(|| {
             denied(
                 "this extension is not allowed to run this filter; it must be allowed first."
@@ -326,50 +528,97 @@ impl GrantAuthority {
         let observer = AuthorityObserver {
             authority: self,
             grant_id,
+            key: key.clone(),
         };
         broker.run_observed(&key.profile_id, slots, stdin, cancel, Some(&observer))
     }
 
     /// Revokes the grant `grant_id`: it stops new launches and **ends the grant's running
     /// processes before returning** (§8.3, T19). Removing the grant is persisted; the processes
-    /// are ended whether or not the write succeeds.
+    /// are ended whether or not the write succeeds, and so is the revocation itself as far as
+    /// this window is concerned.
     pub fn revoke(&self, grant_id: u64) -> Result<(), String> {
-        // End running processes and drop the grant under the lock, so a launch in flight cannot
-        // register after the revoke decides what to end.
-        let write = self.with_inner(|inner| {
-            if let Some(live) = inner.live.remove(&grant_id) {
-                for launch in &live {
+        // End running processes and decide the revocation under the in-process lock, so a
+        // launch in flight either registered before this (and is ended here) or finds the grant
+        // gone (and is refused).
+        let mut inner = self.inner.lock().map_err(|e| e.to_string())?;
+        // Which grant this revocation is about, read before anything is ended: a revocation
+        // concerns one grant, and ending whatever happens to be registered under a number
+        // would, if a number ever named two grants, end the other one's process.
+        let target = insisting(READ_PATIENCE, || self.grants.read())
+            .ok()
+            .and_then(|file| file.grants.iter().find(|g| g.grant_id == grant_id).cloned());
+        if let Some(live) = inner.live.remove(&grant_id) {
+            let mut others = Vec::new();
+            for launch in live {
+                if ends_launch(target.as_ref(), &launch.key) {
                     launch.flag.store(false, Ordering::SeqCst);
-                    launch.child.kill();
+                    launch.child.end();
+                } else {
+                    others.push(launch);
                 }
             }
-            let had = inner.grants.iter().any(|g| g.grant_id == grant_id);
-            inner.grants.retain(|g| g.grant_id != grant_id);
-            if had {
-                crate::durable::write_json(&self.file, &inner.grants)
-            } else {
+            if !others.is_empty() {
+                inner.live.insert(grant_id, others);
+            }
+        }
+        // Not an early return, and not conditional on what this window thought the file held:
+        // what is removed is decided under the file's lock, on the latest contents, so a grant
+        // another window added since is not thrown away with this one. Exactly the one grant
+        // this revocation is about is removed, so what is removed and what was ended agree.
+        let written = insisting(REVOKE_PATIENCE, || {
+            self.grants.update(|file| {
+                let at = match &target {
+                    Some(grant) => file.grants.iter().position(|g| g == grant),
+                    None => file.grants.iter().position(|g| g.grant_id == grant_id),
+                };
+                if let Some(at) = at {
+                    file.grants.remove(at);
+                }
+            })
+        });
+        match written {
+            Ok(()) => {
+                inner.unsaved_revocations.remove(&grant_id);
                 Ok(())
             }
-        })?;
-        write.map_err(|e| format!("the grant was revoked but the change could not be saved: {e}"))
+            // The processes are ended and the grant is out of force here regardless; only a
+            // restart can bring it back, and that is what the user is told.
+            Err(error) => {
+                inner.unsaved_revocations.insert(grant_id);
+                Err(not_saved(
+                    "the grant was revoked but the change could not be saved",
+                    error,
+                ))
+            }
+        }
     }
 
     /// The current grants (for a management view or a test).
     pub fn grants(&self) -> Result<Vec<Grant>, String> {
-        self.with_inner(|inner| inner.grants.clone())
+        self.in_force()
     }
 
     /// Registers a live C2 server `child` under `grant_id` so [`Self::revoke`] ends it. Returns the
     /// run flag to watch: a `false` flag means the grant was already gone (revoked in the race), so
     /// the caller must end the process at once. Mirrors the C1 broker observer's registration, so a
     /// C2 server is revocable by the same authority and the same race rules.
-    pub fn note_launch(&self, grant_id: u64, child: Arc<SandboxedChild>) -> Arc<AtomicBool> {
+    ///
+    /// `key` is the launch the grant was authorised for. It is checked here as well as the id,
+    /// and kept, so that this registration belongs to that grant and to no other.
+    pub fn note_launch(
+        &self,
+        grant_id: u64,
+        key: &LaunchKey,
+        child: Arc<dyn Revocable>,
+    ) -> Arc<AtomicBool> {
         self.with_inner(|inner| {
-            if !inner.grants.iter().any(|g| g.grant_id == grant_id) {
+            if !self.holds(inner, grant_id, key) {
                 return Arc::new(AtomicBool::new(false));
             }
             let flag = Arc::new(AtomicBool::new(true));
             inner.live.entry(grant_id).or_default().push(Live {
+                key: key.clone(),
                 child,
                 flag: flag.clone(),
             });
@@ -409,6 +658,9 @@ fn denied(message: String) -> C1Error {
 struct AuthorityObserver<'a> {
     authority: &'a GrantAuthority,
     grant_id: u64,
+    /// The launch the grant was authorised for, so the registration is bound to that grant and
+    /// not merely to its number.
+    key: LaunchKey,
 }
 
 impl LaunchObserver for AuthorityObserver<'_> {
@@ -416,13 +668,15 @@ impl LaunchObserver for AuthorityObserver<'_> {
         let grant_id = self.grant_id;
         self.authority
             .with_inner(|inner| {
-                // If the grant is gone (revoked between authorize and now), do not register and
-                // tell the broker to end the process at once.
-                if !inner.grants.iter().any(|g| g.grant_id == grant_id) {
+                // If the grant is gone (revoked between authorize and now), or the number now
+                // names a different grant, do not register and tell the broker to end the
+                // process at once.
+                if !self.authority.holds(inner, grant_id, &self.key) {
                     return Arc::new(AtomicBool::new(false));
                 }
                 let flag = Arc::new(AtomicBool::new(true));
                 inner.live.entry(grant_id).or_default().push(Live {
+                    key: self.key.clone(),
                     child,
                     flag: flag.clone(),
                 });
@@ -436,7 +690,11 @@ impl LaunchObserver for AuthorityObserver<'_> {
         let grant_id = self.grant_id;
         let _ = self.authority.with_inner(|inner| {
             if let Some(live) = inner.live.get_mut(&grant_id) {
-                live.retain(|l| !Arc::ptr_eq(&l.child, child));
+                // The same process, by the address of the thing itself: a registration
+                // holds it as `dyn Revocable`, so the two handles are not of one type for
+                // `Arc::ptr_eq` even when they point at the same child.
+                let ended = Arc::as_ptr(child) as *const ();
+                live.retain(|l| Arc::as_ptr(&l.child) as *const () != ended);
                 if live.is_empty() {
                     inner.live.remove(&grant_id);
                 }
@@ -503,18 +761,116 @@ impl Approver for DialogApprover {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
     use std::sync::atomic::AtomicU64;
 
-    fn temp(label: &str) -> PathBuf {
+    /// A folder for one test with a grants file in it, which goes away again when the test
+    /// ends however it ends.
+    ///
+    /// A test that tidies up on its last line tidies up only when it passes, and a suite that
+    /// leaves a folder behind for every failure eventually fills the disk it runs on.
+    struct Scratch {
+        folder: PathBuf,
+        file: PathBuf,
+    }
+
+    impl std::ops::Deref for Scratch {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.file
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            // A test may have made a file read-only to make a write fail, and Windows will not
+            // remove one of those: clear it first, because a folder left behind is left behind
+            // however the test ended.
+            if let Ok(entries) = std::fs::read_dir(&self.folder) {
+                for entry in entries.flatten() {
+                    if let Ok(metadata) = entry.metadata() {
+                        let mut mode = metadata.permissions();
+                        if mode.readonly() {
+                            // Windows is the only platform here, and clearing the read-only
+                            // attribute is the whole point: this is a scratch file in the
+                            // temporary folder, about to be removed.
+                            #[allow(clippy::permissions_set_readonly_false)]
+                            mode.set_readonly(false);
+                            let _ = std::fs::set_permissions(entry.path(), mode);
+                        }
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.folder);
+        }
+    }
+
+    /// Makes `file` refuse to be replaced, so a write through it fails the way any storage
+    /// failure would, while it can still be read.
+    fn read_only(file: &Path, readonly: bool) {
+        let mut mode = std::fs::metadata(file).unwrap().permissions();
+        mode.set_readonly(readonly);
+        std::fs::set_permissions(file, mode).unwrap();
+    }
+
+    fn temp(label: &str) -> Scratch {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
+        let folder = std::env::temp_dir().join(format!(
             "yavin-grants-{label}-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir.join("grants.json")
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("grants.json");
+        Scratch { folder, file }
+    }
+
+    /// Keeps asking while the answer is that another window was saving and nothing was changed.
+    ///
+    /// A lock every window on the machine shares cannot promise that contention never happens,
+    /// so the authority gives up after its own patience and says so plainly; a caller that
+    /// cares more than that says so by asking again, which is safe precisely because nothing
+    /// was written. Anything else is a real failure and is raised at once rather than retried.
+    fn insisting<R>(what: &str, mut attempt: impl FnMut() -> Result<R, String>) -> R {
+        let deadline = Instant::now() + Duration::from_secs(180);
+        let mut attempts = 0usize;
+        loop {
+            attempts += 1;
+            match attempt() {
+                Ok(outcome) => return outcome,
+                Err(error) if error.contains(NOTHING_CHANGED) && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5))
+                }
+                Err(error) => panic!("{what} gave up after {attempts} attempts: {error}"),
+            }
+        }
+    }
+
+    /// As many windows as the machine can genuinely run at once. Two windows fighting over one
+    /// core is not the contention this is for, and the number of grants written is fixed
+    /// whatever this comes to, so what the count at the end proves does not change with it.
+    fn windows() -> usize {
+        std::thread::available_parallelism()
+            .map_or(2, |cores| cores.get())
+            .clamp(2, 6)
+    }
+
+    /// Stands in for a sandboxed process, which a unit test cannot start. Only records that it
+    /// was ended -- which is the whole of what a revocation does to one.
+    #[derive(Default)]
+    struct Stub(AtomicBool);
+
+    impl Stub {
+        fn ended(&self) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Revocable for Stub {
+        fn end(&self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
     }
 
     /// An approver that answers a scripted yes/no and records every request it was shown.
@@ -581,7 +937,8 @@ mod tests {
 
     #[test]
     fn nothing_is_authorized_without_a_grant() {
-        let a = GrantAuthority::new(temp("deny"));
+        let file = temp("deny");
+        let a = GrantAuthority::new(file.to_path_buf());
         let e = a
             .authorize(&key("ext", "c1", "p.exe", "aa", "fmt"))
             .unwrap_err();
@@ -590,7 +947,8 @@ mod tests {
 
     #[test]
     fn a_grant_exists_only_after_approval() {
-        let a = GrantAuthority::new(temp("approve"));
+        let file = temp("approve");
+        let a = GrantAuthority::new(file.to_path_buf());
         let no = Fake::new(false);
         assert!(a
             .request(req("ext", "c1", "p.exe", "aa", "fmt"), &no)
@@ -669,7 +1027,8 @@ mod tests {
 
     #[test]
     fn a_c2_grant_requires_a_workspace() {
-        let a = GrantAuthority::new(temp("c2-ws"));
+        let file = temp("c2-ws");
+        let a = GrantAuthority::new(file.to_path_buf());
         assert!(
             a.request(req_c2("ext", "c1", None), &Fake::new(true))
                 .is_err(),
@@ -683,7 +1042,8 @@ mod tests {
 
     #[test]
     fn a_c2_grant_authorizes_only_its_own_workspace() {
-        let a = GrantAuthority::new(temp("c2-auth"));
+        let file = temp("c2-auth");
+        let a = GrantAuthority::new(file.to_path_buf());
         a.request(req_c2("ext", "c1", Some("C:/work/a")), &Fake::new(true))
             .unwrap();
         let mut here = LaunchKey {
@@ -705,7 +1065,8 @@ mod tests {
 
     #[test]
     fn a_changed_copy_program_or_profile_needs_reapproval() {
-        let a = GrantAuthority::new(temp("change"));
+        let file = temp("change");
+        let a = GrantAuthority::new(file.to_path_buf());
         a.request(req("ext", "c1", "p.exe", "aa", "fmt"), &Fake::new(true))
             .unwrap();
         assert!(a.authorize(&key("ext", "c1", "p.exe", "aa", "fmt")).is_ok());
@@ -733,7 +1094,8 @@ mod tests {
 
     #[test]
     fn a_grant_is_not_reused_across_extensions_or_installs() {
-        let a = GrantAuthority::new(temp("reuse"));
+        let file = temp("reuse");
+        let a = GrantAuthority::new(file.to_path_buf());
         a.request(req("ext.one", "c1", "p.exe", "aa", "fmt"), &Fake::new(true))
             .unwrap();
         assert!(
@@ -750,7 +1112,8 @@ mod tests {
 
     #[test]
     fn a_workspace_bound_grant_applies_only_there() {
-        let a = GrantAuthority::new(temp("ws"));
+        let file = temp("ws");
+        let a = GrantAuthority::new(file.to_path_buf());
         let mut bound = req("ext", "c1", "p.exe", "aa", "fmt");
         bound.workspace = Some("C:/work/a".into());
         a.request(bound, &Fake::new(true)).unwrap();
@@ -769,19 +1132,342 @@ mod tests {
     fn grants_persist_across_a_restart() {
         let file = temp("persist");
         {
-            let a = GrantAuthority::new(file.clone());
+            let a = GrantAuthority::new(file.to_path_buf());
             a.request(req("ext", "c1", "p.exe", "aa", "fmt"), &Fake::new(true))
                 .unwrap();
         }
-        let b = GrantAuthority::new(file);
+        let b = GrantAuthority::new(file.to_path_buf());
         assert!(b.authorize(&key("ext", "c1", "p.exe", "aa", "fmt")).is_ok());
+    }
+
+    // --- several windows, one grants file --------------------------------------------------
+
+    /// Every grant reported as granted is in the file afterwards, however many windows were
+    /// granting at the time.
+    ///
+    /// Each window reads the grants, adds one, and writes the lot back. Two that do so at once
+    /// both read the same list and the second write decides: whatever the first window's user
+    /// approved is gone, with nothing on screen to say so -- and a grant that silently
+    /// disappears is an extension the user allowed and that no longer runs, or (on the revoke
+    /// side below) one they disallowed and that does.
+    #[test]
+    fn grants_from_every_window_at_once_are_all_in_the_file() {
+        let file = temp("many-windows");
+        let path = file.to_path_buf();
+        let path = &path;
+        let windows = windows();
+        let each = 8usize;
+        std::thread::scope(|scope| {
+            for window in 0..windows {
+                scope.spawn(move || {
+                    // Its own authority over the one file: one Yavin window each.
+                    let authority = GrantAuthority::new(path.clone());
+                    for n in 0..each {
+                        // A profile of its own, so none of these replaces another: a new
+                        // approval for the same copy, profile, scope and workspace is meant
+                        // to replace the earlier grant.
+                        let profile = format!("fmt-{window}-{n}");
+                        insisting("a grant", || {
+                            authority.request(
+                                req("ext", "c1", "p.exe", "aa", &profile),
+                                &Fake::new(true),
+                            )
+                        });
+                    }
+                });
+            }
+        });
+        // A window that starts now, with nothing cached, reads what is actually on disk.
+        let all = GrantAuthority::new(path.clone()).grants().unwrap();
+        let profiles: std::collections::BTreeSet<&str> =
+            all.iter().map(|g| g.profile_id.as_str()).collect();
+        assert_eq!(
+            profiles.len(),
+            windows * each,
+            "{} grants were approved and saved; the file holds {}",
+            windows * each,
+            all.len()
+        );
+        let ids: std::collections::BTreeSet<u64> = all.iter().map(|g| g.grant_id).collect();
+        assert_eq!(ids.len(), all.len(), "each grant with an id of its own");
+    }
+
+    /// One window granting while another revokes: neither change is lost. The revoke is of a
+    /// grant the other window never touches, so both results have to be there at the end.
+    #[test]
+    fn a_grant_added_in_one_window_survives_a_revoke_in_another() {
+        let file = temp("add-and-revoke");
+        let one = GrantAuthority::new(file.to_path_buf());
+        let two = GrantAuthority::new(file.to_path_buf());
+        // Something for `two` to revoke, recorded before either window does anything else.
+        let doomed = one
+            .request(req("ext", "c1", "p.exe", "aa", "old"), &Fake::new(true))
+            .unwrap();
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                insisting("a grant", || {
+                    one.request(req("ext", "c1", "p.exe", "aa", "new"), &Fake::new(true))
+                })
+            });
+            scope.spawn(|| insisting("a revoke", || two.revoke(doomed.grant_id)));
+        });
+
+        let all = GrantAuthority::new(file.to_path_buf()).grants().unwrap();
+        let profiles: Vec<&str> = all.iter().map(|g| g.profile_id.as_str()).collect();
+        assert_eq!(
+            profiles,
+            ["new"],
+            "the new grant stands and the revoked one is gone"
+        );
+    }
+
+    /// A revoke whose write will not land still takes the grant out of force in the window
+    /// that revoked it, and says what happened.
+    ///
+    /// Ending the processes and dropping the grant are not conditional on the save: a
+    /// revocation that reported a failure and then went on authorising launches would be the
+    /// worst of both answers. What the user is told is that it is back after a restart, and
+    /// that is exactly what the untouched file gives them.
+    #[test]
+    fn a_revoke_that_cannot_be_saved_still_puts_the_grant_out_of_force() {
+        let file = temp("revoke-unwritable");
+        let a = GrantAuthority::new(file.to_path_buf());
+        let grant = a
+            .request(req("ext", "c1", "p.exe", "aa", "fmt"), &Fake::new(true))
+            .unwrap();
+        // Readable, so the grants are found and the removal is decided -- but not replaceable.
+        read_only(&file, true);
+
+        let error = a.revoke(grant.grant_id).unwrap_err();
+        assert!(error.contains("could not be saved"), "{error}");
+        assert!(
+            !error.contains(NOTHING_CHANGED),
+            "a failure that waiting will not mend is not offered as retryable: {error}"
+        );
+        assert!(
+            a.authorize(&key("ext", "c1", "p.exe", "aa", "fmt"))
+                .is_err(),
+            "revoked here, whatever the file still says"
+        );
+        assert!(
+            a.grants().unwrap().is_empty(),
+            "and gone from the list the user is shown"
+        );
+
+        read_only(&file, false);
+        let restarted = GrantAuthority::new(file.to_path_buf());
+        assert!(
+            restarted
+                .authorize(&key("ext", "c1", "p.exe", "aa", "fmt"))
+                .is_ok(),
+            "the file was left exactly as it was, so a restart does bring the grant back"
+        );
+    }
+
+    /// Two windows granting at once never hand out the same id, so revoking one of their
+    /// grants cannot end the other's. The id comes from what the file holds at the moment of
+    /// the write, and never goes back below one this window has already given out.
+    #[test]
+    fn an_id_is_never_given_to_two_grants() {
+        let file = temp("ids");
+        let one = GrantAuthority::new(file.to_path_buf());
+        let two = GrantAuthority::new(file.to_path_buf());
+        let first = one
+            .request(req("ext", "c1", "p.exe", "aa", "one"), &Fake::new(true))
+            .unwrap();
+        // `two` has never read the file: it must still not reuse `first`'s id.
+        let second = two
+            .request(req("ext", "c1", "p.exe", "aa", "two"), &Fake::new(true))
+            .unwrap();
+        assert_ne!(first.grant_id, second.grant_id);
+        // Revoking one of them leaves the other exactly where it was.
+        one.revoke(second.grant_id).unwrap();
+        let left = one.grants().unwrap();
+        assert_eq!(
+            left.iter().map(|g| g.grant_id).collect::<Vec<u64>>(),
+            [first.grant_id],
+            "the other window's grant was not revoked with it"
+        );
+        // Within a window an id still only ever goes up, so nothing it has handed out comes
+        // round again.
+        let third = one
+            .request(req("ext", "c1", "p.exe", "aa", "three"), &Fake::new(true))
+            .unwrap();
+        assert!(third.grant_id > first.grant_id, "ids only ever go up");
+    }
+
+    /// An id is not handed out again after the grant that had it is revoked -- not by the
+    /// window that revoked it, and not by a window that starts afterwards and so has no memory
+    /// of it at all. The mark the file carries is what both of them allocate from.
+    ///
+    /// Without it, the highest id a window can see is the highest among the grants still in the
+    /// file, and a revocation lowers that: the number just freed would go to an entirely
+    /// different grant -- different extension, different program -- and a revocation or a
+    /// launch registration given that number could then answer about the wrong one.
+    #[test]
+    fn an_id_is_not_reused_after_its_grant_is_revoked() {
+        let file = temp("ids-after-revoke");
+        let first = GrantAuthority::new(file.to_path_buf());
+        let mut highest = 0;
+        for profile in ["one", "two", "three"] {
+            let grant = first
+                .request(req("ext", "c1", "p.exe", "aa", profile), &Fake::new(true))
+                .unwrap();
+            highest = highest.max(grant.grant_id);
+            first.revoke(grant.grant_id).unwrap();
+        }
+        assert!(
+            first.grants().unwrap().is_empty(),
+            "every grant was revoked, so the highest id in the file is gone with them"
+        );
+        // A window that starts now reads the mark, not the grants: it has no memory of its own.
+        let fresh = GrantAuthority::new(file.to_path_buf());
+        let next = fresh
+            .request(req("ext", "c1", "q.exe", "bb", "later"), &Fake::new(true))
+            .unwrap();
+        assert!(
+            next.grant_id > highest,
+            "id {} was handed out again after {highest}",
+            next.grant_id
+        );
+        // And the window that handed out those ids agrees about where the file now stands.
+        let after = first
+            .request(
+                req("ext", "c1", "r.exe", "cc", "later-still"),
+                &Fake::new(true),
+            )
+            .unwrap();
+        assert!(after.grant_id > next.grant_id, "both read the one mark");
+    }
+
+    /// A registration is bound to the grant it was authorised against, not to its number: an
+    /// id that names a different grant -- a different program, scope or workspace -- does not
+    /// pass for it. Ids are not reused, but this check does not depend on the counter.
+    #[test]
+    fn a_number_that_names_another_grant_does_not_pass_for_this_one() {
+        let file = temp("identity");
+        let a = GrantAuthority::new(file.to_path_buf());
+        let granted = a
+            .request(req("ext", "c1", "p.exe", "aa", "fmt"), &Fake::new(true))
+            .unwrap();
+        let mine = key("ext", "c1", "p.exe", "aa", "fmt");
+        let inner = a.inner.lock().unwrap();
+        assert!(
+            a.holds(&inner, granted.grant_id, &mine),
+            "its own grant, by its own number"
+        );
+        for other in [
+            key("ext", "c1", "q.exe", "aa", "fmt"),
+            key("ext", "c1", "p.exe", "bb", "fmt"),
+            key("ext", "c1", "p.exe", "aa", "other"),
+            key("other", "c1", "p.exe", "aa", "fmt"),
+            key("ext", "c2", "p.exe", "aa", "fmt"),
+        ] {
+            assert!(
+                !a.holds(&inner, granted.grant_id, &other),
+                "the number alone must not authorise {other:?}"
+            );
+        }
+        drop(inner);
+        // And once revoked, the number authorises nothing, however it is asked.
+        a.revoke(granted.grant_id).unwrap();
+        let inner = a.inner.lock().unwrap();
+        assert!(!a.holds(&inner, granted.grant_id, &mine), "revoked");
+    }
+
+    /// A revocation ends the launches of the grant it is about, and no others. Were a number
+    /// ever to name two grants, revoking one would not end the other's process.
+    #[test]
+    fn a_revocation_ends_its_own_grants_launches_and_no_others() {
+        let file = temp("ends-its-own");
+        let a = GrantAuthority::new(file.to_path_buf());
+        let granted = a
+            .request(req("ext", "c1", "p.exe", "aa", "fmt"), &Fake::new(true))
+            .unwrap();
+        let in_force = a.grants().unwrap();
+        let grant = in_force.first().expect("the grant");
+
+        let mine = key("ext", "c1", "p.exe", "aa", "fmt");
+        let running = Arc::new(Stub::default());
+        let flag = a.note_launch(granted.grant_id, &mine, running.clone());
+        assert!(flag.load(Ordering::SeqCst), "registered under its grant");
+
+        // A launch of another program, registered under the same number: what a reused id
+        // would look like from here.
+        let another = key("ext", "c1", "q.exe", "bb", "other");
+        assert!(
+            !ends_launch(Some(grant), &another),
+            "a revocation of this grant does not reach another grant's launch"
+        );
+        assert!(ends_launch(Some(grant), &mine), "and does reach its own");
+        // With the grant already gone from the file, everything under the number ends:
+        // nothing whose grant has gone may keep running.
+        assert!(ends_launch(None, &another));
+
+        a.revoke(granted.grant_id).unwrap();
+        assert!(running.ended(), "its own process was ended");
+        assert!(!flag.load(Ordering::SeqCst), "and told to stop");
+    }
+
+    /// A registration under a number whose grant is not the one authorised is refused outright,
+    /// so there is nothing for a later revocation to end.
+    #[test]
+    fn a_launch_registered_against_the_wrong_grant_is_refused() {
+        let file = temp("wrong-grant");
+        let a = GrantAuthority::new(file.to_path_buf());
+        let granted = a
+            .request(req("ext", "c1", "p.exe", "aa", "fmt"), &Fake::new(true))
+            .unwrap();
+        let other = key("ext", "c1", "q.exe", "bb", "other");
+        let child = Arc::new(Stub::default());
+        let flag = a.note_launch(granted.grant_id, &other, child.clone());
+        assert!(
+            !flag.load(Ordering::SeqCst),
+            "the caller is told to end the process at once"
+        );
+        // Nothing was registered, so revoking the grant ends nothing of this launch's.
+        a.revoke(granted.grant_id).unwrap();
+        assert!(!child.ended(), "it was never this grant's to end");
+    }
+
+    /// A grants file from the release before the mark -- a bare array -- still reads, and the
+    /// mark it starts with is above every id in it.
+    #[test]
+    fn a_file_from_before_the_mark_still_reads_and_never_reuses_its_ids() {
+        let file = temp("older-format");
+        std::fs::write(
+            &*file,
+            serde_json::to_vec_pretty(&vec![Grant {
+                grant_id: 7,
+                extension_id: "ext".into(),
+                copy_id: "c1".into(),
+                program_path: "p.exe".into(),
+                program_sha256: "aa".into(),
+                profile_id: "fmt".into(),
+                scope: Scope::C1,
+                workspace: None,
+            }])
+            .unwrap(),
+        )
+        .unwrap();
+        let a = GrantAuthority::new(file.to_path_buf());
+        assert!(
+            a.authorize(&key("ext", "c1", "p.exe", "aa", "fmt")).is_ok(),
+            "the older file's grant is still in force"
+        );
+        a.revoke(7).unwrap();
+        let next = a
+            .request(req("ext", "c1", "q.exe", "bb", "new"), &Fake::new(true))
+            .unwrap();
+        assert!(next.grant_id > 7, "id 7 was not handed out again");
     }
 
     #[test]
     fn a_corrupt_store_grants_nothing() {
         let file = temp("corrupt");
-        std::fs::write(&file, b"{ this is not valid json ][").unwrap();
-        let a = GrantAuthority::new(file);
+        std::fs::write(&*file, b"{ this is not valid json ][").unwrap();
+        let a = GrantAuthority::new(file.to_path_buf());
         assert!(
             a.grants().unwrap().is_empty(),
             "a corrupt store yields no grants"
@@ -794,7 +1480,7 @@ mod tests {
     #[test]
     fn revocation_stops_new_launches_and_persists() {
         let file = temp("revoke");
-        let a = GrantAuthority::new(file.clone());
+        let a = GrantAuthority::new(file.to_path_buf());
         let grant = a
             .request(req("ext", "c1", "p.exe", "aa", "fmt"), &Fake::new(true))
             .unwrap();
@@ -805,7 +1491,7 @@ mod tests {
                 .is_err(),
             "revoked"
         );
-        let b = GrantAuthority::new(file);
+        let b = GrantAuthority::new(file.to_path_buf());
         assert!(b
             .authorize(&key("ext", "c1", "p.exe", "aa", "fmt"))
             .is_err());
@@ -825,7 +1511,7 @@ mod tests {
         ));
         std::fs::write(&blocker, b"not a directory").unwrap();
         let file = blocker.join("grants.json");
-        let a = GrantAuthority::new(file);
+        let a = GrantAuthority::new(file.to_path_buf());
         assert!(
             a.request(req("ext", "c1", "p.exe", "aa", "fmt"), &Fake::new(true))
                 .is_err(),

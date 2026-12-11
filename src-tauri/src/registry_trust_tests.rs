@@ -417,11 +417,39 @@ fn the_pinned_anchors_read_and_bind_the_official_registry() {
     }
 }
 
-#[test]
-fn the_highest_accepted_index_is_kept() {
-    let dir = std::env::temp_dir().join(format!("yavin-registry-seen-{}", std::process::id()));
+/// A folder for one test, removed when the test ends however it ends.
+///
+/// A test that tidies up on its last line tidies up only when it passes, and a suite that
+/// leaves a folder behind for every failure eventually fills the disk it runs on.
+struct Scratch(std::path::PathBuf);
+
+impl std::ops::Deref for Scratch {
+    type Target = std::path::Path;
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn seen_dir(label: &str) -> Scratch {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "yavin-registry-seen-{label}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let _ = std::fs::remove_dir_all(&dir);
-    let fresh = index(5, "acme", "2027-01-01");
+    Scratch(dir)
+}
+
+/// A verified index from `acme`, at `sequence`, whose digest says which one it was.
+fn verified(sequence: u64) -> IndexVerification {
+    let fresh = index(sequence, "acme", "2027-01-01");
     let accepted = authenticate(
         &anchors(),
         BASE,
@@ -430,6 +458,18 @@ fn the_highest_accepted_index_is_kept() {
         None,
         TODAY,
     );
+    assert_eq!(accepted.status, IndexStatus::Verified);
+    IndexVerification {
+        sequence: Some(sequence),
+        sha256: format!("{sequence:064x}"),
+        ..accepted
+    }
+}
+
+#[test]
+fn the_highest_accepted_index_is_kept() {
+    let dir = seen_dir("highest");
+    let accepted = verified(5);
     record_seen(&dir, &accepted).unwrap();
     assert_eq!(read_seen(&dir).unwrap()["acme"].sequence, 5);
     // An older one is never recorded over it; a refused one never at all.
@@ -446,7 +486,181 @@ fn the_highest_accepted_index_is_kept() {
     };
     record_seen(&dir, &refused).unwrap();
     assert_eq!(read_seen(&dir).unwrap()["acme"].sequence, 5);
-    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Keeps asking while the answer is that another window was writing and nothing happened.
+///
+/// A lock every window on the machine shares cannot promise that contention never happens, so
+/// `record_seen` gives up after its own patience and says so; asking again is safe precisely
+/// because nothing was written. Anything else is a real failure and is raised at once.
+fn insisting(what: &str, mut attempt: impl FnMut() -> Result<(), String>) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+    let mut attempts = 0usize;
+    loop {
+        attempts += 1;
+        match attempt() {
+            Ok(()) => return,
+            Err(error)
+                if error.contains("did not finish in time")
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5))
+            }
+            Err(error) => panic!("{what} gave up after {attempts} attempts: {error}"),
+        }
+    }
+}
+
+/// The recorded floor only ever goes up, however many windows are recording at once and
+/// whichever of them writes last.
+///
+/// Each window read the record, raised the floor in its own copy and wrote the lot back. Two
+/// doing that at once both read the same floor, and the second write decides: the record ends
+/// up at whichever sequence happened to be written last rather than the highest one accepted,
+/// and an index this device has already seen and accepted can be served to it again.
+#[test]
+fn the_recorded_floor_never_goes_down_when_windows_record_at_once() {
+    let dir = seen_dir("floor-race");
+    std::fs::create_dir_all(&*dir).unwrap();
+    // As many writers as the machine can genuinely run at once; the sequences they record are
+    // fixed whatever this comes to, so what the floor at the end proves does not change.
+    let windows = std::thread::available_parallelism()
+        .map_or(2, |cores| cores.get())
+        .clamp(2, 6) as u64;
+    let each = 20u64;
+    let highest = windows * each;
+    let folder: &std::path::Path = &dir;
+    // Interleaved on purpose: window 0 records 1, 1 + windows, ... so the windows take turns
+    // at being the one with the highest sequence so far, and a window writing an older
+    // sequence last is the common case rather than a rarity. Signing and verifying an index is
+    // slow enough to hide the very race these windows are in, so all of that is done before
+    // any of them starts recording.
+    let prepared: Vec<Vec<IndexVerification>> = (0..windows)
+        .map(|window| {
+            (0..each)
+                .map(|step| verified(window + 1 + step * windows))
+                .collect()
+        })
+        .collect();
+    let recording = std::sync::atomic::AtomicBool::new(true);
+    let reads = std::sync::atomic::AtomicU64::new(0);
+    std::thread::scope(|scope| {
+        // A window that only reads. The floor it is shown must never go backwards -- which is
+        // what a lost write looks like from outside, and catches one anywhere in the run
+        // rather than only if it happens to be the last.
+        let reader = scope.spawn(|| {
+            let mut floor = 0;
+            while recording.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Some(entry) = read_seen(folder).unwrap().get("acme") {
+                    assert!(
+                        entry.sequence >= floor,
+                        "the recorded floor went down, from {floor} to {}",
+                        entry.sequence
+                    );
+                    floor = entry.sequence;
+                    reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        });
+        let writers: Vec<_> = prepared
+            .iter()
+            .map(|records| {
+                scope.spawn(move || {
+                    for verification in records {
+                        insisting("a record", || record_seen(folder, verification));
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().expect("a window finished recording");
+        }
+        recording.store(false, std::sync::atomic::Ordering::Relaxed);
+        reader.join().expect("the reading window");
+    });
+    // The reader spins as fast as it can while every window writes, so it sees the record far
+    // more often than this; the floor is here so that a reader which somehow saw almost
+    // nothing cannot pass by having had nothing to disagree with.
+    assert!(
+        reads.load(std::sync::atomic::Ordering::Relaxed) > each,
+        "the reading window hardly ever saw the record"
+    );
+    let recorded = &read_seen(&dir).unwrap()["acme"];
+    assert_eq!(
+        recorded.sequence, highest,
+        "the highest sequence every window accepted between them"
+    );
+    assert_eq!(
+        recorded.sha256,
+        format!("{highest:064x}"),
+        "and the digest of that index, not of another one"
+    );
+}
+
+/// The same thing without the race, so the maximum itself is pinned and not merely the absence
+/// of a lost write: a lower sequence recorded afterwards does not lower the floor.
+#[test]
+fn a_lower_sequence_recorded_last_does_not_lower_the_floor() {
+    let dir = seen_dir("floor-order");
+    record_seen(&dir, &verified(9)).unwrap();
+    record_seen(&dir, &verified(5)).unwrap();
+    let recorded = &read_seen(&dir).unwrap()["acme"];
+    assert_eq!(recorded.sequence, 9);
+    assert_eq!(recorded.sha256, format!("{:064x}", 9));
+}
+
+/// A record that cannot be read is an error and is left exactly as it is -- never replaced by
+/// one built from nothing, which would say "nothing accepted" and admit any older index.
+#[test]
+fn a_record_that_cannot_be_read_is_never_written_over() {
+    let dir = seen_dir("fail-closed");
+    std::fs::create_dir_all(&*dir).unwrap();
+    let state = dir.join(STATE_FILE);
+    for damaged in [
+        "{ not json",
+        r#"{"acme": {"sequence": 9, "sha256": "x"}, "acme": {"sequence": 1, "sha256": "y"}}"#,
+        r#"{"acme": 9}"#,
+    ] {
+        std::fs::write(&state, damaged).unwrap();
+        let refused = record_seen(&dir, &verified(5)).unwrap_err();
+        assert!(refused.starts_with("RegistryStateInvalid"), "{refused}");
+        assert_eq!(
+            std::fs::read_to_string(&state).unwrap(),
+            damaged,
+            "left as it is"
+        );
+        assert!(read_seen(&dir).is_err());
+
+        // The user's reset keeps those bytes, byte for byte, and starts the record again.
+        let kept = reset_seen(&dir).unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(kept).unwrap(), damaged, "kept");
+        assert!(
+            read_seen(&dir).unwrap().is_empty(),
+            "and nothing is accepted yet"
+        );
+        record_seen(&dir, &verified(5)).unwrap();
+        assert_eq!(read_seen(&dir).unwrap()["acme"].sequence, 5);
+    }
+}
+
+/// The bytes on disk are the ones EXT-20 wrote, so a Yavin rolled back to it still reads the
+/// record: pretty JSON of the map, and no version marker of this layer's own.
+#[test]
+fn the_record_is_written_byte_for_byte_as_before() {
+    let dir = seen_dir("bytes");
+    record_seen(&dir, &verified(3)).unwrap();
+    let mut expected: std::collections::BTreeMap<String, Seen> = Default::default();
+    expected.insert(
+        "acme".to_string(),
+        Seen {
+            sequence: 3,
+            sha256: format!("{:064x}", 3),
+        },
+    );
+    assert_eq!(
+        std::fs::read(dir.join(STATE_FILE)).unwrap(),
+        serde_json::to_vec_pretty(&expected).unwrap()
+    );
 }
 
 // --- Through the real installer (EXT-20) ----------------------------------------------------------

@@ -1,7 +1,7 @@
 import type { RepoEntry } from "../../services/git/registry";
 import { guardedAffecting } from "../../services/git/sync";
 import { syncAction } from "./syncAction";
-import { confirmAbort } from "../../services/git/operationConfirm";
+import { abortRequest } from "../../services/git/operationConfirm";
 import type { MenuEntry } from "./GitMenu";
 import type { DialogRequest, DialogOption } from "../ui/AppDialog";
 import type { DiffDocument } from "../layout/DiffEditor";
@@ -96,12 +96,18 @@ export function buildGitCommandMenu({
     );
     if (ok) return;
     const notice = entry.store.getSnapshot().notice;
-    if (
-      notice.includes("commits not on any other branch") &&
-      window.confirm(`"${name}" has commits not on any other branch. Delete it anyway?`)
-    ) {
-      await guardedAffecting(entry, "deleteBranch", dirty, () => repo.deleteBranch(name, true));
-    }
+    if (!notice.includes("commits not on any other branch")) return;
+    // The escalation is asked through the app's own dialog (ED-4.3). The force delete waits
+    // on the answer in `submit` rather than on a boolean, so nothing after it can run first.
+    onDialog({
+      title: "Delete branch anyway",
+      message: `"${name}" has commits not on any other branch. Deleting it leaves them reachable only through the reflog.`,
+      confirmLabel: "Delete Anyway",
+      submit: () =>
+        guardedAffecting(entry, "deleteBranch", dirty, () => repo.deleteBranch(name, true)).then(
+          () => undefined,
+        ),
+    });
   };
 
   const items: MenuEntry[] = [];
@@ -211,10 +217,12 @@ export function buildGitCommandMenu({
         {
           label: "Abort Rebase",
           disabled: snapshot.operationInProgress !== "rebase",
-          onSelect: () => {
-            if (confirmAbort("Rebase", snapshot.entries.filter((e) => e.conflict).length))
-              run("abort", () => repo.abort());
-          },
+          onSelect: () =>
+            onDialog(
+              abortRequest("Rebase", snapshot.entries.filter((e) => e.conflict).length, () =>
+                run("abort", () => repo.abort()),
+              ),
+            ),
         },
         { separator: true },
         {
@@ -485,10 +493,15 @@ export function buildGitCommandMenu({
             onDialog({
               title: "Remove remote",
               options: remotePicker(),
-              submit: (remote) => {
-                if (!window.confirm(`Remove remote "${remote}"?`)) return;
-                run("removeRemote", () => repo.removeRemote(remote));
-              },
+              // Picked, then confirmed: the second dialog replaces the first in the window's
+              // one slot, the same two-step the Push/Pull prompts below already use.
+              submit: (remote) =>
+                onDialog({
+                  title: "Remove remote",
+                  message: `Remove the remote "${remote}"? Its URL and remote-tracking branches go; the commits stay.`,
+                  confirmLabel: "Remove Remote",
+                  submit: () => run("removeRemote", () => repo.removeRemote(remote)),
+                }),
             }),
         },
       ],
@@ -559,25 +572,30 @@ export function buildGitCommandMenu({
               options: stashPicker(),
               submit: (index) => {
                 const stash = snapshot.stashes.find((s) => s.index === Number(index));
-                if (
-                  !window.confirm(
-                    `Drop the stash "${stash?.message ?? index}"? This cannot be undone.`,
-                  )
-                )
-                  return;
-                run("stashDrop", () => repo.stashDrop(Number(index), stashMessage(Number(index))));
+                onDialog({
+                  title: "Drop stash",
+                  message: `Drop the stash "${stash?.message ?? index}"? The changes it holds are thrown away and cannot be got back.`,
+                  confirmLabel: "Drop Stash",
+                  danger: true,
+                  submit: () =>
+                    run("stashDrop", () =>
+                      repo.stashDrop(Number(index), stashMessage(Number(index))),
+                    ),
+                });
               },
             }),
         },
         {
           label: "Drop All Stashes…",
           disabled: snapshot.stashes.length === 0,
-          onSelect: () => {
-            if (
-              window.confirm(`Drop all ${snapshot.stashes.length} stashes? This cannot be undone.`)
-            )
-              run("stashClear", () => repo.stashClear());
-          },
+          onSelect: () =>
+            onDialog({
+              title: "Drop all stashes",
+              message: `Drop all ${snapshot.stashes.length} stashes? Everything they hold is thrown away and cannot be got back.`,
+              confirmLabel: "Drop All Stashes",
+              danger: true,
+              submit: () => run("stashClear", () => repo.stashClear()),
+            }),
         },
         { separator: true },
         {
@@ -718,13 +736,13 @@ export function buildGitCommandMenu({
           confirmLabel: "Next",
           submit: (name) => {
             if (!name.trim()) throw new Error(`Enter a ${kind} name.`);
-            if (
-              !window.confirm(
-                `Delete ${kind} "${name.trim()}" from "${remote}"? This cannot be undone.`,
-              )
-            )
-              return;
-            run("deleteRemoteRef", () => repo.deleteRemoteRef(remote, name.trim()));
+            onDialog({
+              title: `Delete remote ${kind}`,
+              message: `Delete ${kind} "${name.trim()}" from "${remote}"? Everyone who fetches from it loses the ${kind}, and this cannot be undone from here.`,
+              confirmLabel: `Delete Remote ${kind === "branch" ? "Branch" : "Tag"}`,
+              danger: true,
+              submit: () => run("deleteRemoteRef", () => repo.deleteRemoteRef(remote, name.trim())),
+            });
           },
         }),
     });

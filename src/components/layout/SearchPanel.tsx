@@ -14,6 +14,7 @@ import {
 import { workspaces } from "../../services/workspaces";
 import type { SearchHit, SearchResult } from "../../services/search";
 import { native, type SearchOptions } from "../../services/native";
+import type { DialogRequest } from "../ui/AppDialog";
 
 /** A match's capture groups from the engine that searched (ED-3), for a regex replacement. */
 const captureLookup: CaptureLookup = (query, caseSensitive, texts) =>
@@ -59,6 +60,7 @@ export function SearchPanel({
   onOpen,
   read,
   apply,
+  onDialog,
 }: {
   workspace: string;
   /** The open documents' text, read when a search starts. */
@@ -75,6 +77,8 @@ export function SearchPanel({
   onOpen: (hit: SearchHit) => void;
   read: (path: string) => Promise<string>;
   apply: (changes: Replacement[]) => Promise<{ applied: Replacement[]; errors: string[] }>;
+  /** Asks before a replace rewrites files, through the app's own dialog (ED-4.3). */
+  onDialog: (request: DialogRequest) => void;
 }) {
   const [query, setQuery] = useState("");
   const [replacement, setReplacement] = useState("");
@@ -404,23 +408,50 @@ export function SearchPanel({
     }
   };
 
+  /**
+   * Asks, then replaces. The question is the app's own dialog rather than the platform's
+   * (ED-4.3): most of the files it rewrites are not open, so what it overwrites is not on
+   * screen and nothing but the undo button holds the old bytes -- it opens on Cancel.
+   *
+   * `window.confirm` answered on the next line; the dialog answers through `submit`, so
+   * everything that followed the question now lives in `runReplacement` and the dialog waits
+   * on it: a failure half-way through is shown in the dialog instead of being lost.
+   */
   const replaceAllDirectly = async () => {
     if (!result.hits.some((h) => selected.has(hitId(h)))) return;
+    // The read-only files are found before the question is asked, so the count confirmed is
+    // the count that will be written.
+    let plan: Awaited<ReturnType<typeof writableHits>>;
     setWriting(true);
     try {
-      // The read-only files are found before the question is asked, so the count confirmed is
-      // the count that will be written.
-      const { chosen, files, skipped } = await writableHits();
-      if (!chosen.length) {
-        setStatus(skipped || "No changes to apply");
-        return;
-      }
-      if (
-        !window.confirm(
-          `Replace ${chosen.length} occurrences across ${files.length} files with "${replacement}"?`,
-        )
-      )
-        return;
+      plan = await writableHits();
+    } catch (error) {
+      setStatus(String(error));
+      return;
+    } finally {
+      setWriting(false);
+    }
+    const { chosen, files, skipped } = plan;
+    if (!chosen.length) {
+      setStatus(skipped || "No changes to apply");
+      return;
+    }
+    onDialog({
+      title: "Replace across files",
+      message:
+        `Replace ${chosen.length} occurrences across ${files.length} files with "${replacement}"? ` +
+        "Files that are not open are rewritten on disk; only the panel's Undo can put them back.",
+      confirmLabel: "Replace All",
+      danger: true,
+      submit: () => runReplacement(chosen, files, skipped),
+    });
+  };
+
+  /** The replace itself, once the question has been answered. It rejects rather than reporting,
+   *  so the dialog that asked says what went wrong and stays to say it. */
+  const runReplacement = async (chosen: SearchHit[], files: string[], skipped: string) => {
+    setWriting(true);
+    try {
       const replace = await prepareReplacer(
         { regex, caseSensitive, query },
         replacement,
@@ -442,8 +473,6 @@ export function SearchPanel({
         if (before !== after) changes.push({ path, before, after });
       }
       await write(changes, false, skipped);
-    } catch (error) {
-      setStatus(String(error));
     } finally {
       setWriting(false);
     }

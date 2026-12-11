@@ -3150,6 +3150,30 @@
         "--",
         "file_tree::tests::a_delete_with_no_recycle_bin"
       ]
+    },
+    {
+      "id": "WS-9.2 M1",
+      "what": "stopping a port's process goes back to ending its whole tree",
+      "edits": [
+        {
+          "file": "src/ports.rs",
+          "from": "        PortOwner::StartedByYavin | PortOwner::FreeStanding => Ok(if whole_tree {",
+          "to": "        PortOwner::StartedByYavin | PortOwner::FreeStanding => Ok(if true {"
+        }
+      ],
+      "args": ["-p", "yavin-ide", "--lib", "--", "ports::"]
+    },
+    {
+      "id": "WS-9.2 M2",
+      "what": "the guard no longer recognises what Yavin itself started",
+      "edits": [
+        {
+          "file": "src/ports.rs",
+          "from": "    if is_descendant(parents, pid, yavin) {",
+          "to": "    if false && is_descendant(parents, pid, yavin) {"
+        }
+      ],
+      "args": ["-p", "yavin-ide", "--lib", "--", "ports::"]
     }
   ]
 }

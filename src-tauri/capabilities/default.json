@@ -134,6 +134,7 @@
     "allow-cargo-test-executable",
     "allow-list-listening-ports",
     "allow-stop-listening-process",
+    "allow-stop-listening-process-tree",
     "allow-git-repo-state",
     "allow-git-watch-repo",
     "allow-git-unwatch-repo",

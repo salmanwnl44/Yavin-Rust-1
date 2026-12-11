@@ -236,7 +236,6 @@ export type TerminalErrorCause =
   /** A subscriber stopped acknowledging output and was detached. */
   | "SubscriberFailed"
   /** Output could not be handed to a subscriber's transport. */
-  | "TransportFailed"
   /** The session exists but has ended: it takes no more input or resizing. */
   | "SessionEnded"
   | "Unknown";
@@ -256,7 +255,6 @@ export const TERMINAL_ERROR_CAUSES: readonly TerminalErrorCause[] = [
   "StaleGeneration",
   "OutputOverflow",
   "SubscriberFailed",
-  "TransportFailed",
   "SessionEnded",
   "Unknown",
 ];
@@ -756,17 +754,6 @@ export interface TerminalKillRequest {
   generation: Generation;
 }
 
-/**
- * Ends `previousGeneration` (if it is still going) and opens `generation` of the same session
- * with the same profile and folder. `generation` must be newer than `previousGeneration`.
- */
-export interface TerminalRestartRequest {
-  sessionId: TerminalId;
-  previousGeneration: Generation;
-  generation: Generation;
-  dimensions: TerminalDimensions;
-}
-
 // ---------------------------------------------------------------------------------------------
 // Subscriptions
 
@@ -794,12 +781,6 @@ export interface TerminalAckRequest {
   sessionId: TerminalId;
   generation: Generation;
   seq: Sequence;
-}
-
-export interface TerminalSubscription {
-  subscriptionId: SubscriptionId;
-  sessionId: TerminalId;
-  generation: Generation;
 }
 
 /** Ends one subscription; the session and its other subscribers are unaffected. Idempotent. */

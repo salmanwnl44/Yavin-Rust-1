@@ -457,6 +457,13 @@ pub struct LspSessions {
     live: ide_workspace::lsp_process::Running,
 }
 
+impl LspSessions {
+    /// The pid of every language server still running (WS-9.2), for the Ports view's guard.
+    pub fn pids(&self) -> Vec<u32> {
+        self.live.pids()
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerAvailability {
