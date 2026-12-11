@@ -417,7 +417,7 @@ impl C2Authority {
             ));
         }
         // 10. Register for revocation; lose the race to a concurrent revoke => end at once.
-        let run = self.grants.note_launch(grant_id, child.clone());
+        let run = self.grants.note_launch(grant_id, &key, child.clone());
         if !run.load(Ordering::SeqCst) {
             child.kill();
             self.cleanup_acl(&acl_key);
