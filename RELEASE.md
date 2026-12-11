@@ -272,7 +272,7 @@ yet; building it is out of WS23's scope.
 
 - **Runtime version string mismatch** — the HTTP User-Agent (`marketplace.rs`) and the
   extension-diagnostics report header (`extension_service.rs`) use `env!("CARGO_PKG_VERSION")`,
-  which is the crate's `0.1.0`, not the product `2.2.0`. Cosmetic/telemetry only (the UI version is
+  which is the crate's `0.1.0`, not the product version. Cosmetic/telemetry only (the UI version is
   correct via `__YAVIN_VERSION__`), but it should be reconciled by the owning workstream — it is a
   **runtime** change, out of WS23's build scope. Flagged as a cross-workstream item.
 - **Installers are unsigned** — SmartScreen may warn on first run (already noted in
