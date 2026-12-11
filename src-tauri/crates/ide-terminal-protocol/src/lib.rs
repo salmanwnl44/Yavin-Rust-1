@@ -406,8 +406,6 @@ pub enum TerminalErrorCause {
     OutputOverflow,
     /// A subscriber stopped acknowledging output and was detached.
     SubscriberFailed,
-    /// Output could not be handed to a subscriber's transport (its window has gone).
-    TransportFailed,
     /// The session exists but has ended: it takes no more input or resizing.
     SessionEnded,
     /// Anything else: an internal failure, or one not in this list.
@@ -415,7 +413,7 @@ pub enum TerminalErrorCause {
 }
 
 impl TerminalErrorCause {
-    pub const ALL: [TerminalErrorCause; 17] = [
+    pub const ALL: [TerminalErrorCause; 16] = [
         TerminalErrorCause::InvalidSession,
         TerminalErrorCause::InvalidWorkspace,
         TerminalErrorCause::ShellUnavailable,
@@ -430,7 +428,6 @@ impl TerminalErrorCause {
         TerminalErrorCause::StaleGeneration,
         TerminalErrorCause::OutputOverflow,
         TerminalErrorCause::SubscriberFailed,
-        TerminalErrorCause::TransportFailed,
         TerminalErrorCause::SessionEnded,
         TerminalErrorCause::Unknown,
     ];
@@ -559,42 +556,6 @@ pub struct TerminalOutputChunk {
     pub seq: Sequence,
     #[serde(with = "base64_bytes")]
     pub bytes: Vec<u8>,
-}
-
-/// Numbers one generation's output. The producer owns exactly one per generation, so sequence
-/// numbers start at 0, go up by one per chunk and cannot be skipped or reused.
-#[derive(Debug)]
-pub struct OutputSequencer {
-    session_id: TerminalId,
-    generation: Generation,
-    next: u64,
-}
-
-impl OutputSequencer {
-    pub fn new(session_id: TerminalId, generation: Generation) -> Self {
-        Self {
-            session_id,
-            generation,
-            next: FIRST_SEQUENCE.0,
-        }
-    }
-
-    /// The next chunk, carrying `bytes` untouched.
-    pub fn chunk(&mut self, bytes: Vec<u8>) -> TerminalOutputChunk {
-        let seq = Sequence(self.next);
-        self.next += 1;
-        TerminalOutputChunk {
-            session_id: self.session_id.clone(),
-            generation: self.generation,
-            seq,
-            bytes,
-        }
-    }
-
-    /// The last chunk's number, for the generation's end event; `None` if it had no output.
-    pub fn last_seq(&self) -> Option<Sequence> {
-        self.next.checked_sub(1).map(Sequence)
-    }
 }
 
 /// Encodes bytes the way an output chunk carries them.
@@ -769,16 +730,6 @@ pub struct TerminalKillRequest {
     pub generation: Generation,
 }
 
-/// Ends `previous_generation` and opens `generation` (newer) with the same profile and folder.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TerminalRestartRequest {
-    pub session_id: TerminalId,
-    pub previous_generation: Generation,
-    pub generation: Generation,
-    pub dimensions: TerminalDimensions,
-}
-
 // ---------------------------------------------------------------------------------------------
 // Subscriptions
 
@@ -788,14 +739,6 @@ pub struct TerminalRestartRequest {
 pub struct TerminalSubscribeRequest {
     /// Chosen by the subscriber, like a generation, so it recognises its own stream from the
     /// first message.
-    pub subscription_id: SubscriptionId,
-    pub session_id: TerminalId,
-    pub generation: Generation,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TerminalSubscription {
     pub subscription_id: SubscriptionId,
     pub session_id: TerminalId,
     pub generation: Generation,
@@ -898,24 +841,6 @@ mod tests {
 
     fn id() -> TerminalId {
         TerminalId::new("terminal-a1-1").unwrap()
-    }
-
-    #[test]
-    fn the_sequencer_numbers_from_zero_without_gaps_and_keeps_bytes_untouched() {
-        let mut out = OutputSequencer::new(id(), FIRST_GENERATION);
-        assert_eq!(out.last_seq(), None);
-        // A UTF-8 character and an escape sequence, each cut in two.
-        let pieces: [&[u8]; 3] = [b"\xe2\x82", b"\xac\x1b[3", b"1mred"];
-        for (n, piece) in pieces.iter().enumerate() {
-            let chunk = out.chunk(piece.to_vec());
-            assert_eq!(chunk.seq.get(), n as u64);
-            assert_eq!(chunk.bytes, *piece);
-            assert_eq!(chunk.generation, FIRST_GENERATION);
-        }
-        assert_eq!(out.last_seq(), Some(Sequence(2)));
-        // A new generation starts again at 0.
-        let mut next = OutputSequencer::new(id(), Generation::new(2).unwrap());
-        assert_eq!(next.chunk(vec![]).seq, FIRST_SEQUENCE);
     }
 
     #[test]

@@ -71,8 +71,12 @@ fn output_chunks_carry_exactly_their_bytes() {
 #[test]
 fn every_byte_value_survives_the_wire() {
     let bytes: Vec<u8> = (0..=255).collect();
-    let mut out = OutputSequencer::new(TerminalId::new("t").unwrap(), FIRST_GENERATION);
-    let chunk = out.chunk(bytes.clone());
+    let chunk = TerminalOutputChunk {
+        session_id: TerminalId::new("t").unwrap(),
+        generation: FIRST_GENERATION,
+        seq: FIRST_SEQUENCE,
+        bytes: bytes.clone(),
+    };
     let back: TerminalOutputChunk =
         serde_json::from_str(&serde_json::to_string(&chunk).unwrap()).unwrap();
     assert_eq!(back.bytes, bytes);
