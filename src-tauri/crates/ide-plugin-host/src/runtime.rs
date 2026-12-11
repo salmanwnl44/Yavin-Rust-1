@@ -47,6 +47,53 @@ const MAX_OUTGOING: usize = 1000;
 /// arrived, so what is counted here is what will be written.
 const MAX_OUTGOING_BYTES: usize = 16 * 1024 * 1024;
 
+/// Slots, and bytes, of the budgets above that only a protocol frame may take.
+///
+/// A flood of logs and the answer that follows them go into one queue, and the answer is the one
+/// something is waiting on: a promise that never settles is a hang, where a log that never
+/// arrives is only a log that never arrives. So the last tenth of the slots, and the last
+/// mebibyte, are not a log's to spend. A reservation rather than a second queue, because one
+/// queue is what keeps a log and the answer after it in the order the extension wrote them.
+const RESERVED_SLOTS: usize = MAX_OUTGOING / 10;
+const RESERVED_BYTES: usize = 1024 * 1024;
+
+/// How many frames are parsed after even the reserve is spent, to recover the `requestId` of a
+/// request that has to be answered rather than dropped.
+///
+/// Bounded, because parsing is the cost a frame over the budget is meant not to incur: past
+/// this, a frame costs its own length and no more, as every frame over the budget used to.
+const MAX_REFUSALS: usize = MAX_OUTGOING;
+
+/// Text an extension wrote that is not JSON: how many, and the first of them.
+#[derive(Default)]
+struct Unparseable {
+    count: usize,
+    /// Its length, and its first characters, for the one line that says so.
+    first: Option<(usize, String)>,
+}
+
+/// Whether a frame is one something is waiting on: an answer to a request the IDE made, or a
+/// request of the extension's own whose answer it is awaiting. A `log` or an `event` is nobody's
+/// answer, and is sent when there is room for it.
+fn is_protocol(frame: &Value) -> bool {
+    match frame.get("type").and_then(Value::as_str) {
+        Some("response") => true,
+        Some("request") => frame.get("requestId").is_some(),
+        _ => false,
+    }
+}
+
+/// The `requestId` of a request whose answer the extension is awaiting, if this is one.
+fn request_id(frame: &Value) -> Option<String> {
+    if frame.get("type").and_then(Value::as_str) != Some("request") {
+        return None;
+    }
+    frame
+        .get("requestId")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
 /// Fields drop in order: what lives in the runtime (the saved function, the context) before
 /// the runtime itself -- QuickJS refuses to free a runtime with objects still held.
 pub struct ExtensionRuntime {
@@ -57,6 +104,16 @@ pub struct ExtensionRuntime {
     outbox: Rc<RefCell<Vec<Value>>>,
     /// Bytes waiting in `outbox`, as they arrived (`MAX_OUTGOING_BYTES`).
     outgoing: Rc<Cell<usize>>,
+    /// Best-effort frames -- logs and events -- the budget had no room for, counted: the
+    /// extension is told how many rather than left to wonder which of its logs it is missing.
+    dropped: Rc<Cell<usize>>,
+    /// What it wrote that is not JSON. There is no `requestId` to be had from text that cannot
+    /// be parsed, so saying so is all that can be done.
+    unparseable: Rc<RefCell<Unparseable>>,
+    /// Requests the budget had no room for: each is answered with an error on the next turn.
+    /// A request that is simply dropped leaves a promise inside the extension that nothing will
+    /// ever settle, which is a hang and not a lost message.
+    refused: Rc<RefCell<VecDeque<String>>>,
     timers: Rc<RefCell<BTreeMap<u32, Timer>>>,
     /// Promises rejected with no handler yet (EXT-28), and why: said after the entry's jobs.
     rejected: Rejected,
@@ -191,6 +248,9 @@ impl ExtensionRuntime {
         // What the outbox holds, in bytes of the text it came as, kept as it goes in: putting a
         // message there costs the same whether the queue is empty or nearly full.
         let outgoing: Rc<Cell<usize>> = Rc::new(Cell::new(0));
+        let dropped: Rc<Cell<usize>> = Rc::new(Cell::new(0));
+        let unparseable: Rc<RefCell<Unparseable>> = Rc::new(RefCell::new(Unparseable::default()));
+        let refused: Rc<RefCell<VecDeque<String>>> = Rc::new(RefCell::new(VecDeque::new()));
         let init = json!({
             "extensionId": extension_id,
             "workspaceId": workspace_id,
@@ -210,20 +270,55 @@ impl ExtensionRuntime {
         let loaded = context.with(|ctx| -> Result<Persistent<Function<'static>>, Value> {
             let sink = outbox.clone();
             let waiting = outgoing.clone();
+            let counted = dropped.clone();
+            let not_json = unparseable.clone();
+            let turned_away = refused.clone();
             let send = Function::new(ctx.clone(), move |text: String| {
+                let length = text.len();
                 let mut queue = sink.borrow_mut();
-                // Measured before anything is parsed: a message over the budget costs its own
-                // length and no more, never a parsed copy of itself.
-                if queue.len() >= MAX_OUTGOING || waiting.get() + text.len() > MAX_OUTGOING_BYTES {
+                // Measured before anything is parsed, as it always was: a message over the whole
+                // budget costs its own length and no more, never a parsed copy of itself.
+                if queue.len() >= MAX_OUTGOING || waiting.get() + length > MAX_OUTGOING_BYTES {
+                    // Even the reserve is gone. A request still has to be answered -- a dropped
+                    // one leaves the extension awaiting a promise nothing will settle -- so its
+                    // id is read out of it, for a bounded number of frames and no more.
+                    let mut ids = turned_away.borrow_mut();
+                    if ids.len() < MAX_REFUSALS {
+                        if let Some(id) = serde_json::from_str::<Value>(&text)
+                            .ok()
+                            .as_ref()
+                            .and_then(request_id)
+                        {
+                            ids.push_back(id);
+                            return;
+                        }
+                    }
+                    counted.set(counted.get() + 1);
                     return;
                 }
-                if let Ok(value) = serde_json::from_str::<Value>(&text) {
-                    waiting.set(waiting.get() + text.len());
-                    // Screened here, where what is written is certainly the extension's own: the
-                    // host's own frames go into the same outbox and are not an extension's to
-                    // make, nor to be judged by this rule.
-                    queue.push(from_extension(value));
+                let Ok(value) = serde_json::from_str::<Value>(&text) else {
+                    let mut broken = not_json.borrow_mut();
+                    broken.count += 1;
+                    broken
+                        .first
+                        .get_or_insert_with(|| (length, text.chars().take(80).collect()));
+                    return;
+                };
+                // Screened here, where what is written is certainly the extension's own: the
+                // host's own frames go into the same outbox and are not an extension's to
+                // make, nor to be judged by this rule.
+                let value = from_extension(value);
+                // A log or an event stops at the reserve, which is kept for the answers this
+                // step owes. A response, or a request awaiting one, goes on to the last slot.
+                if !is_protocol(&value)
+                    && (queue.len() + RESERVED_SLOTS >= MAX_OUTGOING
+                        || waiting.get() + length + RESERVED_BYTES > MAX_OUTGOING_BYTES)
+                {
+                    counted.set(counted.get() + 1);
+                    return;
                 }
+                waiting.set(waiting.get() + length);
+                queue.push(value);
             })
             .map_err(|e| error("HostFailed", e.to_string()))?;
             ctx.globals()
@@ -350,6 +445,9 @@ impl ExtensionRuntime {
             deadline,
             outbox,
             outgoing,
+            dropped,
+            unparseable,
+            refused,
             timers,
             rejected,
             requests,
@@ -614,6 +712,33 @@ impl ExtensionRuntime {
         }
         if unhandled.len() > MAX_REJECTIONS {
             outbox.push(json!({"type": "log", "level": "error", "text": format!("{} more unhandled promise rejections.", unhandled.len() - MAX_REJECTIONS)}));
+        }
+        // One line for the whole step, not one per frame: the point is that the extension is
+        // told, and a count told a thousand times is a second flood.
+        let dropped = self.dropped.replace(0);
+        if dropped > 0 {
+            outbox.push(json!({"type": "log", "level": "warn", "text": format!("{dropped} messages from this extension were not sent in one step.")}));
+        }
+        let broken = std::mem::take(&mut *self.unparseable.borrow_mut());
+        if let Some((length, start)) = broken.first {
+            outbox.push(json!({"type": "log", "level": "error", "text": format!(
+                "{} messages from this extension were not JSON and were not sent. The first was {length} characters beginning: {start}. If one of them was an answer, whatever was waiting for it is still waiting: text that cannot be parsed does not say which call it belonged to.",
+                broken.count,
+            )}));
+        }
+        // Answered rather than dropped, and on the next turn rather than now: an error reply
+        // settles the promise where the extension awaits it, instead of throwing at whatever
+        // line of its code happened to call `send`.
+        for id in std::mem::take(&mut *self.refused.borrow_mut()) {
+            self.notices.push_back(json!({
+                "type": "response",
+                "requestId": id,
+                "ok": false,
+                "error": error(
+                    "TooManyMessages",
+                    "The host had no room left for this request: the extension sent more in one step than it is allowed.",
+                ),
+            }));
         }
         std::mem::take(&mut *outbox)
     }

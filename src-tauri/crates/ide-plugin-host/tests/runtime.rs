@@ -646,6 +646,12 @@ fn unhandled_rejections_are_said_and_handled_ones_are_not() {
 /// What an extension sends is bounded in bytes, not only in messages: a thousand messages are a
 /// thousand of whatever size they are, and these queues are the host's own memory, not the
 /// memory an extension's limit is about. Over the budget nothing is kept, and the host stays up.
+///
+/// The step's own answer arrives all the same. That part held before HOST-2.1 as well, and only
+/// by luck: thirty-one half-megabyte lines leave half a megabyte of the budget unspent, which a
+/// small response fits into easily. Flood the *slots* instead of the bytes and the same step
+/// lost its answer -- see `a_response_is_delivered_after_a_thousand_log_lines`, which is where
+/// the bug actually lived.
 #[test]
 fn what_an_extension_sends_is_bounded_in_bytes() {
     let mut e = Ext::start(json!({}));
@@ -654,7 +660,7 @@ fn what_an_extension_sends_is_bounded_in_bytes() {
     let flood = r#"const big = "x".repeat(512 * 1024);
         for (let i = 0; i < 100; i++) console.log(big);
         return "done";"#;
-    assert_eq!(e.ok(flood), json!("done"), "every call returned");
+    assert_eq!(e.ok(flood), json!("done"), "the step's own answer arrived");
     assert!(
         e.logs.len() < 100,
         "what is over the budget is not kept: {} lines came back",
@@ -662,6 +668,45 @@ fn what_an_extension_sends_is_bounded_in_bytes() {
     );
     // Still here, still answering, and the answer is the extension's own.
     assert_eq!(e.ok("return 1 + 1;"), json!(2));
+}
+
+/// HOST-2.1: an answer is not a log, and is not dropped when the logs run out of room.
+///
+/// This is the bug, and it was a hang rather than a lost message: fifteen hundred lines fill the
+/// thousand slots one step may send, the `response` frame that follows is the fifteen hundred
+/// and first, and dropping it leaves the IDE waiting ten seconds for an answer that was thrown
+/// away. Measured before the fix: `the host answers` panicked on the timeout.
+#[test]
+fn a_response_is_delivered_after_a_thousand_log_lines() {
+    let mut e = Ext::start(json!({}));
+    let flood = r#"for (let i = 0; i < 1500; i++) console.log("line " + i);
+        return "answered";"#;
+    assert_eq!(e.ok(flood), json!("answered"), "the answer came back");
+    // A thousand slots a step, a tenth of them kept for answers: nine hundred lines fit, six
+    // hundred do not. Written out rather than read from the constants, which are the crate's
+    // own, so that changing either budget has to be a deliberate change to this number too.
+    let lines = e
+        .logs
+        .iter()
+        .filter(|(_, t)| t.starts_with("line "))
+        .count();
+    assert_eq!(lines, 900, "{lines} lines came back");
+    // The warn line is pushed after the step's own frames, so it is still in the pipe when the
+    // answer comes back: this next step is what reads it. That order is the point -- the answer
+    // is not made to wait behind the housekeeping.
+    assert_eq!(e.ok("return 1 + 1;"), json!(2), "and the next step works");
+    // The extension is told how many were not sent, once, rather than per line.
+    let said: Vec<&String> = e
+        .logs
+        .iter()
+        .filter(|(level, _)| level == "warn")
+        .map(|(_, t)| t)
+        .collect();
+    assert_eq!(
+        said,
+        vec!["600 messages from this extension were not sent in one step."],
+        "one line for the step, not one per drop"
+    );
 }
 
 /// The host's own frames are not screened by that rule: a step that runs past its time is still
@@ -856,4 +901,100 @@ fn navigator_and_rooted_paths_say_where_code_runs() {
     );
     assert_eq!(v["rootedFile"], "file:///C:/x/y.txt");
     assert_eq!(v["relative"], "UnsupportedApi");
+}
+
+/// HOST-2.1: a request the host has no room for is refused, not dropped.
+///
+/// A dropped request is worse than a dropped log: the extension is awaiting a promise, and
+/// nothing left will ever settle it. Eleven hundred requests in one step is a hundred more than
+/// the host will carry, so the last hundred cannot be sent -- and each one still gets an answer,
+/// an error reply delivered on the next turn, which settles its promise where the extension
+/// awaits it rather than throwing at whichever line happened to call out.
+#[test]
+fn a_request_that_cannot_be_sent_is_refused_not_lost() {
+    let mut e = Ext::start(json!({}));
+    let asking = r#"const vscode = require("vscode");
+        const asked = [];
+        for (let i = 0; i < 1100; i++) asked.push(vscode.window.showInformationMessage("m" + i));
+        const settled = await Promise.allSettled(asked);
+        const refused = settled.filter((s) => s.status === "rejected"
+            && String((s.reason && s.reason.code) || (s.reason && s.reason.message) || s.reason).includes("TooManyMessages"));
+        return {
+            settled: settled.length,
+            answered: settled.filter((s) => s.status === "fulfilled").length,
+            refused: refused.length,
+            other: settled.filter((s) => s.status === "rejected").length - refused.length,
+        };"#;
+    let out = e.ok(asking);
+    assert_eq!(out["settled"], json!(1100), "every promise settled: {out}");
+    assert_eq!(
+        out["other"],
+        json!(0),
+        "no rejection for another reason: {out}"
+    );
+    assert!(
+        out["answered"].as_u64().unwrap_or(0) > 0,
+        "the early ones reached the window: {out}"
+    );
+    assert_eq!(
+        out["answered"].as_u64().unwrap_or(0) + out["refused"].as_u64().unwrap_or(0),
+        1100,
+        "answered or refused, nothing lost: {out}"
+    );
+    assert!(
+        out["refused"].as_u64().unwrap_or(0) > 0,
+        "the ones with no room were refused: {out}"
+    );
+    assert_eq!(
+        e.ok("return 1 + 1;"),
+        json!(2),
+        "and the host answers after"
+    );
+}
+
+/// HOST-2.1: text the host cannot parse is said, and the host carries on.
+///
+/// Reached by a real case rather than a contrived one. An extension that logs a string it has
+/// sliced can leave half a surrogate pair in it, and `JSON.stringify` escapes that half as
+/// `\ud800` -- well-formed JavaScript, and text `serde_json` refuses, because a lone surrogate
+/// is not a character any UTF-8 string can hold. The frame was dropped where it was parsed, in
+/// silence, which is the whole of what HOST-2 is about: the line was simply gone, and the
+/// extension had no way to know it had written into the void.
+///
+/// Patching `JSON.stringify` is *not* a way in: the glue takes its own copy before any
+/// extension code runs (`bootstrap.js:43`), which `an_extension_cannot_say_what_it_is` is the
+/// test for. Nothing can be recovered from text that would not parse, so the line says what was
+/// lost instead of guessing at a `requestId`.
+#[test]
+fn unparseable_output_is_said() {
+    let mut e = Ext::start(json!({}));
+    e.ok(r#"console.log("before");
+           console.log("half a pair: \ud800 :and the rest");
+           console.log("after");
+           return null;"#);
+    assert_eq!(e.ok("return 7;"), json!(7), "the host carried on");
+    let kept: Vec<&String> = e
+        .logs
+        .iter()
+        .filter(|(level, _)| level == "info")
+        .map(|(_, t)| t)
+        .collect();
+    assert_eq!(kept, vec!["before", "after"], "the lines around it arrived");
+    let said: Vec<&String> = e
+        .logs
+        .iter()
+        .filter(|(level, t)| level == "error" && t.contains("not JSON"))
+        .map(|(_, t)| t)
+        .collect();
+    assert_eq!(said.len(), 1, "said once, not per frame: {:?}", e.logs);
+    assert!(
+        said[0].starts_with("1 messages") && said[0].contains("characters beginning: {"),
+        "it names how many and how the first began: {}",
+        said[0]
+    );
+    assert!(
+        said[0].contains("still waiting"),
+        "and what it may have cost: {}",
+        said[0]
+    );
 }
