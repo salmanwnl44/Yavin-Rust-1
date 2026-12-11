@@ -40,6 +40,13 @@ export interface FakeServerOptions {
    */
   positionEncoding?: "utf-16" | "utf-8" | "utf-32";
   /**
+   * LANG-5.1: report work-done progress while it indexes, as a real server does -- a
+   * `window/workDoneProgress/create` for its own token, then `$/progress` begin, both once the
+   * client says `initialized`. What follows (report, end, or nothing at all) is the test's to
+   * send with `progress`, so every step can be checked as it arrives.
+   */
+  indexingProgress?: boolean;
+  /**
    * ED-2: answer a definition request with a file the server knows and Yavin has never opened
    * -- a dependency, a standard library -- by URI, as a real server does. Keyed by the word
    * under the cursor.
@@ -60,6 +67,9 @@ interface Doc {
 }
 
 type Params = Record<string, any>;
+
+/** The work-done token this server indexes under (LANG-5.1). */
+const INDEXING_TOKEN = "fake-indexing";
 
 const WORD = /[A-Za-z_][A-Za-z0-9_]*/g;
 const KEYWORDS = new Set(["function", "def", "class", "const", "let", "return", "import", "from"]);
@@ -845,6 +855,26 @@ export function createFakeServer(options: FakeServerOptions, io: FakeServerIO) {
             ],
           },
         });
+        if (options.indexingProgress) {
+          // The token first, as the protocol requires: a client is entitled to refuse one.
+          send({
+            id: `s${nextServerRequest++}`,
+            method: "window/workDoneProgress/create",
+            params: { token: INDEXING_TOKEN },
+          });
+          send({
+            method: "$/progress",
+            params: {
+              token: INDEXING_TOKEN,
+              value: {
+                kind: "begin",
+                title: "Indexing",
+                message: "0 of 3 crates",
+                percentage: 0,
+              },
+            },
+          });
+        }
         return;
       case "exit":
         exit(0);
@@ -944,6 +974,12 @@ export function createFakeServer(options: FakeServerOptions, io: FakeServerIO) {
     sendRaw: (text: string) => {
       if (!exited) io.send(text);
     },
+    /**
+     * LANG-5.1: a `$/progress` for the work this server is indexing under, or for any token a
+     * test names -- including one it never created, which the client has no business drawing.
+     */
+    progress: (value: object, token: string = INDEXING_TOKEN) =>
+      send({ method: "$/progress", params: { token, value } }),
     /** Publishes diagnostics now, for any document, as a server does after background work. */
     publish: (params: object) => send({ method: "textDocument/publishDiagnostics", params }),
   };
