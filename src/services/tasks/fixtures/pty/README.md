@@ -9,14 +9,21 @@ The `.pty` files are the exact bytes real tools printed when run the way a task 
 - The bytes differ slightly from one capture to the next (cargo's progress repaints and tsc --watch's timestamps). The structure does not.
 - `.gitattributes` marks the files binary, so `core.autocrlf` can never rewrite their line endings.
 
-| File                       | Command                                                     | Columns |
-| -------------------------- | ----------------------------------------------------------- | ------- |
-| `tsc-{80,200}.pty`         | `tsc --noEmit -p .` (TypeScript 5.9.3)                      | 80, 200 |
-| `tsc-watch-{80,200}.pty`   | `tsc --watch --noEmit -p .`, one cycle, then killed         | 80, 200 |
-| `cargo-{80,200}.pty`       | `cargo check` (cargo 1.97.1), default human format          | 80, 200 |
-| `cargo-short-{80,200}.pty` | `cargo check --message-format short` (the checker's format) | 80, 200 |
+| File                        | Command                                                     | Columns |
+| --------------------------- | ----------------------------------------------------------- | ------- |
+| `tsc-{80,200}.pty`          | `tsc --noEmit -p .` (TypeScript 5.9.3)                      | 80, 200 |
+| `tsc-watch-{80,200}.pty`    | `tsc --watch --noEmit -p .`, one cycle, then killed         | 80, 200 |
+| `cargo-{80,200}.pty`        | `cargo check` (cargo 1.100.0), default human format         | 80, 200 |
+| `cargo-short-{80,200}.pty`  | `cargo check --message-format short` (the checker's format) | 80, 200 |
+| `ruff-{80,200}.pty`         | `ruff check .` (ruff 0.17.7), its default `full` format     | 80, 200 |
+| `ruff-concise-{80,200}.pty` | `ruff check --output-format concise .` (the checker's)      | 80, 200 |
 
-Not captured: eslint and ruff are not installed on the capturing machine. `tasks.regression.test.ts` marks its eslint test as using an AUTHORED fixture, and keeps ruff as an explicit TODO.
+Ruff is captured in both formats because it is the one tool here whose default is not the format
+Yavin's own checker asks for: a person's `ruff check` task prints the `full` format, and the
+matcher has to read that as well (`problemMatchers.ts`).
+
+Not captured: eslint, which is not installed on the capturing machine. `tasks.regression.test.ts`
+marks its eslint test as using an AUTHORED fixture.
 
 ## What the bytes show
 
@@ -37,3 +44,5 @@ Not captured: eslint and ruff are not installed on the capturing machine. `tasks
    - It sometimes lands at the end of a diagnostic line (`…not found in this scope ESC[12;1H    Building [`).
 7. **Every capture begins with ConPTY's own sequences**: `ESC[6n` (the cursor query, answered by the terminal), `ESC[?9001h`, `ESC[?1004h`, and the window title (`ESC]0;C:\WINDOWS\system32\cmd.exe BEL`). tsc --watch also clears the screen: `ESC[2J ESC[3J` followed by 30 × `ESC[K\r\n`.
 8. **Paths are printed as the tool prints them:** tsc `src/bad.ts` (forward slashes, relative), and rustc `src\main.rs` (backslashes, relative).
+9. **Ruff makes each rule code a hyperlink.** The code is wrapped in OSC 8: `ESC]8;id=…;https://docs.astral.sh/ruff/rules/unused-import ESC\ F401 ESC]8;; ESC\`, in both formats. A stripper that handles only CSI leaves the URL in the line, between the location and the code, and the matcher sees neither; `terminalText.ts` drops OSC strings along with it, which is why it does not have to be allowed for in the pattern.
+10. **Ruff's default format is two lines and a code frame.** `F401 [*] ...` then ` --> app.py:1:8`, then the quoted source under a `|` gutter. The frame is arbitrary source text, so only the pair of consecutive lines is read as a diagnostic.
