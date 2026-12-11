@@ -908,8 +908,16 @@ fn navigator_and_rooted_paths_say_where_code_runs() {
 /// A dropped request is worse than a dropped log: the extension is awaiting a promise, and
 /// nothing left will ever settle it. Eleven hundred requests in one step is a hundred more than
 /// the host will carry, so the last hundred cannot be sent -- and each one still gets an answer,
-/// an error reply delivered on the next turn, which settles its promise where the extension
-/// awaits it rather than throwing at whichever line happened to call out.
+/// which settles its promise where the extension awaits it rather than throwing at whichever
+/// line happened to call out.
+///
+/// Two guards can refuse one of these, and the assertion is about what the extension is left
+/// with rather than about which of them spoke. The glue counts the calls waiting for an answer
+/// and refuses past a thousand (`TooManyPendingCalls`, HOST-2.3); the host counts the frames one
+/// entry may send and refuses past the same thousand (`TooManyMessages`, here). They are one
+/// bound seen from two sides -- a waiting call is a request frame that went out -- and the glue
+/// reaches it first, because it does not have to send a frame to find out. What must hold
+/// either way is that every promise settles and none is refused for an unrelated reason.
 #[test]
 fn a_request_that_cannot_be_sent_is_refused_not_lost() {
     let mut e = Ext::start(json!({}));
@@ -917,8 +925,9 @@ fn a_request_that_cannot_be_sent_is_refused_not_lost() {
         const asked = [];
         for (let i = 0; i < 1100; i++) asked.push(vscode.window.showInformationMessage("m" + i));
         const settled = await Promise.allSettled(asked);
+        const reason = (s) => String((s.reason && s.reason.code) || (s.reason && s.reason.message) || s.reason);
         const refused = settled.filter((s) => s.status === "rejected"
-            && String((s.reason && s.reason.code) || (s.reason && s.reason.message) || s.reason).includes("TooManyMessages"));
+            && ["TooManyMessages", "TooManyPendingCalls"].includes(reason(s)));
         return {
             settled: settled.length,
             answered: settled.filter((s) => s.status === "fulfilled").length,
@@ -997,4 +1006,183 @@ fn unparseable_output_is_said() {
         "and what it may have cost: {}",
         said[0]
     );
+}
+
+/// An extension of its own, on the plain runtime, because of how the shared fixture is built:
+/// its `probe.run` does `JSON.parse(JSON.stringify(value))` before it returns, so a cycle throws
+/// inside the extension's own handler -- correctly its own `ExtensionError` -- and never reaches
+/// the glue. A command that returns its value as it stands does reach it, which is what a real
+/// provider does.
+fn plain(code: &str) -> Ext {
+    let id = "acme.plain";
+    let mut host = Host::start_with(production());
+    host.to(
+        id,
+        json!({"type": "load", "code": code, "extensionPath": format!("C:/ext/{id}"),
+               "modules": {"extension/package.json": r#"{"publisher": "Acme", "name": "plain", "version": "1.0.0"}"#},
+               "main": MAIN}),
+    );
+    let loaded = host.until(|m| m["type"] == "loaded" || m["type"] == "error");
+    assert_eq!(loaded["type"], "loaded", "{loaded}");
+    let mut ext = Ext {
+        host,
+        id: id.into(),
+        next: 1,
+        logs: Vec::new(),
+    };
+    let activated = ext.request("activate", json!({}));
+    assert_eq!(activated["ok"], true, "{activated}");
+    ext
+}
+
+/// HOST-2.3: an answer that cannot be written is still an answer.
+///
+/// `post` stringifies, so a cycle or a BigInt anywhere in the result throws before a single byte
+/// is written. The request was then answered by silence: Yavin waited out its ten seconds, the
+/// extension's author had nothing to go on, and an ordinary mistake -- a config object that
+/// refers to itself -- looked like the host having died.
+#[test]
+fn a_result_that_cannot_be_serialised_is_an_error_response() {
+    let mut e = plain(
+        r#"exports.activate = function () {
+             yavin.commands.registerCommand("probe.cycle", () => {
+               const config = { name: "acme" };
+               config.itself = config;
+               return config;
+             });
+             yavin.commands.registerCommand("probe.bigint", () => ({ count: 10n }));
+           };"#,
+    );
+
+    for (what, id, says) in [
+        ("a cycle", "probe.cycle", "circular"),
+        ("a BigInt", "probe.bigint", "BigInt"),
+    ] {
+        let answered = e.request("command.run", json!({"id": id, "args": []}));
+        assert_eq!(answered["ok"], false, "{what} cannot be sent: {answered}");
+        assert_eq!(
+            answered["error"]["code"], "NotSerialisable",
+            "{what}: {answered}"
+        );
+        let message = answered["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("could not be serialised"),
+            "{what} says what happened: {message}"
+        );
+        assert!(
+            message.contains(says),
+            "{what} carries the engine's own reason, which is the useful part: {message}"
+        );
+    }
+    // Still answering, and the next answer is the extension's own.
+    let after = e.request("command.run", json!({"id": "probe.bigint", "args": []}));
+    assert_eq!(after["ok"], false, "and it did not fall over: {after}");
+}
+
+/// HOST-2.3: a call nothing answers rejects, rather than leaving a promise that never settles.
+///
+/// The window here never replies, which is what a window that has gone away looks like from
+/// inside the host. Before, the promise stayed unresolved for the life of the process and its
+/// `pending` entry with it -- memory inside a runtime whose memory limit does not account for
+/// it, and extension code stopped at an `await` that would never return.
+#[test]
+fn a_call_with_no_answer_rejects_and_leaves_no_pending_entry() {
+    // A short deadline, because the test is the rejection and not the waiting.
+    let limits =
+        json!({"memoryBytes": 64 * 1024 * 1024, "loadMs": 5000, "callMs": 2000, "answerMs": 300});
+    let mut e = Ext::start_in(Host::start_with(limits), "acme.runtime", json!({}));
+
+    // The step asks Yavin something and reports how the promise settled. Nothing answers it.
+    let run = format!("{}.run-0001", e.id);
+    e.host.to(
+        &e.id.clone(),
+        json!({"type": "request", "requestId": "r-withheld", "method": "command.run", "params": {"id": run, "args": [
+            r#"const vscode = require("vscode");
+               try {
+                 await vscode.window.showInformationMessage("nobody is listening");
+                 return "resolved";
+               } catch (error) {
+                 return { code: String(error && error.code), message: String(error && error.message) };
+               }"#
+        ]}}),
+    );
+
+    // The shim asks a few things of its own on the way (`editor.active` among them); those are
+    // answered as usual, and only the message is left hanging -- which is what a window that
+    // has gone away looks like for one call and not for the rest.
+    let ext = e.id.clone();
+    loop {
+        let message = e.host.recv();
+        if message["type"] != "request" {
+            continue;
+        }
+        if message["method"] == "window.showMessage" {
+            break;
+        }
+        e.host.to(
+            &ext,
+            json!({"type": "response", "requestId": message["requestId"], "ok": true, "result": null}),
+        );
+    }
+
+    let answered = e
+        .host
+        .until(|message| message["type"] == "response" && message["requestId"] == "r-withheld");
+    assert_eq!(answered["ok"], true, "the step itself finished: {answered}");
+    assert_eq!(
+        answered["result"]["code"], "NoAnswer",
+        "the call rejected, rather than waiting for ever: {answered}"
+    );
+    assert!(
+        answered["result"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("window.showMessage"),
+        "and it says which call was lost: {answered}"
+    );
+
+    // And the entry is gone, which is what the next call proves: were `pending` still holding
+    // the lost one, a window that does answer would be answering into nothing.
+    assert_eq!(
+        e.ok("return 5 + 5;"),
+        json!(10),
+        "the host is still working"
+    );
+}
+
+/// HOST-2.3: calls waiting for an answer are counted, and the count is bounded.
+///
+/// A loop that asks and never waits is the shape that leaks: each call leaves an entry behind,
+/// and nothing in the runtime's memory limit accounts for them. The extension is told which of
+/// its calls were refused and why, rather than finding out through a runtime that grows.
+#[test]
+fn calls_waiting_for_an_answer_cannot_grow_without_bound() {
+    // No deadline, so nothing is swept while the test is looking: the cap is what is under test.
+    let limits =
+        json!({"memoryBytes": 64 * 1024 * 1024, "loadMs": 5000, "callMs": 2000, "answerMs": 0});
+    let mut e = Ext::start_in(Host::start_with(limits), "acme.runtime", json!({}));
+
+    // Eleven hundred calls in one entry, none of them awaited, against a cap of a thousand.
+    let out = e.ok(r#"const vscode = require("vscode");
+        const codes = {};
+        for (let i = 0; i < 1100; i++)
+          vscode.window.showInformationMessage("m" + i).catch((error) => {
+            const code = String((error && error.code) || error);
+            codes[code] = (codes[code] || 0) + 1;
+          });
+        // The rejections are settled promises, so they are counted on the next turn, not this.
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        return codes;"#);
+
+    assert_eq!(
+        out["TooManyPendingCalls"],
+        json!(100),
+        "the hundred past the cap were refused, and the rest were not: {out}"
+    );
+    assert_eq!(
+        out.as_object().map(|codes| codes.len()),
+        Some(1),
+        "and refused for that reason alone: {out}"
+    );
+    assert_eq!(e.ok("return 1 + 1;"), json!(2), "the host is still working");
 }

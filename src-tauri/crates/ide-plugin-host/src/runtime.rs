@@ -259,6 +259,9 @@ impl ExtensionRuntime {
             "extensionPath": extension_path,
             "apiVersion": api_version,
             "runtime": if vscode.is_some() { "vscode" } else { "yavin" },
+            // HOST-2.3: how long a call to Yavin may go unanswered. The glue holds the waiting
+            // calls, so the glue is where the deadline has to be applied.
+            "answerMs": limits.answer_ms,
         });
         let bootstrap = BOOTSTRAP
             .replace("/*__YAVIN_VSCODE__*/", &format!("{WEB}\n{INTL}\n{VSCODE}"))

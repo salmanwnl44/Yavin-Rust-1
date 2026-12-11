@@ -25,6 +25,15 @@ pub struct HostLimits {
     pub load_ms: u64,
     /// How long any one entry into an extension (a message, its promise jobs) may run.
     pub call_ms: u64,
+    /// How long a call the extension makes *to Yavin* may go unanswered before its promise
+    /// rejects (HOST-2.3). Zero means never, which is for tests.
+    ///
+    /// Generous next to `call_ms`, and for a different thing: `call_ms` bounds one entry of
+    /// extension code, where this bounds a question put to the IDE. A question waiting on a
+    /// person to click something is not a lost call, so this is not here to be prompt -- it is
+    /// here so that a call nothing will ever answer settles in the end rather than leaving a
+    /// promise inside the extension that never resolves and a `pending` entry that never goes.
+    pub answer_ms: u64,
 }
 
 impl Default for HostLimits {
@@ -33,6 +42,7 @@ impl Default for HostLimits {
             memory_bytes: 64 * 1024 * 1024,
             load_ms: 5_000,
             call_ms: 2_000,
+            answer_ms: 5 * 60_000,
         }
     }
 }
@@ -118,6 +128,9 @@ pub fn parse(text: &str) -> Result<Inbound, String> {
                         as usize,
                     load_ms: number("loadMs", defaults.load_ms, 60_000),
                     call_ms: number("callMs", defaults.call_ms, 60_000),
+                    // An hour is the ceiling, not a target: the number only has to be longer
+                    // than any answer a person could reasonably still be deciding on.
+                    answer_ms: number("answerMs", defaults.answer_ms, 60 * 60_000),
                 },
             })
         }
