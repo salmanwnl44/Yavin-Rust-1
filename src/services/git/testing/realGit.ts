@@ -2,14 +2,17 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import test from "node:test";
+import type { TestContext } from "node:test";
 import { Repository } from "../repository.ts";
 
 /**
  * Test-only harness: a real `Repository` whose `git_exec` runs the real `git` binary in
  * a real temporary repository. Only the Tauri transport is replaced -- every argv is
  * built by production code and executed by Git itself, so what these tests assert is
- * what a user's repository would produce. (The Rust allow-list is covered separately by
- * the tests in `src-tauri/src/git.rs`.)
+ * what a user's repository would produce. (The Rust allow-list is covered separately by the
+ * tests in `src-tauri/src/git.rs`, and by `argvParity.test.ts`, which holds it to exactly the
+ * argv these builders produce.)
  */
 
 interface Invoker {
@@ -167,16 +170,37 @@ export function gitStdin(cwd: string, input: string, ...args: string[]): string 
   return result.stdout;
 }
 
+export interface RealRepoOptions {
+  /**
+   * `core.autocrlf` for this fixture, written into the fixture's own configuration -- never read
+   * from the environment, which `gitEnv` above deliberately empties. `false` keeps a fixture
+   * byte for byte deterministic, which is why it stays the default. `true` is what Git for
+   * Windows installs, and it changes what `git diff`, `git status`, `restore` and `apply` report
+   * for every text file, so the suites that read that output run under both (`forEachAutocrlf`).
+   */
+  autocrlf?: boolean;
+}
+
 export interface RealRepo {
   root: string;
   repository: Repository;
   /** Runs git in the fixture and returns stdout. */
   git: (...args: string[]) => string;
+  /** Whether this fixture converts line endings as Git checks a text file out. */
+  autocrlf: boolean;
+  /** The line ending a text file has in this fixture's working tree. */
+  eol: "\n" | "\r\n";
+  /**
+   * `text` with every line ending turned into the one this fixture's working tree holds, so a
+   * suite writes and expects the bytes a developer with this configuration really has rather
+   * than the ones that happen to be in the source.
+   */
+  text: (text: string) => string;
   dispose: () => void;
 }
 
-/** A fresh repository on `main` with one identity configured and CRLF conversion off. */
-export function realRepo(): RealRepo {
+/** A fresh repository on `main` with one identity configured. */
+export function realRepo({ autocrlf = false }: RealRepoOptions = {}): RealRepo {
   install();
   // Resolved to its final path, as the native side canonicalises a folder before Git sees it.
   // The temp directory can be spelled with an 8.3 short name (`C:\Users\RUNNER~1\...` on the
@@ -186,17 +210,44 @@ export function realRepo(): RealRepo {
   git(root, "init", "-q", "-b", "main");
   git(root, "config", "user.email", "t@example.com");
   git(root, "config", "user.name", "Tester");
-  git(root, "config", "core.autocrlf", "false");
+  git(root, "config", "core.autocrlf", String(autocrlf));
   const repoId = root;
+  const eol = autocrlf ? "\r\n" : "\n";
   roots.set(repoId, root);
   return {
     root,
     repository: new Repository(repoId, root),
     git: (...args) => git(root, ...args),
+    autocrlf,
+    eol,
+    text: (text) => text.replace(/\r?\n/g, eol),
     dispose: () => {
       roots.delete(repoId);
       holds.delete(repoId);
       rmSync(root, { recursive: true, force: true });
     },
   };
+}
+
+/**
+ * Declares the same test once per `core.autocrlf` configuration, with the configuration in its
+ * name, over a fixture of its own that is removed however the test ends.
+ *
+ * For the suites whose subject is Git's own output -- conflict markers, status, a diff, what a
+ * discard puts back on disk. Running them only with conversion off left the configuration most
+ * Windows developers actually have untested, and the point is that the parsers survive either.
+ */
+export function forEachAutocrlf(
+  name: string,
+  body: (repo: RealRepo, t: TestContext) => Promise<void>,
+): void {
+  for (const autocrlf of [false, true])
+    test(`${name} (core.autocrlf=${autocrlf})`, async (t) => {
+      const repo = realRepo({ autocrlf });
+      try {
+        await body(repo, t);
+      } finally {
+        repo.dispose();
+      }
+    });
 }

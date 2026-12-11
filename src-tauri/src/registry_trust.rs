@@ -39,10 +39,12 @@
 
 use base64::Engine;
 use ed25519_dalek::{Signature, VerifyingKey};
+use ide_workspace::shared_store::{Codec, SharedStore, StoreError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// The signature file, beside `index.json`.
 pub const SIGNATURE_FILE: &str = "index.json.sig";
@@ -560,6 +562,11 @@ pub fn authenticate(
 /// (EXT-21): that would let an older index in, and the next write would erase the record. Its
 /// format is fixed -- EXT-20 reads and writes it as it is -- so a Yavin rolled back to EXT-20
 /// keeps it; a change of format needs a new file.
+///
+/// This reads the bytes itself rather than going through the shared store, and that is what
+/// keeps it fail-closed: the store answers a read it could not parse with an empty record, and
+/// an empty record here means "nothing accepted". The writes below, where the risk is losing
+/// another window's change rather than admitting an older index, do go through the store.
 pub fn read_seen(root: &Path) -> Result<BTreeMap<String, Seen>, String> {
     let bytes = match std::fs::read(root.join(STATE_FILE)) {
         Ok(bytes) => bytes,
@@ -576,24 +583,166 @@ fn state_invalid() -> String {
     format!("RegistryStateInvalid: Yavin's record of the registry indexes it accepted ({STATE_FILE}) cannot be read, so an older index could not be told from a current one. It was left as it is; until it is reset (in the Extensions view), nothing with code is installed from a signed registry.")
 }
 
+/// The record as this layer found it: either read, or bytes that are not a record at all.
+///
+/// Those bytes have to be carried through [`SharedStore`] rather than parsed away, because this
+/// is the one store where defaulting after a failed read would be the wrong answer: an empty
+/// record says "nothing accepted", which admits any older index and then writes that over the
+/// floor the file was holding. `encode` below refuses to write [`Record::Unreadable`], and
+/// `SharedStore::update` encodes before it writes anything at all, so a record it could not
+/// read is left exactly where it is.
+#[derive(Debug, Clone, PartialEq)]
+enum Record {
+    Known(BTreeMap<String, Seen>),
+    Unreadable,
+}
+
+impl Default for Record {
+    fn default() -> Record {
+        Record::Known(BTreeMap::new())
+    }
+}
+
+/// `registry-state.json` states no version and never will: EXT-20 reads and writes it as it
+/// stands, so a Yavin rolled back keeps it, and a change of format needs a new file. Saying so
+/// here -- rather than looking for a top-level `version` -- also means a registry that one day
+/// calls itself `version` is a registry id and not a corrupt file.
+fn no_version(_text: &str) -> Result<Option<u32>, ide_workspace::durable::BadVersion> {
+    Ok(None)
+}
+
+fn parse_state(text: &str, _version: u32) -> Option<Record> {
+    // Duplicate keys anywhere mean two parsers could read the record differently, which for a
+    // replay floor is as good as unreadable.
+    if !unambiguous(text.as_bytes()) {
+        return Some(Record::Unreadable);
+    }
+    Some(match serde_json::from_str(text) {
+        Ok(seen) => Record::Known(seen),
+        Err(_) => Record::Unreadable,
+    })
+}
+
+fn encode_state(record: &Record) -> Result<Vec<u8>, String> {
+    match record {
+        // Byte for byte what EXT-20 wrote: `to_vec_pretty` over the map.
+        Record::Known(seen) => serde_json::to_vec_pretty(seen).map_err(|e| e.to_string()),
+        Record::Unreadable => Err(state_invalid()),
+    }
+}
+
+/// The record in `root`, as every Yavin window on the machine shares it.
+///
+/// Built where it is needed rather than kept: the only two callers below both write, and a
+/// cache would buy them nothing -- what they need from the store is that the read and the write
+/// are one step no other window can interleave with. The lock and the generation live in a file
+/// beside the record, so two stores over the same folder are still the same lock.
+fn state_store(root: &Path) -> SharedStore<Record> {
+    SharedStore::new(
+        root.join(STATE_FILE),
+        Codec {
+            current: 0,
+            version_of: no_version,
+            parse: parse_state,
+            encode: encode_state,
+        },
+    )
+    .waiting_up_to(ONE_ATTEMPT)
+}
+
+/// How long one attempt waits for another window before it reports `Busy`.
+const ONE_ATTEMPT: Duration = Duration::from_secs(1);
+
+/// How long recording an accepted index keeps trying. This is a record kept in the background
+/// of an install the user is already waiting on the network for, and nothing is shown if it
+/// succeeds -- but if it does not, the floor was not raised, and the install must refuse rather
+/// than go ahead on a record that does not know about this index.
+const RECORD_PATIENCE: Duration = Duration::from_secs(15);
+
+/// How long resetting keeps trying. Shorter: the user pressed a button and is watching, and
+/// pressing it again is both obvious and safe.
+const RESET_PATIENCE: Duration = Duration::from_secs(10);
+
+/// Keeps asking while the answer is `Busy`, up to `patience` in total.
+///
+/// Retrying `Busy` can neither lose a change nor apply one twice: an attempt that comes back
+/// `Busy` never took the lock, so it never ran the closure and never wrote a byte.
+/// `NotWritable`, `Stale` and `Io` say something waiting will not mend, and come back at once.
+fn insisting<R>(
+    patience: Duration,
+    mut attempt: impl FnMut() -> Result<R, StoreError>,
+) -> Result<R, StoreError> {
+    let deadline = Instant::now() + patience;
+    loop {
+        match attempt() {
+            Err(StoreError::Busy) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5))
+            }
+            answer => return answer,
+        }
+    }
+}
+
+/// What the user is told when a change to the record did not happen.
+fn not_saved(error: StoreError) -> String {
+    match error {
+        StoreError::Busy => format!(
+            "VerificationUnavailable: another window is writing Yavin's record of accepted registry indexes ({STATE_FILE}) and did not finish in time; nothing was changed and nothing was installed. Try again."
+        ),
+        // The record is there but could not be read at all, so it was not written over: it is
+        // still exactly where it was. `read_seen` says the same of the same situation.
+        StoreError::NotWritable => format!(
+            "VerificationUnavailable: Yavin's record of accepted registry indexes ({STATE_FILE}) cannot be read right now; it was left exactly as it is and nothing was changed."
+        ),
+        // `Io` carries `encode_state`'s refusal to write over a record it could not read, and
+        // that is already the words for it.
+        StoreError::Io(message) => message,
+        other => format!("InstallFailed: {STATE_FILE} could not be written ({other}); nothing was changed."),
+    }
+}
+
 /// Sets the record of accepted indexes aside (`registry-state.json.reset-<ms>.bak`, kept) at
 /// the user's request: replay protection starts again from the next verified index.
+///
+/// The move happens under the record's own lock, and the empty record that replaces it is
+/// written through the store, so the generation moves: a window holding a copy of the old
+/// record learns that it is out of date instead of going on trusting it.
 pub fn reset_seen(root: &Path) -> Result<Option<PathBuf>, String> {
     let file = root.join(STATE_FILE);
     if !file.exists() {
         return Ok(None);
     }
-    let kept = root.join(format!(
-        "{STATE_FILE}.reset-{}.bak",
-        ide_workspace::durable::now_millis()
-    ));
-    std::fs::rename(&file, &kept).map_err(|e| {
-        format!("InstallFailed: {STATE_FILE} could not be set aside ({e}); nothing was changed.")
-    })?;
-    Ok(Some(kept))
+    let store = state_store(root);
+    let moved = insisting(RESET_PATIENCE, || {
+        store.update(|record| {
+            let kept = root.join(format!(
+                "{STATE_FILE}.reset-{}.bak",
+                ide_workspace::durable::now_millis()
+            ));
+            // The bytes that are there now, whatever they are: a record too damaged to read is
+            // exactly the one the user is resetting, and it is kept, never deleted.
+            match std::fs::rename(&file, &kept) {
+                Ok(()) => {
+                    *record = Record::Known(BTreeMap::new());
+                    Ok(kept)
+                }
+                // Leave the record alone, so nothing of it is lost by this failing.
+                Err(e) => Err(format!(
+                    "InstallFailed: {STATE_FILE} could not be set aside ({e}); nothing was changed."
+                )),
+            }
+        })
+    })
+    .map_err(not_saved)??;
+    Ok(Some(moved))
 }
 
 /// Records `verification` (verified) as accepted, if it is newer than what was.
+///
+/// The read and the write are one step under the record's lock, and what the closure does is a
+/// maximum: the sequence goes in only if it is above the one the file holds at that moment. So
+/// whichever window writes last, the recorded floor can only go up -- two windows accepting
+/// different indexes at once cannot leave the lower of them on record.
 pub fn record_seen(root: &Path, verification: &IndexVerification) -> Result<(), String> {
     let (Some(id), Some(sequence), true) = (
         &verification.registry_id,
@@ -602,20 +751,36 @@ pub fn record_seen(root: &Path, verification: &IndexVerification) -> Result<(), 
     ) else {
         return Ok(());
     };
-    let mut seen = read_seen(root)?;
+    // Fail closed, and before any lock is taken or any file created: a record that cannot be
+    // read is an error (EXT-21), and nothing below may replace the floor it is holding.
+    let seen = read_seen(root)?;
+    // Nothing to add: the file already knows of this index or a later one. Checked here as well
+    // as under the lock so that the common case -- every fetch of an index already accepted --
+    // writes nothing at all and leaves the record's generation alone.
     if seen.get(id).is_some_and(|s| s.sequence >= sequence) {
         return Ok(());
     }
-    seen.insert(
-        id.clone(),
-        Seen {
-            sequence,
-            sha256: verification.sha256.clone(),
-        },
-    );
+    // The lock lives beside the record, so the folder has to exist before the store is used;
+    // `write_durably` used to be what made it.
     std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
-    let text = serde_json::to_vec_pretty(&seen).map_err(|e| e.to_string())?;
-    ide_workspace::durable::write_durably(&root.join(STATE_FILE), &text)
+    let sha256 = verification.sha256.as_str();
+    let store = state_store(root);
+    insisting(RECORD_PATIENCE, || {
+        store.update(|record| {
+            if let Record::Known(seen) = record {
+                if seen.get(id).is_none_or(|s| sequence > s.sequence) {
+                    seen.insert(
+                        id.clone(),
+                        Seen {
+                            sequence,
+                            sha256: sha256.to_string(),
+                        },
+                    );
+                }
+            }
+        })
+    })
+    .map_err(not_saved)
 }
 
 /// Why a code package is refused from a registry whose index has `status` (`Code: message`).

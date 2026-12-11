@@ -983,7 +983,7 @@ Five crates are **excluded from the Cargo workspace** (`src-tauri/Cargo.toml` `e
 | `ide-core`   | `buffer.rs` (153 ln), `undo.rs` (141), `cursor.rs` (24) — **real code**, but unused         | **Dead-but-real** — superseded by Monaco + `DocumentService`/`EditorModelBridge` (TS); never referenced |
 
 - **Decision:** all five are safe to remove (no deps, no references, excluded from build; `ide-core`'s real code is preserved in git history). Removing them deletes the `exclude = [...]` entries in `src-tauri/Cargo.toml` too.
-- **Status:** removal is a destructive filesystem/Cargo change; **pending** — will perform with the next safe step or flag for approval if the auto-mode safeguard blocks it. No source that ships depends on them, so removal is zero-risk to the product.
+- **Status:** **done** -- the five crates, `ide-workspace/src/search.rs` and the `exclude` list were removed in #145. The reasoning above is kept as the record of why; `ide-core`'s real code lives in git history.
 
 ---
 

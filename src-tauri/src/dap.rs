@@ -121,6 +121,14 @@ pub struct DapSessions {
     live: ide_workspace::lsp_process::Running,
 }
 
+impl DapSessions {
+    /// The pid of every adapter still running (WS-9.2): what the Ports view's guard asks, to
+    /// recognise a debug adapter on loopback as Yavin's own rather than a stray server.
+    pub fn pids(&self) -> Vec<u32> {
+        self.live.pids()
+    }
+}
+
 #[derive(Clone, Serialize)]
 struct Message {
     session: u32,

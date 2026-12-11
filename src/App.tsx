@@ -2863,14 +2863,28 @@ export default function App() {
   useEffect(() => {
     if (activeLanguage) void extensionHost.fire({ kind: "language", id: activeLanguage });
   }, [activeLanguage, extensionHost]);
-  /** Revert File: the file as it is on disk, after asking when that loses unsaved changes. */
+  /** Revert File: the file as it is on disk, after asking when that loses unsaved changes.
+   *  The question is the app's own dialog, not the platform's (ED-4.3): the unsaved edits are
+   *  the only copy of that work, so it opens on Cancel and a reflexive Enter cannot throw
+   *  them away. */
   const revertActive = () =>
     run(async () => {
       const doc = activeDocument;
       if (!doc) return;
-      if (doc.dirty && !window.confirm("Discard unsaved changes and reload the file from disk?"))
+      if (!doc.dirty) {
+        await documents.reload(doc.key, { discard: true });
         return;
-      await documents.reload(doc.key, { discard: true });
+      }
+      setDialog({
+        title: "Revert File",
+        message:
+          "Discard unsaved changes and reload the file from disk? These edits exist nowhere else and cannot be got back.",
+        confirmLabel: "Revert File",
+        danger: true,
+        // Let a failed reload reject into the dialog, which says so in place and keeps the
+        // edits -- the platform's confirm had nowhere to report it.
+        submit: () => documents.reload(doc.key, { discard: true }).then(() => undefined),
+      });
     });
   /** Keep My Version: the other way out of a conflict; the next save replaces the disk's. */
   const keepMine = () =>
@@ -4620,6 +4634,7 @@ export default function App() {
               return doc ? Promise.resolve(doc.text) : native("read_file_content", { path });
             }}
             apply={applyReplacements}
+            onDialog={setDialog}
           />
           <SourceControlPanel
             key={`git:${workspacePath}`}
@@ -4840,6 +4855,7 @@ export default function App() {
                     ? (i) => void handleHunkAction("discard", i)
                     : undefined
                 }
+                onDialog={setDialog}
               />
             ) : (
               <EditorArea

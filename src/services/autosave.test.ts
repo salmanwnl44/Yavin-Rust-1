@@ -311,7 +311,16 @@ test("on focus change, losing the window writes every changed file -- a timer ne
   assert.deepEqual(h.writes, []);
 
   h.focus(false);
-  await h.settled();
+  // `until`, not `settled`: these writes fingerprint what they read first (WS-2.3), and that
+  // digest comes back from Web Crypto in its own time rather than within a fixed number of
+  // promise turns. Under the whole suite's load four turns is not enough, and the assertions
+  // below then read an empty list of writes.
+  //
+  // Waiting on the bytes rather than on `writes`, because `writes` is recorded before the file
+  // has them: waiting for the list to reach two left `disk` still holding the old text.
+  await h.until(
+    () => h.disk.get("/work/a.ts") === "one more" && h.disk.get("/work/b.ts") === "two more",
+  );
   assert.deepEqual([...h.writes].sort(), ["/work/a.ts", "/work/b.ts"]);
   assert.equal(h.disk.get("/work/a.ts"), "one more");
   assert.equal(h.disk.get("/work/b.ts"), "two more");

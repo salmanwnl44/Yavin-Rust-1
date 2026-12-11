@@ -284,6 +284,21 @@ impl Terminals {
         self.registry().sessions.get(id).cloned()
     }
 
+    /// The shell pid of every terminal still running (WS-9.2), for the Ports view's kill
+    /// guard. The sessions are taken out from under the registry's lock before any of them is
+    /// asked for its state, which locks the session's own.
+    ///
+    /// It is the shell's pid, not the pids of what the user ran in it: the guard walks up from
+    /// a port's process to find the terminal above it.
+    pub fn pids(&self) -> Vec<u32> {
+        let sessions: Vec<Arc<Session>> = self.registry().sessions.values().cloned().collect();
+        sessions
+            .iter()
+            .filter(|session| session.state() == TerminalState::Running)
+            .filter_map(|session| session.pid)
+            .collect()
+    }
+
     /// The session a write or resize may act on: the request's own generation, still running.
     fn running(
         &self,
