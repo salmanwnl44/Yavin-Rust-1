@@ -23,6 +23,7 @@ pub mod grants;
 pub mod lsp_framing;
 pub mod lsp_process;
 pub mod operations;
+pub mod paths;
 pub mod process;
 pub mod recovery;
 pub mod resource_events;

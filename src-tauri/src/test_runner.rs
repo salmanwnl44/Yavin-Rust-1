@@ -1133,9 +1133,9 @@ pub fn cancel_test(state: State<'_, Workspace>, runs: State<'_, TestRuns>) -> Re
 /// Windows is the extended-length form (`\\?\C:\...`); a runner matches a selector against the
 /// paths it lists itself (`C:/...`), and that form matches none of them, so a single-file run
 /// selected nothing. The plain form of the same file is given instead, wherever it names the same
-/// file (`ide_workspace::process::process_cwd`).
+/// file (`ide_workspace::paths::plain_form`).
 fn plain_selector(path: PathBuf) -> String {
-    ide_workspace::process::process_cwd(path)
+    ide_workspace::paths::plain_form(path)
         .to_string_lossy()
         .into_owned()
 }
