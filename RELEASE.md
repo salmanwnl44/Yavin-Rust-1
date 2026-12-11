@@ -2,8 +2,10 @@
 
 This is the runbook for turning a checkout into a validated Windows installer. It documents the
 **real** build model, the dependency graph, the exact commands, and the validation procedure a
-release must pass. It describes what exists; it does not grant or automate a production release
-(none is triggered from here, and no signing secret lives in this repository).
+release must pass. A release itself is **cut by pushing a tag** (§4e): the installer a release ships
+is built by CI, never on a developer machine. The commands below are the pre-flight check you run
+before you push that tag; CI runs them too, and more besides. No signing secret lives in this repository,
+so every published installer is unsigned.
 
 Single source of truth for everything versioned: `src-tauri/tauri.conf.json` `"version"`. Do not spell the version anywhere else — `release-version.mjs` fails the build if you do.
 
@@ -13,7 +15,14 @@ Single source of truth for everything versioned: `src-tauri/tauri.conf.json` `"v
 
 Yavin is a **Tauri 2** desktop app. There is **no Electron** anywhere in the build — the only
 runtime shell is Tauri's WebView2-hosted window. The production artifact is a **Windows x64 MSI**
-(and NSIS `.exe`) produced by `cargo tauri build`.
+produced by `cargo tauri build`, and that is the whole of it: **releases are MSI only**.
+
+`bundle.targets` in `tauri.conf.json` is `["msi"]`, the CI `installer` job builds `--bundles msi`,
+and `scripts/release-notes.mjs` refuses to publish any other asset — so there is one installer to
+checksum, to verify, to upgrade in place, and one to sign once a certificate exists, and the
+published asset set cannot drift from what the configuration builds. The published 2.2.1 release
+also carried an NSIS `-setup.exe`; nothing after it does, and the generated release notes tell
+anyone running that build to upgrade by installing the MSI.
 
 - **Frontend** — React 19 + Vite 7 + Tailwind 4, TypeScript. `npm run build` type-checks
   (`tsc --noEmit`) then emits static assets to `dist/`. Monaco, the Shiki/TextMate grammars, and
@@ -31,7 +40,7 @@ runtime shell is Tauri's WebView2-hosted window. The production artifact is a **
 ### Entry point & packaging command
 
 ```
-npx tauri build            # production MSI + NSIS, identifier com.yavin.ide
+npx tauri build --bundles msi      # the production MSI, identifier com.yavin.ide
 ```
 
 `tauri.conf.json` `build.beforeBuildCommand` runs first and makes the build self-contained:
@@ -42,8 +51,8 @@ node scripts/build-extension-host.mjs --release && npm run build
 
 So a packaging run always (1) compiles the extension host in release and copies it into
 `resources/extension-host/`, then (2) type-checks and builds the frontend into `dist/`, then (3)
-compiles the native release binary and bundles it with WiX/NSIS. An installer can never ship
-without the host or the frontend.
+compiles the native release binary and bundles it with WiX. An installer can never ship without
+the host or the frontend.
 
 ---
 
@@ -67,7 +76,7 @@ tauri.conf.json (version, bundle.resources, window, CSP, upgradeCode)
       └─ cargo tauri build
               ├─ cargo build --release  (yavin-ide; staticlib+cdylib+rlib; workspace crates)
               ├─ embeds dist/ + bundle.resources
-              └─ WiX v3 (MSI) + NSIS (.exe)   ──>  src-tauri/target/release/bundle/{msi,nsis}/
+              └─ WiX v3 (MSI)                 ──>  src-tauri/target/release/bundle/msi/
                       MSI name: "Yavin IDE_<version>_x64_en-US.msi"
 ```
 
@@ -91,8 +100,8 @@ Reproducibility properties already in place:
 | ---------- | ----------------------------------- | -------------------------------------------------------- |
 | Node       | `>=24 <25` (`package.json` engines) | Vite 7 / tsc                                             |
 | Rust       | stable (CI: `rustup update stable`) | MSVC toolchain on Windows                                |
-| Tauri CLI  | `@tauri-apps/cli` v2 (`npx tauri`)  | fetches WiX v3 / NSIS into its own cache on first bundle |
-| WiX / NSIS | fetched by Tauri                    | **not** required on `PATH`                               |
+| Tauri CLI  | `@tauri-apps/cli` v2 (`npx tauri`)  | fetches WiX v3 into its own cache on first bundle        |
+| WiX v3     | fetched by Tauri                    | **not** required on `PATH`                               |
 | ripgrep    | 15.2.0                              | fetched + SHA-256-verified by `scripts/setup-search.ps1` |
 | PowerShell | pwsh (CI) or Windows PowerShell 5.1 | `setup-search.ps1` runs under either                     |
 
@@ -111,6 +120,8 @@ resource); `scripts/validate-artifact.mjs` reports it before you start the long 
 ## 4. Release validation procedure
 
 Run top to bottom. Stop at the first failure. All commands are from the repo root unless noted.
+This is the pre-flight check before a tag; CI runs the same gates and builds the installer that is
+actually published (§4e).
 
 ### 4a. Build validation (fast → slow)
 
@@ -134,15 +145,20 @@ Run top to bottom. Stop at the first failure. All commands are from the repo roo
 
 ### 4b. Packaging
 
-10. `npx tauri build` — the real installer. Expect
-    `src-tauri/target/release/bundle/msi/Yavin IDE_<version>_x64_en-US.msi` (and the NSIS `.exe`).
+10. `npx tauri build --bundles msi` — the real installer, and the only one a release carries.
+    Expect `src-tauri/target/release/bundle/msi/Yavin IDE_<version>_x64_en-US.msi` and nothing
+    beside it. A locally built installer is for your own validation; the published one comes from
+    the CI `installer` job on the tag.
 
 ### 4c. Artifact & security validation
 
 11. `node scripts/validate-artifact.mjs --installer auto` — locates the just-built installer by
     expected name (version + `x64`), checks a sane size, and prints its **SHA-256** for the release
     notes. Fails on a wrong name/arch/version or an implausible size.
-12. Record the SHA-256 in `RELEASE_NOTES.md` for the shipped version.
+12. Record the SHA-256 in `RELEASE_NOTES.md` for the shipped version. The checksums in a published
+    release's notes are **not** typed from here: they are copied by `scripts/release-notes.mjs` out
+    of the `SHA256SUMS.txt` it writes from the installer CI built, so the notes and the attached
+    file can never disagree.
 13. Security review (what `validate-artifact.mjs` + `release-version.mjs` enforce): no test-only C2
     profiles (the production registry ships empty), no default `test-registry`, no
     `com.yavin.ide.e2e` identifier, no private-key / token markers in `dist/` or config, and the
@@ -154,9 +170,28 @@ Run top to bottom. Stop at the first failure. All commands are from the repo roo
     administrative image (`msiexec /a`), and drives the installed application end to end with
     Playwright (`tests/real`). This is the authoritative packaged-app smoke test; it proves the
     bundled extension host, marketplace, resources, and window all work outside the dev tree.
-    _(Heavy; CI runs it in the `packaged` job on `v*` tags and `workflow_dispatch`.)_
+    _(Heavy; CI runs it in the `e2e-installer` job on `v*` tags and `workflow_dispatch`.)_
 
 A "release-ready" claim requires step 14's evidence, not just a green `cargo build`.
+
+### 4e. Cutting a release
+
+A release is a pushed tag and a promoted draft. Building one by hand is no longer part of the
+process.
+
+15. Bump `version` in `src-tauri/tauri.conf.json` (the only place it is spelled), land it on `main`,
+    and run §4a as a pre-flight.
+16. Push an annotated tag `v<version>`, exactly matching that version — `release-version.mjs`
+    requires `MAJOR.MINOR.PATCH` and nothing else, so a suffixed tag such as `v2.2.2-rc.1` fails the
+    `version` job and therefore publishes nothing.
+17. CI's `publish` job runs only after `release-gate` passes, so a tag whose checks failed produces
+    no release at all. It takes the MSI the `installer` job built and validated, writes
+    `SHA256SUMS.txt` and the draft notes, attests the installer to the run and the commit, and
+    creates a **draft** GitHub release with the MSI and `SHA256SUMS.txt` attached.
+18. Review the draft: fill in its "What's changed" section, check the asset list and the checksums
+    against `SHA256SUMS.txt`, and verify the attestation
+    (`gh attestation verify "<installer>" --repo <owner/name>`).
+19. Publish the draft by hand. Promoting a release is deliberately a human act; CI never does it.
 
 ---
 
@@ -214,8 +249,8 @@ installer-level, not runtime. This is an accepted boundary for the current relea
 paper over here.
 
 **Integration boundary for a future updater** (documented, not implemented — WS23 does not invent
-update infrastructure or URLs): an updater would need (1) a signed release feed, (2) MSI/NSIS
-code-signing (installers are currently unsigned — SmartScreen may warn), (3) a version-comparison +
+update infrastructure or URLs): an updater would need (1) a signed release feed, (2) MSI
+code-signing (the installer is currently unsigned — SmartScreen may warn), (3) a version-comparison +
 integrity-check + failure-handling path, and (4) to reuse the existing installer upgradeCode so an
 in-app update and a manual MSI install converge on the same upgrade identity. None of that exists
 yet; building it is out of WS23's scope.
@@ -238,8 +273,14 @@ yet; building it is out of WS23's scope.
 
 ## 9. CI
 
-`.github/workflows/ci.yml` already runs per-suite jobs (`version`, `typescript`, `ui`, `rust`,
-`registry`) on every push/PR, and the expensive `mutations` + `packaged` jobs only on `v*` tags and
-`workflow_dispatch`, gated by `release-gate`. No job holds a signing secret; no job triggers a
-production release. WS23 adds `validate-artifact.mjs` to the fast path (via `npm test`) and makes it
-available as an explicit artifact/security gate in the `packaged` job.
+`.github/workflows/ci.yml` runs per-suite jobs (`version`, `typescript`, `ui`, `rust`, `registry`)
+on every push/PR, and the expensive `mutations`, `e2e-installer` and `installer` jobs only on `v*`
+tags and `workflow_dispatch`. `release-gate` fails unless every job this run required passed; a job
+skipped or cancelled counts as failed. `validate-artifact.mjs` runs both on the fast path (via
+`npm test`) and as the explicit pre- and post-packaging gate inside `installer`.
+
+`publish` is the only job that writes anything: it runs on `v*` tags, needs `release-gate`, and is
+the one job with `contents: write` (plus the `id-token`/`attestations` write it needs to attest the
+installer) — the workflow's top-level `permissions: contents: read` still governs the rest. It
+builds nothing, publishes a **draft**, and uses only the built-in `GITHUB_TOKEN`. No job in this
+workflow holds a signing secret, so the installer it publishes is unsigned.

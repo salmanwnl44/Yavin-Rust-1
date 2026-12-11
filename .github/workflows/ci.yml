@@ -3,7 +3,9 @@ name: Checks
 # EXT-24: each suite is its own job, so one failing never hides another (before, a failed UI step
 # skipped every Rust step). `release gate` fails unless every job required for this run passed --
 # a job skipped or cancelled counts as failed. Release tags (v*) also run the security mutation
-# proofs, the end-to-end installer and the release installer. No job here has any signing secret.
+# proofs, the end-to-end installer and the release installer, and -- once the gate passes -- publish
+# the installer as a draft release (`publish`, the one job with write access). No job here has any
+# signing secret, so a published installer is unsigned.
 on:
   # Branches are checked through their pull request; a push runs the checks only on main and on
   # release tags. (Before, every push to a branch with a pull request ran everything twice.)
@@ -235,3 +237,74 @@ jobs:
             for (const job of required) console.log(`${job}: ${needs[job]?.result ?? "missing"}`);
             if (failed.length) { console.error(`required and not passed: ${failed.join(", ")}`); process.exit(1); }
           '
+
+  # What a tag publishes. Nothing is built here: the installer is the one the `installer` job above
+  # already built from the production configuration and validated byte-wise, downloaded from this
+  # run. The job hashes it, attests it to this run and this commit, and opens a **draft** release --
+  # draft, so promoting a release stays a human act, and the notes it writes say in so many words
+  # that nobody has installed the build.
+  #
+  # `needs: [release-gate]` rather than `needs: [installer]` on purpose: the gate is what knows
+  # which jobs this run required, so a tag whose checks failed produces no release at all, with no
+  # branch-protection rule involved. Releases are MSI only, and `release-notes.mjs` refuses to
+  # publish any other asset, so the published set cannot drift from what the bundle configuration
+  # builds. There is still no signing secret anywhere in this workflow: the MSI is published
+  # unsigned and the notes say so.
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [release-gate]
+    runs-on: ubuntu-latest
+    # The only job that writes anything, and it only hashes and uploads -- which is also why it is
+    # not on a Windows runner. The workflow's top-level `permissions: contents: read` still governs
+    # every other job, so none of them gains any of this.
+    permissions:
+      contents: write # create the draft release and attach its assets
+      id-token: write # the provenance attestation's identity for this run
+      attestations: write # record that attestation against the repository
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .nvmrc
+      # v4 to match the v4 upload in `installer`; the artifact backends are paired by major version.
+      - name: The installer this run built and validated
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: yavin-ide-installer-${{ github.sha }}
+          path: release-assets
+      # Refuses the publish unless the artifact is exactly the one MSI this version may ship, and
+      # re-judges that MSI's bytes by the validator's own rules -- they have been through an upload
+      # and a download since the `installer` job read them, and they are what a release attaches.
+      # Then writes SHA256SUMS.txt and the notes that quote it. No npm install: the script reads
+      # only Node built-ins and `scripts/`.
+      - name: Checksums and draft notes for exactly the assets a release may carry
+        run: >-
+          node scripts/release-notes.mjs
+          --assets release-assets
+          --tag "$GITHUB_REF_NAME"
+          --repository "$GITHUB_REPOSITORY"
+          --commit "$GITHUB_SHA"
+          --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+      # So a downloaded installer can be tied back to this workflow run and this commit, with
+      # `gh attestation verify` -- which the notes tell a reader to run.
+      - name: The installer is attested to this run and this commit
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release-assets/*.msi
+      # The glob is exactly one file by the step above, and pathname expansion does not split the
+      # space in the installer's name.
+      - name: Draft release for the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            echo "a release already exists for $GITHUB_REF_NAME: publish or delete it before re-running this job." >&2
+            exit 1
+          fi
+          gh release create "$GITHUB_REF_NAME" \
+            --draft \
+            --verify-tag \
+            --title "Yavin IDE ${GITHUB_REF_NAME#v}" \
+            --notes-file release-assets/RELEASE_DRAFT_NOTES.md \
+            release-assets/*.msi \
+            release-assets/SHA256SUMS.txt
