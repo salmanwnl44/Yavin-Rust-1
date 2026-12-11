@@ -232,6 +232,90 @@ fn a_key_held_for_a_moment_is_waited_for_not_replaced() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The waiting itself, not only how a held file is classified (EXT-9.1): a read that is refused
+/// and then passes is waited out, and the key comes back. Without this, the retry was never
+/// exercised -- a `read_patiently` that gave up on the first refusal would have passed every
+/// test in this file, and rotating on a scan holding the file for a moment costs every trust
+/// decision the user has made.
+#[cfg(windows)]
+#[test]
+fn a_read_that_is_refused_and_then_passes_is_waited_out() {
+    let dir = scratch("waited");
+    let store = dpapi::Dpapi;
+    let (key, _) = store.key(&dir).unwrap();
+    let file = dir.join(KEY_FILE);
+    let sealed = std::fs::read(&file).unwrap();
+
+    let tries = std::sync::atomic::AtomicU32::new(0);
+    let started = std::time::Instant::now();
+    let read = dpapi::read_patiently_with(
+        |at| {
+            // Refused twice with a sharing violation -- what a scan looks like -- then the bytes.
+            dpapi::read_with(
+                |path| match tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                    0 | 1 => Err(std::io::Error::from_raw_os_error(32)),
+                    _ => std::fs::read(path),
+                },
+                at,
+            )
+        },
+        &file,
+    );
+    assert_eq!(
+        read.unwrap().id,
+        key.id,
+        "the same key, after waiting for it"
+    );
+    assert_eq!(
+        tries.load(std::sync::atomic::Ordering::SeqCst),
+        3,
+        "it retried twice"
+    );
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(100),
+        "it waited"
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), sealed, "unchanged");
+    assert_eq!(aside_count(&dir), 0, "nothing was set aside");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// And the other side of it: a read that never passes is given up on, bounded, rather than
+/// holding the start for ever. The failure is still `Transient`, so the caller refuses the
+/// operation instead of making a new key.
+#[cfg(windows)]
+#[test]
+fn a_read_that_never_passes_is_given_up_on_rather_than_waited_on_for_ever() {
+    let dir = scratch("gaveup");
+    let store = dpapi::Dpapi;
+    store.key(&dir).unwrap();
+    let file = dir.join(KEY_FILE);
+
+    let started = std::time::Instant::now();
+    let read = dpapi::read_patiently_with(
+        |at| dpapi::read_with(|_| Err(std::io::Error::from_raw_os_error(32)), at),
+        &file,
+    );
+    // Matched rather than printed: `TrustKey` has no `Debug`, deliberately -- a key is not a
+    // thing to put in a log line.
+    let why = match read {
+        Err(dpapi::KeyProblem::Transient(why)) => why,
+        Err(other) => panic!("still transient, so nothing is replaced over it: {other:?}"),
+        Ok(_) => panic!("a read that never passes must not hand back a key"),
+    };
+    assert!(why.contains("cannot be read just now"), "{why}");
+    let waited = started.elapsed();
+    assert!(
+        waited >= std::time::Duration::from_secs(1),
+        "it did wait: {waited:?}"
+    );
+    assert!(
+        waited < std::time::Duration::from_secs(10),
+        "and it stopped: {waited:?}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A key file that cannot be read at all, start after start, leaves everything as it is: no new
 /// key, nothing set aside. Extensions with code do not run until it can be read.
 #[cfg(windows)]
