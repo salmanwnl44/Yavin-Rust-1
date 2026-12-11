@@ -8,6 +8,8 @@ import {
   editorText,
   expectText,
   fillEditor,
+  menuCommand as menu,
+  openMenu,
   setEditorScroll,
   setEditorSelections,
 } from "./editor-harness";
@@ -18,14 +20,6 @@ import {
  * only its own state -- caret, selection, scroll, undo. The native side is a fake whose
  * guarded write refuses exactly as `write_file_guarded` does.
  */
-
-async function menu(page: Page, name: string, action: string) {
-  await page.getByRole("menubar").getByRole("menuitem", { name, exact: true }).click();
-  await page
-    .getByRole("menu", { name, exact: true })
-    .getByRole("menuitem", { name: action, exact: true })
-    .click();
-}
 
 /** `files`, plus `big`: files generated in the page, `size` characters of numbered lines. */
 async function fixture(
@@ -158,7 +152,7 @@ const setCaret = async (page: Page, name: string, start: number, end = start) =>
   await setEditorSelections(page, [{ start, end }]);
 };
 const saveDisabled = async (page: Page) => {
-  await page.getByRole("menubar").getByRole("menuitem", { name: "File", exact: true }).click();
+  await openMenu(page, "File");
   const disabled = await page
     .getByRole("menuitem", { name: "Save", exact: true })
     .getAttribute("aria-disabled");

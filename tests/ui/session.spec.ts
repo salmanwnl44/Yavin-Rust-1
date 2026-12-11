@@ -6,6 +6,7 @@ import {
   editorSelections,
   expectText,
   fillEditor,
+  menuCommand,
 } from "./editor-harness";
 
 interface Call {
@@ -224,15 +225,6 @@ const calls = (page: Page, command: string) =>
 const backupCount = (page: Page) =>
   page.evaluate(() => (JSON.parse(localStorage.getItem("__backups") ?? "[]") as unknown[]).length);
 
-/** An item in one of the menu bar's menus. */
-async function menu(page: Page, name: string, action: string) {
-  await page.getByRole("menubar").getByRole("menuitem", { name, exact: true }).click();
-  await page
-    .getByRole("menu", { name, exact: true })
-    .getByRole("menuitem", { name: action, exact: true })
-    .click();
-}
-
 const welcome = (page: Page) => page.getByRole("region", { name: "Welcome" });
 const tree = (page: Page) => page.getByRole("tree", { name: "Files" });
 const entry = (page: Page, name: string) => tree(page).getByRole("treeitem", { name, exact: true });
@@ -416,8 +408,7 @@ test("a folder opened through the dialog comes back the way it was left too", as
   await expect(entry(page, "a.ts")).toBeVisible();
 
   // The dialog in this window picks /other.
-  await page.getByRole("menubar").getByRole("menuitem", { name: "File", exact: true }).click();
-  await page.getByRole("menuitem", { name: "Open Folder…", exact: true }).click();
+  await menuCommand(page, "File", "Open Folder…");
 
   await expect(page.getByRole("tab", { name: /only\.ts/ })).toBeVisible();
 });
@@ -510,8 +501,7 @@ test("the welcome page can be reopened after its tab is closed", async ({ page }
   await desktop(page, { session: { folders: ["/work"], workspaces: [{ folder: "/work" }] } });
   await expect(welcome(page)).toBeVisible();
 
-  await page.getByRole("menubar").getByRole("menuitem", { name: "Help", exact: true }).click();
-  await page.getByRole("menuitem", { name: "Welcome", exact: true }).click();
+  await menuCommand(page, "Help", "Welcome");
   await expect(welcome(page)).toBeVisible();
   // And its tab is back, selected: a strip whose selected tab does not exist has no tab stop.
   await expect(
@@ -674,7 +664,7 @@ test("ED-1.2 an untitled tab, a preview and an Edit Anyway choice all come back"
   await expect(page.getByText("This file is read-only on disk.")).toHaveCount(0);
 
   // And a document that has never been saved anywhere, with something typed into it.
-  await menu(page, "File", "New Text File");
+  await menuCommand(page, "File", "New Text File");
   await fillEditor(page, "# a thought I had\n");
   await expect.poll(() => backupCount(page)).toBe(1);
   // The session has been told about all three.
@@ -722,7 +712,7 @@ test("ED-1.2 an untitled tab with nothing typed into it still comes back", async
     persist: true,
   });
   await expect(page.getByRole("tab", { name: /a\.ts/ })).toBeVisible();
-  await menu(page, "File", "New Text File");
+  await menuCommand(page, "File", "New Text File");
   await expect(page.getByRole("tab", { name: /Untitled-1/ })).toBeVisible();
   await expect
     .poll(async () => {
@@ -747,7 +737,7 @@ test("ED-1.2 an untitled tab the session forgot is still rescued by its backup a
   // aside. The backup store is still the one copy of what was typed, and must still bring it
   // back: nothing here may depend on a session entry existing to pair with.
   await desktop(page, { defaultWorkspace: "/work", persist: true });
-  await menu(page, "File", "New Text File");
+  await menuCommand(page, "File", "New Text File");
   await fillEditor(page, "orphaned, but not lost");
   await expect.poll(() => backupCount(page)).toBe(1);
   await page.evaluate(() => localStorage.removeItem("__session"));

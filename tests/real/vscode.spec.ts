@@ -6,14 +6,18 @@
  * Open VSX search and record, the download, its SHA-256, the Ed25519 signature, unpacking, the
  * VS Code adapter, the inventory, consent, the sandboxed host, the compatibility layer -- and the
  * window: its status bar, its edit path, the grammar worker under the application's CSP, and the
- * window's real focus, changed through the OS (another application's window, minimize, restore).
+ * focus the window reports, which the extension host is told.
+ *
+ * What the operating system does with the foreground window is the second test here, tagged
+ * `@os-foreground` and run by hand: a runner without a session cannot put a window in front, so
+ * asserting that it did says nothing about Yavin (REL-8.1).
  */
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, test } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 import {
   CONFIG,
   clearProfile,
@@ -27,6 +31,7 @@ import {
   otherApplication,
   palette,
   registryEnv,
+  type Running,
   storedZip,
   trust,
 } from "./harness";
@@ -215,16 +220,35 @@ test.beforeEach(async () => {
   );
 });
 
-test("a signed VS Code package from an Open VSX mirror: installed through the real path, run in the sandbox, its status bar, edit, grammar and the window's focus", async () => {
-  const env = {
+/**
+ * What the application itself reports about its window's focus: the native side's answer, which
+ * the window's focus service follows (`window_focused`, EXT-27). The extension host is told the
+ * same state, so the two can be held against each other without asking the OS anything.
+ */
+const nativeFocus = (page: Page) =>
+  page.evaluate(() =>
+    (
+      window as unknown as {
+        __TAURI_INTERNALS__: { invoke(cmd: string, args: unknown): Promise<boolean> };
+      }
+    ).__TAURI_INTERNALS__.invoke("window_focused", {}),
+  );
+
+/**
+ * The window with the probe installed as a user installs it -- the mirror browsed from the user's
+ * settings, the package's "not verified" warning, its consent, the download's signature fetched,
+ * the extension activated in the real host -- and its focus status item. Everything both tests
+ * below need before they can say anything about the window's focus.
+ */
+async function windowWithProbe(): Promise<{ running: Running; item: Locator }> {
+  const running = await launch({
     ...registryEnv(registryUrl),
     YAVIN_TEST_OPENVSX: base,
     YAVIN_TEST_OPENVSX_KEY: publicKey,
-  };
-  const running = await launch(env);
-  const { app, page } = running;
+  });
   try {
-    await trust(running.page, true);
+    const { app, page } = running;
+    await trust(page, true);
     // Browse the mirror (the user's settings), then reload into them.
     await page.evaluate((url) => {
       localStorage.setItem(
@@ -265,27 +289,42 @@ test("a signed VS Code package from an Open VSX mirror: installed through the re
     expect(mirror.requests).toContain(
       `/api/${NS}/${NAME}/${VERSION}/file/${NS}.${NAME}-${VERSION}.sigzip`,
     );
-    // Activated at startup in the real host: its status bar item says the window's real focus.
+    // Activated at startup in the real host: its status bar item says the window's focus.
     await expect.poll(() => hostProcesses(app.pid!).length, { timeout: 30_000 }).toBe(1);
     // Its focus item (it has a second one, for the runtime).
     const item = page.locator(`[data-extension-status^="${NS}.${NAME}#status#"]`, {
       hasText: /^Probe /,
     });
     await expect(item).toHaveText(/^Probe (focused|unfocused)$/, { timeout: 30_000 });
+    return { running, item };
+  } catch (error) {
+    // Nothing this helper started outlives its failure: a window left running would still hold
+    // the test profile the next test clears.
+    if (running.app.exitCode === null) running.app.kill();
+    throw error;
+  }
+}
+
+test("a signed VS Code package from an Open VSX mirror: installed through the real path, run in the sandbox, its status bar, edit, grammar and the focus the window reports", async () => {
+  const { running, item } = await windowWithProbe();
+  const { app, page } = running;
+  try {
     // The EXT-28 runtime in the installed host: a URL resolved, a numeric sort, random bytes.
     await expect(
       page.locator(`[data-extension-status^="${NS}.${NAME}#status#"]`, { hasText: "Runtime" }),
     ).toHaveText("Runtime https://e.com/b?x=1 x9,x10 4");
-    // As the OS says (the foreground window: EXT-27's `window_focused`).
-    const nativeFocus = () =>
-      page.evaluate(() =>
-        (
-          window as unknown as {
-            __TAURI_INTERNALS__: { invoke(cmd: string, args: unknown): Promise<boolean> };
-          }
-        ).__TAURI_INTERNALS__.invoke("window_focused", {}),
-      );
-    await expect(item).toHaveText((await nativeFocus()) ? "Probe focused" : "Probe unfocused");
+    // The focus the window reports and the focus the extension host was told, held against
+    // each other: whichever state the window is in, the item must name that one. Which state
+    // it is belongs to the machine's session -- a runner that has none can never bring a
+    // window to the front, so nothing here asks the OS what is in front (REL-8.1); that the
+    // application and its host agree about what the application knows is what a packaged run
+    // can prove. The OS changing the foreground is the `@os-foreground` test below.
+    await expect(async () => {
+      const focused = await nativeFocus(page);
+      await expect(item).toHaveText(focused ? "Probe focused" : "Probe unfocused", {
+        timeout: 2000,
+      });
+    }).toPass();
     // Its language and grammar, in the packaged window (the worker under its CSP).
     await page.getByTitle("Explorer (Ctrl+Shift+E)", { exact: true }).click();
     await page
@@ -300,7 +339,7 @@ test("a signed VS Code package from an Open VSX mirror: installed through the re
             const first = document.querySelector(".view-line");
             const spans = first ? [...first.querySelectorAll(":scope > span > span")] : [];
             const of = (text: string) =>
-              spans.find((s) => (s.textContent ?? "").replace(/ /g, " ").includes(text))?.className;
+              spans.find((s) => (s.textContent ?? "").replace(/ /g, " ").includes(text))?.className;
             const keyword = of("line");
             const comment = of("# note");
             return !!keyword && !!comment && keyword !== comment;
@@ -317,29 +356,52 @@ test("a signed VS Code package from an Open VSX mirror: installed through the re
     await expect
       .poll(() => readFileSync(join(WORK, "demo.probe"), "utf8"))
       .toBe("LINE ONE # NOTE\nplain words\n");
-    // The window's real focus, changed through the OS as a user changes it: another
-    // application takes the foreground, Yavin gets it back, is minimized, and restored.
-    // Launched behind the test's runner, the window is not in front: its first activation counts.
-    await expect.poll(() => foreground(app.pid!), { timeout: 15_000 }).toBe(true);
-    const other = otherApplication();
-    try {
-      await expect(item).toHaveText("Probe focused");
-      await expect.poll(nativeFocus).toBe(true);
-      await expect.poll(() => foreground(other.pid!), { timeout: 15_000 }).toBe(true);
-      await expect(item).toHaveText("Probe unfocused");
-      await expect.poll(() => foreground(app.pid!), { timeout: 15_000 }).toBe(true);
-      await expect(item).toHaveText("Probe focused");
-      await expect.poll(nativeFocus).toBe(true);
-      await page.getByTitle("Minimize", { exact: true }).click();
-      await expect(item).toHaveText("Probe unfocused");
-      await expect.poll(nativeFocus).toBe(false);
-      await expect.poll(() => foreground(app.pid!, true), { timeout: 15_000 }).toBe(true);
-      await expect(item).toHaveText("Probe focused");
-    } finally {
-      other.kill();
-    }
     await close(running);
   } finally {
     if (app.exitCode === null) app.kill();
   }
 });
+
+/**
+ * The window's focus as the user changes it: another application takes the foreground, Yavin
+ * gets it back, is minimized and is restored, and the extension host hears each change.
+ *
+ * Tagged, and excluded from the project the packaged job runs (`playwright.real.config.ts`),
+ * because it asserts what the operating system does with the foreground window: only a machine
+ * with a session can give one, so only there does a failure mean anything about Yavin. Run by
+ * hand before a release (RELEASE.md, 4d):
+ *
+ *   node scripts/e2e-real-host.mjs --skip-build --project os-foreground
+ */
+test(
+  "the window's focus follows the OS: another application, back again, minimized and restored",
+  { tag: "@os-foreground" },
+  async () => {
+    const { running, item } = await windowWithProbe();
+    const { app, page } = running;
+    try {
+      // Launched behind the test's runner, the window is not in front: its first activation counts.
+      await expect.poll(() => foreground(app.pid!), { timeout: 15_000 }).toBe(true);
+      const other = otherApplication();
+      try {
+        await expect(item).toHaveText("Probe focused");
+        await expect.poll(() => nativeFocus(page)).toBe(true);
+        await expect.poll(() => foreground(other.pid!), { timeout: 15_000 }).toBe(true);
+        await expect(item).toHaveText("Probe unfocused");
+        await expect.poll(() => foreground(app.pid!), { timeout: 15_000 }).toBe(true);
+        await expect(item).toHaveText("Probe focused");
+        await expect.poll(() => nativeFocus(page)).toBe(true);
+        await page.getByTitle("Minimize", { exact: true }).click();
+        await expect(item).toHaveText("Probe unfocused");
+        await expect.poll(() => nativeFocus(page)).toBe(false);
+        await expect.poll(() => foreground(app.pid!, true), { timeout: 15_000 }).toBe(true);
+        await expect(item).toHaveText("Probe focused");
+      } finally {
+        other.kill();
+      }
+      await close(running);
+    } finally {
+      if (app.exitCode === null) app.kill();
+    }
+  },
+);

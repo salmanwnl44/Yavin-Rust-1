@@ -172,7 +172,18 @@ actually published (§4e).
     bundled extension host, marketplace, resources, and window all work outside the dev tree.
     _(Heavy; CI runs it in the `e2e-installer` job on `v*` tags and `workflow_dispatch`.)_
 
-A "release-ready" claim requires step 14's evidence, not just a green `cargo build`.
+**The OS foreground, by hand** — `node scripts/e2e-real-host.mjs --skip-build --project
+os-foreground`, on a machine you are signed in to, reusing the installer step 14 just built.
+This is the `@os-foreground` test: another application takes the foreground from Yavin, Yavin
+gets it back, is minimized and is restored, and the extension host hears each change. It asserts
+what the **operating system** does with the foreground window, which only a session can do — a
+runner that executes the suite from a service can never put a window in front, so step 14's job
+excludes this test by tag (`playwright.real.config.ts`) rather than failing on it. The harness
+refuses to run it where there is no input desktop, naming this command. Expect `1 passed`.
+
+A "release-ready" claim requires step 14's evidence, not just a green `cargo build`, and the
+foreground check above for any release that touches the window, the extension host or the focus
+path.
 
 ### 4e. Cutting a release
 

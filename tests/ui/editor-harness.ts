@@ -95,3 +95,28 @@ export const editorInput = (page: Page, name: string) =>
  */
 export const appAlert = (page: Page) =>
   page.getByRole("alert").and(page.locator(":not(.monaco-alert)"));
+
+/**
+ * Opens the menu bar's `name` menu and answers it, open.
+ *
+ * A trigger click is a toggle, and moving the pointer onto a trigger while another menu is open
+ * opens that menu by itself (`MenuBar.tsx`), so a click that arrives after the hover has already
+ * opened the menu closes it again -- which is what the menu tests used to lose a run to,
+ * whenever the menu a command had just closed was still open as the next trigger was reached.
+ * The menu's own open state is the condition, so the trigger is clicked only while it is shut,
+ * and only until the menu is there.
+ */
+export async function openMenu(page: Page, name: string) {
+  const trigger = page.getByRole("menubar").getByRole("menuitem", { name, exact: true });
+  const menu = page.getByRole("menu", { name, exact: true });
+  await expect(async () => {
+    if ((await trigger.getAttribute("aria-expanded")) !== "true") await trigger.click();
+    await expect(menu, `the ${name} menu is open`).toBeVisible({ timeout: 1000 });
+  }).toPass();
+  return menu;
+}
+
+/** Runs the menu bar command `action` in the `name` menu. */
+export async function menuCommand(page: Page, name: string, action: string) {
+  await (await openMenu(page, name)).getByRole("menuitem", { name: action, exact: true }).click();
+}

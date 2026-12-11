@@ -66,8 +66,13 @@ execFileSync("msiexec", ["/a", join(bundles, msi), "/qn", `TARGETDIR=${install}`
 if (!existsSync(install)) throw new Error("The installer could not be extracted.");
 console.log(`Extracted ${msi} into ${install}`);
 
+// The `packaged` project: everything the application can be held to on any machine (REL-8.1).
+// The `os-foreground` project -- a window given the foreground by the OS -- needs a session, so
+// it is never the default: `--project os-foreground` asks for it.
+const chosen = forward.some((arg) => arg === "--project" || arg.startsWith("--project="));
+const project = chosen ? [] : ["--project", "packaged"];
 try {
-  run("npx", ["playwright", "test", "-c", "playwright.real.config.ts", ...forward], {
+  run("npx", ["playwright", "test", "-c", "playwright.real.config.ts", ...project, ...forward], {
     env: { ...process.env, YAVIN_E2E_INSTALL: install },
   });
 } finally {

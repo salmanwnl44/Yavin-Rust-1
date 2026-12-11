@@ -1,5 +1,6 @@
 import { test, expect } from "@playwright/test";
 import type { Page } from "@playwright/test";
+import { menuCommand } from "./editor-harness";
 
 interface RepoScenario {
   status: string;
@@ -238,11 +239,7 @@ test("opening another folder shows only its repositories; going back brings the 
     await page.evaluate((folder) => {
       (window as unknown as { __openFolder?: string }).__openFolder = folder;
     }, path);
-    await page.getByRole("menubar").getByRole("menuitem", { name: "File", exact: true }).click();
-    await page
-      .getByRole("menu", { name: "File", exact: true })
-      .getByRole("menuitem", { name: "Open Folder…", exact: true })
-      .click();
+    await menuCommand(page, "File", "Open Folder…");
   };
   const branchesOffered = async () => {
     await region.getByTitle("Branches and remotes").click();
@@ -876,11 +873,7 @@ test("switching A → B → A → B → C → A, and ten more times, leaves only
     await page.evaluate((folder) => {
       (window as unknown as { __openFolder?: string }).__openFolder = folder;
     }, path);
-    await page.getByRole("menubar").getByRole("menuitem", { name: "File", exact: true }).click();
-    await page
-      .getByRole("menu", { name: "File", exact: true })
-      .getByRole("menuitem", { name: "Open Folder…", exact: true })
-      .click();
+    await menuCommand(page, "File", "Open Folder…");
   };
   const workspace = () =>
     page.evaluate(() => {

@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { appAlert } from "./editor-harness";
+import { appAlert, menuCommand } from "./editor-harness";
 
 /**
  * Settings (IDE-03) in the window: the view, its effect on the editor, persistence across a
@@ -89,11 +89,7 @@ async function openFolder(page: Page, folder: string) {
   await page.evaluate((path) => {
     (window as unknown as { __openFolder?: string }).__openFolder = path;
   }, folder);
-  await page.getByRole("menubar").getByRole("menuitem", { name: "File", exact: true }).click();
-  await page
-    .getByRole("menu", { name: "File", exact: true })
-    .getByRole("menuitem", { name: "Open Folder…", exact: true })
-    .click();
+  await menuCommand(page, "File", "Open Folder…");
 }
 
 async function setNumber(page: Page, title: string, value: string) {

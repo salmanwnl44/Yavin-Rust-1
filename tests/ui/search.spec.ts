@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { appAlert, editorSelections, editorText } from "./editor-harness";
+import { appAlert, editorSelections, editorText, menuCommand } from "./editor-harness";
 import { fakeRipgrep } from "../../src/services/search.fake";
 
 /**
@@ -423,11 +423,7 @@ test("a search of a workspace left behind shows nothing in the next one", async 
     w.__openFolder = "C:\\other";
   });
   await searchFor(page, "needle");
-  await page.getByRole("menubar").getByRole("menuitem", { name: "File", exact: true }).click();
-  await page
-    .getByRole("menu", { name: "File", exact: true })
-    .getByRole("menuitem", { name: "Open Folder…", exact: true })
-    .click();
+  await menuCommand(page, "File", "Open Folder…");
   await expect(page.getByText(/Working in other/)).toBeVisible();
   await page.waitForTimeout(1800);
   await page.keyboard.press("Control+Shift+f");

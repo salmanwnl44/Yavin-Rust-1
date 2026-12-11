@@ -1,6 +1,6 @@
 import { test, expect } from "@playwright/test";
 import type { Page } from "@playwright/test";
-import { expectText, fillEditor } from "./editor-harness";
+import { expectText, fillEditor, menuCommand as menu } from "./editor-harness";
 
 /**
  * Hot exit (ED-1): unsaved work is never the only copy. The window is killed the way a crash,
@@ -10,14 +10,6 @@ import { expectText, fillEditor } from "./editor-harness";
  * The native store is a fake kept in `localStorage`, which survives the reload exactly as the
  * records under the settings folder survive the process.
  */
-
-async function menu(page: Page, name: string, action: string) {
-  await page.getByRole("menubar").getByRole("menuitem", { name, exact: true }).click();
-  await page
-    .getByRole("menu", { name, exact: true })
-    .getByRole("menuitem", { name: action, exact: true })
-    .click();
-}
 
 async function fixture(page: Page, files: Record<string, string>) {
   await page.addInitScript((initial) => {

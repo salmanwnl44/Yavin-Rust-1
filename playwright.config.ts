@@ -4,10 +4,12 @@ export default defineConfig({
   testDir: "./tests/ui",
   fullyParallel: false,
   workers: 1,
-  // On CI the single-worker UI suite shares one busy Windows runner; a few tests (terminal
-  // grammar render, menu-open) occasionally exceed their timeout under load. Retry on CI only --
-  // a deterministic failure still fails all attempts, so this rescues flakes, not real breaks.
-  retries: process.env.CI ? 2 : 0,
+  // Never retried, here or on CI: a second attempt hides an intermittent product failure exactly
+  // as well as it hides a flaky test, and this suite is the only gate on `tests/ui` (REL-8.2). A
+  // test that cannot be made deterministic is named: said to be slow, or quarantined in a
+  // describe that says what is open about it, with one retry of its own and nothing else's
+  // (there is exactly one, in `tests/ui/terminal.spec.ts`). Never a policy.
+  retries: 0,
   // The development server hands Monaco over as hundreds of separate modules, so the first
   // editor in a fresh browser can take several seconds to load on a busy machine.
   expect: { timeout: 10_000 },
