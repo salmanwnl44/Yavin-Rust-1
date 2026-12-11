@@ -7,6 +7,7 @@ use ide_workspace::process::ToolOutput;
 use ide_workspace::recovery::{DiskState, Role};
 use ide_workspace::resource_events::{Expectation, OperationKind};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     process::Command,
@@ -355,13 +356,51 @@ pub async fn search_project(
     result?
 }
 
+/// What a guarded save says the file still holds, and proves before it writes.
+///
+/// A save sends `Fingerprint`: the SHA-256 of the bytes the editor read, in lowercase hex. It
+/// used to send the whole previous document, so every save of a 10 MB file put a second copy
+/// of it across the IPC and compared it here byte for byte -- all to answer one question, "is
+/// this still the file I read?", which a hash answers at a fixed cost.
+///
+/// `Text` stays for the caller that holds the text it expects and not the file that text was
+/// read from: the applier of a workspace edit, which replaces files no editor is showing.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Expected {
+    Fingerprint(String),
+    Text(String),
+}
+
+/// The fingerprint of `bytes`: the function the renderer runs over the bytes it read, so that
+/// the two sides compute one number and neither needs to know the other's code.
+fn fingerprint_of(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+/// Whether the file is still the one the editor expects to replace.
+///
+/// `on_disk` is what `read_text_from` returned for the handle the save holds, and that is a
+/// plain UTF-8 decode of everything in the file: its bytes are the file's bytes, byte order
+/// mark and `\r\n` included, and the fingerprint is of those. Hashing the editor's *text*
+/// instead would hash a mark-less, LF-only round trip of the file -- not what the file holds --
+/// and a CRLF file, or one with a byte order mark, would never match its own fingerprint.
+fn still_expected(on_disk: &str, expected: &Expected) -> bool {
+    match expected {
+        Expected::Text(text) => on_disk == text,
+        Expected::Fingerprint(hash) => {
+            fingerprint_of(on_disk.as_bytes()).eq_ignore_ascii_case(hash)
+        }
+    }
+}
+
 #[tauri::command(async)]
 pub fn write_file_guarded(
     state: State<'_, Workspace>,
     external: State<'_, ExternalFiles>,
     watch: State<'_, Watch>,
     path: String,
-    expected: String,
+    expected: Expected,
     content: String,
 ) -> Result<u64, String> {
     // Inside the workspace, or a file outside it that the user picked in a dialog (ED-2).
@@ -379,8 +418,10 @@ pub fn write_file_guarded(
                 target.file_name().unwrap_or_default().to_string_lossy()
             )
         })?;
+        // Still the file the editor read -- proved against the bytes behind the handle that is
+        // about to be written, not against the path, and not against a hash taken earlier.
         let on_disk = ide_workspace::file_tree::read_text_from(&held)?;
-        if on_disk != expected {
+        if !still_expected(&on_disk, &expected) {
             return Err(
                 "File changed on disk. Reopen or review its current contents before saving.".into(),
             );
@@ -930,5 +971,138 @@ mod search_tests {
         )
         .unwrap_err();
         assert_eq!(error, "Cancelled");
+    }
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::AtomicU64;
+
+    /// A test's folder, removed when the test ends -- passed, failed or panicked (#532).
+    struct Scratch(PathBuf);
+
+    impl std::ops::Deref for Scratch {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp(label: &str) -> Scratch {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "yavin-guard-{label}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Scratch(dir)
+    }
+
+    /// A file holding exactly `raw`.
+    fn file(dir: &Path, raw: &str) -> PathBuf {
+        let path = dir.join("a.ts");
+        std::fs::write(&path, raw).unwrap();
+        path
+    }
+
+    /// What a save sends for a file the editor read as `raw`: a fingerprint of those bytes.
+    fn sent(raw: &str) -> Expected {
+        Expected::Fingerprint(fingerprint_of(raw.as_bytes()))
+    }
+
+    /// The file as the guard sees it: held open for the save, and read through that handle.
+    fn read_held(path: &Path) -> String {
+        let held = ide_workspace::recovery::hold_for_save(path).unwrap();
+        ide_workspace::file_tree::read_text_from(&held).unwrap()
+    }
+
+    /// Both sides hash the same bytes with the same function, so neither can be ahead of the
+    /// other: this is the function, pinned to the published SHA-256 of "abc" (FIPS 180-4).
+    #[test]
+    fn the_fingerprint_is_the_sha_256_of_the_bytes() {
+        assert_eq!(
+            fingerprint_of(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn a_fingerprint_of_the_bytes_on_disk_is_what_the_save_expects() {
+        let dir = temp("match");
+        let path = file(&dir, "export const a = 1;\n");
+        assert!(still_expected(
+            &read_held(&path),
+            &sent("export const a = 1;\n")
+        ));
+    }
+
+    /// The point of the hash: a file changed underneath the editor is still caught, and not
+    /// by its size. These two differ in one byte and not at all in length.
+    #[test]
+    fn a_change_of_the_very_same_length_is_refused() {
+        let opened = "export const a = 1;\n";
+        let changed = "export const a = 2;\n";
+        assert_eq!(opened.len(), changed.len(), "the same number of bytes");
+        assert_ne!(
+            fingerprint_of(opened.as_bytes()),
+            fingerprint_of(changed.as_bytes())
+        );
+        let dir = temp("same-length");
+        let path = file(&dir, changed);
+        assert!(
+            !still_expected(&read_held(&path), &sent(opened)),
+            "a file changed under the editor is not the file it read"
+        );
+    }
+
+    /// The fingerprint is of the file, not of the document: a document's text has no byte
+    /// order mark and only LF endings, whatever the file holds.
+    #[test]
+    fn the_fingerprint_is_of_the_file_and_not_of_the_editor_s_text() {
+        let dir = temp("bom-crlf");
+        let raw = "\u{feff}a\r\nb\r\n";
+        let path = file(&dir, raw);
+        let on_disk = read_held(&path);
+        assert_eq!(on_disk, raw, "read through the handle, byte for byte");
+        assert!(still_expected(&on_disk, &sent(raw)));
+        assert!(
+            !still_expected(&on_disk, &sent("a\nb\n")),
+            "the text the editor shows is not what the file holds"
+        );
+    }
+
+    /// The applier of a workspace edit holds the text it expects and not the file it came
+    /// from, so the whole text stays an expectation the command accepts.
+    #[test]
+    fn the_whole_previous_text_is_still_an_expectation() {
+        let dir = temp("text");
+        let path = file(&dir, "before\n");
+        let on_disk = read_held(&path);
+        assert!(still_expected(&on_disk, &Expected::Text("before\n".into())));
+        assert!(!still_expected(
+            &on_disk,
+            &Expected::Text("beforf\n".into())
+        ));
+    }
+
+    /// The two shapes the renderer sends, read as the command reads them -- and a bare string
+    /// is not one of them, so no caller can go back to shipping the whole document unasked.
+    #[test]
+    fn the_command_reads_the_shapes_the_renderer_sends() {
+        let fingerprint: Expected = serde_json::from_str(r#"{"fingerprint":"abcd"}"#).unwrap();
+        assert!(matches!(fingerprint, Expected::Fingerprint(hash) if hash == "abcd"));
+        let text: Expected = serde_json::from_str(r#"{"text":"before\n"}"#).unwrap();
+        assert!(matches!(text, Expected::Text(raw) if raw == "before\n"));
+        assert!(serde_json::from_str::<Expected>(r#""before\n""#).is_err());
     }
 }

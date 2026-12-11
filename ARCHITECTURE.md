@@ -457,8 +457,10 @@ file deleted ──> externallyChanged, dirty ──save──> recreated (exclu
 ```text
 Document.save()
   -> capture version v, text, and the base (exact disk text)
-  -> write_file_guarded(path, expected = base, content = encode(text))
-       -> refused unless the file still holds exactly the base
+  -> write_file_guarded(path, expected = { fingerprint: SHA-256 of the base }, content = encode(text))
+       -> holds the file open, reads it through that handle, and refuses unless its bytes
+          hash to the fingerprint (the base itself never crosses the IPC; the applier of a
+          workspace edit sends `{ text }` instead, and that is compared character for character)
        -> Module 03 operation: begin, expect temporary file and target
        -> Module 04 intent recorded durably (refused if it cannot be)
        -> temporary file, flush, rename

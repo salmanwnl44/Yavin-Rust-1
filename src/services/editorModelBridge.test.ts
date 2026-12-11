@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { changedSpan, createEditorModelBridge } from "./editorModelBridge.ts";
 import type { EditorDecoration, EditorModel, EditorModelHost } from "./editorModelBridge.ts";
-import { createDocumentService, documentStatus } from "./documents.ts";
-import type { DocumentIO } from "./documents.ts";
+import { createDocumentService, diskFingerprint, documentStatus } from "./documents.ts";
+import type { DocumentIO, ExpectedContent } from "./documents.ts";
 import { languageFor } from "./language.ts";
 import { createEditorViews } from "./editorViews.ts";
 
@@ -60,6 +60,15 @@ class FakeModel implements EditorModel {
   }
 }
 
+/**
+ * The check `write_file_guarded` makes: a save names the file it expects by the fingerprint of
+ * the bytes it read (WS-2.3), and only the applier of a workspace edit sends the text itself.
+ */
+async function stillHolds(current: string | undefined, expected: ExpectedContent) {
+  if ("text" in expected) return current === expected.text;
+  return current !== undefined && expected.fingerprint === (await diskFingerprint(current));
+}
+
 function setup(files: Record<string, string>) {
   const disk = new Map(Object.entries(files));
   let operation = 0;
@@ -72,7 +81,7 @@ function setup(files: Record<string, string>) {
     },
     async write(path, expected, content) {
       if (gate) await gate;
-      if (disk.get(path) !== expected) throw new Error("File changed on disk.");
+      if (!(await stillHolds(disk.get(path), expected))) throw new Error("File changed on disk.");
       disk.set(path, content);
       return ++operation;
     },
