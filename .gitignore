@@ -44,3 +44,7 @@ src-tauri/resources/extension-host/yavin-extension-host.exe
 
 # Claude Code session state
 .claude/
+
+# The extension packages scripts/fixtures.mjs downloads for the real-host specs: pinned by
+# hash in that script, megabytes of signed binary, never committed.
+.fixtures/

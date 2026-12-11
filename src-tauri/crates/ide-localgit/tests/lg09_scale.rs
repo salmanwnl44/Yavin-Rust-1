@@ -189,20 +189,20 @@ fn resolve_head_commit(repo: &Mutex<Repository>) -> ObjectId {
 }
 
 #[test]
-#[ignore]
+#[ignore = "scale: ten thousand files, far more than a push should wait for"]
 fn lg09_scale_10k_files() {
     files(10_000);
 }
 
 #[test]
-#[ignore]
+#[ignore = "scale: a hundred thousand files, far more than a push should wait for"]
 fn lg09_scale_100k_files() {
     files(100_000);
 }
 
 /// A million objects: 1,000 trees of 1,000 blobs under one commit, and as many unreachable.
 #[test]
-#[ignore]
+#[ignore = "scale: a million objects, far more than a push should wait for"]
 fn lg09_scale_1m_objects() {
     let f = Fixture::new("lg09scale1m");
     let mut repo = f.open().unwrap();

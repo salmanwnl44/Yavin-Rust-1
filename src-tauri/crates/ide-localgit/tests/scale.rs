@@ -81,13 +81,13 @@ fn measure(count: usize) {
 }
 
 #[test]
-#[ignore]
+#[ignore = "scale: ten thousand objects, far more than a push should wait for"]
 fn scale_10k_objects() {
     measure(10_000);
 }
 
 #[test]
-#[ignore]
+#[ignore = "scale: a hundred thousand objects, far more than a push should wait for"]
 fn scale_100k_objects() {
     measure(100_000);
 }

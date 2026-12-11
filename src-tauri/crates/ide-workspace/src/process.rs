@@ -1,6 +1,5 @@
 use serde::Serialize;
 use std::io::{Read, Write};
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -522,129 +521,13 @@ enum Stopped {
     TimedOut,
 }
 
-/// `path` in the form a process can be started in, or be told about.
-///
-/// On Windows, `canonicalize` -- and so the workspace root -- returns the extended-length
-/// `\\?\C:\...` / `\\?\UNC\server\share\...` form. That is the right form for identity and for
-/// file I/O, but not for a working directory: `cmd.exe` refuses it with "UNC paths are not
-/// supported" and starts in the Windows directory instead, so a shell silently lands in
-/// the wrong folder. The prefix is removed when the plain form names the same folder, and kept
-/// when it would not -- a path too long for the plain form, or a component that plain Win32
-/// paths cannot express -- so nothing is ever quietly given a different folder.
-///
-/// Who needs it: the terminal, whose shell is started through ConPTY rather than `Command`,
-/// and anything that passes a path to a tool *as an argument* -- a test runner matches a file
-/// selector against the paths it lists itself, and the extended-length form matches none of
-/// them. Who does not: `Command`, which converts a verbatim working directory itself before
-/// `CreateProcess`, pinned by a test in this module.
-///
-/// Anywhere else a path has no such prefix, and this returns it unchanged.
-pub fn process_cwd(path: PathBuf) -> PathBuf {
-    use std::path::{Component, Prefix};
-
-    let mut components = path.components();
-    let plain = match components.next() {
-        Some(Component::Prefix(prefix)) => match prefix.kind() {
-            Prefix::VerbatimDisk(drive) => format!("{}:", drive as char),
-            Prefix::VerbatimUNC(server, share) => format!(
-                r"\\{}\{}",
-                server.to_string_lossy(),
-                share.to_string_lossy()
-            ),
-            _ => return path,
-        },
-        _ => return path,
-    };
-    let mut result = PathBuf::from(plain);
-    for component in components {
-        match component {
-            Component::RootDir => result.push(component),
-            Component::Normal(name) if plain_name_is_safe(&name.to_string_lossy()) => {
-                result.push(name)
-            }
-            // `.`/`..` are literal names under the prefix but not without it, and a name the
-            // plain form cannot hold would be read as something else.
-            _ => return path,
-        }
-    }
-    // MAX_PATH less the terminator, which is the limit a working directory has to respect.
-    if result.as_os_str().len() >= 259 {
-        return path;
-    }
-    result
-}
-
-/// Whether `name` means the same thing without the extended-length prefix: plain Win32 paths
-/// trim trailing dots and spaces, and treat the reserved device names as devices.
-fn plain_name_is_safe(name: &str) -> bool {
-    if name.ends_with('.') || name.ends_with(' ') {
-        return false;
-    }
-    let stem = name
-        .split('.')
-        .next()
-        .unwrap_or("")
-        .trim_end()
-        .to_ascii_uppercase();
-    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.len() == 4
-            && matches!(stem.as_bytes()[3], b'1'..=b'9'));
-    !reserved
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use std::sync::atomic::AtomicBool;
 
     // --- LANG-03: the working directory a child is actually given ---------------------------
-
-    #[cfg(windows)]
-    #[test]
-    fn the_extended_length_prefix_is_kept_where_the_plain_form_would_name_something_else() {
-        let same = |path: &str| process_cwd(PathBuf::from(path));
-        assert_eq!(
-            same(r"\\?\C:\Work\Project"),
-            PathBuf::from(r"C:\Work\Project")
-        );
-        assert_eq!(same(r"\\?\C:\"), PathBuf::from(r"C:\"));
-        assert_eq!(
-            same(r"\\?\UNC\server\share\project"),
-            PathBuf::from(r"\\server\share\project")
-        );
-        // Already plain: untouched.
-        assert_eq!(same(r"C:\Work"), PathBuf::from(r"C:\Work"));
-        assert_eq!(
-            same(r"\\server\share\x"),
-            PathBuf::from(r"\\server\share\x")
-        );
-        // Plain Win32 would trim the dot, or read a device, or overflow MAX_PATH: kept as is.
-        for kept in [
-            r"\\?\C:\Work\trailing.",
-            r"\\?\C:\Work\trailing ",
-            r"\\?\C:\Work\CON",
-        ] {
-            assert_eq!(same(kept), PathBuf::from(kept), "{kept}");
-        }
-        assert_eq!(
-            same(r"\\?\C:\Work\com1.txt"),
-            PathBuf::from(r"\\?\C:\Work\com1.txt")
-        );
-        assert_eq!(same(r"\\?\C:\Work\com0"), PathBuf::from(r"C:\Work\com0"));
-        let long = format!(r"\\?\C:\{}", "a".repeat(300));
-        assert_eq!(same(&long), PathBuf::from(&long));
-    }
-
-    #[cfg(not(windows))]
-    #[test]
-    fn a_working_directory_elsewhere_is_left_exactly_as_it_is() {
-        // Without Windows path prefixes there is nothing to translate, and a name that looks
-        // like one is just a (strange) relative file name.
-        for path in ["/home/me/project", r"\\?\C:\x", "relative/dir"] {
-            assert_eq!(process_cwd(PathBuf::from(path)), PathBuf::from(path));
-        }
-    }
 
     /// A captured tool runs in the folder it was given, even when that is the canonical form
     /// validation returns -- which on Windows is the extended-length one (LANG-03).
@@ -659,7 +542,7 @@ mod tests {
     /// converts for itself: ConPTY does not spawn through `Command`.
     ///
     /// This pins the behaviour rather than the mechanism, so if the conversion ever stops
-    /// happening underneath, this fails and `process_cwd` belongs in the line above.
+    /// happening underneath, this fails and `plain_form` belongs in the line above.
     #[cfg(windows)]
     #[test]
     fn a_captured_tool_runs_in_the_folder_it_was_given_however_that_folder_is_spelled() {
@@ -686,7 +569,7 @@ mod tests {
         let printed = output.stdout.trim().to_string();
         assert_eq!(
             PathBuf::from(&printed),
-            process_cwd(canonical.clone()),
+            crate::paths::plain_form(canonical.clone()),
             "cmd.exe started in the folder it was given, not in the Windows directory \
              (it printed {printed})"
         );

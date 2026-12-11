@@ -35,7 +35,7 @@ use ide_terminal_protocol::{
 // The form a working directory has to take for a process to start in it, and the form a tool
 // is given one in as an argument. It lives with the process runner now, because the launchers
 // that need it are not only this one (LANG-03).
-use ide_workspace::process::process_cwd;
+use ide_workspace::paths::plain_form;
 use portable_pty::{native_pty_system, Child, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use serde::Serialize;
 use std::{
@@ -1138,8 +1138,8 @@ fn default_cwd() -> PathBuf {
 fn resolve_cwd(requested: Option<&str>, fallback: PathBuf) -> Result<PathBuf, TerminalError> {
     let Some(requested) = requested.filter(|path| !path.is_empty()) else {
         // The fallback is usually the workspace root, which is canonical and so, on Windows,
-        // in the extended-length form a shell cannot start in (see `process_cwd`).
-        return Ok(process_cwd(fallback));
+        // in the extended-length form a shell cannot start in (see `plain_form`).
+        return Ok(plain_form(fallback));
     };
     let invalid = |message: String| TerminalError::new(TerminalErrorCause::InvalidCwd, message);
     if requested.contains(['\0', '\r', '\n']) {
@@ -1161,7 +1161,7 @@ fn resolve_cwd(requested: Option<&str>, fallback: PathBuf) -> Result<PathBuf, Te
     }
     // Deliberately NOT canonicalised: that would produce the extended-length form. The path
     // has already been shown to be a real directory, which is what actually needed checking.
-    Ok(process_cwd(path))
+    Ok(plain_form(path))
 }
 
 // ---------------------------------------------------------------------------------------------

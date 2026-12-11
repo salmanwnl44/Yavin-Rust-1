@@ -43,7 +43,7 @@ fn by(message: &str) -> CommitRequest {
 }
 
 #[test]
-#[ignore]
+#[ignore = "scale: ten thousand files, far more than a push should wait for"]
 fn lg05_scale_10k_files() {
     let files = 10_000;
     let f = Fixture::new("lg05scale");
