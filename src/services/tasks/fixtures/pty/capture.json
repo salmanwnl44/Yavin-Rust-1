@@ -2,7 +2,7 @@
   "capturedWith": "src-tauri/src/terminal_tests.rs capture_real_task_tool_output (Yavin's native terminal: portable-pty / ConPTY)",
   "captures": [
     {
-      "bytes": 638,
+      "bytes": 654,
       "cols": 80,
       "command": "<repo>/node_modules/.bin/tsc.cmd --noEmit -p .",
       "exitCode": 2,
@@ -12,7 +12,7 @@
       "tool": "tsc"
     },
     {
-      "bytes": 909,
+      "bytes": 927,
       "cols": 80,
       "command": "<repo>/node_modules/.bin/tsc.cmd --watch --noEmit -p .",
       "exitCode": 1,
@@ -22,7 +22,7 @@
       "tool": "tsc-watch"
     },
     {
-      "bytes": 1211,
+      "bytes": 1131,
       "cols": 80,
       "command": "cargo check --target-dir target-human",
       "exitCode": 101,
@@ -32,7 +32,7 @@
       "tool": "cargo"
     },
     {
-      "bytes": 735,
+      "bytes": 637,
       "cols": 80,
       "command": "cargo check --message-format short --target-dir target-short",
       "exitCode": 101,
@@ -42,7 +42,27 @@
       "tool": "cargo-short"
     },
     {
-      "bytes": 612,
+      "bytes": 1729,
+      "cols": 80,
+      "command": "python -m ruff check .",
+      "exitCode": 1,
+      "file": "ruff-80.pty",
+      "rows": 30,
+      "shell": "cmd.exe /d /s /c",
+      "tool": "ruff"
+    },
+    {
+      "bytes": 620,
+      "cols": 80,
+      "command": "python -m ruff check --output-format concise .",
+      "exitCode": 1,
+      "file": "ruff-concise-80.pty",
+      "rows": 30,
+      "shell": "cmd.exe /d /s /c",
+      "tool": "ruff-concise"
+    },
+    {
+      "bytes": 625,
       "cols": 200,
       "command": "<repo>/node_modules/.bin/tsc.cmd --noEmit -p .",
       "exitCode": 2,
@@ -52,7 +72,7 @@
       "tool": "tsc"
     },
     {
-      "bytes": 883,
+      "bytes": 901,
       "cols": 200,
       "command": "<repo>/node_modules/.bin/tsc.cmd --watch --noEmit -p .",
       "exitCode": 1,
@@ -62,7 +82,7 @@
       "tool": "tsc-watch"
     },
     {
-      "bytes": 1240,
+      "bytes": 1066,
       "cols": 200,
       "command": "cargo check --target-dir target-human",
       "exitCode": 101,
@@ -72,7 +92,7 @@
       "tool": "cargo"
     },
     {
-      "bytes": 741,
+      "bytes": 652,
       "cols": 200,
       "command": "cargo check --message-format short --target-dir target-short",
       "exitCode": 101,
@@ -80,14 +100,35 @@
       "rows": 30,
       "shell": "cmd.exe /d /s /c",
       "tool": "cargo-short"
+    },
+    {
+      "bytes": 1715,
+      "cols": 200,
+      "command": "python -m ruff check .",
+      "exitCode": 1,
+      "file": "ruff-200.pty",
+      "rows": 30,
+      "shell": "cmd.exe /d /s /c",
+      "tool": "ruff"
+    },
+    {
+      "bytes": 620,
+      "cols": 200,
+      "command": "python -m ruff check --output-format concise .",
+      "exitCode": 1,
+      "file": "ruff-concise-200.pty",
+      "rows": 30,
+      "shell": "cmd.exe /d /s /c",
+      "tool": "ruff-concise"
     }
   ],
   "longName": "aDeliberatelyLongIdentifierSoThatTheDiagnosticLineIsWiderThanEightyColumnsInTheTerminal",
   "versions": {
-    "cargo": "cargo 1.97.1 (c980f4866 2026-06-30)",
-    "node": "v24.19.0",
-    "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
+    "cargo": "cargo 1.100.0 (3acc79c0c 2026-11-05)",
+    "node": "v24.22.3",
+    "ruff": "ruff 0.17.7",
+    "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
     "tsc": "Version 5.9.3",
-    "windows": "Microsoft Windows [Version 10.0.26300.9457]"
+    "windows": "Microsoft Windows [Version 10.0.26300.10248]"
   }
 }

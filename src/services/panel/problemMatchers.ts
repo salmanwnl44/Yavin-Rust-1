@@ -153,8 +153,24 @@ export const ESLINT: ProblemMatcher = {
 };
 
 /**
- * `ruff check --output-format concise`:
+ * `ruff check --output-format concise`, which is how Yavin's own checker runs it
+ * (`checkers.rs`):
  * `app/main.py:14:24: F401 [*] `os` imported but unused`
+ *
+ * And the `full` format, which is what `ruff check` prints by default, and so what a person's
+ * own task prints -- two lines under a rustc-style code frame:
+ *
+ * ```text
+ * F401 [*] `os` imported but unused
+ *  --> app/main.py:14:24
+ *   |
+ * 14 | import os
+ *   |        ^^
+ * ```
+ *
+ * The frame is quoted source, and a quoted line can look like anything; nothing inside it is
+ * read as a finding, because a diagnostic here needs the code line and the location line to be
+ * consecutive, and inside a frame they never are.
  */
 export const RUFF: ProblemMatcher = {
   owner: "ruff",
@@ -164,6 +180,18 @@ export const RUFF: ProblemMatcher = {
   // Ruff prints no severity word. A lint finding is something to look at, not a build
   // failure, so it is a warning rather than inheriting the compiler default of error.
   defaultSeverity: "warning",
+  formats: [
+    [
+      {
+        regexp: /^([A-Z]+\d+)\s+(?:\[[*x ]\]\s+)?(\S.*)$/,
+        groups: { code: 1, message: 2 },
+      },
+      {
+        regexp: /^\s*-->\s+(\S.*?):(\d+):(\d+)\s*$/,
+        groups: { file: 1, line: 2, column: 3 },
+      },
+    ],
+  ],
 };
 
 export const MATCHERS: Readonly<Record<string, ProblemMatcher>> = {
