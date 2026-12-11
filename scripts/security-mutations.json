@@ -3161,13 +3161,7 @@
           "to": "        PortOwner::StartedByYavin | PortOwner::FreeStanding => Ok(if true {"
         }
       ],
-      "args": [
-        "-p",
-        "yavin-ide",
-        "--lib",
-        "--",
-        "ports::"
-      ]
+      "args": ["-p", "yavin-ide", "--lib", "--", "ports::"]
     },
     {
       "id": "WS-9.2 M2",
@@ -3179,13 +3173,7 @@
           "to": "    if false && is_descendant(parents, pid, yavin) {"
         }
       ],
-      "args": [
-        "-p",
-        "yavin-ide",
-        "--lib",
-        "--",
-        "ports::"
-      ]
+      "args": ["-p", "yavin-ide", "--lib", "--", "ports::"]
     }
   ]
 }
