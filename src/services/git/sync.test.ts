@@ -315,12 +315,12 @@ test("deleting a remote branch really removes the local remote-tracking label th
     r.git("push", "-q", "origin", "main:feature");
     r.git("fetch", "-q", "origin");
 
-    const labelsBefore = (await r.repository.graphLog(0, 10)).split("\x1f").pop() ?? "";
+    const labelsBefore = (await r.repository.graphLog(10)).split("\x1f").pop() ?? "";
     assert.match(labelsBefore, /origin\/feature/, "the remote-tracking label must exist first");
 
     await r.repository.deleteRemoteRef("origin", "feature");
 
-    const labelsAfter = (await r.repository.graphLog(0, 10)).split("\x1f").pop() ?? "";
+    const labelsAfter = (await r.repository.graphLog(10)).split("\x1f").pop() ?? "";
     assert.doesNotMatch(
       labelsAfter,
       /origin\/feature/,
@@ -343,7 +343,7 @@ test("push, branch create and branch delete really change what the graph's log s
     r.git("add", "-A");
     r.git("commit", "-qm", "one");
     r.git("remote", "add", "origin", remote.root);
-    const labels = async () => (await r.repository.graphLog(0, 10)).split("\x1f").pop();
+    const labels = async () => (await r.repository.graphLog(10)).split("\x1f").pop();
     const before = await labels();
     r.git("branch", "feature");
     assert.notEqual(await labels(), before, "branch create must change the labels");

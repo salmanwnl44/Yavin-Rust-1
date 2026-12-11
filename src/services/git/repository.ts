@@ -690,32 +690,26 @@ export class Repository {
   }
 
   /**
-   * One page of commit-graph history, oldest-first-within-page, for `graph/incremental.ts`.
+   * One page of commit-graph history, newest-first, for `graph/incremental.ts`.
    *
-   * `tips` are the commit ids the walk starts from, from `scopeTips`, so every page of one
-   * history is a window into the same walk (GIT-9). When they are empty -- there are too many
-   * of them to put on a command line, or resolving them failed -- the walk falls back to the
-   * symbolic form `scope` describes: `--all` for every ref, a branch name for that branch,
-   * and whatever HEAD reaches by default. That is what Yavin did before the ids were resolved
-   * at all, so the fallback is the old behaviour rather than a new one.
+   * `tips` are the commit ids the walk starts from, so every page is a window into one
+   * history rather than into whatever the refs say at the time (GIT-9). The first page starts
+   * from the scope's tips, as `scopeTips` resolved them; every page after it starts from the
+   * frontier -- the commits the pages already loaded point at and have not themselves loaded
+   * (GIT-9.2). There is deliberately no `--skip`: an offset makes Git re-walk and re-sort
+   * everything already shown before it produces a single new row, so page ten cost ten times
+   * what page one did, and a ref that moved underneath the offset shifted the window.
+   *
+   * When `tips` is empty -- there are too many of them to put on a command line, or resolving
+   * them failed -- the walk falls back to the symbolic form `scope` describes: `--all` for
+   * every ref, a branch name for that branch, and whatever HEAD reaches by default. That is
+   * what Yavin did before the ids were resolved at all, so the fallback is the old behaviour
+   * rather than a new one.
    */
-  graphLog(
-    skip: number,
-    limit: number,
-    tips: readonly string[] = [],
-    scope?: "all" | string,
-  ): Promise<string> {
+  graphLog(limit: number, tips: readonly string[] = [], scope?: "all" | string): Promise<string> {
     // `--decorate=full` so `%D` spells out refs/heads vs refs/remotes: the short form cannot
     // tell a local `feature/login` from a remote branch (see `parseRefLabels`).
-    const args = [
-      "log",
-      "--topo-order",
-      "--decorate=full",
-      "--skip",
-      String(skip),
-      "-n",
-      String(limit),
-    ];
+    const args = ["log", "--topo-order", "--decorate=full", "-n", String(limit)];
     if (tips.length === 0 && scope === "all") args.push("--all");
     args.push(
       "--pretty=format:%H\x1f%h\x1f%P\x1f%an\x1f%ae\x1f%ad\x1f%cr\x1f%s\x1f%D",
