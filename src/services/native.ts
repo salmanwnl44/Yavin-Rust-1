@@ -15,6 +15,7 @@ import type {
   TerminalWriteRequest,
 } from "./terminalProtocol.ts";
 import type { BackupRecord } from "./backups";
+import type { ExpectedContent } from "./documents";
 import type { Session, WorkspaceSession } from "./session";
 import type { TrustState } from "./trust";
 import type {
@@ -324,7 +325,7 @@ interface Commands {
   save_file_dialog: { args: { defaultName?: string }; result: string | null };
   /** Resolves to the operation's id, which the watcher credits the write to (Module 03). */
   write_file_guarded: {
-    args: { path: string; expected: string; content: string };
+    args: { path: string; expected: ExpectedContent; content: string };
     result: number;
   };
   search_project: {

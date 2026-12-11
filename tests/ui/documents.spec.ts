@@ -62,7 +62,22 @@ async function fixture(page: Page, files: Record<string, string>) {
           }
           if (command === "write_file_guarded") {
             reachable(path);
-            if (disk[path] !== args.expected)
+            // A save names the file it expects by a fingerprint of the bytes it read (WS-2.3);
+            // only the applier of a workspace edit sends the whole previous text.
+            const expected = args.expected as { text?: string; fingerprint?: string };
+            const digest = await crypto.subtle.digest(
+              "SHA-256",
+              new TextEncoder().encode(disk[path] ?? ""),
+            );
+            const holds =
+              expected.text !== undefined
+                ? disk[path] === expected.text
+                : path in disk &&
+                  expected.fingerprint ===
+                    [...new Uint8Array(digest)]
+                      .map((b) => b.toString(16).padStart(2, "0"))
+                      .join("");
+            if (!holds)
               throw "File changed on disk. Reopen or review its current contents before saving.";
             disk[path] = args.content as string;
             return ++operation;

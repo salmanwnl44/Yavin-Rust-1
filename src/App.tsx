@@ -3038,7 +3038,9 @@ export default function App() {
         } else {
           await native("write_file_guarded", {
             path: change.path,
-            expected: change.before,
+            // The whole text: this is the file as the preview read it, and the text is what
+            // the applier has -- not a file it loaded and could fingerprint.
+            expected: { text: change.before },
             content: change.after,
           });
         }

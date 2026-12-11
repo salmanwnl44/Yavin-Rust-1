@@ -78,7 +78,22 @@ async function desktop(
             }
             if (command === "write_file_guarded") {
               const key = find(path) ?? path;
-              if (disk[key] !== args.expected)
+              // A save names the file it expects by a fingerprint of the bytes it read (WS-2.3);
+              // only the applier of a workspace edit sends the whole previous text.
+              const expected = args.expected as { text?: string; fingerprint?: string };
+              const digest = await crypto.subtle.digest(
+                "SHA-256",
+                new TextEncoder().encode(disk[key] ?? ""),
+              );
+              const holds =
+                expected.text !== undefined
+                  ? disk[key] === expected.text
+                  : key in disk &&
+                    expected.fingerprint ===
+                      [...new Uint8Array(digest)]
+                        .map((b) => b.toString(16).padStart(2, "0"))
+                        .join("");
+              if (!holds)
                 throw "File changed on disk. Reopen or review its current contents before saving.";
               disk[key] = args.content as string;
               return ++operation;

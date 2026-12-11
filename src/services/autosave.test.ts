@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { TestContext } from "node:test";
 import { createAutoSaver, AUTO_SAVE, AUTO_SAVE_DELAY, AUTO_SAVE_SETTING_LIST } from "./autosave.ts";
-import { createDocumentService } from "./documents.ts";
-import type { DocumentIO, TextDocument } from "./documents.ts";
+import { createDocumentService, diskFingerprint } from "./documents.ts";
+import type { DocumentIO, ExpectedContent, TextDocument } from "./documents.ts";
 import { createSettingsRegistry } from "./settings/settings.ts";
 import type { SettingsRegistry } from "./settings/settings.ts";
 import type { WorkspaceId } from "./terminalProtocol.ts";
@@ -18,6 +18,15 @@ class MemoryStorage {
   setItem(key: string, value: string) {
     this.items.set(key, value);
   }
+}
+
+/**
+ * The check `write_file_guarded` makes: a save names the file it expects by the fingerprint of
+ * the bytes it read (WS-2.3), and only the applier of a workspace edit sends the text itself.
+ */
+async function stillHolds(current: string | undefined, expected: ExpectedContent) {
+  if ("text" in expected) return current === expected.text;
+  return current !== undefined && expected.fingerprint === (await diskFingerprint(current));
 }
 
 /**
@@ -38,7 +47,7 @@ function fakeDisk(files: Record<string, string> = {}, readOnly: ReadonlySet<stri
     async write(path, expected, content) {
       writes.push(path);
       if (gate) await new Promise<void>((resolve) => (gate = resolve));
-      if (disk.get(path) !== expected) throw new Error("File changed on disk.");
+      if (!(await stillHolds(disk.get(path), expected))) throw new Error("File changed on disk.");
       disk.set(path, content);
       return ++operations;
     },
@@ -120,6 +129,17 @@ function harness(
     settled: async () => {
       for (let turn = 0; turn < 4; turn++) await new Promise((resolve) => setImmediate(resolve));
     },
+    /**
+     * Settles until `done`, for work that waits on the platform rather than on a promise
+     * already in hand: a save fingerprints what it read before it writes (WS-2.3), and that
+     * digest comes back from Web Crypto in its own time. Bounded by the real clock, which no
+     * test moves, so a condition that never comes about fails rather than hanging.
+     */
+    until: async (done: () => boolean) => {
+      const deadline = Date.now() + 5000;
+      while (!done() && Date.now() < deadline)
+        await new Promise((resolve) => setImmediate(resolve));
+    },
   };
 }
 
@@ -135,7 +155,7 @@ test("a change reaches its file once the delay has passed, and not before", asyn
   assert.deepEqual(h.writes, [], "nothing is written before the delay is up");
 
   t.mock.timers.tick(1);
-  await h.settled();
+  await h.until(() => h.documents.get("/work/a.ts")?.dirty === false);
   assert.deepEqual(h.writes, ["/work/a.ts"]);
   assert.equal(h.disk.get("/work/a.ts"), "one and a half");
   assert.equal(h.documents.get("/work/a.ts")?.dirty, false);
@@ -156,7 +176,7 @@ test("typing again restarts the wait rather than queueing a second save", async 
   assert.deepEqual(h.writes, [], "the second change started the wait again");
 
   t.mock.timers.tick(100);
-  await h.settled();
+  await h.until(() => h.documents.get("/work/a.ts")?.dirty === false);
   assert.deepEqual(h.writes, ["/work/a.ts"], "one write, of the latest text");
   assert.equal(h.disk.get("/work/a.ts"), "typed more");
 });
@@ -168,7 +188,7 @@ test("a save already on its way is the one that writes", async (t) => {
   h.documents.edit(doc.key, "the user's own save");
   h.hold();
   const save = h.documents.save(doc.key);
-  await h.settled();
+  await h.until(() => h.writes.length > 0);
   assert.deepEqual(h.writes, ["/work/a.ts"], "the user's save is on its way");
 
   // Typed while it is in flight: the autosave that falls due must not write beside it.
@@ -183,7 +203,7 @@ test("a save already on its way is the one that writes", async (t) => {
   assert.deepEqual(h.writes, ["/work/a.ts"], "the autosave did not follow it with a second");
   assert.equal(h.saver.waiting(), 1, "what was typed during the save waits its own delay");
   t.mock.timers.tick(1000);
-  await h.settled();
+  await h.until(() => h.disk.get("/work/a.ts") === "the user's own save, and more");
   assert.equal(h.disk.get("/work/a.ts"), "the user's own save, and more");
 });
 
@@ -232,7 +252,7 @@ test("a read-only file is left alone until the user chooses to edit it anyway", 
   h.unlocked.add(doc.id);
   h.documents.edit(doc.key, "edited anyway.");
   t.mock.timers.tick(1000);
-  await h.settled();
+  await h.until(() => h.writes.length > 0);
   assert.deepEqual(h.writes, ["/work/a.ts"]);
 });
 
@@ -305,7 +325,7 @@ test("a save that the disk refuses is reported, not retried on a loop", async (t
   // The disk moves without the watcher saying so: the guarded write is refused.
   h.disk.set("/work/a.ts", "theirs");
   t.mock.timers.tick(1000);
-  await h.settled();
+  await h.until(() => h.errors.length > 0);
   assert.equal(h.writes.length, 1);
   assert.equal(h.errors.length, 1, "the user is told their work did not reach the file");
   t.mock.timers.tick(60_000);

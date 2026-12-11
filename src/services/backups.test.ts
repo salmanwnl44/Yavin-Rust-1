@@ -1,9 +1,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createDocumentService } from "./documents.ts";
-import type { DocumentIO } from "./documents.ts";
+import { createDocumentService, diskFingerprint } from "./documents.ts";
+import type { DocumentIO, ExpectedContent } from "./documents.ts";
 import { createBackupKeeper } from "./backups.ts";
 import type { BackupIO, BackupRecord } from "./backups.ts";
+
+/**
+ * The check `write_file_guarded` makes: a save names the file it expects by the fingerprint of
+ * the bytes it read (WS-2.3), and only the applier of a workspace edit sends the text itself.
+ */
+async function stillHolds(current: string | undefined, expected: ExpectedContent) {
+  if ("text" in expected) return current === expected.text;
+  return current !== undefined && expected.fingerprint === (await diskFingerprint(current));
+}
 
 /** A disk with no timers: exactly what the Document Model needs and nothing else. */
 function fakeDisk(files: Record<string, string> = {}) {
@@ -16,7 +25,7 @@ function fakeDisk(files: Record<string, string> = {}) {
       return text;
     },
     async write(path, expected, content) {
-      if (disk.get(path) !== expected) throw new Error("File changed on disk.");
+      if (!(await stillHolds(disk.get(path), expected))) throw new Error("File changed on disk.");
       disk.set(path, content);
       return ++operations;
     },

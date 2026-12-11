@@ -3,13 +3,23 @@ import test from "node:test";
 import {
   createDocumentService,
   decode,
+  diskFingerprint,
   documentStatus,
   DocumentError,
   encode,
   fingerprint,
 } from "./documents.ts";
-import type { DocumentEvent, DocumentIO } from "./documents.ts";
+import type { DocumentEvent, DocumentIO, ExpectedContent } from "./documents.ts";
 import { languageFor, languageLabel } from "./language.ts";
+
+/**
+ * The check `write_file_guarded` makes before it writes, as this disk makes it: against the
+ * text for a `text` expectation, and against the fingerprint of the bytes it holds otherwise.
+ */
+async function stillHolds(current: string | undefined, expected: ExpectedContent) {
+  if ("text" in expected) return current === expected.text;
+  return current !== undefined && expected.fingerprint === (await diskFingerprint(current));
+}
 
 /**
  * A disk for the Document Model to work against: files by exact path, guarded writes that
@@ -21,6 +31,8 @@ function fakeDisk(files: Record<string, string> = {}) {
   const disk = new Map(Object.entries(files));
   let operations = 0;
   const calls: string[] = [];
+  /** What each guarded write said the file still held, in order. */
+  const sent: ExpectedContent[] = [];
   const failures = { write: null as string | null, read: new Set<string>() };
   let writeGate: Promise<void> | null = null;
   let readGate: Promise<void> | null = null;
@@ -46,9 +58,10 @@ function fakeDisk(files: Record<string, string> = {}) {
     },
     async write(path, expected, content) {
       calls.push(`write ${path}`);
+      sent.push(expected);
       if (writeGate) await writeGate;
       if (failures.write) throw new Error(failures.write);
-      if (disk.get(path) !== expected)
+      if (!(await stillHolds(disk.get(path), expected)))
         throw new Error("File changed on disk. Reopen or review its current contents.");
       disk.set(path, content);
       return ++operations;
@@ -66,6 +79,7 @@ function fakeDisk(files: Record<string, string> = {}) {
     io,
     disk,
     calls,
+    sent,
     failures,
     hold,
     get lastOperation() {
@@ -86,6 +100,17 @@ function setup(files: Record<string, string> = {}, base: string | null = null) {
 
 /** Lets pending promise callbacks run. */
 const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+/**
+ * Lets them run until `done`, for work that waits on the platform rather than on a promise
+ * already in hand: a save computes the fingerprint of what it read before it writes, and the
+ * digest comes back from Web Crypto in its own time.
+ */
+const until = async (done: () => boolean, what: string) => {
+  const deadline = Date.now() + 5000;
+  while (!done() && Date.now() < deadline) await flush();
+  assert.ok(done(), what);
+};
 
 // ---------------------------------------------------------------------------------------
 // Identity
@@ -394,6 +419,80 @@ test("a second save while one is in flight does not start another write", async 
 });
 
 // ---------------------------------------------------------------------------------------
+// What a save says the file still holds (WS-2.3)
+// ---------------------------------------------------------------------------------------
+
+/**
+ * The published SHA-256 of "abc" (FIPS 180-4). Pinned on both sides of the IPC -- the same
+ * vector is asserted in `workbench.rs` -- so each side is held to the function rather than to
+ * the other's code, and a save cannot start sending a hash the native side cannot recompute.
+ */
+test("a fingerprint is the SHA-256 of the text's bytes, in lowercase hex", async () => {
+  assert.equal(
+    await diskFingerprint("abc"),
+    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+  );
+});
+
+test("a save sends a fingerprint of the file it read, not the whole previous document", async () => {
+  const { docs, disk, sent } = setup({ "/w/a.ts": "the previous document" });
+  await docs.open("/w/a.ts");
+  docs.edit("/w/a.ts", "mine");
+  await docs.save("/w/a.ts");
+  assert.deepEqual(sent, [{ fingerprint: await diskFingerprint("the previous document") }]);
+  assert.ok(
+    !JSON.stringify(sent).includes("the previous document"),
+    "the previous document itself never crosses the IPC",
+  );
+  assert.equal(disk.get("/w/a.ts"), "mine");
+});
+
+/**
+ * The fingerprint is of the file's bytes, which is what the native side hashes: the document's
+ * own text has no byte order mark and only LF endings, and hashing that would leave every CRLF
+ * file unable to match itself.
+ */
+test("the fingerprint covers the byte order mark and the line endings on disk", async () => {
+  const raw = "\ufeffa\r\nb\r\n";
+  const { docs, disk, sent } = setup({ "/w/a.ts": raw });
+  const doc = (await docs.open("/w/a.ts"))!;
+  assert.deepEqual([doc.text, doc.encoding, doc.lineEnding], ["a\nb\n", "utf8bom", "crlf"]);
+  docs.edit("/w/a.ts", "a\nc\n");
+  await docs.save("/w/a.ts");
+  assert.deepEqual(sent, [{ fingerprint: await diskFingerprint(raw) }]);
+  assert.notEqual(await diskFingerprint(raw), await diskFingerprint(doc.text));
+  assert.equal(disk.get("/w/a.ts"), "\ufeffa\r\nc\r\n", "saved in the file's own shape");
+});
+
+/**
+ * The hash has to catch a change that the file's size cannot: these two differ in one
+ * character and not at all in length.
+ */
+test("a file changed to something of the very same length is still refused", async () => {
+  const { docs, disk, doc, sent } = await saving("base", "bast");
+  await assert.rejects(docs.save("/w/a.ts"), /changed on disk/);
+  assert.deepEqual(sent, [{ fingerprint: await diskFingerprint("base") }]);
+  assert.equal(disk.get("/w/a.ts"), "bast", "never overwritten");
+  assert.equal(doc.text, "mine", "never lost");
+  assert.equal(documentStatus(doc), "conflicted");
+});
+
+test("a file changed to something of another length is refused too", async () => {
+  const { docs, disk } = await saving("base", "base and more");
+  await assert.rejects(docs.save("/w/a.ts"), /changed on disk/);
+  assert.equal(disk.get("/w/a.ts"), "base and more", "never overwritten");
+});
+
+/** A document opened on `was`, edited, with the file now holding `now` behind its back. */
+async function saving(was: string, now: string) {
+  const fake = setup({ "/w/a.ts": was });
+  const doc = (await fake.docs.open("/w/a.ts"))!;
+  fake.docs.edit("/w/a.ts", "mine");
+  fake.disk.set("/w/a.ts", now); // changed by another program, not yet reported
+  return Object.assign(fake, { doc });
+}
+
+// ---------------------------------------------------------------------------------------
 // External changes
 // ---------------------------------------------------------------------------------------
 
@@ -691,8 +790,7 @@ test("Save As never replaces a file that changed after it was read", async () =>
   const doc = docs.createUntitled({ text: "new" });
   const release = hold("write");
   const saving = docs.saveAs(doc.key, "/w/taken.ts");
-  await flush();
-  assert.ok(calls.includes("write /w/taken.ts"), "a guarded replace of what was read");
+  await until(() => calls.includes("write /w/taken.ts"), "a guarded replace of what was read");
   disk.set("/w/taken.ts", "changed meanwhile");
   release();
   await assert.rejects(saving, /changed on disk/);

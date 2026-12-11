@@ -77,7 +77,10 @@ export type SaveActivity =
 
 /** The exact text on disk that a document corresponds to, and its fingerprint. */
 export interface DiskBase {
-  /** As read or written: byte order mark and `\r\n` included. What a guarded save expects. */
+  /**
+   * As read or written: byte order mark and `\r\n` included -- so its UTF-8 bytes are the
+   * file's. A guarded save expects the file whose bytes these are, named by `diskFingerprint`.
+   */
   readonly raw: string;
   readonly fingerprint: string;
 }
@@ -185,15 +188,26 @@ export class DocumentError extends Error {
   }
 }
 
+/**
+ * What a guarded write says the file still holds, and the native side proves before it writes.
+ *
+ * A save sends the fingerprint: it asks "is this still the file I read?", and a hash answers
+ * that at a fixed cost, where the whole previous document was another copy of every saved file
+ * across the IPC. The text is for a caller that holds the text it expects and not the file
+ * that text came from -- the applier of a workspace edit, which replaces files no editor shows.
+ */
+export type ExpectedContent = { readonly fingerprint: string } | { readonly text: string };
+
 /** The disk, as the Document Model reaches it: the native commands, or a fake in tests. */
 export interface DocumentIO {
   /** The file's text exactly as stored. Fails for a file that is missing, binary or too large. */
   read(path: string): Promise<string>;
   /**
-   * Replaces the file with `content`, only if it still holds exactly `expected` -- one Module
-   * 03 operation with its Module 04 intent. Resolves to that operation's id when known.
+   * Replaces the file with `content`, only if it still holds exactly what `expected` names --
+   * one Module 03 operation with its Module 04 intent. Resolves to that operation's id when
+   * known.
    */
-  write(path: string, expected: string, content: string): Promise<unknown>;
+  write(path: string, expected: ExpectedContent, content: string): Promise<unknown>;
   /** Creates the file with `content`, failing if anything is already there. Same guarantees. */
   create(path: string, content: string): Promise<unknown>;
   /** Whether the file is marked read-only on disk. Optional: without it nothing is. */
@@ -271,6 +285,40 @@ export function fingerprint(raw: string): string {
 }
 
 const baseOf = (raw: string): DiskBase => ({ raw, fingerprint: fingerprint(raw) });
+
+/**
+ * The SHA-256 of `raw`'s bytes, in lowercase hex: what a guarded save sends in place of the
+ * whole previous document, and the one function both sides run.
+ *
+ * `raw` is disk text -- byte order mark and `\r\n` included, as `DiskBase.raw` keeps it -- so
+ * its UTF-8 bytes are exactly the file's bytes, and this is the same number the native side
+ * gets from hashing what it reads through the handle it is about to write. A document's own
+ * text would not do: it has no mark and only LF endings, so a CRLF file would never match.
+ *
+ * `fingerprint` above is a different thing and stays as it is: a cheap 64-bit hash for telling
+ * two texts the renderer holds apart, not an identity the native side shares.
+ *
+ * Null where there is no Web Crypto (no secure context, an old runtime): the save then sends
+ * the text, which is what it always sent, and the check is as exact as it ever was.
+ */
+export async function diskFingerprint(raw: string): Promise<string | null> {
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle) return null;
+  try {
+    const digest = await subtle.digest("SHA-256", new TextEncoder().encode(raw));
+    return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join(
+      "",
+    );
+  } catch {
+    return null;
+  }
+}
+
+/** How a save names the file it expects to replace: by fingerprint wherever it can. */
+const expectation = async (raw: string): Promise<ExpectedContent> => {
+  const hash = await diskFingerprint(raw);
+  return hash === null ? { text: raw } : { fingerprint: hash };
+};
 
 // ---------------------------------------------------------------------------------------
 // The service
@@ -559,10 +607,16 @@ export function createDocumentService(io: DocumentIO, options: DocumentServiceOp
     if (failed || foreign) await verify(doc);
   };
 
-  /** Writes `raw` for `doc` at `path` -- replacing `expected`, or creating when it is null. */
+  /**
+   * Writes `raw` for `doc` at `path` -- replacing the file that holds `expected`, or creating
+   * it when that is null. What goes across is a fingerprint of `expected`, not `expected`
+   * itself: the native side reads the file it is about to write and compares the two hashes.
+   */
   const persist = async (path: string, expected: string | null, raw: string) =>
     asOperation(
-      expected === null ? await io.create(path, raw) : await io.write(path, expected, raw),
+      expected === null
+        ? await io.create(path, raw)
+        : await io.write(path, await expectation(expected), raw),
     );
 
   /**
