@@ -11,6 +11,21 @@
 //! `exclude`, `status`). Commits made by people, branches and everything that builds on them
 //! come in later phases on top of these APIs.
 
+// REL-3.2: this crate is the Local History store -- it parses its own on-disk objects, refs
+// and segments, so a panic here is a crash on bytes a previous release, a crashed write or a
+// half-filled disk left behind. Every panic left is justified in place with a reason, and a
+// new one has to be argued for rather than typed.
+//
+// The lints cannot live in Cargo.toml: this crate inherits the workspace lint table with
+// `lints.workspace = true`, and cargo refuses a `[lints.clippy]` table beside it ("cannot
+// override `workspace.lints` in `lints`"). A crate-root attribute scopes them the same way
+// and keeps the inherited table.
+//
+// Tests stay readable: an unwrap in a test is a failed assertion with a worse message, not a
+// crash in front of anyone.
+#![deny(clippy::unwrap_used, clippy::expect_used)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
 pub mod ai;
 pub mod branches;
 pub mod compare;
@@ -19,11 +34,13 @@ pub mod error;
 pub mod exclude;
 pub mod fault;
 pub mod finding;
+pub mod fixed;
 pub mod gc;
 pub mod gitblob;
 pub mod history;
 pub mod id;
 pub mod index;
+pub mod locking;
 pub mod merge;
 pub mod merge3;
 pub mod object;

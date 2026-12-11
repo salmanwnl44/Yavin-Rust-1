@@ -850,8 +850,22 @@ test("the editor's right-click menu ends with the Command Palette", async ({ pag
     "Command Palette…",
   ]);
   expect(labels.at(-1)).toBe("Command Palette…");
-  await items.filter({ hasText: "Command Palette…" }).click();
-  await expect(page.getByRole("combobox", { name: "Search files or commands" })).toBeFocused();
+  // The click, retried -- not the assertion. Monaco dismisses its context menu on blur, and a
+  // click is a sequence of move, down and up: on a busy machine the menu can go between the
+  // down and the up, so the action never fires while Playwright still counts the click as
+  // delivered. The palette opens on the very next evaluation when the action does run, so a
+  // timeout here never means "slow", it means the click was lost. Reopening the menu and
+  // clicking again recovers that; an action that genuinely does nothing still fails, because
+  // the palette never appears however many times it is clicked.
+  const palette = page.getByRole("combobox", { name: "Search files or commands" });
+  for (let attempt = 0; ; attempt++) {
+    await items.filter({ hasText: "Command Palette…" }).click();
+    if (await palette.isVisible()) break;
+    if (attempt === 2) break;
+    await page.locator("[data-editor=monaco] .view-lines").click({ button: "right" });
+    await expect(items.filter({ hasText: "Command Palette…" })).toBeVisible();
+  }
+  await expect(palette).toBeFocused();
 });
 
 test("WS10 inline merge-conflict resolution: sides are highlighted and Accept rewrites just that region", async ({

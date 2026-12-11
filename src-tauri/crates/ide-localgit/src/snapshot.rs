@@ -38,6 +38,7 @@
 use crate::error::{LgError, Result};
 use crate::exclude::{is_git, IgnoreFile, Rules, YAVINIGNORE};
 use crate::id::{hash_object, ObjectId, ObjectKind};
+use crate::locking::{lock, owned};
 use crate::object::{EntryKind, EntryName, FolderId, Root, Stored, Tree, TreeEntry};
 use crate::repository::{Mode, Repository, WriteTxn};
 use crate::scan::{
@@ -378,7 +379,7 @@ impl SnapshotEngine {
 
     /// The watcher of `generation` is watching (`healthy`) or has failed.
     pub fn watcher_status(&self, generation: u64, healthy: bool) {
-        let mut watch = self.watch.lock().unwrap();
+        let mut watch = lock(&self.watch);
         if watch.generation != Some(generation) {
             // Another watch: what the old one reported, or missed, says nothing now.
             watch.generation = Some(generation);
@@ -399,7 +400,7 @@ impl SnapshotEngine {
         changes: &[WatchedChange],
         rescan: &[String],
     ) {
-        let mut watch = self.watch.lock().unwrap();
+        let mut watch = lock(&self.watch);
         if watch.generation != Some(generation) {
             watch.uncertain = true;
             return;
@@ -450,7 +451,7 @@ impl SnapshotEngine {
         request: &SnapshotRequest,
         control: &Control,
     ) -> Result<Snapshot> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock(&self.state);
         self.snapshot_in(&mut state, repo, request, control)
     }
 
@@ -468,14 +469,14 @@ impl SnapshotEngine {
                 "status is computed from an ephemeral snapshot".into(),
             ));
         }
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock(&self.state);
         let snapshot = self.snapshot_in(&mut state, repo, request, control)?;
         let lookup = Lookup {
             trees: &state.trees,
             source: Source::Shared(repo),
         };
         let head = {
-            let repo = repo.lock().unwrap();
+            let repo = lock(repo);
             let commit = repo.refs().head_commit();
             let root = match commit {
                 Some(id) => Some(repo.read_commit(&id)?.root),
@@ -515,9 +516,9 @@ impl SnapshotEngine {
                 "a diff is taken from an ephemeral snapshot".into(),
             ));
         }
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock(&self.state);
         let snapshot = self.snapshot_in(&mut state, repo, request, control)?;
-        let repo = repo.lock().unwrap();
+        let repo = lock(repo);
         let base = crate::diff::base_commit(&repo, from)?;
         let effective: BTreeMap<FolderId, ObjectId> = self
             .folders
@@ -599,13 +600,13 @@ impl SnapshotEngine {
         scope: Option<(Option<FolderId>, String)>,
         policy: crate::restore::RestorePolicy,
     ) -> Result<(Snapshot, crate::restore::RestorePlan)> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock(&self.state);
         {
-            let repo = repo.lock().unwrap();
+            let repo = lock(repo);
             crate::history::require_commit(&repo, &commit)?;
         }
         let snapshot = self.snapshot_in(&mut state, repo, request, control)?;
-        let repo = repo.lock().unwrap();
+        let repo = lock(repo);
         let target_root = repo.read_commit(&commit)?.root;
         let target_folders = repo.read_root(&target_root)?.folders;
         let scope = match scope {
@@ -653,13 +654,13 @@ impl SnapshotEngine {
         control: &Control,
         plan: &crate::restore::RestorePlan,
     ) -> Result<(Snapshot, crate::restore::Verification)> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock(&self.state);
         let request = SnapshotRequest {
             mode: RequestedMode::Full,
             ..Default::default()
         };
         let snapshot = self.snapshot_in(&mut state, repo, &request, control)?;
-        let repo = repo.lock().unwrap();
+        let repo = lock(repo);
         let target_folders = repo.read_root(&plan.target_root.0)?.folders;
         let memory = MemoryTrees(&state.trees);
         let trees = crate::diff::Trees {
@@ -685,13 +686,13 @@ impl SnapshotEngine {
         control: &Control,
         target: &crate::switch::SwitchTarget,
     ) -> Result<(Snapshot, crate::switch::SwitchPlan)> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock(&self.state);
         let mut request = request.clone();
         request.mode = RequestedMode::Full;
         request.persist = true;
         request.allow_incremental_persist = false;
         let snapshot = self.snapshot_in(&mut state, repo, &request, control)?;
-        let mut repo = repo.lock().unwrap();
+        let mut repo = lock(repo);
         let memory = MemoryTrees(&state.trees);
         let plan = crate::switch::plan(&memory, &mut repo, &self.folders, &snapshot, target)?;
         Ok((snapshot, plan))
@@ -708,13 +709,13 @@ impl SnapshotEngine {
         persist: bool,
         plan: impl FnOnce(&dyn TreeLookup, &mut Repository, &[FolderRoot], &Snapshot) -> Result<T>,
     ) -> Result<(Snapshot, T)> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock(&self.state);
         let mut request = request.clone();
         request.mode = RequestedMode::Full;
         request.persist = persist;
         request.allow_incremental_persist = false;
         let snapshot = self.snapshot_in(&mut state, repo, &request, control)?;
-        let mut repo = repo.lock().unwrap();
+        let mut repo = lock(repo);
         let memory = MemoryTrees(&state.trees);
         let planned = plan(&memory, &mut repo, &self.folders, &snapshot)?;
         Ok((snapshot, planned))
@@ -1012,7 +1013,7 @@ impl SnapshotEngine {
 
     /// A copy of the trees the last snapshot produced (staging reads them without the store).
     pub(crate) fn memory_trees(&self) -> HashMap<ObjectId, Tree> {
-        self.state.lock().unwrap().trees.clone()
+        lock(&self.state).trees.clone()
     }
 
     /// Where the workspace's folders are, for the layer that carries out a restore.
@@ -1035,7 +1036,7 @@ impl SnapshotEngine {
             return Err(LgError::Cancelled);
         }
         let (writer, cache_dir, workspace, head) = {
-            let repo = repo.lock().unwrap();
+            let repo = lock(repo);
             (
                 matches!(repo.mode(), Mode::Writer),
                 repo.cache_dir(),
@@ -1066,10 +1067,10 @@ impl SnapshotEngine {
             started,
         };
         let result = if request.persist {
-            let mut guard = repo.lock().unwrap();
+            let mut guard = lock(repo);
             let txn = Mutex::new(guard.begin_write()?);
             let outcome = self.run(state, Source::Txn(&txn), Some(&txn), request, control, plan);
-            let txn = txn.into_inner().unwrap();
+            let txn = owned(txn);
             match outcome {
                 Ok(snapshot) => txn.commit().map(|()| snapshot),
                 Err(error) => {
@@ -1095,7 +1096,7 @@ impl SnapshotEngine {
             }
             Err(error) => {
                 // The changes this scan took from the watcher are lost with it: start again.
-                self.watch.lock().unwrap().uncertain = true;
+                lock(&self.watch).uncertain = true;
                 Err(error)
             }
         }
@@ -1111,7 +1112,7 @@ impl SnapshotEngine {
         HashMap<String, DirtyNode>,
         Option<u64>,
     ) {
-        let mut watch = self.watch.lock().unwrap();
+        let mut watch = lock(&self.watch);
         let dirty = std::mem::take(&mut watch.dirty);
         let healthy = if watch.healthy {
             watch.generation
@@ -1208,7 +1209,7 @@ impl SnapshotEngine {
                 if incremental && node.is_none_or(DirtyNode::is_empty) {
                     if let Some(id) = state.last_disk.get(key) {
                         // Persisting, it is reused only if it is already stored.
-                        let stored = sink.is_none_or(|sink| sink.lock().unwrap().has(id));
+                        let stored = sink.is_none_or(|sink| lock(sink).has(id));
                         if stored {
                             disk.insert(folder.folder_id.clone(), *id);
                             continue;
@@ -1240,9 +1241,9 @@ impl SnapshotEngine {
                     base,
                     incremental.then(|| node.unwrap_or(&clean)),
                 )?;
-                new_trees.extend(walk.trees.into_inner().unwrap());
-                problems.extend(walk.problems.into_inner().unwrap());
-                caches.push((key.to_string(), walk.cache_out.into_inner().unwrap()));
+                new_trees.extend(owned(walk.trees));
+                problems.extend(owned(walk.problems));
+                caches.push((key.to_string(), owned(walk.cache_out)));
                 disk.insert(folder.folder_id.clone(), tree);
             }
 
@@ -1271,7 +1272,7 @@ impl SnapshotEngine {
                 let size = overlay.bytes.len() as u64;
                 if let Some(sink) = sink {
                     if size <= self.max_blob {
-                        sink.lock().unwrap().put_blob(&overlay.bytes)?;
+                        lock(sink).put_blob(&overlay.bytes)?;
                     }
                 }
                 overlays.push(OverlayRecord {
@@ -1316,7 +1317,7 @@ impl SnapshotEngine {
             for document in &request.untitled {
                 let id = hash_object(ObjectKind::Blob, &document.bytes);
                 if let Some(sink) = sink {
-                    sink.lock().unwrap().put_blob(&document.bytes)?;
+                    lock(sink).put_blob(&document.bytes)?;
                 }
                 untitled.push(UntitledRecord {
                     id: document.id.clone(),
@@ -1333,7 +1334,7 @@ impl SnapshotEngine {
             } else {
                 let bytes = overlay_set_bytes(&overlays, &untitled);
                 if let Some(sink) = sink {
-                    sink.lock().unwrap().put_blob(&bytes)?;
+                    lock(sink).put_blob(&bytes)?;
                 }
                 Some(ObjectIdText(hash_object(ObjectKind::Blob, &bytes)))
             };
@@ -1346,7 +1347,7 @@ impl SnapshotEngine {
             };
             if let Some(sink) = sink {
                 report("writing");
-                let mut txn = sink.lock().unwrap();
+                let mut txn = lock(sink);
                 txn.put_root(&disk_root)?;
                 txn.put_root(&effective_root)?;
             }
@@ -1477,6 +1478,10 @@ impl SnapshotEngine {
         let mut groups: BTreeMap<String, (String, Vec<(&[String], ObjectId, u64)>)> =
             BTreeMap::new();
         for (names, id, size) in items {
+            #[expect(
+                clippy::expect_used,
+                reason = "`names` is a path's components, which is never empty"
+            )]
             let (first, rest) = names.split_first().expect("a path has a name");
             groups
                 .entry(name_key(first))
@@ -1539,7 +1544,7 @@ impl SnapshotEngine {
         let tree = Tree::new(entries)?;
         let id = tree.id();
         if let Some(sink) = sink {
-            sink.lock().unwrap().put_tree(&tree)?;
+            lock(sink).put_tree(&tree)?;
         }
         out.insert(id, tree);
         Ok(id)
