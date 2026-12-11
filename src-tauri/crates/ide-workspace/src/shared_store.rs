@@ -36,6 +36,7 @@ use crate::durable::{self, read_versioned, sweep_stale_temps, write_durably};
 // not a write in progress. Unlike Local Git, where the one writer holds the store open and
 // so can only ever sweep its own, these folders are shared by every window at once.
 use crate::recovery::STALE_TEMP_AGE;
+use std::cell::Cell;
 use std::fs::{File, TryLockError};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -138,9 +139,9 @@ type Observer<T> = Arc<dyn Fn(&T) + Send + Sync>;
 /// One document, shared by every Yavin window on the machine.
 pub struct SharedStore<T> {
     file: PathBuf,
-    lock_file: PathBuf,
+    /// The lock and the counter, the same ones any other holder of this document takes.
+    lock: DocumentLock,
     codec: Codec<T>,
-    wait: Duration,
     cached: Mutex<Option<Cached<T>>>,
     observers: Mutex<Vec<Observer<T>>>,
 }
@@ -203,6 +204,162 @@ fn set_generation(handle: &File, generation: u64) -> Result<(), String> {
     handle.sync_all().map_err(|e| e.to_string())
 }
 
+/// The generation counter of a document held for writing, as [`DocumentLock::held`] hands it to
+/// its caller.
+pub struct Generation<'a> {
+    handle: &'a File,
+    at: Cell<u64>,
+}
+
+impl Generation<'_> {
+    /// The count as it stands: what a reader would see now.
+    pub fn now(&self) -> u64 {
+        self.at.get()
+    }
+
+    /// Moves the count on, and returns what it now says.
+    ///
+    /// Called *before* the write it describes, not after: a write that then fails leaves the
+    /// count one ahead of a document that was not changed, which costs other windows one
+    /// re-read they did not need. The other order risks the opposite and worse -- a document
+    /// written, a count that failed to move, and every other window going on trusting a cache
+    /// of something that has in fact changed.
+    pub fn moving_on(&self) -> Result<u64, String> {
+        let next = self.at.get().wrapping_add(1);
+        set_generation(self.handle, next)?;
+        self.at.set(next);
+        Ok(next)
+    }
+}
+
+/// The lock two Yavin windows share over one document, and the generation counter beside it.
+///
+/// [`SharedStore`] is this plus a codec, and is what almost everything wants. This is for the
+/// document whose *reading* is too particular for a codec to express: the extension inventory
+/// falls back to a last-good copy, keeps what it cannot read byte for byte and never rebuilds
+/// over it (EXT-21), and is written as two files rather than one. None of that fits
+/// `Codec::parse`, which returns `Option<T>` and whose failure means "set it aside".
+///
+/// What such a document must still share is the lock and the counter. Two implementations of
+/// "the lock over this file" is the one thing this layer exists to prevent, so there is one,
+/// and `SharedStore` is built on it too.
+pub struct DocumentLock {
+    lock_file: PathBuf,
+    wait: Duration,
+}
+
+impl DocumentLock {
+    /// The lock for the document at `file`. Creates nothing until it is taken.
+    pub fn beside(file: &Path) -> DocumentLock {
+        DocumentLock {
+            lock_file: lock_path(file),
+            wait: LOCK_WAIT,
+        }
+    }
+
+    /// The same lock, waiting at most `wait` for another window before reporting `Busy`.
+    pub fn waiting_up_to(mut self, wait: Duration) -> DocumentLock {
+        self.wait = wait;
+        self
+    }
+
+    /// The generation the lock file states, without taking the lock.
+    ///
+    /// `None` means "no idea", never "unchanged": on Windows that is what reading a range
+    /// another process has locked gives, which is to say a write is happening right now.
+    pub fn generation(&self) -> Option<u64> {
+        match File::open(&self.lock_file) {
+            Ok(handle) => generation_in(&handle),
+            // No lock file: no window has ever written through this layer.
+            Err(error) if error.kind() == ErrorKind::NotFound => Some(0),
+            Err(_) => None,
+        }
+    }
+
+    /// Runs `work` holding the lock exclusively, with the document's generation counter.
+    ///
+    /// `work` is the only thing that reads or writes the document, and runs with no other
+    /// window able to interleave -- which is the whole point of holding this. It moves the
+    /// counter itself, with [`Generation::moving_on`], immediately before it writes.
+    ///
+    /// That is deliberately the caller's call rather than this method's: a caller that reads
+    /// under the lock and finds nothing to write must leave the counter alone, or every other
+    /// window re-reads the document for a write that never happened. Changing a setting back
+    /// to what it already was should cost nothing.
+    pub fn held<R>(
+        &self,
+        work: impl FnOnce(&Generation) -> Result<R, String>,
+    ) -> Result<R, StoreError> {
+        let held = match self.take(Hold::Exclusive)? {
+            Some(held) => held,
+            None => return Err(StoreError::Io("the lock file could not be opened".into())),
+        };
+        let at = generation_in(&held).ok_or_else(|| {
+            StoreError::Io("the lock file's generation could not be read".to_string())
+        })?;
+        let counter = Generation {
+            handle: &held,
+            at: Cell::new(at),
+        };
+        let outcome = work(&counter).map_err(StoreError::Io);
+        // `counter` borrows the handle and holds nothing of its own, so its borrow ends here;
+        // the lock is released by closing the handle, after the work and after any write.
+        drop(held);
+        outcome
+    }
+
+    /// Takes the lock, backing off between attempts.
+    ///
+    /// `Ok(None)` only for a shared hold whose lock file could not be opened at all -- a folder
+    /// that is read-only, say. A read may go ahead unlocked, because `write_durably`'s rename
+    /// means it still sees one whole document or another. A write may not: without the lock it
+    /// could lose another window's change, which is the one thing this layer is for.
+    fn take(&self, how: Hold) -> Result<Option<File>, StoreError> {
+        let opened = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&self.lock_file);
+        let handle = match opened {
+            Ok(handle) => handle,
+            Err(error) => {
+                return match how {
+                    Hold::Shared => Ok(None),
+                    Hold::Exclusive => Err(StoreError::Io(error.to_string())),
+                }
+            }
+        };
+        let deadline = Instant::now() + self.wait;
+        let mut backoff = BACKOFF_START;
+        let mut spins = 0;
+        let spread = backoff_spread();
+        loop {
+            let attempt = match how {
+                Hold::Exclusive => handle.try_lock(),
+                Hold::Shared => handle.try_lock_shared(),
+            };
+            match attempt {
+                Ok(()) => return Ok(Some(handle)),
+                Err(TryLockError::Error(error)) => return Err(StoreError::Io(error.to_string())),
+                Err(TryLockError::WouldBlock) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Err(StoreError::Busy);
+                    }
+                    if spins < SPINS {
+                        spins += 1;
+                        std::thread::yield_now();
+                    } else {
+                        std::thread::sleep((backoff + backoff * spread / 8).min(left));
+                        backoff = (backoff * 2).min(BACKOFF_MAX);
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl<T: Default> SharedStore<T> {
     /// A store over `file`. Does not read it: the first `read` or `update` does that.
     pub fn new(file: PathBuf, codec: Codec<T>) -> SharedStore<T> {
@@ -212,10 +369,9 @@ impl<T: Default> SharedStore<T> {
             sweep_stale_temps(folder, STALE_TEMP_AGE);
         }
         SharedStore {
-            lock_file: lock_path(&file),
+            lock: DocumentLock::beside(&file),
             file,
             codec,
-            wait: LOCK_WAIT,
             cached: Mutex::new(None),
             observers: Mutex::new(Vec::new()),
         }
@@ -224,7 +380,7 @@ impl<T: Default> SharedStore<T> {
     /// The same store, waiting at most `wait` for another window. For tests and for callers on
     /// a path where a long wait is worse than reporting `Busy`.
     pub fn waiting_up_to(mut self, wait: Duration) -> SharedStore<T> {
-        self.wait = wait;
+        self.lock = self.lock.waiting_up_to(wait);
         self
     }
 
@@ -276,7 +432,7 @@ impl<T: Default> SharedStore<T> {
 
     /// The current value together with the generation it is at, for `save_if_unchanged`.
     pub fn snapshot(&self) -> Result<(Arc<T>, u64), StoreError> {
-        if let Some(generation) = self.generation_on_disk() {
+        if let Some(generation) = self.lock.generation() {
             let cached = guard(&self.cached);
             if let Some(entry) = cached.as_ref().filter(|e| e.generation == generation) {
                 return Ok((Arc::clone(&entry.value), entry.generation));
@@ -293,20 +449,9 @@ impl<T: Default> SharedStore<T> {
         self.read_locked().map(|(value, _)| value)
     }
 
-    /// The generation the lock file states, without reading the document. `None` when it
-    /// cannot be read right now, which a caller must treat as "no idea", never as unchanged.
-    fn generation_on_disk(&self) -> Option<u64> {
-        match File::open(&self.lock_file) {
-            Ok(handle) => generation_in(&handle),
-            // No lock file: no window has ever written through this layer.
-            Err(error) if error.kind() == ErrorKind::NotFound => Some(0),
-            Err(_) => None,
-        }
-    }
-
     /// Reads the document under a shared lock, caches it, and announces a change.
     fn read_locked(&self) -> Result<(Arc<T>, u64), StoreError> {
-        let held = self.take_lock(Hold::Shared)?;
+        let held = self.lock.take(Hold::Shared)?;
         // Read the generation from the handle that holds the lock: no write can be part way
         // through while this is held, so the count and the document are the same moment.
         let generation = held.as_ref().and_then(generation_in).unwrap_or(0);
@@ -330,7 +475,7 @@ impl<T: Default> SharedStore<T> {
         expected: Option<u64>,
         change: impl FnOnce(&mut T) -> R,
     ) -> Result<(R, u64), StoreError> {
-        let held = match self.take_lock(Hold::Exclusive)? {
+        let held = match self.lock.take(Hold::Exclusive)? {
             Some(held) => held,
             // `take_lock` only ever reports no handle for a shared hold.
             None => return Err(StoreError::Io("the lock file could not be opened".into())),
@@ -388,57 +533,6 @@ impl<T: Default> SharedStore<T> {
         let observers: Vec<Observer<T>> = guard(&self.observers).clone();
         for observer in observers {
             observer(value);
-        }
-    }
-
-    /// Takes the lock file's OS lock, retrying until the deadline.
-    ///
-    /// `Ok(None)` only for a shared hold whose lock file could not be opened at all -- a
-    /// folder that is read-only, say. A read may go ahead unlocked, because `write_durably`'s
-    /// rename means it still sees one whole document or another. A write may not: without the
-    /// lock it could lose another window's change, which is the one thing this layer is for.
-    fn take_lock(&self, how: Hold) -> Result<Option<File>, StoreError> {
-        let opened = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&self.lock_file);
-        let handle = match opened {
-            Ok(handle) => handle,
-            Err(error) => {
-                return match how {
-                    Hold::Shared => Ok(None),
-                    Hold::Exclusive => Err(StoreError::Io(error.to_string())),
-                }
-            }
-        };
-        let deadline = Instant::now() + self.wait;
-        let mut backoff = BACKOFF_START;
-        let mut spins = 0;
-        let spread = backoff_spread();
-        loop {
-            let attempt = match how {
-                Hold::Exclusive => handle.try_lock(),
-                Hold::Shared => handle.try_lock_shared(),
-            };
-            match attempt {
-                Ok(()) => return Ok(Some(handle)),
-                Err(TryLockError::Error(error)) => return Err(StoreError::Io(error.to_string())),
-                Err(TryLockError::WouldBlock) => {
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
-                        return Err(StoreError::Busy);
-                    }
-                    if spins < SPINS {
-                        spins += 1;
-                        std::thread::yield_now();
-                    } else {
-                        std::thread::sleep((backoff + backoff * spread / 8).min(left));
-                        backoff = (backoff * 2).min(BACKOFF_MAX);
-                    }
-                }
-            }
         }
     }
 }

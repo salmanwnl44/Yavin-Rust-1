@@ -3401,6 +3401,10 @@ fn backups(fx: &Fixture, prefix: &str) -> Vec<String> {
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .filter(|n| n.starts_with(prefix))
+        // A `.lock` file is not a copy of anything: it is the lock and the generation counter
+        // the windows share over the document it sits beside (EXT-1.1), holds eight bytes, and
+        // is expected to be there. The tests that call this are asking what was *set aside*.
+        .filter(|n| !n.ends_with(".lock"))
         .collect()
 }
 
@@ -4741,4 +4745,160 @@ mod sealed_policy {
             .host_copy("acme.hello")
             .expect("still installed and still switched on");
     }
+}
+
+// --- EXT-1.1: two windows over one inventory -------------------------------------------------
+//
+// Two services in one test process stand in for two windows deliberately: an OS file lock is per
+// handle, not per process, so a second service with its own handle takes the same path a second
+// window would.
+//
+// There are two separate guards here, and one test each, because either one alone would hide the
+// other's absence: the cached inventory is replaced when the shared counter says another window
+// has written, *and* every write re-reads under the lock whatever the counter said.
+
+/// The inventory's shared counter, as any window reads it.
+fn counter(fx: &Fixture) -> u64 {
+    ide_workspace::shared_store::DocumentLock::beside(&fx.root.join(INVENTORY))
+        .generation()
+        .expect("the counter reads")
+}
+
+/// The ids listed by a service.
+fn listed(service: &ExtensionService) -> Vec<String> {
+    service
+        .list(None)
+        .unwrap()
+        .extensions
+        .into_iter()
+        .filter_map(|one| one.id)
+        .collect()
+}
+
+/// Guard one: a window that has been open all along reports what another window decided, with
+/// no restart and without writing anything itself.
+///
+/// Before, the first window's cached inventory was read once and kept for the life of the
+/// process, so a decision made in a second window was invisible in the first until it was closed
+/// and opened again.
+///
+/// The disabled set, rather than the list of extensions, because that is a fact only the
+/// inventory holds: the listing's extensions come from the folder as well, so an install shows
+/// up in the other window through discovery whether the inventory was re-read or not. Disabling
+/// moves no files, which is what makes it a probe of the cache and not of the folder.
+///
+/// This is the user-visible statement, and it is deliberately satisfied twice over: `list`
+/// reconciles, reconciling writes, and a write re-reads under the lock, so it would still hold
+/// if the cache guard were removed. The guard itself is proved on its own below, through the
+/// seam -- this one says what the user gets.
+#[test]
+fn a_decision_in_one_window_is_reported_by_the_other_without_a_restart() {
+    let fx = fixture("ext11-listed");
+    let b = fx.service();
+    install(&fx, &b, "acme.other", "1.0.0");
+    // B reads here, and from now on holds a copy that says acme.other is enabled.
+    assert_eq!(listed(&b), vec!["acme.other".to_string()]);
+    assert!(b.list(None).unwrap().disabled.is_empty());
+
+    let a = fx.service();
+    a.set_enabled("acme.other", false).unwrap();
+
+    assert_eq!(
+        b.list(None).unwrap().disabled,
+        vec!["acme.other".to_string()],
+        "the window that was open all along reports what the other decided"
+    );
+}
+
+/// Guard one at its own level: taking the lock replaces a cached inventory another window has
+/// written past, before anything is read from it.
+///
+/// Read through the seam rather than through `list`, because `list` reconciles, reconciling
+/// writes, and a write re-reads under the lock -- so a test through `list` passes whether this
+/// guard is there or not, and would quietly be testing the other one.
+#[test]
+fn taking_the_lock_replaces_a_cached_inventory_another_window_has_written_past() {
+    let fx = fixture("ext11-cache");
+    let b = fx.service();
+    install(&fx, &b, "acme.other", "1.0.0");
+    assert!(b.cached_disabled().unwrap().is_empty(), "B's copy, as read");
+
+    fx.service().set_enabled("acme.other", false).unwrap();
+
+    assert_eq!(
+        b.cached_disabled().unwrap(),
+        vec!["acme.other".to_string()],
+        "the cached copy is replaced because the shared counter moved"
+    );
+}
+
+/// Guard two: a window's write re-reads the inventory under the lock, so another window's
+/// install survives it -- even when the shared counter says nothing has changed.
+///
+/// The counter is put back by hand here, which is the point of the test: it stands for a counter
+/// that does not describe the document beside it. That happens for real when a folder is
+/// restored from a backup, or copied by a tool that kept the inventory and an older lock file --
+/// and `DocumentLock::generation` also answers "no idea" while another window is writing, which
+/// a window must never read as "unchanged". In every one of those cases the cache cannot be
+/// trusted, and the re-read under the lock is the only thing between the user and a lost
+/// install: before, B's write put its whole held copy back and A's extension was gone from the
+/// inventory while its files sat on disk, with nothing said.
+#[test]
+fn an_install_in_one_window_survives_another_window_writing() {
+    let fx = fixture("ext11-two-windows");
+    let b = fx.service();
+    install(&fx, &b, "acme.other", "1.0.0");
+    assert_eq!(listed(&b), vec!["acme.other".to_string()]);
+    let stale = counter(&fx);
+
+    let a = fx.service();
+    install(&fx, &a, "acme.hello", "1.0.0");
+    rewind_counter(&fx, stale);
+
+    // B writes something of its own, holding a copy it has every reason to think is current.
+    b.set_enabled("acme.other", false).unwrap();
+
+    let ids = listed(&fx.service());
+    assert!(
+        ids.contains(&"acme.hello".to_string()),
+        "the install made in the other window is still there: {ids:?}"
+    );
+    assert!(ids.contains(&"acme.other".to_string()), "{ids:?}");
+    // And B's own change was kept, not lost to the re-read.
+    assert!(inventory(&fx).disabled.contains("acme.other"));
+}
+
+/// Puts the shared counter back to `generation`.
+fn rewind_counter(fx: &Fixture, generation: u64) {
+    use std::io::Write;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .open(fx.root.join(format!("{INVENTORY}.lock")))
+        .expect("the lock file is there");
+    file.write_all(&generation.to_le_bytes()).unwrap();
+    file.sync_all().unwrap();
+}
+
+/// The counter beside the inventory moves for a write and stays still for a change that writes
+/// nothing -- so a window is told to re-read when there is something to re-read, and not
+/// otherwise.
+#[test]
+fn the_generation_moves_for_a_write_and_not_for_a_change_that_writes_nothing() {
+    let fx = fixture("ext11-generation");
+    let service = fx.service();
+    install(&fx, &service, "acme.hello", "1.0.0");
+
+    let before = counter(&fx);
+    service.set_enabled("acme.hello", false).unwrap();
+    let after = counter(&fx);
+    assert!(after > before, "a write moves it: {before} -> {after}");
+
+    // Disabling what is already disabled changes nothing, so nothing is written and no other
+    // window is made to re-read.
+    service.set_enabled("acme.hello", false).unwrap();
+    assert_eq!(
+        counter(&fx),
+        after,
+        "a change that writes nothing leaves it alone"
+    );
 }
