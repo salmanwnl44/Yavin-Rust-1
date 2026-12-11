@@ -788,6 +788,11 @@ pub fn plan(
     } else if fast_forward {
         Some(theirs)
     } else {
+        #[expect(
+            clippy::expect_used,
+            reason = "this is the branch taken when the merge is not a fast-forward, which is \
+                      reached only with a HEAD"
+        )]
         let h = head.expect("a three-way merge has a HEAD");
         let commit = match &picked {
             None => Commit {

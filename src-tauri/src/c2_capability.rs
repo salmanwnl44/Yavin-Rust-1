@@ -202,6 +202,8 @@ mod tests {
             origin: "development".into(),
             requires: Vec::new(),
             runtime: None,
+            // None, as for any development copy: its files are meant to change.
+            files_sha256: None,
         }
     }
 

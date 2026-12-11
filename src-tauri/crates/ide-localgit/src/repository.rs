@@ -83,6 +83,11 @@ pub struct WorkspaceMeta {
 }
 
 impl WorkspaceMeta {
+    #[expect(
+        clippy::expect_used,
+        reason = "the value is built here out of strings and numbers, which serde_json always \
+                  serialises"
+    )]
     fn to_json(&self) -> String {
         let folders: Vec<Value> = self
             .folders
@@ -995,6 +1000,10 @@ impl WriteTxn<'_> {
         }
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "the line above puts a writer there when there was none"
+    )]
     fn segment(&mut self) -> Result<&mut SegmentWriter> {
         if self.segment.is_none() {
             self.segment = Some(SegmentWriter::create(&self.repo.dir.join("tmp"))?);

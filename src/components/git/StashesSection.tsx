@@ -19,7 +19,8 @@ export function StashesSection({
   dirty: boolean;
   collapsed: boolean;
   onToggleCollapse: () => void;
-  /** Asks for the new stash's message; without it, New Stash is not offered. */
+  /** Asks for the new stash's message, and before a stash is dropped; without it, neither
+   *  New Stash nor Drop is offered. */
   onDialog?: (request: DialogRequest) => void;
 }) {
   // Read before the early return: hooks cannot be called conditionally.
@@ -31,10 +32,16 @@ export function StashesSection({
   const run = (kind: string, op: () => Promise<string>) =>
     void guardedAffecting(entry, kind, dirty, op);
 
-  const drop = (index: number, message: string) => {
-    if (!window.confirm(`Drop the stash "${message}"? This cannot be undone.`)) return;
-    run("stashDrop", () => entry.store.repository.stashDrop(index, message));
-  };
+  // The app's own dialog, not the platform's (ED-4.3): a dropped stash is gone, so the
+  // question opens on Cancel and a reflexive Enter cannot drop it.
+  const drop = (index: number, message: string) =>
+    onDialog?.({
+      title: "Drop stash",
+      message: `Drop the stash "${message}"? The changes it holds are thrown away and cannot be got back.`,
+      confirmLabel: "Drop Stash",
+      danger: true,
+      submit: () => run("stashDrop", () => entry.store.repository.stashDrop(index, message)),
+    });
 
   /** Stashes the working tree: first what to include, then an optional message. */
   const newStash = () =>
@@ -134,7 +141,7 @@ export function StashesSection({
                   <button
                     title="Drop Stash"
                     aria-label={`Drop stash ${stash.message}`}
-                    disabled={busy}
+                    disabled={busy || !onDialog}
                     onClick={() => drop(stash.index, stash.message)}
                     className="p-1 rounded text-ink-3 hover:text-rose-300 hover:bg-surface-hover disabled:opacity-40 disabled:hover:text-ink-3"
                   >

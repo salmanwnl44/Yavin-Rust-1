@@ -737,11 +737,12 @@ test("switching the active repository clears a pending discard-undo offer", asyn
     },
     pick: "/other",
   });
-  await page.evaluate(() => {
-    window.confirm = () => true;
-  });
-
   await region.getByRole("button", { name: /Discard \/work\/a\.ts/ }).click();
+  // ED-4.3: the app's own dialog asks, so there is no `window.confirm` left to stub out.
+  await page
+    .getByRole("dialog", { name: "Discard changes" })
+    .getByRole("button", { name: "Discard Changes" })
+    .click();
 
   await expect(region.getByText("Undo last discard")).toBeVisible();
 

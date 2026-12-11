@@ -1,3 +1,17 @@
+// REL-3.2: this crate parses what is already on disk and what other processes wrote, so a
+// panic here is a crash on someone else's malformed bytes. A panic is either returned as an
+// error through the crate's error type or justified in place with `#[expect(..., reason = ...)]`.
+//
+// The lints cannot live in Cargo.toml: this crate inherits the workspace lint table with
+// `lints.workspace = true`, and cargo refuses a `[lints.clippy]` table beside it ("cannot
+// override `workspace.lints` in `lints`"). A crate-root attribute scopes them the same way and
+// keeps the inherited table.
+//
+// Tests stay readable: an unwrap in a test is a failed assertion with a worse message, not a
+// crash in front of a user.
+#![deny(clippy::unwrap_used, clippy::expect_used)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
 pub mod broker;
 pub mod c2;
 pub mod content;

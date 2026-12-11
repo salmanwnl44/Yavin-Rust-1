@@ -17,6 +17,7 @@
 
 use crate::error::{LgError, Result};
 use crate::fault::{self, FaultPoint};
+use crate::fixed::le_bytes;
 use crate::id::{hash_object, ObjectHasher, ObjectId, ObjectKind};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -249,7 +250,7 @@ pub fn read_index(path: &Path) -> Result<Vec<IndexRecord>> {
     if &header[..8] != MAGIC {
         return Err(corrupt(path, "not a segment"));
     }
-    let version = u32::from_le_bytes(header[8..12].try_into().expect("4 bytes"));
+    let version = u32::from_le_bytes(le_bytes(&header, 8));
     if version != SEGMENT_VERSION {
         return Err(LgError::UnsupportedVersion {
             what: format!("segment {}", path.display()),
@@ -257,7 +258,7 @@ pub fn read_index(path: &Path) -> Result<Vec<IndexRecord>> {
             supported: SEGMENT_VERSION.into(),
         });
     }
-    if u32::from_le_bytes(header[12..16].try_into().expect("4 bytes")) != HASH_SHA256 {
+    if u32::from_le_bytes(le_bytes(&header, 12)) != HASH_SHA256 {
         return Err(corrupt(path, "unknown hash algorithm"));
     }
     file.seek(SeekFrom::Start(len - TRAILER_LEN))?;
@@ -266,8 +267,8 @@ pub fn read_index(path: &Path) -> Result<Vec<IndexRecord>> {
     if &trailer[48..56] != END_MAGIC {
         return Err(corrupt(path, "no trailer (an incomplete write?)"));
     }
-    let index_offset = u64::from_le_bytes(trailer[0..8].try_into().expect("8 bytes"));
-    let count = u64::from_le_bytes(trailer[8..16].try_into().expect("8 bytes"));
+    let index_offset = u64::from_le_bytes(le_bytes(&trailer, 0));
+    let count = u64::from_le_bytes(le_bytes(&trailer, 8));
     let index_len = count
         .checked_mul(RECORD_LEN)
         .ok_or_else(|| corrupt(path, "impossible object count"))?;
@@ -284,7 +285,7 @@ pub fn read_index(path: &Path) -> Result<Vec<IndexRecord>> {
     for raw in index.chunks(RECORD_LEN as usize) {
         let record = IndexRecord {
             id: ObjectId::from_bytes(&raw[..32])?,
-            offset: u64::from_le_bytes(raw[32..40].try_into().expect("8 bytes")),
+            offset: u64::from_le_bytes(le_bytes(raw, 32)),
             kind: ObjectKind::from_u8(raw[40]).map_err(|e| corrupt(path, e.to_string()))?,
         };
         if record.offset < HEADER_LEN || record.offset + ENTRY_HEADER_LEN > index_offset {
@@ -326,8 +327,8 @@ fn read_entry_header(path: &Path, file: &mut File, offset: u64) -> Result<(Objec
     if header[1] != CODEC_RAW {
         return Err(corrupt(path, format!("unknown codec {}", header[1])));
     }
-    let len = u64::from_le_bytes(header[2..10].try_into().expect("8 bytes"));
-    let stored = u64::from_le_bytes(header[10..18].try_into().expect("8 bytes"));
+    let len = u64::from_le_bytes(le_bytes(&header, 2));
+    let stored = u64::from_le_bytes(le_bytes(&header, 10));
     if stored != len {
         return Err(corrupt(
             path,

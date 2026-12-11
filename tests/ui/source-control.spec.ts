@@ -398,13 +398,18 @@ test("an unmerged branch offers a confirmed force-delete escalation, not a silen
     fail: { deleteBranch: "Git: error: the branch 'feature' is not fully merged" },
   });
   await drawer(page);
-  page.once("dialog", (dialog) => void dialog.accept());
 
   await region.getByLabel("Delete feature").click();
-  // The classified refusal is shown only transiently -- confirm() fires
-  // synchronously right after it, and the force call's own success notice
-  // immediately supersedes it -- so the durable proof is the actual argv of
-  // both calls below, not a race-prone intermediate visibility check.
+  // ED-4.3: the escalation is the app's own dialog, which says what force-deleting costs.
+  // The branch is still reachable through the reflog, so this one is not `danger` and the
+  // confirm button is the one focus starts on.
+  const escalation = page.getByRole("dialog", { name: "Delete branch anyway" });
+  await expect(escalation).toContainText("commits not on any other branch");
+  await expect(escalation).toContainText("reflog");
+  await expect(escalation.getByRole("button", { name: "Delete Anyway" })).toBeFocused();
+  await escalation.getByRole("button", { name: "Delete Anyway" }).click();
+  // The durable proof is the actual argv of both calls below, not a race-prone intermediate
+  // visibility check -- the force call's own success notice supersedes the refusal's notice.
   await expect.poll(() => gitCalls(page, "deleteBranch")).toBe(2);
   const calls = await page.evaluate(() =>
     (
@@ -554,21 +559,20 @@ test("a continue that actually completes the merge resets the commit graph", asy
 test("an aborted merge clears the banner", async ({ page }) => {
   const region = await panel(page, { state: "merge", status: "UU conflict.ts\0" });
   const banner = region.getByRole("alert").filter({ hasText: "in progress" });
-  // GIT-12: Abort asks first, and declining it runs nothing.
-  const asked: string[] = [];
-  page.once("dialog", (dialog) => {
-    asked.push(dialog.message());
-    void dialog.dismiss();
-  });
+  // GIT-12: Abort asks first, and declining it runs nothing. ED-4.3: the app's own dialog
+  // asks, and it throws away resolved conflicts, so Escape has to be as safe as Cancel.
   await banner.getByRole("button", { name: "Abort" }).click();
-  await expect.poll(() => asked.length).toBe(1);
-  expect(asked[0]).toContain("Abort the merge?");
-  expect(asked[0]).toContain("1 file is still in conflict");
+  const abort = page.getByRole("dialog", { name: "Abort merge" });
+  await expect(abort).toContainText("Abort the merge?");
+  await expect(abort).toContainText("1 file is still in conflict");
+  await expect(abort.getByRole("button", { name: "Cancel" })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(abort).toHaveCount(0);
   expect(await gitCalls(page, "abort")).toBe(0);
   await expect(banner).toBeVisible();
 
-  page.once("dialog", (dialog) => void dialog.accept());
   await banner.getByRole("button", { name: "Abort" }).click();
+  await abort.getByRole("button", { name: "Abort Merge" }).click();
   await expect.poll(() => gitCalls(page, "abort")).toBe(1);
 
   await update(page, { state: "", status: "" });
@@ -609,12 +613,13 @@ test("skipping the last commit of a rebase completes it and resets the commit gr
   const before = await logCalls();
 
   const banner = region.getByRole("alert").filter({ hasText: "in progress" });
-  // GIT-12: Skip asks first; it drops the commit being applied.
-  page.once("dialog", (dialog) => {
-    expect(dialog.message()).toContain("Skip this commit?");
-    void dialog.accept();
-  });
+  // GIT-12: Skip asks first; it drops the commit being applied. ED-4.3: through the app's
+  // own dialog, which names the act in its button.
   await banner.getByRole("button", { name: "Skip" }).click();
+  const skip = page.getByRole("dialog", { name: "Skip this commit" });
+  await expect(skip).toContainText("Skip this commit?");
+  await expect(skip.getByRole("button", { name: "Cancel" })).toBeFocused();
+  await skip.getByRole("button", { name: "Skip Commit" }).click();
   await expect.poll(() => gitCalls(page, "skip")).toBe(1);
 
   await expect.poll(logCalls).toBeGreaterThan(before);
@@ -1136,25 +1141,35 @@ async function copiedPaths(page: Page) {
   return page.evaluate(() => (window as unknown as { __copies?: string[] }).__copies ?? []);
 }
 
-/** Accepts (or dismisses) the next confirm and records what it said. */
-function answerConfirm(page: Page, accept: boolean) {
-  const seen: string[] = [];
-  page.once("dialog", (dialog) => {
-    seen.push(dialog.message());
-    void (accept ? dialog.accept() : dialog.dismiss());
-  });
-  return seen;
+/**
+ * Answers the app's own confirmation dialog, which is what the discard paths ask through
+ * since ED-4.3, and returns what it asked -- so the question's wording stays under test.
+ *
+ * Unlike the `page.once("dialog", …)` it replaces, it is called after the click that opens
+ * the dialog rather than before it: nothing blocks the renderer any more, so there is a
+ * dialog on screen to read and answer.
+ */
+async function answerConfirm(page: Page, accept: boolean) {
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toBeVisible();
+  const said = (await dialog.textContent()) ?? "";
+  await (
+    accept
+      ? dialog.locator('button[type="submit"]')
+      : dialog.getByRole("button", { name: "Cancel" })
+  ).click();
+  return said;
 }
 
 test("Discard All restores every modified file, says so, and offers Undo", async ({ page }) => {
   const region = await panel(page, { status: " M a.ts\0 M b.ts\0" });
-  const said = answerConfirm(page, true);
   await region.getByRole("button", { name: "Discard All Changes" }).click();
+  const said = await answerConfirm(page, true);
 
   await expect(region.getByRole("status")).toContainText("Discarded changes in 2 files.");
-  expect(said[0]).toContain("2 tracked files");
-  expect(said[0]).toContain("Staged changes are kept");
-  expect(said[0]).not.toContain("will not be touched"); // nothing is being left out here
+  expect(said).toContain("2 tracked files");
+  expect(said).toContain("Staged changes are kept");
+  expect(said).not.toContain("will not be touched"); // nothing is being left out here
   expect((await discardedPaths(page)).sort()).toEqual(["a.ts", "b.ts"]);
   // And a copy of each was kept first, which is what Undo puts back.
   expect((await copiedPaths(page)).sort()).toEqual(["/work/a.ts", "/work/b.ts"]);
@@ -1170,16 +1185,16 @@ test("Discard All names what it will not touch, and leaves those files alone", a
   await expect(discard).toHaveAttribute("title", /2 tracked files\./);
   await expect(discard).toHaveAttribute("title", /Untracked, staged-only and conflicted/);
 
-  const said = answerConfirm(page, true);
   await discard.click();
+  const said = await answerConfirm(page, true);
 
   await expect(region.getByRole("status")).toContainText("3 other files were not touched.");
-  expect(said[0]).toContain("2 tracked files?");
-  expect(said[0]).toContain("3 other files (untracked, staged-only or in conflict)");
+  expect(said).toContain("2 tracked files?");
+  expect(said).toContain("3 other files (untracked, staged-only or in conflict)");
   expect((await discardedPaths(page)).sort()).toEqual(["a.ts", "gone.ts"]);
   // The deleted file has no bytes on disk to copy; the modified one does.
   expect(await copiedPaths(page)).toEqual(["/work/a.ts"]);
-  expect(said[0]).toContain("recovery copy of the files that are still on disk");
+  expect(said).toContain("recovery copy of the files that are still on disk");
 });
 
 test("Discard All is off, with the reason, when nothing is eligible", async ({ page }) => {
@@ -1194,12 +1209,16 @@ test("a deleted file's row offers Discard, and the question promises no recovery
   page,
 }) => {
   const region = await panel(page, { status: " D gone.ts\0" });
-  const said = answerConfirm(page, true);
   await region.getByRole("button", { name: "Discard /work/gone.ts" }).click();
+  // Putting a deleted file back throws nothing away, so this one is not `danger`: its own
+  // confirm button is the one focus starts on.
+  const restore = page.getByRole("dialog", { name: "Restore deleted file" });
+  await expect(restore.getByRole("button", { name: "Restore File" })).toBeFocused();
+  const said = await answerConfirm(page, true);
 
   await expect(region.getByRole("status")).toContainText("Restored the deleted file.");
-  expect(said[0]).toContain("gone.ts");
-  expect(said[0]).not.toContain("recovery copy");
+  expect(said).toContain("gone.ts");
+  expect(said).not.toContain("recovery copy");
   expect(await discardedPaths(page)).toEqual(["gone.ts"]);
   // Nothing was thrown away, so no copy was taken and no undo is offered for it.
   expect(await copiedPaths(page)).toEqual([]);
@@ -1214,8 +1233,18 @@ test("an untracked file's row offers no Discard, where a modified one does", asy
 
 test("declining the Discard All confirmation changes nothing", async ({ page }) => {
   const region = await panel(page, { status: " M a.ts\0 M b.ts\0" });
-  answerConfirm(page, false);
   await region.getByRole("button", { name: "Discard All Changes" }).click();
+  // ED-4.3: it throws bytes away, so focus starts on Cancel and a reflexive Enter is not a
+  // discard. Then Cancel is clicked, and nothing was discarded either way.
+  const all = page.getByRole("dialog", { name: "Discard all changes" });
+  await expect(all.getByRole("button", { name: "Cancel" })).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(all).toHaveCount(0);
+  expect(await discardedPaths(page)).toEqual([]);
+  // And Cancel, clicked, discards nothing either.
+  await region.getByRole("button", { name: "Discard All Changes" }).click();
+  await answerConfirm(page, false);
+  await expect(all).toHaveCount(0);
   expect(await discardedPaths(page)).toEqual([]);
   await expect(region.getByText("Undo last discard")).toHaveCount(0);
 });
@@ -1227,8 +1256,8 @@ test("a partly failed Discard All says how many files were restored, why the res
   await page.evaluate(() => {
     (window as unknown as { __failDiscard: string[] }).__failDiscard = ["/work/b.ts"];
   });
-  answerConfirm(page, true);
   await region.getByRole("button", { name: "Discard All Changes" }).click();
+  await answerConfirm(page, true);
 
   const status = region.getByRole("status");
   await expect(status).toContainText("Discarded 2 of 3 files.");
@@ -1246,8 +1275,8 @@ test("a Discard All where every file fails reports the failure and offers no Und
   await page.evaluate(() => {
     (window as unknown as { __failDiscard: string[] }).__failDiscard = ["/work/a.ts", "/work/b.ts"];
   });
-  answerConfirm(page, true);
   await region.getByRole("button", { name: "Discard All Changes" }).click();
+  await answerConfirm(page, true);
 
   await expect(region.getByRole("status")).toContainText("Discarded 0 of 2 files.");
   await expect(region.getByText("Undo last discard")).toHaveCount(0);
@@ -1711,13 +1740,16 @@ test("a leftover lock is offered for removal after an operation Git refused", as
   const remove = region.getByRole("button", { name: "Remove stale lock" });
   await expect(remove).toBeVisible();
 
-  // What it says before doing it: how old the file is, and what the risk is.
-  const said = answerConfirm(page, true);
+  // What it says before doing it: how old the file is, and what the risk is. ED-4.3: what it
+  // could corrupt belongs to another program, so the question opens on Cancel.
   await remove.click();
+  const lock = page.getByRole("dialog", { name: "Remove the leftover lock" });
+  await expect(lock.getByRole("button", { name: "Cancel" })).toBeFocused();
+  const said = await answerConfirm(page, true);
   await expect(status).toContainText("Try the operation again");
   await expect(remove).toHaveCount(0, { timeout: 10_000 });
-  expect(said[0]).toContain("7 minutes ago");
-  expect(said[0]).toContain("could corrupt");
+  expect(said).toContain("7 minutes ago");
+  expect(said).toContain("could corrupt");
 });
 
 test("a lock something is holding is explained instead of offered", async ({ page }) => {

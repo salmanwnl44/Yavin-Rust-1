@@ -1,6 +1,7 @@
 import { useMemo, useRef, useState } from "react";
 import { FileIcon } from "../ui/FileIcons";
 import { ArrowDownIcon, ArrowUpIcon, CloseIcon, DiffIcon, PlusIcon, UndoIcon } from "../ui/Icons";
+import type { DialogRequest } from "../ui/AppDialog";
 import { parseFileDiffs, unreadableDiffReason } from "../../services/git/diffHunks";
 import { diffWords, wordDiffCells, type WordSegment } from "../../services/git/wordDiff";
 
@@ -154,6 +155,7 @@ export function DiffEditor({
   onStageHunk,
   onUnstageHunk,
   onDiscardHunk,
+  onDialog,
 }: {
   document: DiffDocument;
   onClose: () => void;
@@ -162,6 +164,8 @@ export function DiffEditor({
   onStageHunk?: (hunkIndex: number) => void;
   onUnstageHunk?: (hunkIndex: number) => void;
   onDiscardHunk?: (hunkIndex: number) => void;
+  /** Asks before a hunk is discarded, through the app's own dialog (ED-4.3). */
+  onDialog: (request: DialogRequest) => void;
 }) {
   const [page, setPage] = useState(0);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
@@ -336,10 +340,18 @@ export function DiffEditor({
             )}
             {onDiscardHunk && (
               <button
-                onClick={() => {
-                  if (window.confirm("Discard this hunk? This cannot be undone."))
-                    onDiscardHunk(hunkIndex);
-                }}
+                // The app's own dialog, not the platform's (ED-4.3): the hunk's lines are
+                // thrown away with nothing kept aside, so it opens on Cancel.
+                onClick={() =>
+                  onDialog({
+                    title: "Discard hunk",
+                    message:
+                      "Discard this hunk? Its lines go back to what the index holds and cannot be got back.",
+                    confirmLabel: "Discard Hunk",
+                    danger: true,
+                    submit: () => onDiscardHunk(hunkIndex),
+                  })
+                }
                 title="Discard Hunk"
                 className="flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#141414] hover:bg-[#2a1414] text-zinc-300 hover:text-rose-300 transition-colors text-[10.5px] font-normal"
               >
