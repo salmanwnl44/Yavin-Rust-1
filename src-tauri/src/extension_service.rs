@@ -68,6 +68,7 @@ use ide_workspace::shared_store::DocumentLock;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -77,6 +78,15 @@ use tauri::{AppHandle, Manager, State};
 pub const INVENTORY: &str = "inventory.json";
 pub const STORE: &str = ".store";
 pub const STAGING: &str = ".staging";
+
+/// The file an operation's owner holds open, inside its staging folder, for as long as the
+/// operation runs (EXT-1.2).
+///
+/// Recovery takes this to decide whether an operation is some window's live work or the
+/// leftovers of a process that died. A lock rather than a recorded process id, because the OS
+/// releases it when the holder dies: there is no liveness to guess at, and no pid to be reused
+/// by something unrelated in the meantime.
+const OWNER_LOCK: &str = "owner.lock";
 /// The inventory as last written (written before it): what a damaged inventory is restored from.
 pub const LAST_GOOD: &str = "inventory.last-good.json";
 /// Where a rebuild keeps what it could not validate (`.unrecovered-<ms>`).
@@ -626,6 +636,36 @@ struct Inner {
     /// Operations of this process waiting for their window (staged, or committed), since when.
     /// An operation in neither set has no owner: a step of it failed (EXT-06).
     waiting: HashMap<String, Instant>,
+    /// The owner lock each operation of this process holds, kept open for the operation's life
+    /// (EXT-1.2). Another window's recovery asks the OS for these, and leaves alone what it
+    /// cannot have. Dropping a handle here is what makes an operation reclaimable.
+    owned: HashMap<String, File>,
+}
+
+/// Whether some window still holds `op`: its lock file is there, and cannot be taken.
+///
+/// No lock file means no live owner, which is also the answer for an operation begun by a Yavin
+/// from before this existed. An error that is not contention is read as held: recovery deletes
+/// another window's work, and an unclear answer is not a reason to do that -- the operation
+/// expires through `ABANDONED_AFTER` either way.
+fn held_by_a_live_owner(root: &Path, op: &str) -> bool {
+    let Ok(handle) = File::open(root.join(STAGING).join(op).join(OWNER_LOCK)) else {
+        return false;
+    };
+    match handle.try_lock() {
+        // Taken here and let go at the end of this scope: holding it means nobody else does.
+        Ok(()) => false,
+        Err(_) => true,
+    }
+}
+
+/// Lets go of an operation's owner lock, so the folder holding it can be removed.
+///
+/// On Windows an open file cannot be deleted, so the handle goes before the folder, every time.
+/// Which is the same moment the operation stops being this window's live work and becomes
+/// something another window's recovery may reclaim -- one fact, not two.
+fn release(inner: &mut Inner, op: &str) {
+    inner.owned.remove(op);
 }
 
 #[derive(Default)]
@@ -1328,6 +1368,13 @@ impl ExtensionService {
     fn recover(&self, paths: &Paths, inventory: &mut Inventory) {
         let root = &paths.root;
         for (op, operation) in std::mem::take(&mut inventory.operations) {
+            if held_by_a_live_owner(root, &op) {
+                // Another window is installing this now. Its record and its staging folder are
+                // its own: recovery is for what nobody holds, and taking them would fail the
+                // install of a window that is doing nothing wrong.
+                inventory.operations.insert(op, operation);
+                continue;
+            }
             let id = operation.id.clone();
             match operation.state {
                 OpState::Staging | OpState::Staged => {
@@ -1378,9 +1425,14 @@ impl ExtensionService {
             }
             let _ = fs::remove_dir(root.join(LEGACY_PREVIOUS));
         }
-        // Staging nothing owns any more.
+        // Staging nothing owns any more -- which is now asked of each entry rather than assumed
+        // of the whole folder. A window installing something has a folder in here, and before
+        // EXT-1.2 another window listing its extensions emptied it underneath them.
         if let Ok(entries) = fs::read_dir(root.join(STAGING)) {
             for entry in entries.flatten() {
+                if held_by_a_live_owner(root, &entry.file_name().to_string_lossy()) {
+                    continue;
+                }
                 let path = entry.path();
                 let _ = if path.is_dir() {
                     fs::remove_dir_all(&path)
@@ -1389,11 +1441,19 @@ impl ExtensionService {
                 };
             }
         }
-        // Store copies nothing references.
+        // Store copies nothing references. The operations left in the inventory at this point
+        // are the ones a live owner holds, and the copy such an operation may still roll back
+        // to is referenced by it -- so it is not unreferenced, whatever the extensions say.
         let referenced: HashSet<String> = inventory
             .extensions
             .values()
             .flat_map(|record| folders_of(Some(record)))
+            .chain(
+                inventory
+                    .operations
+                    .values()
+                    .flat_map(|operation| folders_of(operation.before.as_ref())),
+            )
             .collect();
         if let Ok(ids) = fs::read_dir(root.join(STORE)) {
             for id in ids.flatten() {
@@ -1523,6 +1583,7 @@ impl ExtensionService {
                     Ok(())
                 })?;
                 inner.waiting.remove(&op);
+                release(inner, &op);
                 let _ = fs::remove_dir_all(paths.root.join(STAGING).join(&op));
                 Ok(())
             }
@@ -1571,6 +1632,27 @@ impl ExtensionService {
             });
             let _ = fs::remove_dir_all(&folder);
             return Err(format!("InstallFailed: {e}"));
+        }
+        // Held from here until the operation ends, so another window's recovery can tell this
+        // apart from the leftovers of a process that died part way through.
+        match File::create(folder.join(OWNER_LOCK)).and_then(|handle| {
+            handle.lock()?;
+            Ok(handle)
+        }) {
+            Ok(handle) => {
+                inner.owned.insert(op.clone(), handle);
+            }
+            // The operation goes ahead without one. It is then indistinguishable from a dead
+            // owner's, so another window may reclaim it -- which is the old behaviour, and
+            // better than refusing an install because a lock file could not be made.
+            Err(error) => note(
+                inner.inventory.get_or_insert_with(Inventory::default),
+                Some(id),
+                format!(
+                    "The install of {id} {version} could not mark itself as running ({error}); \
+                     another window may clean it up if it takes too long."
+                ),
+            ),
         }
         inner.running.insert(op.clone());
         Ok((op, folder))
@@ -1717,6 +1799,7 @@ impl ExtensionService {
             }
             Ok(())
         });
+        release(&mut inner, op);
         let _ = fs::remove_dir_all(paths.root.join(STAGING).join(op));
     }
 
@@ -1926,6 +2009,9 @@ impl ExtensionService {
         }
         inner.waiting.insert(op.to_string(), Instant::now());
         self.crash("switched")?;
+        // The work is done and recorded; what is left of the operation is the window's to
+        // finish, and its staging folder and lock are no longer anyone's to hold.
+        release(&mut inner, op);
         let _ = fs::remove_dir_all(root.join(STAGING).join(op));
         Ok(Committed {
             folder: display(&target),
