@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 
+use crate::extension_service::ExtensionService;
 use crate::process_capability::ProcessCapability;
 use crate::{session, trust};
 
@@ -102,6 +103,7 @@ pub fn watch_the_shared_stores(app: &AppHandle) {
         ),
         ("trust", trust::written_elsewhere),
         ("grants", grants_written_elsewhere),
+        (EXTENSIONS, inventory_written_elsewhere),
     ] {
         let handle = app.clone();
         stores.watch(name, move || look(&handle));
@@ -118,6 +120,11 @@ fn grants_written_elsewhere(app: &AppHandle) -> bool {
     app.state::<ProcessCapability>().grants_written_elsewhere()
 }
 
+/// Reads the extension inventory again if another window has written it (EXT-1.3).
+fn inventory_written_elsewhere(app: &AppHandle) -> bool {
+    app.state::<ExtensionService>().written_elsewhere()
+}
+
 /// One look at every watched store now, telling the renderer about each that changed.
 ///
 /// The event rather than a payload of what changed: the renderer holds its own shape of this
@@ -126,12 +133,25 @@ fn grants_written_elsewhere(app: &AppHandle) -> bool {
 pub fn look_now(app: &AppHandle) {
     let stores = app.state::<Stores>();
     stores.tick(&|store| {
-        let _ = app.emit(CHANGED, Changed { store });
+        // The extension inventory is announced under its own name. The registry that listens
+        // for it (FEXT-3) listens for nothing else, and the shared-store event would have every
+        // window's registry deciding, for each name it was given, whether it was its business.
+        let _ = match store {
+            EXTENSIONS => app.emit(INVENTORY_CHANGED, Changed { store }),
+            _ => app.emit(CHANGED, Changed { store }),
+        };
     });
 }
 
 /// The event a window gets when another window has written a store it is showing.
 pub const CHANGED: &str = "shared-store-changed";
+
+/// The extension inventory, which is watched like the rest and announced on its own.
+const EXTENSIONS: &str = "extensions";
+
+/// The event a window gets when another window has installed, removed, enabled or disabled an
+/// extension (EXT-1.3).
+pub const INVENTORY_CHANGED: &str = "ext-inventory-changed";
 
 /// What the event carries: which store, and nothing else.
 #[derive(Clone, Serialize)]

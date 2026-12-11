@@ -4902,3 +4902,62 @@ fn the_generation_moves_for_a_write_and_not_for_a_change_that_writes_nothing() {
         "a change that writes nothing leaves it alone"
     );
 }
+
+// --- EXT-1.3: a change in one window reaches the others --------------------------------------
+
+/// A window that is only sitting there is told that another window changed something, and what
+/// it goes on to say about it is what is on disk.
+///
+/// Reading was already current after EXT-1.1 -- `lock` replaces the cached copy when the counter
+/// beside the inventory has moved -- but nothing prompts a window with nothing to do to read, so
+/// its registry went on showing whatever it was when it last had reason to ask. This is the
+/// prompt, and `authorize` is in the assertion because it is the decision that matters most:
+/// an extension disabled in one window must stop being authorised in the other.
+#[test]
+fn a_change_in_one_window_is_noticed_by_another_and_changes_what_it_allows() {
+    let fx = fixture("ext13-noticed");
+    let b = fx.service();
+    install(&fx, &b, "acme.hello", "1.0.0");
+    let copy = b.host_copy("acme.hello").unwrap();
+    assert!(
+        b.authorize(&copy, None).is_ok(),
+        "B allows it to begin with"
+    );
+    // B has read, so it has a cached copy, and nothing has happened since.
+    assert!(!b.written_elsewhere(), "nothing to notice yet");
+
+    let a = fx.service();
+    a.set_enabled("acme.hello", false).unwrap();
+
+    assert!(b.written_elsewhere(), "B is told that something changed");
+    // Asked again straight away, before anything else reads: told once, not on every tick for
+    // ever. This is the assertion the refresh is load-bearing for -- `authorize` below takes
+    // the lock itself, and taking the lock is what replaces a cached copy, so a read placed
+    // between these two lines would do the refresh and hide whether this did.
+    assert!(
+        !b.written_elsewhere(),
+        "and told once, not again every two seconds"
+    );
+    assert!(
+        b.authorize(&copy, None).is_err(),
+        "and it no longer allows what the other window disabled"
+    );
+}
+
+/// A window that has never read the inventory has nothing to be told, and does no work finding
+/// that out: no cached copy can be stale, and no registry is showing anything yet.
+#[test]
+fn a_window_that_has_not_read_the_inventory_is_told_nothing() {
+    let fx = fixture("ext13-untouched");
+    let a = fx.service();
+    install(&fx, &a, "acme.hello", "1.0.0");
+
+    let fresh = fx.service();
+    assert!(
+        !fresh.written_elsewhere(),
+        "it has read nothing, so there is nothing it is behind on"
+    );
+    // And when it does read, it reads what is there -- through the ordinary path, not this one.
+    assert_eq!(listed(&fresh), vec!["acme.hello".to_string()]);
+    assert!(!fresh.written_elsewhere(), "and it is current now");
+}

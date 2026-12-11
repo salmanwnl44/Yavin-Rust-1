@@ -1412,6 +1412,55 @@ impl ExtensionService {
         }
     }
 
+    /// Reads the inventory again if another window has written since this one last looked, and
+    /// says whether it took anything on (EXT-1.3).
+    ///
+    /// For the change supervisor's tick (`store_events`). Reading is already current -- `lock`
+    /// replaces the cached copy when the counter beside the inventory has moved (EXT-1.1) --
+    /// but nothing prompts a window that is only sitting there to read, so what its registry is
+    /// showing is whatever it was when it last had reason to ask. This is the prompt.
+    ///
+    /// A window that has not read the inventory yet does no work at all: it has nothing cached
+    /// to be stale and nothing to tell anyone. One that has pays an eight-byte read, and reads
+    /// the inventory only when that says to.
+    pub fn written_elsewhere(&self) -> bool {
+        let Ok(paths) = self.paths() else {
+            return false;
+        };
+        {
+            let Ok(inner) = self.inner.lock() else {
+                return false;
+            };
+            if inner.inventory.is_none() {
+                return false;
+            }
+            // `None` is "no idea" -- a write is in flight -- and waits for the next tick.
+            let Some(generation) = inventory_lock(paths).generation() else {
+                return false;
+            };
+            if inner.generation == Some(generation) {
+                return false;
+            }
+        }
+        if self.lock().is_err() {
+            return false;
+        }
+        self.forget_digests_of_folders_that_are_gone();
+        true
+    }
+
+    /// Drops memoised files digests for copies that are no longer on disk.
+    ///
+    /// The memo holds the fingerprint each digest was computed for, so a copy whose files change
+    /// is recomputed without help. What it cannot notice by itself is a copy that another window
+    /// uninstalled: that entry would sit there for the life of the process, keyed by a folder
+    /// nothing will ask about again.
+    fn forget_digests_of_folders_that_are_gone(&self) {
+        if let Ok(mut digests) = self.digests.lock() {
+            digests.retain(|folder, _| folder.exists());
+        }
+    }
+
     /// Applies `change` to the inventory **as it is on disk**, and makes it durable; the
     /// inventory in memory changes only when the write succeeded.
     ///
