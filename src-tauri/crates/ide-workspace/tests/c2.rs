@@ -10,6 +10,9 @@
 //! register a profile, so this file compiles to nothing.
 #![cfg(all(windows, feature = "c2-test-profiles"))]
 
+mod common;
+
+use common::Scratch;
 use ide_workspace::broker::{sha256_hex, ProgramId};
 use ide_workspace::c2::{
     C2Authority, C2Denial, C2Profile, LaunchIdentity, RunningServer, ServerRequest, ServerResponse,
@@ -25,6 +28,7 @@ use std::time::{Duration, Instant};
 const MIB: u64 = 1 << 20;
 
 fn unique(label: &str) -> PathBuf {
+    // Not a `Scratch`: the caller decides what the path is for, and guards what it creates.
     static NEXT: AtomicU64 = AtomicU64::new(0);
     std::env::temp_dir().join(format!(
         "yavin-c2-{label}-{}-{}",
@@ -34,25 +38,28 @@ fn unique(label: &str) -> PathBuf {
 }
 
 /// A disposable workspace with a readable file and a secret, for the server to read.
-fn workspace(label: &str) -> PathBuf {
+fn workspace(label: &str) -> Scratch {
     let dir = unique(label);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("readable.txt"), "workspace contents").unwrap();
     std::fs::write(dir.join(".env"), "SECRET=hunter2").unwrap();
-    dir
+    Scratch::new(dir)
 }
 
-fn grants_file() -> PathBuf {
+/// The folder (which the caller holds) and the file in it (which an authority owns).
+fn grants_file() -> (Scratch, PathBuf) {
     let dir = unique("grants");
     std::fs::create_dir_all(&dir).unwrap();
-    dir.join("grants.json")
+    let file = dir.join("grants.json");
+    (Scratch::new(dir), file)
 }
 
-fn journal_file() -> PathBuf {
+fn journal_file() -> (Scratch, PathBuf) {
     let dir = unique("journal");
     std::fs::create_dir_all(&dir).unwrap();
-    dir.join("acl-journal.json")
+    let file = dir.join("acl-journal.json");
+    (Scratch::new(dir), file)
 }
 
 /// The test C2 profile: this very test binary, re-invoked as the `c2_probe` ignored test.
@@ -90,9 +97,32 @@ fn identity() -> LaunchIdentity {
     }
 }
 
+/// An authority and the two folders its state lives in: the folders go away when the test ends,
+/// so the authority is held together with them rather than on its own.
+struct Authority {
+    authority: C2Authority,
+    _folders: [Scratch; 2],
+}
+
+impl std::ops::Deref for Authority {
+    type Target = C2Authority;
+    fn deref(&self) -> &C2Authority {
+        &self.authority
+    }
+}
+
 /// An authority with the test profile registered.
-fn authority() -> C2Authority {
-    C2Authority::with_profiles(grants_file(), journal_file(), vec![test_profile()])
+fn authority() -> Authority {
+    with_profiles(vec![test_profile()])
+}
+
+fn with_profiles(profiles: Vec<C2Profile>) -> Authority {
+    let (grants, grants_file) = grants_file();
+    let (journal, journal_file) = journal_file();
+    Authority {
+        authority: C2Authority::with_profiles(grants_file, journal_file, profiles),
+        _folders: [grants, journal],
+    }
 }
 
 /// The test C2 server profile: this binary re-invoked as the framed `c2_server_probe`.
@@ -120,8 +150,8 @@ fn server_profile() -> C2Profile {
     }
 }
 
-fn server_authority() -> C2Authority {
-    C2Authority::with_profiles(grants_file(), journal_file(), vec![server_profile()])
+fn server_authority() -> Authority {
+    with_profiles(vec![server_profile()])
 }
 
 /// A scripted approver that answers a fixed yes/no.
@@ -195,7 +225,9 @@ fn wait_until(mut f: impl FnMut() -> bool) -> bool {
 /// the production-exclusion guarantee.
 #[test]
 fn production_registers_no_profiles_and_launches_nothing() {
-    let prod = C2Authority::new(grants_file(), journal_file());
+    let (_grants, grants_file) = grants_file();
+    let (_journal, journal_file) = journal_file();
+    let prod = C2Authority::new(grants_file, journal_file);
     assert!(
         prod.profiles().is_empty(),
         "production ships no C2 profiles"
@@ -276,7 +308,7 @@ fn consent_for_one_profile_does_not_authorize_another() {
     let mut other = test_profile();
     other.id = "other-server";
     profiles.push(other);
-    let auth = C2Authority::with_profiles(grants_file(), journal_file(), profiles);
+    let auth = with_profiles(profiles);
     consent(&auth, &identity(), &ws);
     // Consent was for "test-server"; "other-server" has none.
     assert_eq!(
@@ -422,7 +454,7 @@ fn a_program_whose_bytes_do_not_match_the_pinned_hash_is_refused() {
         memory_bytes: 256 * MIB,
         cpu_rate: cpu_rate_for(1, 4),
     };
-    let auth = C2Authority::with_profiles(grants_file(), journal_file(), vec![wrong]);
+    let auth = with_profiles(vec![wrong]);
     let ws = workspace("badhash");
     consent(&auth, &identity(), &ws);
     assert_eq!(

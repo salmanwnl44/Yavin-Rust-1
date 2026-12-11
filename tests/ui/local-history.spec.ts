@@ -458,9 +458,13 @@ test("long histories page in and render only the rows in view", async ({ page })
   // test out about one run in six on a loaded machine, which is not something to retry away
   // (REL-8.2). Asked for by scrolling, the cursor is the one the first page ended at.
   await list.evaluate((el) => (el.scrollTop = el.scrollHeight));
-  await expect.poll(async () => (await calls(page, "localgit_history")).length).toBeGreaterThan(1);
-  const second = (await calls(page, "localgit_history")).find((args) => args.cursor);
-  expect(second?.cursor).toBe((100).toString(16).padStart(64, "0"));
+  // Waiting for the paged call itself, not for a second call of any kind. A count reaches two as
+  // soon as anything else asks for the history again, and the page's own call may not have been
+  // made yet: the assertion then read `undefined` from a list of cursorless calls. It is the
+  // cursor that is being waited for, so the cursor is what the poll asks about.
+  await expect
+    .poll(async () => (await calls(page, "localgit_history")).find((args) => args.cursor)?.cursor)
+    .toBe((100).toString(16).padStart(64, "0"));
   // Scrolled to the end again, the rows there are rendered -- still not all of them.
   await list.evaluate((el) => (el.scrollTop = el.scrollHeight));
   await expect

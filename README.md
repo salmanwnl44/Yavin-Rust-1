@@ -75,6 +75,11 @@ npm run typecheck              # tsc --noEmit
 npm run format:check           # Prettier
 ```
 
+A test's temporary folder is removed when the test ends, however it ends: the folder belongs to
+a guard, so a failure or a panic does not leave it behind. To keep a run's folders for
+inspection instead, set `YAVIN_KEEP_TEST_DIRS` to anything but `0` or the empty string — each
+kept path is printed as it is left in place.
+
 ---
 
 ## Architecture principles

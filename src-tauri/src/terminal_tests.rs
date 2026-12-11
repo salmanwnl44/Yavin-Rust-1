@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_scratch::Scratch;
 use ide_terminal_protocol::{
     ShellSignal, TerminalDetached, TerminalErrorEvent, TerminalExit, TerminalMessage,
     TerminalOutputChunk, TerminalProfile, TerminalShellEvent, FIRST_SEQUENCE,
@@ -1066,6 +1067,7 @@ fn detection_finds_a_usable_shell_and_never_repeats_one() {
 fn a_terminal_starts_in_a_real_folder_or_says_why_not() {
     let dir = std::env::temp_dir().join(format!("yavin-cwd-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
+    let dir = Scratch::new(dir);
     let fallback = std::env::current_dir().unwrap();
 
     // No request: the caller's fallback is used untouched.
@@ -1075,7 +1077,7 @@ fn a_terminal_starts_in_a_real_folder_or_says_why_not() {
     // A real folder is accepted as given, not canonicalised. (What happens to a folder
     // that arrives in extended-length form is `a_shell_starts_in_the_workspace_root_...`.)
     let resolved = resolve_cwd(Some(&dir.to_string_lossy()), fallback.clone()).unwrap();
-    assert_eq!(resolved, dir);
+    assert_eq!(resolved, dir.to_path_buf());
 
     // A file, and a folder that is not there, each fail by name rather than deep inside
     // the spawn with a message that identifies nothing.
@@ -1095,6 +1097,7 @@ fn a_terminal_starts_in_a_real_folder_or_says_why_not() {
 fn a_shell_starts_in_the_workspace_root_rather_than_its_extended_length_form() {
     let dir = std::env::temp_dir().join(format!("yavin-cwd-root-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
+    let dir = Scratch::new(dir);
     // The workspace root, as `terminal_open` falls back to it: canonical, and so in the
     // extended-length form.
     let root = dir.canonicalize().unwrap();
@@ -1203,6 +1206,7 @@ fn a_real_shell_streaming_megabytes_stays_ordered_bounded_and_responsive() {
     let terminals = Terminals::default();
     let recorder = start(&terminals, "t-big", 1);
     let file = env::temp_dir().join(format!("yavin-terminal-big-{}.txt", std::process::id()));
+    let file = Scratch::new(file);
     let line = "0123456789abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ\r\n";
     std::fs::write(&file, line.repeat(4 * 1024 * 1024 / line.len())).unwrap();
     let command = if cfg!(windows) {
@@ -1520,6 +1524,7 @@ fn launch_arguments_keep_their_boundaries_and_put_the_login_flag_first() {
 #[test]
 fn a_profile_starts_its_shell_with_its_arguments_environment_and_relative_folder() {
     let root = env::temp_dir().join(format!("yavin-profile-root-{}", std::process::id()));
+    let root = Scratch::new(root);
     let sub = root.join("sub dir");
     std::fs::create_dir_all(&sub).unwrap();
     let cmd = available_shells()
@@ -1543,7 +1548,7 @@ fn a_profile_starts_its_shell_with_its_arguments_environment_and_relative_folder
         login: false,
     });
     let launch = Launch {
-        root: root.clone(),
+        root: root.to_path_buf(),
         ..launch()
     };
     let recorder = open_recorded_with(&terminals, request, launch).unwrap();
@@ -1703,6 +1708,7 @@ fn a_real_shell_reports_its_folder_and_command_boundaries() {
     );
     let folder = env::temp_dir().join(format!("yavin osc {}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
+    let folder = Scratch::new(folder);
     let posix = {
         let text = folder.to_string_lossy().replace(char::from(92), "/");
         match text.split_once(':') {
@@ -2111,6 +2117,7 @@ fn capture_real_task_tool_output() {
         .to_string();
     let work = env::temp_dir().join(format!("yavin-pty-capture-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&work);
+    let work = Scratch::new(work);
 
     // A TypeScript project with one error on a line wider than 80 columns.
     let ts = work.join("ts");

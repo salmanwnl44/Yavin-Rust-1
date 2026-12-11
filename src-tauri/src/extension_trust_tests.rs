@@ -154,11 +154,11 @@ fn a_record_binds_every_fact_its_key_and_its_format() {
 }
 
 #[cfg(windows)]
-fn scratch(name: &str) -> std::path::PathBuf {
+fn scratch(name: &str) -> crate::test_scratch::Scratch {
     let dir = std::env::temp_dir().join(format!("yavin-trust-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    dir
+    crate::test_scratch::Scratch::new(dir)
 }
 
 /// The key is made once, kept DPAPI-protected (no key bytes in the file), and is the same key

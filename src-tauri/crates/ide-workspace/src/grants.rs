@@ -761,47 +761,24 @@ impl Approver for DialogApprover {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_scratch::Scratch;
     use std::path::Path;
     use std::sync::atomic::AtomicU64;
 
     /// A folder for one test with a grants file in it, which goes away again when the test
-    /// ends however it ends.
+    /// ends however it ends (REL-5.6: see [`crate::test_scratch`], which owns the folder and
+    /// clears the read-only attribute a test may have set).
     ///
-    /// A test that tidies up on its last line tidies up only when it passes, and a suite that
-    /// leaves a folder behind for every failure eventually fills the disk it runs on.
-    struct Scratch {
-        folder: PathBuf,
+    /// It dereferences to the *file*, because that is what the tests hand to an authority.
+    struct GrantsFile {
+        _folder: Scratch,
         file: PathBuf,
     }
 
-    impl std::ops::Deref for Scratch {
+    impl std::ops::Deref for GrantsFile {
         type Target = Path;
         fn deref(&self) -> &Path {
             &self.file
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            // A test may have made a file read-only to make a write fail, and Windows will not
-            // remove one of those: clear it first, because a folder left behind is left behind
-            // however the test ended.
-            if let Ok(entries) = std::fs::read_dir(&self.folder) {
-                for entry in entries.flatten() {
-                    if let Ok(metadata) = entry.metadata() {
-                        let mut mode = metadata.permissions();
-                        if mode.readonly() {
-                            // Windows is the only platform here, and clearing the read-only
-                            // attribute is the whole point: this is a scratch file in the
-                            // temporary folder, about to be removed.
-                            #[allow(clippy::permissions_set_readonly_false)]
-                            mode.set_readonly(false);
-                            let _ = std::fs::set_permissions(entry.path(), mode);
-                        }
-                    }
-                }
-            }
-            let _ = std::fs::remove_dir_all(&self.folder);
         }
     }
 
@@ -813,7 +790,7 @@ mod tests {
         std::fs::set_permissions(file, mode).unwrap();
     }
 
-    fn temp(label: &str) -> Scratch {
+    fn temp(label: &str) -> GrantsFile {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let folder = std::env::temp_dir().join(format!(
             "yavin-grants-{label}-{}-{}",
@@ -823,7 +800,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
         let file = folder.join("grants.json");
-        Scratch { folder, file }
+        GrantsFile {
+            _folder: Scratch::new(folder),
+            file,
+        }
     }
 
     /// Keeps asking while the answer is that another window was saving and nothing was changed.
@@ -1510,6 +1490,7 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::write(&blocker, b"not a directory").unwrap();
+        let blocker = Scratch::new(blocker);
         let file = blocker.join("grants.json");
         let a = GrantAuthority::new(file.to_path_buf());
         assert!(

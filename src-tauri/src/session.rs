@@ -422,13 +422,14 @@ pub fn forget_workspace(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_scratch::Scratch;
     use std::fs;
 
-    fn temp(name: &str) -> PathBuf {
+    fn temp(name: &str) -> Scratch {
         let dir = std::env::temp_dir().join(format!("yavin-session-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        dir
+        Scratch::new(dir)
     }
 
     fn store_at(dir: &Path) -> Store {

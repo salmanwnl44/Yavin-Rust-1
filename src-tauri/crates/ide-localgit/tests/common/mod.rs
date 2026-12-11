@@ -1,14 +1,20 @@
 #![allow(dead_code)]
 
+// REL-5.6: the guard that removes a test's folder however the test ends. One definition for
+// this crate's tests, which all go through this module.
+pub mod scratch;
+
 use ide_localgit::*;
+pub use scratch::Scratch;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// A fresh directory for one test, canonicalised (the temp dir can be an 8.3 short name on CI).
-pub fn temp(label: &str) -> PathBuf {
+/// A fresh directory for one test, canonicalised (the temp dir can be an 8.3 short name on CI),
+/// which goes away again when the test ends however it ends.
+pub fn temp(label: &str) -> Scratch {
     let dir = std::env::temp_dir().canonicalize().unwrap().join(format!(
         "yavin-localgit-{label}-{}-{}",
         std::process::id(),
@@ -16,7 +22,7 @@ pub fn temp(label: &str) -> PathBuf {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    dir
+    Scratch::new(dir)
 }
 
 /// A store base directory and a workspace folder (which Local Git never writes into).
@@ -24,6 +30,10 @@ pub struct Fixture {
     pub base: PathBuf,
     pub project: PathBuf,
     pub spec: WorkspaceSpec,
+    /// The folder `base` and `project` are inside. The fixture holds it because they are its
+    /// children: before REL-5.6 the root path was dropped here and nothing could ever remove
+    /// it, which is where most of the 3,417 `yavin-localgit-*` folders came from.
+    _root: Scratch,
 }
 
 impl Fixture {
@@ -37,6 +47,7 @@ impl Fixture {
             base,
             project,
             spec,
+            _root: root,
         }
     }
 
