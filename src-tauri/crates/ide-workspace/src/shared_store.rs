@@ -446,6 +446,7 @@ impl<T: Default> SharedStore<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_scratch::Scratch;
     use std::process::{Child, Command, Stdio};
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -487,26 +488,6 @@ mod tests {
         }
     }
 
-    /// A folder for one test, which goes away again even when the test fails.
-    ///
-    /// A test that tidies up on its last line tidies up only when it passes, and a suite that
-    /// leaves a folder behind for every failure eventually fills the disk it is running on --
-    /// which these tests, writing as much as they do, are well placed to do first.
-    struct Scratch(PathBuf);
-
-    impl std::ops::Deref for Scratch {
-        type Target = Path;
-        fn deref(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
     fn temp(label: &str) -> Scratch {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().canonicalize().unwrap().join(format!(
@@ -516,7 +497,7 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        Scratch(dir)
+        Scratch::new(dir)
     }
 
     /// A store over `<dir>/state.json`, standing in for one window.

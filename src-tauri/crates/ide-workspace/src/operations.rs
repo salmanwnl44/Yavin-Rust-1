@@ -606,8 +606,8 @@ fn git_dirty(root: &str, relative: &[String]) -> Option<HashSet<String>> {
 mod tests {
     use super::*;
     use crate::file_tree::clean_path_str;
+    use crate::test_scratch::Scratch;
     use std::fs;
-    use std::path::PathBuf;
 
     /// Several chunks of a file, to be read as more than one.
     fn long_body() -> Vec<u8> {
@@ -686,7 +686,7 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    fn temp(label: &str) -> PathBuf {
+    fn temp(label: &str) -> Scratch {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().canonicalize().unwrap().join(format!(
             "yavin-operations-{label}-{}-{}",
@@ -695,7 +695,7 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        dir
+        Scratch::new(dir)
     }
 
     fn clean(path: &Path) -> String {
@@ -1182,7 +1182,7 @@ mod tests {
         assert!(status.status.success(), "git {args:?}: {status:?}");
     }
 
-    fn repository(label: &str) -> PathBuf {
+    fn repository(label: &str) -> Scratch {
         let dir = temp(label);
         git(&dir, &["init", "-q", "-b", "main"]);
         git(&dir, &["config", "user.email", "t@example.com"]);

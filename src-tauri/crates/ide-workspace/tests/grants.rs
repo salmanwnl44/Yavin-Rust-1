@@ -4,6 +4,9 @@
 //! and is really killed by the revocation.
 #![cfg(windows)]
 
+mod common;
+
+use common::Scratch;
 use ide_workspace::broker::{
     self, C1Broker, C1Code, C1Error, C1Output, C1Profile, ProgramId, Slot, SlotValue,
 };
@@ -24,7 +27,9 @@ impl Approver for Yes {
     }
 }
 
-fn grants_file() -> PathBuf {
+/// The folder (which the caller holds, so that it goes away when the test ends) and the grants
+/// file in it (which the authority under test owns).
+fn grants_file() -> (Scratch, PathBuf) {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(
         "yavin-grants-live-{}-{}",
@@ -33,7 +38,8 @@ fn grants_file() -> PathBuf {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    dir.join("grants.json")
+    let file = dir.join("grants.json");
+    (Scratch::new(dir), file)
 }
 
 fn program() -> (PathBuf, String) {
@@ -211,7 +217,8 @@ fn grant_with_canonical_path(a: &GrantAuthority) {
 #[test]
 fn a_granted_filter_runs() {
     let _one_at_a_time = one_filter_at_a_time();
-    let a = GrantAuthority::new(grants_file());
+    let (_folder, file) = grants_file();
+    let a = GrantAuthority::new(file);
     grant_with_canonical_path(&a);
     let out = a
         .run_c1(
@@ -228,7 +235,8 @@ fn a_granted_filter_runs() {
 /// Without a grant the launch never reaches the broker.
 #[test]
 fn an_ungranted_filter_is_denied() {
-    let a = GrantAuthority::new(grants_file());
+    let (_folder, file) = grants_file();
+    let a = GrantAuthority::new(file);
     let e = a
         .run_c1(
             &broker(),
@@ -245,7 +253,8 @@ fn an_ungranted_filter_is_denied() {
 #[test]
 fn revocation_ends_a_running_filter() {
     let _one_at_a_time = one_filter_at_a_time();
-    let a = Arc::new(GrantAuthority::new(grants_file()));
+    let (_folder, file) = grants_file();
+    let a = Arc::new(GrantAuthority::new(file));
     grant_with_canonical_path(&a);
     let grant_id = a.grants().unwrap()[0].grant_id;
 
@@ -287,7 +296,8 @@ fn an_extension_cannot_exceed_its_per_extension_cap() {
     use ide_workspace::grants::MAX_PER_EXTENSION;
     let _one_at_a_time = one_filter_at_a_time();
     assert_eq!(MAX_PER_EXTENSION, 2);
-    let a = Arc::new(GrantAuthority::new(grants_file()));
+    let (_folder, file) = grants_file();
+    let a = Arc::new(GrantAuthority::new(file));
     grant_with_canonical_path(&a);
     // The broker's own deadline, which is what a filter gets in production. The three seconds
     // this used to set were meant to end the blocking pair, but every launch shares a broker's

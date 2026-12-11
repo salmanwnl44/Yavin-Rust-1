@@ -780,14 +780,15 @@ pub fn version_ok(version: &str) -> Result<(), String> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    pub use crate::test_scratch::Scratch;
     use std::path::PathBuf;
     use zip::write::SimpleFileOptions;
 
-    pub fn temp(name: &str) -> PathBuf {
+    pub fn temp(name: &str) -> Scratch {
         let dir = std::env::temp_dir().join(format!("yavin-pkg-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        dir
+        Scratch::new(dir)
     }
 
     pub const MANIFEST: &str = r#"{"publisher":"acme","name":"hello","version":"1.0.0","engines":{"yavin":"^2.0.0"},"main":"extension.js"}"#;

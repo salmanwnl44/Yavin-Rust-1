@@ -1903,6 +1903,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("yavin-verify-read-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_scratch::Scratch::new(dir);
         std::fs::write(dir.join("extension.js"), "installed").unwrap();
         let installed = crate::extension_package::tree_digest(&dir).unwrap();
 
@@ -2075,10 +2076,14 @@ mod tests {
     }
 
     /// A development extension folder in a scratch root, and the authority over it.
-    fn scratch_authority(name: &str, manifest: &str) -> (PathBuf, Arc<ServiceAuthority>) {
+    fn scratch_authority(
+        name: &str,
+        manifest: &str,
+    ) -> (crate::test_scratch::Scratch, Arc<ServiceAuthority>) {
         let dir =
             std::env::temp_dir().join(format!("yavin-ext07-shared-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::test_scratch::Scratch::new(dir);
         let folder = dir.join("samples").join("acme.probe");
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::create_dir_all(dir.join("extensions")).unwrap();
@@ -2543,7 +2548,7 @@ mod tests {
 
     // --- EXT-16: revocation and requests in flight ------------------------------------------
 
-    fn probe_loaded(name: &str) -> (PathBuf, Arc<ServiceAuthority>, Shared) {
+    fn probe_loaded(name: &str) -> (crate::test_scratch::Scratch, Arc<ServiceAuthority>, Shared) {
         let (dir, authority) = scratch_authority(name, PROBE_MANIFEST);
         let shared = Shared::new(authority.clone());
         let load = json!({"type": "load", "extensionId": "acme.probe", "workspaceId": "w", "hostGeneration": 1}).to_string();

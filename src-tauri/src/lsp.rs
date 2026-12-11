@@ -792,6 +792,7 @@ mod tests {
 #[cfg(test)]
 mod project_server_tests {
     use super::*;
+    use crate::test_scratch::Scratch;
 
     const SPEC: ServerSpec = ServerSpec {
         id: "probe",
@@ -818,6 +819,7 @@ mod project_server_tests {
     fn a_launchers_identity_is_the_package_it_launches() {
         let root = std::env::temp_dir().join(format!("yavin-identity-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
+        let root = Scratch::new(root);
         let modules = root.join("node_modules");
         let package = modules.join("probe-server");
         std::fs::create_dir_all(package.join("lib")).unwrap();
@@ -877,6 +879,7 @@ mod project_server_tests {
     fn a_hoisted_copy_is_the_project_code_too() {
         let root = std::env::temp_dir().join(format!("yavin-hoist-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
+        let root = Scratch::new(root);
         let inner = root.join("packages").join("app");
         std::fs::create_dir_all(&inner).unwrap();
         let hoisted = root.join("node_modules").join("probe").join("lib");
@@ -922,9 +925,10 @@ mod project_server_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    fn workspace(name: &str) -> (PathBuf, PathBuf) {
+    fn workspace(name: &str) -> (Scratch, PathBuf) {
         let root = std::env::temp_dir().join(format!("yavin-e01-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
+        let root = Scratch::new(root);
         let bin = root.join("node_modules").join(".bin");
         std::fs::create_dir_all(&bin).unwrap();
         let program = bin.join("yavin-e01-probe-server.cmd");
@@ -950,13 +954,14 @@ mod project_server_tests {
         let (root, _) = workspace("installed");
         let elsewhere = std::env::temp_dir().join("yavin-e01-elsewhere.exe");
         std::fs::write(&elsewhere, "").unwrap();
-        let chosen = chosen_program(&[], &SPEC, &root, &root, elsewhere.clone(), None).unwrap();
+        let elsewhere = Scratch::new(elsewhere);
+        let chosen =
+            chosen_program(&[], &SPEC, &root, &root, elsewhere.to_path_buf(), None).unwrap();
         assert_eq!(
-            chosen, elsewhere,
+            chosen,
+            elsewhere.to_path_buf(),
             "nothing to choose for a program outside the project"
         );
-        let _ = std::fs::remove_file(elsewhere);
-        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -1013,6 +1018,7 @@ mod project_server_tests {
     fn a_server_that_loads_a_workspace_file_needs_a_choice_keyed_to_that_file() {
         let root = std::env::temp_dir().join(format!("yavin-e03-ts-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
+        let root = Scratch::new(root);
         let lib = root.join("node_modules").join("probe").join("lib");
         std::fs::create_dir_all(&lib).unwrap();
         let tsserver = lib.join("server.js");
@@ -1021,6 +1027,7 @@ mod project_server_tests {
         // name the spec resolves, so the "installed" choice can re-resolve it.
         let elsewhere = std::env::temp_dir().join(format!("yavin-e03-bin-{}", std::process::id()));
         std::fs::create_dir_all(&elsewhere).unwrap();
+        let elsewhere = Scratch::new(elsewhere);
         let name = if cfg!(windows) {
             "yavin-e01-probe-server.cmd"
         } else {
@@ -1173,6 +1180,7 @@ mod project_server_tests {
     fn an_installed_path_inside_the_workspace_is_still_the_projects() {
         let root = std::env::temp_dir().join(format!("yavin-e03-pathin-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
+        let root = Scratch::new(root);
         let tools = root.join("tools");
         std::fs::create_dir_all(&tools).unwrap();
         let name = if cfg!(windows) {
@@ -1208,6 +1216,7 @@ mod project_server_tests {
     fn a_program_selected_inside_the_workspace_is_the_projects_by_location() {
         let root = std::env::temp_dir().join(format!("yavin-e03-loc-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
+        let root = Scratch::new(root);
         let bin = root.join("node_modules").join(".bin");
         std::fs::create_dir_all(&bin).unwrap();
         let selected = bin.join("srv.cmd");

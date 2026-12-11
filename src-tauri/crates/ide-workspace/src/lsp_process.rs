@@ -645,14 +645,15 @@ pub fn resolve_program(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_scratch::Scratch;
     use std::io::{BufRead, BufReader};
     use std::sync::mpsc;
 
-    fn temp(name: &str) -> PathBuf {
+    fn temp(name: &str) -> Scratch {
         let dir = std::env::temp_dir().join(format!("yavin-lsp-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        dir
+        Scratch::new(dir)
     }
 
     /// WS-1: the kill happens once, and the wait always ends.

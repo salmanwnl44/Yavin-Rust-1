@@ -7,6 +7,7 @@
 //! `cargo build -p ide-plugin-host`).
 
 use super::*;
+use crate::test_scratch::Scratch;
 use serde_json::json;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -106,15 +107,6 @@ struct Yavin {
     _scratch: Scratch,
     /// Held for as long as this test has hosts of its own; see [`ONE_HOST_TEST`].
     _one_test_at_a_time: std::sync::MutexGuard<'static, ()>,
-}
-
-/// A temporary extension root, removed afterwards.
-struct Scratch(PathBuf);
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
 }
 
 impl Drop for Yavin {
@@ -218,7 +210,9 @@ impl Yavin {
             sink: Arc::new(Channel(Mutex::new(sender))),
             authority: ServiceAuthority::with(extensions.clone(), process, c2),
             extensions,
-            _scratch: Scratch(scratch),
+            // The guard's own constructor (#532), and the lock that keeps one host test at a
+            // time (#530): both are held for this `Yavin`'s whole life.
+            _scratch: Scratch::new(scratch),
             _one_test_at_a_time: one_test_at_a_time,
         }
     }
@@ -2308,7 +2302,7 @@ fn secrets_are_kept_natively_and_never_reach_the_window() {
     // Clean the real store of this test's namespace.
     let store = crate::extension_secrets::SecretStore::new(
         crate::extension_secrets::platform(),
-        &yavin._scratch.0,
+        &yavin._scratch,
     );
     let _ = store.forget_extension("acme.keeper");
     let _ = store.forget_extension("acme.other");
@@ -2338,6 +2332,7 @@ fn a_filter_request_is_gated_by_the_process_capability_natively() {
     // An empty-profile capability: the path and its gates run, but nothing is ever spawned.
     let grants = std::env::temp_dir().join(format!("yavin-e4-rt-{}.json", std::process::id()));
     let _ = std::fs::remove_file(&grants);
+    let _guard = Scratch::new(grants.clone());
     let capability = Arc::new(crate::process_capability::ProcessCapability::new(grants));
     let yavin = Yavin::with_process(
         "ext33-e4-filter",
@@ -2422,6 +2417,7 @@ fn a_server_request_is_gated_by_the_process_capability_and_c2_authority() {
     let rogue = format!("var EXT = \"acme.rogue\";\n{SERVER_CALL}");
     let dir = std::env::temp_dir().join(format!("yavin-e5-rt-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
+    let dir = Scratch::new(dir);
     let grants = dir.join("c2-grants.json");
     let journal = dir.join("c2-journal.json");
     let _ = std::fs::remove_file(&grants);
@@ -2620,7 +2616,7 @@ fn a_secret_store_failure_is_recorded_without_the_secret() {
     );
     let report = crate::extension_diagnostics::render_report(&seen, "test");
     assert!(!report.contains(value));
-    let files = std::fs::read_dir(yavin._scratch.0.join("extensions").join(".diagnostics"))
+    let files = std::fs::read_dir(yavin._scratch.join("extensions").join(".diagnostics"))
         .into_iter()
         .flatten()
         .flatten()

@@ -701,6 +701,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_scratch::Scratch;
     use notify::event::{CreateKind, Flag, RemoveKind};
     use std::fs;
     use std::path::PathBuf;
@@ -1059,7 +1060,7 @@ mod tests {
         assert!(matches!(failed.as_slice(), [Raw::Failure(message)] if message.contains("gone")));
     }
 
-    fn temp(label: &str) -> PathBuf {
+    fn temp(label: &str) -> Scratch {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -1069,7 +1070,7 @@ mod tests {
             .unwrap()
             .join(format!("yavin-events-{label}-{nanos}"));
         fs::create_dir_all(&dir).unwrap();
-        dir
+        Scratch::new(dir)
     }
 
     // --- the real watcher --------------------------------------------------------------------
