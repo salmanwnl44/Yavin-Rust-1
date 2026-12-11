@@ -4902,3 +4902,104 @@ fn the_generation_moves_for_a_write_and_not_for_a_change_that_writes_nothing() {
         "a change that writes nothing leaves it alone"
     );
 }
+
+// --- EXT-1.2: recovery leaves another window's work alone ---------------------------------
+
+/// The staging folders present, by name.
+fn staging(fx: &Fixture) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(fx.root.join(crate::extension_service::STAGING))
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// One window installing, another listing: the install goes through.
+///
+/// Before, `recover` took *every* recorded operation and emptied the whole staging folder, so a
+/// second window doing nothing more than listing its extensions deleted the first window's
+/// half-unpacked package and its record. The first window's `commit` then failed, having done
+/// nothing wrong -- and with EXT-1.1 in place, two windows over one inventory is the ordinary
+/// case rather than a corner of it.
+#[test]
+fn an_install_in_one_window_survives_another_window_listing() {
+    let fx = fixture("ext12-live");
+    let a = fx.service();
+    let b = fx.service();
+
+    // A begins and stages, and is now the owner of an operation with files on disk.
+    let op = stage_file(
+        &a,
+        &fx.package("acme.hello", "1.0.0"),
+        "acme.hello",
+        "1.0.0",
+    )
+    .unwrap();
+    assert_eq!(staging(&fx), vec![op.clone()], "A's work is there");
+
+    // B lists, which recovers.
+    b.list(None).unwrap();
+
+    assert_eq!(
+        staging(&fx),
+        vec![op.clone()],
+        "and it is still there afterwards"
+    );
+    a.commit(&op, "acme.hello").unwrap();
+    a.finish(&op, "acme.hello", true).unwrap();
+    assert_eq!(
+        listed(&b),
+        vec!["acme.hello".to_string()],
+        "the install went through, and the other window sees it"
+    );
+}
+
+/// An operation nobody holds is still reclaimed: that is what recovery is for.
+///
+/// The owner here is a service that has been dropped, which releases its lock exactly as a
+/// process dying would -- the whole reason the owner is a lock rather than a recorded process
+/// id that something has to decide the liveness of.
+#[test]
+fn an_install_whose_owner_is_gone_is_cleaned_up() {
+    let fx = fixture("ext12-dead");
+    let op = {
+        let dead = fx.service();
+        let op = stage_file(
+            &dead,
+            &fx.package("acme.hello", "1.0.0"),
+            "acme.hello",
+            "1.0.0",
+        )
+        .unwrap();
+        assert_eq!(staging(&fx), vec![op.clone()]);
+        op
+    };
+    // The owner is gone, and with it the lock the OS was holding on its behalf.
+
+    let next = fx.service();
+    let listing = next.list(None).unwrap();
+
+    assert!(staging(&fx).is_empty(), "its staging folder was reclaimed");
+    assert!(
+        listing
+            .recoveries
+            .iter()
+            .any(|r| r.id.as_deref() == Some("acme.hello")),
+        "and it is reported, not silently swept: {:?}",
+        listing.recoveries
+    );
+    assert_eq!(
+        listed(&next),
+        Vec::<String>::new(),
+        "nothing was installed by it"
+    );
+    // And the operation's record is gone, so a second recovery has nothing to do: `recover`
+    // promises to be idempotent and still is.
+    assert!(next.list(None).unwrap().recoveries.len() == 1, "said once");
+    let _ = op;
+}
