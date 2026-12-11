@@ -64,6 +64,7 @@ use crate::extensions::{discover, read_manifest, read_resource};
 use crate::package_trust::SignatureRecord;
 use ide_workspace::durable::{json_version, read_versioned, remove_durably, write_durably, Loaded};
 use ide_workspace::extension_id::{canonical_id, is_canonical};
+use ide_workspace::shared_store::DocumentLock;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -616,6 +617,10 @@ struct Paths {
 #[derive(Default)]
 struct Inner {
     inventory: Option<Inventory>,
+    /// The generation the cached inventory was read at, so a window can tell cheaply whether
+    /// another one has written since (EXT-1.1). `None` with an inventory present means it was
+    /// read before this was known, and is re-read on the next look.
+    generation: Option<u64>,
     /// Operations of this process whose native work is running now (a download).
     running: HashSet<String>,
     /// Operations of this process waiting for their window (staged, or committed), since when.
@@ -1023,6 +1028,25 @@ impl ExtensionService {
                 self.save_sealed(paths, &mut inventory)?;
             }
             inner.inventory = Some(inventory);
+            inner.generation = inventory_lock(paths).generation();
+        } else if let Some(generation) = inventory_lock(paths).generation() {
+            // Another window has written since this one last looked (EXT-1.1): the cached copy
+            // is replaced before it is handed out, so a window that has been open all along
+            // lists what is actually installed. An eight-byte read when nothing changed, which
+            // is the usual case, and no read of the inventory at all.
+            //
+            // `None` from the counter means "no idea" -- a write is in flight -- and is left
+            // alone rather than guessed at: the next look settles it, and every write re-reads
+            // under the lock regardless, so nothing can be lost by waiting for that.
+            if inner.generation != Some(generation) {
+                // An unreadable inventory leaves the cache alone: what this window holds is
+                // still a whole inventory that was true, and is better than refusing to list
+                // anything. Every write re-reads under the lock regardless.
+                if let Ok(inventory) = self.on_disk(paths) {
+                    inner.inventory = Some(inventory);
+                    inner.generation = Some(generation);
+                }
+            }
         }
         Ok((inner, paths))
     }
@@ -1388,22 +1412,85 @@ impl ExtensionService {
         }
     }
 
-    /// Applies `change` to a copy of the inventory and makes it durable; the inventory in
-    /// memory changes only when the write succeeded.
+    /// Applies `change` to the inventory **as it is on disk**, and makes it durable; the
+    /// inventory in memory changes only when the write succeeded.
+    ///
+    /// The read, the change and the write are one step no other window can interleave with
+    /// (EXT-1.1). Before, `change` was applied to this process's cached copy and that copy was
+    /// written whole -- so of two windows, the second to write put back a copy that did not
+    /// have the first's change in it, and an extension installed in one window was simply gone
+    /// after the other enabled something. Nothing said so: the inventory was valid, just
+    /// older.
     fn write<R>(
         &self,
         inner: &mut Inner,
         paths: &Paths,
         change: impl FnOnce(&mut Inventory) -> Result<R, String>,
     ) -> Result<R, String> {
-        let current = inner.inventory.as_ref().ok_or("InstallFailed")?;
-        let mut next = current.clone();
-        let result = change(&mut next)?;
-        if &next != current {
+        // Present before the lock is taken, so a caller with no inventory at all still fails
+        // the way it did, rather than taking a lock to find out.
+        inner.inventory.as_ref().ok_or("InstallFailed")?;
+        let held = inventory_lock(paths).held(|counter| {
+            let current = self.on_disk(paths)?;
+            let mut next = current.clone();
+            let result = change(&mut next)?;
+            if next == current {
+                // Nothing to write, so the counter does not move: a setting put back to what
+                // it already was must not make every other window re-read.
+                return Ok((result, next, counter.now()));
+            }
+            let generation = counter.moving_on()?;
             self.save_sealed(paths, &mut next)?;
-            inner.inventory = Some(next);
-        }
+            Ok((result, next, generation))
+        });
+        let (result, next, generation) = held.map_err(busy_or_failed)?;
+        inner.inventory = Some(next);
+        inner.generation = Some(generation);
         Ok(result)
+    }
+
+    /// What the cached inventory says is disabled, read through `lock` and nothing else.
+    ///
+    /// A test seam, because the guard in `lock` -- replacing a cached copy another window has
+    /// written past -- cannot otherwise be observed: every public read goes through
+    /// `reconcile`, which writes, and a write re-reads under the lock anyway. So each of the
+    /// two guards would hide the other's absence, and a test through `list` passes with either
+    /// one removed. This reads the cache at the level the guard works at.
+    #[cfg(test)]
+    pub(crate) fn cached_disabled(&self) -> Result<Vec<String>, String> {
+        let (inner, _) = self.lock()?;
+        Ok(inner
+            .inventory
+            .as_ref()
+            .map(|inv| inv.disabled.iter().cloned().collect())
+            .unwrap_or_default())
+    }
+
+    /// The inventory as it is on disk now, for re-reading under the write lock.
+    ///
+    /// A plain read: no `recover`, no policy check, no rebuild. Those run once, when this
+    /// service first takes its lock, and running them again on every write would move copies
+    /// around for each enable or disable (EXT-1.2 is where recovery's own sharing is settled).
+    /// What this has to do is see another window's write -- and refuse rather than overwrite
+    /// anything it cannot read, which is EXT-21's rule and the reason it reports instead of
+    /// falling back to an empty inventory.
+    fn on_disk(&self, paths: &Paths) -> Result<Inventory, String> {
+        match read_inventory(&paths.root.join(INVENTORY)) {
+            Ok(Loaded::Current(inventory))
+            | Ok(Loaded::Migrated {
+                value: inventory, ..
+            }) => Ok(sanitized(inventory)),
+            // A first run, or a window that has not written yet: an empty inventory is what
+            // `load` would have given, and the change is applied to that.
+            Ok(Loaded::Missing) => Ok(Inventory::default()),
+            Ok(Loaded::Unreadable) => Err("InventoryUnavailable: the extension inventory cannot be read right now; nothing was changed.".into()),
+            // Set aside by the read: whatever is there now is not what this window knows, and
+            // writing over it would be writing over a decision that might yet be recovered.
+            Ok(Loaded::Corrupt { .. }) | Ok(Loaded::Future { .. }) => Err(
+                "InventoryUnavailable: the extension inventory was set aside and could not be read; nothing was changed.".into(),
+            ),
+            Err(why) => Err(unsupported("the extension inventory", why)),
+        }
     }
 
     /// Ends an idle operation of `id` before another starts: a staged one is discarded, a
@@ -3303,6 +3390,34 @@ fn sanitized(mut inventory: Inventory) -> Inventory {
         );
     }
     inventory
+}
+
+/// The lock every window takes over the inventory, and the generation counter beside it.
+///
+/// The same `DocumentLock` the session, trust and grants stores take over theirs: the
+/// inventory does its own reading and writing -- it falls back to a last-good copy, keeps what
+/// it cannot read byte for byte, and is written as two files -- but the lock it shares with
+/// other windows must not be a second implementation of one (A1).
+fn inventory_lock(paths: &Paths) -> DocumentLock {
+    DocumentLock::beside(&paths.root.join(INVENTORY))
+}
+
+/// A refusal from the lock, as the rest of this file reports things.
+fn busy_or_failed(error: ide_workspace::shared_store::StoreError) -> String {
+    use ide_workspace::shared_store::StoreError;
+    match error {
+        StoreError::Busy => {
+            "Busy: another Yavin window is changing extensions. Try again in a moment.".into()
+        }
+        StoreError::NotWritable => {
+            "InventoryUnavailable: the extension inventory could not be read; nothing was changed."
+                .into()
+        }
+        StoreError::Stale { .. } => {
+            "Busy: the extension inventory changed while this was being saved. Try again.".into()
+        }
+        StoreError::Io(why) => why,
+    }
 }
 
 /// Both copies, the last-good one first: it is never older than the inventory. Either write
