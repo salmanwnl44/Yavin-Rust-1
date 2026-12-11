@@ -441,6 +441,28 @@ impl<T: Default> SharedStore<T> {
         self.read_locked()
     }
 
+    /// Whether another window has written since this store last read, by the count beside the
+    /// document and no read of the document at all.
+    ///
+    /// `false` when the count cannot be read. That is "no idea" rather than "unchanged", and a
+    /// poll's answer to not knowing is to ask again on its next tick -- not to re-read every
+    /// document it watches every time a lock file is momentarily unavailable.
+    pub fn written_elsewhere(&self) -> bool {
+        self.lock
+            .generation()
+            .is_some_and(|on_disk| on_disk != self.generation())
+    }
+
+    /// Reads the document again if another window has written since this store last read, and
+    /// says whether it took anything on.
+    ///
+    /// For a supervisor that looks every so often (WS-6.4): when nothing has moved this is one
+    /// eight-byte read and nothing else, which is what makes looking often affordable. The
+    /// observers hear about it through `reload`, as they do for any other change.
+    pub fn reload_if_written_elsewhere(&self) -> bool {
+        self.written_elsewhere() && self.reload().is_ok()
+    }
+
     /// Reads the document whatever the generation says, and tells the observers when the
     /// generation moved. For the tick that goes and looks: a document replaced by hand, or a
     /// backup restored over it, changes without any window bumping the count, and only a read
@@ -707,6 +729,60 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         false
+    }
+
+    // --- WS-6.4: looking for another window's write ------------------------------------------
+
+    /// What a change supervisor's tick costs when nothing has happened, and what it finds when
+    /// something has: the two halves of the same question, in one test because the answer to
+    /// either alone would be half the story.
+    #[test]
+    fn a_window_can_ask_whether_another_has_written_without_reading_the_document() {
+        let dir = temp("looking");
+        let one = window(&dir);
+        let two = window(&dir);
+        one.update(|doc| doc.notes.push("one".into())).unwrap();
+        // Two has never read, so it is behind whatever is there -- including the empty document
+        // of a folder nobody has written in.
+        assert!(two.written_elsewhere(), "two has not read this yet");
+        assert!(two.reload_if_written_elsewhere(), "so it takes it on");
+        assert_eq!(two.read().unwrap().notes, vec!["one".to_string()]);
+
+        // Now it is current, and looking again finds nothing and reads nothing.
+        assert!(!two.written_elsewhere(), "nothing has moved since");
+        assert!(
+            !two.reload_if_written_elsewhere(),
+            "so there is nothing to do"
+        );
+
+        // One window's own write does not make it behind itself.
+        one.update(|doc| doc.notes.push("again".into())).unwrap();
+        assert!(!one.written_elsewhere(), "it wrote that itself");
+        assert!(two.written_elsewhere(), "but two has not seen it");
+    }
+
+    /// Two writes between two looks are one change, not two: a tick reports what it found, not
+    /// how many times it was missed.
+    #[test]
+    fn two_writes_between_two_looks_are_one_change() {
+        let dir = temp("twice");
+        let one = window(&dir);
+        let two = window(&dir);
+        two.read().unwrap();
+
+        one.update(|doc| doc.notes.push("first".into())).unwrap();
+        one.update(|doc| doc.notes.push("second".into())).unwrap();
+
+        assert!(two.reload_if_written_elsewhere(), "it found the change");
+        assert_eq!(
+            two.read().unwrap().notes,
+            vec!["first".to_string(), "second".to_string()],
+            "and it has both writes, not just the last one it was told about"
+        );
+        assert!(
+            !two.reload_if_written_elsewhere(),
+            "and there is nothing left to find"
+        );
     }
 
     // --- what goes wrong today -------------------------------------------------------------

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { asSession, EMPTY_SESSION, lastFolder, workspaceIn } from "./session.ts";
+import { asSharedStoreChange, refreshWhenWritten } from "./native.ts";
+import type { SharedStore } from "./native.ts";
 
 test("a session file that is missing or empty reads as a first run", () => {
   assert.deepEqual(asSession(null), EMPTY_SESSION);
@@ -181,4 +183,66 @@ test("ED-1.2 a session written before any of this is read as having none of it",
   assert.deepEqual(work.markdown, []);
   assert.deepEqual(work.editAnyway, []);
   assert.equal(work.active, "/work/a.ts");
+});
+
+// --- WS-6.4: another window writing the session ------------------------------------------
+
+test("a store change for the session re-reads it, and one for another store does not", async () => {
+  // Standing in for the native side: `fire` is the event arriving. It starts as the failure,
+  // so a helper that never subscribed is a thrown error rather than a quietly passing test.
+  let fire: (store: SharedStore) => void = () => {
+    throw new Error("nothing subscribed to the event");
+  };
+  let stopped = false;
+  const subscribe = (handler: (store: SharedStore) => void) => {
+    fire = handler;
+    return () => {
+      stopped = true;
+    };
+  };
+
+  let reads = 0;
+  const read = async () => {
+    reads += 1;
+    return { ...EMPTY_SESSION, folders: [`/work/${reads}`] };
+  };
+  const seen: string[][] = [];
+  const stop = refreshWhenWritten(
+    "session",
+    read,
+    (session) => seen.push(session.folders),
+    subscribe,
+  );
+  fire("session");
+  // The read is a promise, so the refresh lands on a later turn, as it does in the window.
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepEqual(seen, [["/work/1"]], "the recent list was read again");
+
+  // Another store's change is not this one's business.
+  fire("trust");
+  fire("grants");
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepEqual(seen, [["/work/1"]], "and nothing else re-read it");
+  assert.equal(reads, 1, "nor was the session read for them");
+
+  stop();
+  assert.ok(stopped, "and it unsubscribes");
+});
+
+test("a store name this renderer does not know is ignored", () => {
+  // A newer native side may watch a store this renderer knows nothing about. The answer to
+  // being told about one is to do nothing -- not to throw, and not to refresh at random.
+  const kept: unknown[] = [];
+  for (const payload of [
+    { store: "session" },
+    { store: "something-new" },
+    { store: 7 },
+    {},
+    null,
+    "session",
+  ])
+    kept.push(asSharedStoreChange(payload));
+  assert.deepEqual(kept, ["session", null, null, null, null, null]);
 });

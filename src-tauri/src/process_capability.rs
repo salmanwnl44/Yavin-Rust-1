@@ -34,6 +34,12 @@ pub struct ProcessCapability {
 }
 
 impl ProcessCapability {
+    /// Reads the grants again if another window has written since this window last looked
+    /// (WS-6.4). True when something new was taken on.
+    pub fn grants_written_elsewhere(&self) -> bool {
+        self.grants.reload_if_written_elsewhere()
+    }
+
     /// The production capability: an empty profile set (nothing runs until a profile is approved)
     /// and grants persisted at `grants_file`.
     pub fn new(grants_file: PathBuf) -> ProcessCapability {
