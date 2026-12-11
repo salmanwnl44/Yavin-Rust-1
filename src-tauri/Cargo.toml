@@ -5,6 +5,17 @@ members = ["crates/ide-workspace", "crates/ide-localgit", "crates/ide-terminal-p
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+# REL-3: every `unsafe` block says why it is sound, and the compiler is what insists on it.
+# `deny` rather than `warn` because CI runs clippy with `-D warnings`, which makes the two the
+# same thing there -- so the table may as well state the rule it actually enforces. A crate has
+# to opt in with `[lints] workspace = true`; one that does not is not covered, which is why
+# every member repeats that line.
+#
+# There is deliberately no `rustfmt.toml`: CI runs `cargo fmt --all --check` and the tree is
+# clean under the default style, so a configuration file would only invite churn.
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
 [package]
 name = "yavin-ide"
 version = "0.1.0"
@@ -69,3 +80,6 @@ windows = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Com"
 # A Local Git restore recreates Windows junctions (FSCTL_SET_REPARSE_POINT), never by a process;
 # the window's focus is the foreground window (EXT-27, `window_focus.rs`).
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_NetworkManagement", "Win32_NetworkManagement_IpHelper", "Win32_Networking", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Credentials", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_Accessibility", "Win32_UI_WindowsAndMessaging"] }
+
+[lints]
+workspace = true

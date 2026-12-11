@@ -910,8 +910,14 @@ mod imp {
         pid: u32,
     }
 
-    // The handles may be used from any thread.
+    // SAFETY: the fields are a process handle owned by an `OwnedHandle`, a `Job` that is itself
+    // `Send`/`Sync` for the reasons given where it is declared, and a pid. Windows handles have
+    // no thread affinity, each is closed exactly once by its owner's `Drop`, and there is no
+    // interior mutability here -- so moving a `Child` between threads cannot duplicate or close
+    // a handle twice.
     unsafe impl Send for Child {}
+    // SAFETY: as above -- a shared reference gives only the pid and handle-based calls that are
+    // safe to make concurrently.
     unsafe impl Sync for Child {}
 
     impl Child {

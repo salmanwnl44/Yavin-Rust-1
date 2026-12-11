@@ -624,7 +624,9 @@ fn wide(path: &Path) -> Vec<u16> {
 fn windows_replace(source: &Path, destination: &Path) -> bool {
     use windows_sys::Win32::Storage::FileSystem::{ReplaceFileW, REPLACEFILE_IGNORE_MERGE_ERRORS};
     let (source, destination) = (wide(source), wide(destination));
-    // No backup file is kept: the editor's own temporary file is the only copy it needs.
+    // SAFETY: both names are NUL-terminated wide strings owned by this frame, so they outlive
+    // the call. The two null pointers are what this API documents as "no backup file" -- the
+    // editor's own temporary file is the only copy it needs -- and "no reserved parameter".
     unsafe {
         ReplaceFileW(
             destination.as_ptr(),
@@ -664,8 +666,10 @@ fn announce(path: &Path) {
         dwLowDateTime: ticks as u32,
         dwHighDateTime: (ticks >> 32) as u32,
     };
-    // Creation and access times are left alone; nothing is done if this fails -- the file is
-    // saved either way.
+    // SAFETY: the handle is borrowed from `file`, which is open and in scope for the whole
+    // call, and `written` is a FILETIME this frame owns. The two null pointers leave the
+    // creation and access times alone. Nothing is done if it fails -- the file is saved either
+    // way.
     unsafe {
         SetFileTime(
             file.as_raw_handle() as HANDLE,
@@ -684,7 +688,12 @@ fn windows_link_count(file: &fs::File) -> Option<u32> {
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
     };
+    // SAFETY: `BY_HANDLE_FILE_INFORMATION` is a plain structure of integers, for which all
+    // zeroes is a valid value; it is an out-parameter the call overwrites.
     let mut information = unsafe { std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>() };
+    // SAFETY: the handle is borrowed from `file`, which is open for the whole call, and
+    // `information` is a correctly sized out-parameter this frame owns. The returned count is
+    // read only when the call reports success.
     let asked = unsafe {
         GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut information) != 0
     };

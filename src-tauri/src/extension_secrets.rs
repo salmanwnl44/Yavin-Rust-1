@@ -95,11 +95,10 @@ pub mod windows {
     }
 
     fn failed(what: &str) -> String {
-        // SAFETY: reads this thread's last error.
-        format!(
-            "the credential store could not {what} (Windows error {})",
-            unsafe { GetLastError() }
-        )
+        // SAFETY: reads this thread's own last-error value, which has no preconditions. It is
+        // read here rather than inside the message so that the comment is attached to the call.
+        let code = unsafe { GetLastError() };
+        format!("the credential store could not {what} (Windows error {code})")
     }
 
     impl SecretBackend for CredentialManager {
