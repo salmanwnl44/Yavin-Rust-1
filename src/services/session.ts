@@ -303,4 +303,20 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     if (document.visibilityState === "hidden") save();
   });
   window.addEventListener("pagehide", save);
+
+  // Development builds only, and only for the UI tests: the same drain, as a promise.
+  // `save()` cannot be awaited -- an event handler returns before the write it starts -- so a
+  // test that needs a session with nothing pending had to dispatch `visibilitychange` and then
+  // guess at a quiet window. There is no quiet window to find: a starved timer has no bound,
+  // and a write owed from before carries the cursor, which moves without marking anything
+  // (ED-10), so it is a real write that arrives looking like one the test's own typing caused.
+  // `flush` resolving is exactly the condition those tests want, and it is the only thing that
+  // states it. Production builds drop this entirely.
+  if (import.meta.env.DEV) {
+    const hook = window as unknown as { __yavinFlushSession?: () => Promise<void> };
+    hook.__yavinFlushSession = async () => {
+      windowSessions.current()?.markDirty();
+      await windowSessions.flush();
+    };
+  }
 }
