@@ -21,6 +21,7 @@ import { OutputView } from "../panel/views/OutputView";
 import { DebugConsoleView } from "../panel/views/DebugConsoleView";
 import type { DebugService } from "../../services/debug/service";
 import { PortsView } from "../panel/views/PortsView";
+import type { DialogRequest } from "../ui/AppDialog";
 import { TestingView } from "../panel/views/TestingView";
 import { useWorkspaceTestingPlatform } from "../../services/testing/useTestingPlatform";
 
@@ -95,6 +96,7 @@ export function TerminalPanel({
   request,
   trusted,
   onManageTrust,
+  onDialog,
   activeFile,
   onOpenProblem,
   onQuickFixProblem,
@@ -116,6 +118,8 @@ export function TerminalPanel({
   /** Whether the folder is trusted; Problems cannot run anything without it. */
   trusted?: boolean;
   onManageTrust?: () => void;
+  /** The Ports view's two stop questions go through the app's own dialog (ED-4.3). */
+  onDialog: (request: DialogRequest) => void;
   /** The file in the editor, for the Problems view's "current file only" toggle. */
   activeFile?: string;
   /** Opens a file at a position, for clicking a problem. */
@@ -784,7 +788,7 @@ export function TerminalPanel({
         {!hidden && !shownExtension && activeTab === "debug" && (
           <DebugConsoleView service={debugService} />
         )}
-        {!hidden && !shownExtension && activeTab === "ports" && <PortsView />}
+        {!hidden && !shownExtension && activeTab === "ports" && <PortsView onDialog={onDialog} />}
         {!hidden && !shownExtension && activeTab === "test" && (
           <TestingView
             platform={testingPlatform}

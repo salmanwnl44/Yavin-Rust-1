@@ -278,8 +278,22 @@ export const provideSessionParts = (
   parts = provider;
   written = onRecord ?? null;
 };
+// Reasons already said, so that a failure the debounce retries is not said over and over.
+const saidAlready = new Set<string>();
+
 export const windowSessions = createSessionCoordinator({
   write: (state) => native("save_workspace_session", { state }),
+  // The user's operation is never failed by this (WS-6.2 step 5): the save is a background
+  // record of where they are, and a folder reopened by hand is the whole cost of losing one.
+  // Each distinct reason is reported once -- the writes are debounced and retried, and a
+  // session file that cannot be written stays unwritable, so reporting every attempt would
+  // bury everything else in the log.
+  onWriteFailed: (error) => {
+    const reason = error instanceof Error ? error.message : String(error);
+    if (saidAlready.has(reason)) return;
+    saidAlready.add(reason);
+    console.error(`The session was not saved: ${reason}`);
+  },
   written: (state) => written?.(state),
   snapshot: (owner) => {
     if (!parts) throw new Error("The window has not said what it holds.");

@@ -13,12 +13,12 @@
 //! at startup than the feature is worth, so the lists are capped and the oldest entries fall
 //! off. The caps are the only reason this cannot become a slow startup.
 
-use crate::config::write_atomically;
 use crate::paths::normalise;
-use ide_workspace::durable::{json_version, read_versioned, Loaded};
+use ide_workspace::durable::json_version;
+use ide_workspace::shared_store::{Codec, SharedStore, StoreError};
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::path::Path;
+use std::sync::OnceLock;
 use tauri::{AppHandle, Manager, State};
 
 /// Folders remembered in the recent list. Enough to cover the projects someone moves
@@ -277,17 +277,14 @@ impl Session {
     }
 }
 
-/// The session file, loaded once and written through on every change.
+/// The session, shared with every other Yavin window (WS-6.2).
+///
+/// A `SharedStore` rather than a copy read once at startup: each window is its own process,
+/// and the copy read once was the bug -- the last window to write replaced the recent-folder
+/// list with its own, so a folder opened in another window simply vanished from the list.
+/// Every write here re-reads the file under the lock and applies the change to what is there.
 #[derive(Default)]
-pub struct Sessions(pub Mutex<Option<Store>>);
-
-pub struct Store {
-    file: PathBuf,
-    session: Session,
-    /// False when the file on disk could be neither read nor set aside: saving would destroy
-    /// it, so this run does not save.
-    writable: bool,
-}
+pub struct Sessions(pub OnceLock<SharedStore<Session>>);
 
 /// The session file's format. Version 0 is the same shape without a `version` field -- every
 /// file written before versions existed -- and is read as it stands.
@@ -301,90 +298,71 @@ struct VersionedSession<'a> {
     session: &'a Session,
 }
 
-impl Store {
-    fn load(file: PathBuf) -> Store {
-        // A session that cannot be read is not worth failing to start over: the worst case
-        // is opening the way a first run does. But it is never *overwritten*: one that does
-        // not parse, or that a newer Yavin wrote, is moved aside first
-        // (`session.json.corrupt-<ms>.bak`, `session.json.v<N>-<ms>.bak`), so the next save
-        // cannot destroy what might still be recovered from it.
-        let loaded =
-            read_versioned(
-                &file,
-                SESSION_VERSION,
-                json_version,
-                |text, version| match version {
-                    0 | 1 => serde_json::from_str::<Session>(text).ok(),
-                    _ => None,
-                },
-            );
-        match &loaded {
-            Loaded::Corrupt { backup } => eprintln!(
-                "The session file could not be read and was set aside{}",
-                backup
-                    .as_ref()
-                    .map(|b| format!(" as {}", b.display()))
-                    .unwrap_or_default()
-            ),
-            Loaded::Future { version, backup } => eprintln!(
-                "The session file is from a newer Yavin (format {version}) and was set aside{}",
-                backup
-                    .as_ref()
-                    .map(|b| format!(" as {}", b.display()))
-                    .unwrap_or_default()
-            ),
-            _ => {}
-        }
-        let writable = loaded.can_replace();
-        if !writable {
-            eprintln!("The session file could not be read; it is left as it is and not saved over");
-        }
-        let mut session = loaded.value().unwrap_or_default();
-        // The caps are applied on the way in as well as on the way out: a file that was
-        // hand-edited, or written by a future version, must not be able to make startup slow.
-        session.trim();
-        Store {
-            file,
-            session,
-            writable,
-        }
-    }
+/// Reads any version up to [`SESSION_VERSION`].
+///
+/// The caps are applied on the way in as well as on the way out: a file that was hand-edited,
+/// or written by a future version, must not be able to make startup slow.
+fn parse_session(text: &str, version: u32) -> Option<Session> {
+    let mut session: Session = match version {
+        0 | 1 => serde_json::from_str(text).ok()?,
+        _ => return None,
+    };
+    session.trim();
+    Some(session)
+}
 
-    /// Written whole, atomically: a torn write would lose the folders someone works in.
-    fn save(&self) -> Result<(), String> {
-        if !self.writable {
-            return Err(
-                "The session file could not be read at startup, so it is not overwritten.".into(),
-            );
+/// Written whole and durably by the store: a torn write would lose the folders someone
+/// works in.
+fn encode_session(session: &Session) -> Result<Vec<u8>, String> {
+    serde_json::to_string_pretty(&VersionedSession {
+        version: SESSION_VERSION,
+        session,
+    })
+    .map(String::into_bytes)
+    .map_err(|e| format!("Cannot save the session: {e}"))
+}
+
+/// A refusal as the caller hears it.
+fn why(error: StoreError) -> String {
+    match error {
+        StoreError::NotWritable => {
+            "The session file could not be read, so it is left as it is and not saved over.".into()
         }
-        let text = serde_json::to_string_pretty(&VersionedSession {
-            version: SESSION_VERSION,
-            session: &self.session,
-        })
-        .map_err(|e| format!("Cannot save the session: {e}"))?;
-        write_atomically(&self.file, &text).map_err(|e| format!("Cannot save the session: {e}"))
+        StoreError::Busy => "Another Yavin window is writing the session file.".into(),
+        StoreError::Stale { .. } => "The session file changed while this was being saved.".into(),
+        StoreError::Io(e) => format!("Cannot save the session: {e}"),
     }
 }
 
+/// The shared store over the session file, built on first use: the app config directory is
+/// not known until there is an `AppHandle`.
 fn store<'a>(
     app: &AppHandle,
     sessions: &'a State<'_, Sessions>,
-) -> Result<std::sync::MutexGuard<'a, Option<Store>>, String> {
-    let mut guard = sessions.0.lock().map_err(|e| e.to_string())?;
-    if guard.is_none() {
-        let directory = app
-            .path()
-            .app_config_dir()
-            .map_err(|e| format!("Cannot find the settings folder: {e}"))?;
-        *guard = Some(Store::load(directory.join("session.json")));
+) -> Result<&'a SharedStore<Session>, String> {
+    if let Some(built) = sessions.0.get() {
+        return Ok(built);
     }
-    Ok(guard)
+    let directory = app
+        .path()
+        .app_config_dir()
+        .map_err(|e| format!("Cannot find the settings folder: {e}"))?;
+    let built = SharedStore::new(
+        directory.join("session.json"),
+        Codec {
+            current: SESSION_VERSION,
+            version_of: json_version,
+            parse: parse_session,
+            encode: encode_session,
+        },
+    );
+    Ok(sessions.0.get_or_init(|| built))
 }
 
 #[tauri::command(async)]
 pub fn read_session(app: AppHandle, sessions: State<'_, Sessions>) -> Result<Session, String> {
-    let guard = store(&app, &sessions)?;
-    Ok(guard.as_ref().expect("loaded").session.clone())
+    let session = store(&app, &sessions)?.read().map_err(why)?;
+    Ok((*session).clone())
 }
 
 /// Records what a folder looks like now, and makes it the folder to reopen.
@@ -397,12 +375,21 @@ pub fn save_workspace_session(
     if state.folder.is_empty() {
         return Err("A session needs a folder.".into());
     }
-    let mut guard = store(&app, &sessions)?;
-    let held = guard.as_mut().expect("loaded");
-    if !held.session.remember(state) {
+    let store = store(&app, &sessions)?;
+    // A cheap check against what this window last read, before taking the file lock. Most
+    // saves say exactly what the file already says -- the UI reports a snapshot whenever the
+    // explorer moves -- and locking and rewriting the file for each of those would make every
+    // click a write. When another window has written in between, the worst this check costs
+    // is one redundant write; it can never lose a change, because the write itself re-reads.
+    let known = store.read().map_err(why)?;
+    if !(*known).clone().remember(state.clone()) {
         return Ok(());
     }
-    held.save()
+    drop(known);
+    store
+        .update(|session| session.remember(state))
+        .map_err(why)?;
+    Ok(())
 }
 
 /// Removes a folder from the recent list, for "Remove from Recently Opened".
@@ -412,11 +399,13 @@ pub fn forget_workspace(
     sessions: State<'_, Sessions>,
     folder: String,
 ) -> Result<Session, String> {
-    let mut guard = store(&app, &sessions)?;
-    let held = guard.as_mut().expect("loaded");
-    held.session.forget(&folder);
-    held.save()?;
-    Ok(held.session.clone())
+    let store = store(&app, &sessions)?;
+    store
+        .update(|session| {
+            session.forget(&folder);
+            session.clone()
+        })
+        .map_err(why)
 }
 
 #[cfg(test)]
@@ -432,8 +421,31 @@ mod tests {
         Scratch::new(dir)
     }
 
-    fn store_at(dir: &Path) -> Store {
-        Store::load(dir.join("session.json"))
+    use std::path::PathBuf;
+
+    /// A store over a real file, as a window has.
+    fn store_at(dir: &Path) -> SharedStore<Session> {
+        SharedStore::new(
+            dir.join("session.json"),
+            Codec {
+                current: SESSION_VERSION,
+                version_of: json_version,
+                parse: parse_session,
+                encode: encode_session,
+            },
+        )
+    }
+
+    /// Records a workspace through the store, as `save_workspace_session` does.
+    fn record(store: &SharedStore<Session>, state: WorkspaceSession) {
+        store
+            .update(|session| session.remember(state))
+            .expect("the session was saved");
+    }
+
+    /// The session on disk now, read as a freshly started window reads it.
+    fn session_at(dir: &Path) -> Session {
+        (*store_at(dir).read().expect("the session read")).clone()
     }
 
     fn workspace(folder: &str, files: &[&str]) -> WorkspaceSession {
@@ -450,15 +462,12 @@ mod tests {
     #[test]
     fn a_folder_and_its_tabs_come_back_after_a_restart() {
         let dir = temp("restart");
-        let mut store = store_at(&dir);
-        store
-            .session
-            .remember(workspace("/work/project", &["/work/project/a.ts"]));
-        store.save().unwrap();
+        let store = store_at(&dir);
+        record(&store, workspace("/work/project", &["/work/project/a.ts"]));
 
-        let reloaded = store_at(&dir);
-        assert_eq!(reloaded.session.folders.first().unwrap(), "/work/project");
-        let state = reloaded.session.workspace("/work/project").unwrap();
+        let reloaded = session_at(&dir);
+        assert_eq!(reloaded.folders.first().unwrap(), "/work/project");
+        let state = reloaded.workspace("/work/project").unwrap();
         assert_eq!(state.files, vec!["/work/project/a.ts".to_string()]);
         assert_eq!(state.active.as_deref(), Some("/work/project/a.ts"));
         let _ = fs::remove_dir_all(&dir);
@@ -544,8 +553,8 @@ mod tests {
             r#"{"version":1,"folders":["/work"],"workspaces":[{"folder":"/work","files":[],"expanded":["/work/src"],"scroll":3}]}"#,
         )
         .unwrap();
-        let store = store_at(&dir);
-        let state = store.session.workspace("/work").unwrap();
+        let session = session_at(&dir);
+        let state = session.workspace("/work").unwrap();
         assert_eq!(state.expanded, vec!["/work/src".to_string()]);
         assert!(state.selected.is_empty());
         assert_eq!(state.focused, None);
@@ -631,9 +640,9 @@ mod tests {
         )
         .unwrap();
 
-        let store = store_at(&dir);
-        assert_eq!(store.session.folders.len(), MAX_FOLDERS);
-        let state = store.session.workspace(&folders[0]).unwrap();
+        let session = session_at(&dir);
+        assert_eq!(session.folders.len(), MAX_FOLDERS);
+        let state = session.workspace(&folders[0]).unwrap();
         assert_eq!(state.files.len(), MAX_FILES);
         assert_eq!(state.expanded.len(), MAX_EXPANDED);
         let _ = fs::remove_dir_all(&dir);
@@ -643,7 +652,7 @@ mod tests {
     fn a_corrupt_or_missing_session_starts_as_a_first_run_rather_than_failing() {
         let dir = temp("corrupt");
         fs::write(dir.join("session.json"), "{ this is not json").unwrap();
-        assert_eq!(store_at(&dir).session, Session::default());
+        assert_eq!(session_at(&dir), Session::default());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -656,9 +665,9 @@ mod tests {
             r#"{"folders":["/work"],"workspaces":[{"folder":"/work"}]}"#,
         )
         .unwrap();
-        let store = store_at(&dir);
-        assert_eq!(store.session.folders, vec!["/work"]);
-        assert_eq!(store.session.workspace("/work").unwrap().files.len(), 0);
+        let session = session_at(&dir);
+        assert_eq!(session.folders, vec!["/work"]);
+        assert_eq!(session.workspace("/work").unwrap().files.len(), 0);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -666,29 +675,34 @@ mod tests {
     fn saving_leaves_the_session_file_and_nothing_else_behind() {
         // The write goes through a temporary file; leaving it would be read as garbage next
         // time someone went looking for the session by hand.
+        //
+        // `session.json.lock` is expected and permanent: it is the lock and generation counter
+        // the windows share (WS-6.2), and it lives beside the document deliberately, so that
+        // two stores over the same file are the same lock. It holds no session data.
         let dir = temp("atomic");
-        let mut store = store_at(&dir);
-        store.session.remember(workspace("/work", &[]));
-        store.save().unwrap();
-        let names: Vec<String> = fs::read_dir(&dir)
+        let store = store_at(&dir);
+        record(&store, workspace("/work", &[]));
+        let mut names: Vec<String> = fs::read_dir(&dir)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(names, vec!["session.json".to_string()]);
+        names.sort();
+        assert_eq!(
+            names,
+            vec!["session.json".to_string(), "session.json.lock".to_string()]
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_save_replaces_the_previous_contents_rather_than_appending() {
         let dir = temp("replace");
-        let mut store = store_at(&dir);
-        store.session.remember(workspace("/work/one", &[]));
-        store.save().unwrap();
-        store.session.remember(workspace("/work/two", &[]));
-        store.save().unwrap();
+        let store = store_at(&dir);
+        record(&store, workspace("/work/one", &[]));
+        record(&store, workspace("/work/two", &[]));
 
-        let reloaded = store_at(&dir);
-        assert_eq!(reloaded.session.folders, vec!["/work/two", "/work/one"]);
+        let reloaded = session_at(&dir);
+        assert_eq!(reloaded.folders, vec!["/work/two", "/work/one"]);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -705,15 +719,12 @@ mod tests {
     #[test]
     fn a_session_is_written_with_its_version_and_read_back() {
         let dir = temp("versioned");
-        let mut store = store_at(&dir);
-        store
-            .session
-            .remember(workspace("/work/one", &["/work/one/a.ts"]));
-        store.save().unwrap();
+        let store = store_at(&dir);
+        record(&store, workspace("/work/one", &["/work/one/a.ts"]));
         let text = fs::read_to_string(dir.join("session.json")).unwrap();
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(value["version"], SESSION_VERSION);
-        assert_eq!(store_at(&dir).session.folders, vec!["/work/one"]);
+        assert_eq!(session_at(&dir).folders, vec!["/work/one"]);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -725,9 +736,9 @@ mod tests {
             r#"{"folders":["/work/old"],"workspaces":[{"folder":"/work/old","files":["/work/old/a.ts"]}]}"#,
         )
         .unwrap();
-        let store = store_at(&dir);
-        assert_eq!(store.session.folders, vec!["/work/old"]);
-        assert_eq!(store.session.workspaces[0].files, vec!["/work/old/a.ts"]);
+        let session = session_at(&dir);
+        assert_eq!(session.folders, vec!["/work/old"]);
+        assert_eq!(session.workspaces[0].files, vec!["/work/old/a.ts"]);
         assert!(backups(&dir).is_empty(), "nothing to set aside");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -737,14 +748,13 @@ mod tests {
         let dir = temp("corrupt-set-aside");
         let torn = r#"{"version":1,"folders":["/work/a","/wor"#;
         fs::write(dir.join("session.json"), torn).unwrap();
-        let mut store = store_at(&dir);
+        let store = store_at(&dir);
         assert!(
-            store.session.folders.is_empty(),
+            store.read().expect("read").folders.is_empty(),
             "starts the way a first run does"
         );
         // The next save writes a fresh file; the damaged one survives beside it.
-        store.session.remember(workspace("/work/new", &[]));
-        store.save().unwrap();
+        record(&store, workspace("/work/new", &[]));
         let kept = backups(&dir);
         assert_eq!(kept.len(), 1);
         assert_eq!(fs::read_to_string(&kept[0]).unwrap(), torn);
@@ -756,9 +766,9 @@ mod tests {
         let dir = temp("future");
         let newer = r#"{"version":9,"folders":["/work/a"],"somethingNew":{"x":1}}"#;
         fs::write(dir.join("session.json"), newer).unwrap();
-        let store = store_at(&dir);
+        let session = session_at(&dir);
         assert!(
-            store.session.folders.is_empty(),
+            session.folders.is_empty(),
             "never reinterpreted as this version"
         );
         let kept = backups(&dir);
@@ -768,20 +778,75 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// WS-6.2: two windows each opening a folder keep both in the recent list.
+    ///
+    /// B reads before A writes, so what B holds does not have A's folder in it. The old store
+    /// wrote that held copy back and A's folder was simply gone from Recently Opened -- the
+    /// list quietly depended on which window was closed last.
+    #[test]
+    fn a_folder_opened_in_another_window_stays_in_the_recent_list() {
+        let dir = temp("two-windows");
+        let a = store_at(&dir);
+        let b = store_at(&dir);
+        assert!(b.read().expect("read").folders.is_empty(), "B reads first");
+
+        record(&a, workspace("/work/x", &["/work/x/a.ts"]));
+        record(&b, workspace("/work/y", &["/work/y/b.ts"]));
+
+        let both = session_at(&dir);
+        assert_eq!(
+            both.folders,
+            vec!["/work/y", "/work/x"],
+            "both folders, most recent first"
+        );
+        // And the tabs of each, not just the names.
+        assert_eq!(
+            both.workspace("/work/x").expect("x").files,
+            vec!["/work/x/a.ts".to_string()]
+        );
+        assert_eq!(
+            both.workspace("/work/y").expect("y").files,
+            vec!["/work/y/b.ts".to_string()]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The cap is a cap on the file, not on one window's idea of it: two windows writing in
+    /// turn must not between them grow the list past `MAX_FOLDERS`.
+    #[test]
+    fn two_windows_writing_in_turn_still_cannot_pass_the_cap() {
+        let dir = temp("two-windows-cap");
+        let a = store_at(&dir);
+        let b = store_at(&dir);
+        for n in 0..MAX_FOLDERS + 4 {
+            record(
+                if n % 2 == 0 { &a } else { &b },
+                workspace(&format!("/work/p{n}"), &[]),
+            );
+        }
+        let kept = session_at(&dir);
+        assert_eq!(kept.folders.len(), MAX_FOLDERS);
+        assert_eq!(
+            kept.folders.first().map(String::as_str),
+            Some(format!("/work/p{}", MAX_FOLDERS + 3).as_str()),
+            "the newest is still first"
+        );
+        // Nothing is kept for a folder that fell off the list.
+        assert!(kept.workspace("/work/p0").is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_save_that_fails_keeps_the_last_good_session() {
         let dir = temp("save-fails");
-        let mut store = store_at(&dir);
-        store.session.remember(workspace("/work/good", &[]));
-        store.save().unwrap();
+        let store = store_at(&dir);
+        record(&store, workspace("/work/good", &[]));
         let good = fs::read_to_string(dir.join("session.json")).unwrap();
-        // Something in the way of the replacement: the old file must survive the failure.
-        let blocked = Store {
-            file: dir.join("session.json").join("impossible"),
-            session: store.session.clone(),
-            writable: true,
-        };
-        assert!(blocked.save().is_err());
+        // A store whose file cannot be written at all -- it is under a path whose parent is
+        // the session file itself. The good session beside it must survive the failure.
+        let blocked = store_at(&dir.join("session.json"));
+        let failed = blocked.update(|session| session.remember(workspace("/work/lost", &[])));
+        assert!(matches!(failed, Err(StoreError::Io(_))), "{failed:?}");
         assert_eq!(fs::read_to_string(dir.join("session.json")).unwrap(), good);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -801,12 +866,12 @@ mod tests {
             .share_mode(0x4) // FILE_SHARE_DELETE: no one else may read or write it
             .open(&file)
             .unwrap();
-        let mut store = store_at(&dir);
-        store.session.remember(workspace("/work/new", &[]));
-        let saved = store.save();
+        let store = store_at(&dir);
+        let saved = store.update(|session| session.remember(workspace("/work/new", &[])));
         drop(held);
-        assert!(
-            saved.is_err(),
+        assert_eq!(
+            saved.err(),
+            Some(StoreError::NotWritable),
             "refused rather than replacing what it could not read"
         );
         assert!(fs::read_to_string(&file)
@@ -833,7 +898,7 @@ mod tests {
     #[test]
     fn views_layout_and_workspace_identity_come_back_after_a_restart() {
         let dir = temp("views");
-        let mut store = store_at(&dir);
+        let store = store_at(&dir);
         let mut state = workspace("/work/a", &["/work/a/x.py", "/work/a/y.py"]);
         state.workspace_id = Some("file:///work/a".into());
         state.views = vec![view("/work/a/x.py", 12), view("/work/a/y.py", 1)];
@@ -842,10 +907,9 @@ mod tests {
             sidebar_open: true,
             panel_open: true,
         });
-        store.session.remember(state.clone());
-        store.save().unwrap();
-        let back = store_at(&dir);
-        assert_eq!(back.session.workspaces, vec![state]);
+        record(&store, state.clone());
+        let back = session_at(&dir);
+        assert_eq!(back.workspaces, vec![state]);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -877,9 +941,12 @@ mod tests {
             r#"{"version":1,"folders":["/work/a"],"workspaces":[{"folder":"/work/a","files":["/work/a/x.py"],"active":"/work/a/x.py","expanded":[],"scroll":0,"futureThing":{"x":1}}]}"#,
         )
         .unwrap();
-        let store = store_at(&dir);
-        assert!(store.writable);
-        let state = &store.session.workspaces[0];
+        let session = session_at(&dir);
+        assert!(
+            backups(&dir).is_empty(),
+            "a file this version can read is not set aside"
+        );
+        let state = &session.workspaces[0];
         assert_eq!(state.files, vec!["/work/a/x.py".to_string()]);
         assert_eq!(state.workspace_id, None);
         assert!(state.views.is_empty());
@@ -903,7 +970,7 @@ mod tests {
     #[test]
     fn untitled_tabs_markdown_modes_and_edit_anyway_come_back_after_a_restart() {
         let dir = temp("untitled");
-        let mut store = store_at(&dir);
+        let store = store_at(&dir);
         let mut state = workspace("/work/a", &["/work/a/r.md", "/work/a/x.py"]);
         state.untitled = vec![
             untitled("untitled:2", "Untitled-2"),
@@ -915,13 +982,12 @@ mod tests {
             mode: "preview".into(),
         }];
         state.edit_anyway = vec!["/work/a/x.py".into()];
-        store.session.remember(state.clone());
-        store.save().unwrap();
+        record(&store, state.clone());
 
-        let back = store_at(&dir);
+        let back = session_at(&dir);
         // Written whole and read whole: the tab in front was an untitled one, which before
         // ED-1.2 the writer itself would have cleared for not being one of `files`.
-        assert_eq!(back.session.workspaces, vec![state]);
+        assert_eq!(back.workspaces, vec![state]);
         // And nothing of what was typed into them is in the file: that is the backup store's.
         let text = fs::read_to_string(dir.join("session.json")).unwrap();
         assert!(!text.contains("text"), "{text}");
@@ -1014,8 +1080,8 @@ mod tests {
         )
         .unwrap();
 
-        let store = store_at(&dir);
-        let state = store.session.workspace("/work/a").unwrap();
+        let session = session_at(&dir);
+        let state = session.workspace("/work/a").unwrap();
         assert_eq!(state.files.len(), MAX_FILES);
         assert_eq!(state.untitled.len(), MAX_UNTITLED);
         let _ = fs::remove_dir_all(&dir);
@@ -1026,22 +1092,16 @@ mod tests {
     #[test]
     fn a_save_interrupted_before_its_rename_leaves_the_last_complete_session() {
         let dir = temp("interrupted");
-        let mut store = store_at(&dir);
-        store
-            .session
-            .remember(workspace("/work/a", &["/work/a/x.py"]));
-        store.save().unwrap();
+        let store = store_at(&dir);
+        record(&store, workspace("/work/a", &["/work/a/x.py"]));
         fs::write(
             dir.join("session.json.12345.yavin-tmp"),
             r#"{"version":1,"folders":["/work/b"],"works"#,
         )
         .unwrap();
-        let back = store_at(&dir);
-        assert_eq!(back.session.folders, vec!["/work/a".to_string()]);
-        assert_eq!(
-            back.session.workspaces[0].files,
-            vec!["/work/a/x.py".to_string()]
-        );
+        let back = session_at(&dir);
+        assert_eq!(back.folders, vec!["/work/a".to_string()]);
+        assert_eq!(back.workspaces[0].files, vec!["/work/a/x.py".to_string()]);
         let _ = fs::remove_dir_all(&dir);
     }
 }
