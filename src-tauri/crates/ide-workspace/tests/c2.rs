@@ -771,7 +771,7 @@ fn say(key: &str, value: impl std::fmt::Display) {
 }
 
 #[test]
-#[ignore]
+#[ignore = "a child process a test in this file starts; never run on its own"]
 fn c2_probe() {
     let mut input = String::new();
     let _ = std::io::stdin().read_to_string(&mut input);
@@ -860,7 +860,7 @@ fn c2_probe() {
 /// length-prefixed JSON responses on stdout, until stdin closes. A deterministic, harmless set of
 /// operations -- no shell, no network, no new capabilities.
 #[test]
-#[ignore]
+#[ignore = "a child process a test in this file starts; never run on its own"]
 fn c2_server_probe() {
     const MAGIC: [u8; 4] = [0x1e, 0x59, 0x43, 0x32];
     fn read_frame(r: &mut impl Read, max: usize) -> Option<Vec<u8>> {

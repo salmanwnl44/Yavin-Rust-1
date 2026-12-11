@@ -404,7 +404,7 @@ fn say(key: &str, value: impl std::fmt::Display) {
 
 /// Not a test: the program the driver starts in the broker (run only with `--ignored`).
 #[test]
-#[ignore]
+#[ignore = "a child process a test in this file starts; never run on its own"]
 fn broker_probe() {
     use std::io::Read;
     let mut input = String::new();

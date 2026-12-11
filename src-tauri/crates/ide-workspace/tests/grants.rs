@@ -246,7 +246,7 @@ fn an_extension_cannot_exceed_its_per_extension_cap() {
 // --- The probe --------------------------------------------------------------------------------
 
 #[test]
-#[ignore]
+#[ignore = "a child process a test in this file starts; never run on its own"]
 fn grants_probe() {
     use std::io::Read;
     let mut input = String::new();

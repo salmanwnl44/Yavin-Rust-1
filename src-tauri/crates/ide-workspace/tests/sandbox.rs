@@ -308,7 +308,7 @@ fn verdict<T>(result: std::io::Result<T>) -> String {
 
 /// Not a test: the probe the tests above start in the sandbox (run only with `--ignored`).
 #[test]
-#[ignore]
+#[ignore = "a child process a test in this file starts; never run on its own"]
 fn sandbox_probe() {
     let mut input = String::new();
     let _ = std::io::stdin().read_to_string(&mut input);
