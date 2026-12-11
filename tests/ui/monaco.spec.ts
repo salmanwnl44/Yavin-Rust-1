@@ -10,6 +10,8 @@ import {
   editorTokenTypes,
   expectText,
   fillEditor,
+  menuCommand as menu,
+  openMenu,
   setEditorSelections,
   withEditor,
 } from "./editor-harness";
@@ -19,14 +21,6 @@ import {
  * document for as long as the document is open, and the extension points later modules build
  * on (decorations, the diff editor, read-only views). The native side is a fake filesystem.
  */
-
-async function menu(page: Page, name: string, action: string) {
-  await page.getByRole("menubar").getByRole("menuitem", { name, exact: true }).click();
-  await page
-    .getByRole("menu", { name, exact: true })
-    .getByRole("menuitem", { name: action, exact: true })
-    .click();
-}
 
 /** `files`, plus `big`: files generated in the page, `size` characters of numbered lines. */
 async function fixture(
@@ -905,10 +899,10 @@ test("the minimap's right-click menu changes it, and the choice is remembered", 
   await page.reload();
   await open(page, "a.ts");
   await expect(minimap).toBeHidden();
-  await page.getByRole("menubar").getByRole("menuitem", { name: "View", exact: true }).click();
-  const viewMinimap = page
-    .getByRole("menu", { name: "View", exact: true })
-    .getByRole("menuitemcheckbox", { name: "Minimap", exact: true });
+  const viewMinimap = (await openMenu(page, "View")).getByRole("menuitemcheckbox", {
+    name: "Minimap",
+    exact: true,
+  });
   await expect(viewMinimap).toHaveAttribute("aria-checked", "false");
   await viewMinimap.click();
   await expect(minimap).toBeVisible();

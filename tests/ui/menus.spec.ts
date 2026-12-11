@@ -6,15 +6,10 @@ import {
   editorSelections,
   expectText,
   fillEditor,
+  menuCommand as menu,
+  openMenu,
 } from "./editor-harness";
 
-async function menu(page: Page, name: string, action: string) {
-  await page.getByRole("menubar").getByRole("menuitem", { name, exact: true }).click();
-  await page
-    .getByRole("menu", { name, exact: true })
-    .getByRole("menuitem", { name: action, exact: true })
-    .click();
-}
 async function newEditor(page: Page) {
   await menu(page, "File", "New File…");
   await expect(page.getByRole("textbox", { name: "Untitled.ts", exact: true })).toBeFocused();
@@ -27,8 +22,8 @@ test.beforeEach(async ({ page }) => {
 test("all eight dropdowns open; Escape restores their trigger", async ({ page }) => {
   for (const name of ["File", "Edit", "Selection", "View", "Go", "Run", "Terminal", "Help"]) {
     const trigger = page.getByRole("menubar").getByRole("menuitem", { name, exact: true });
-    await trigger.click();
-    await expect(page.getByRole("menu", { name, exact: true })).toBeVisible();
+    // openMenu answers only once the menu is open, so its returning is the dropdown opening.
+    await openMenu(page, name);
     await page.keyboard.press("Escape");
     await expect(trigger).toBeFocused();
     await expect(trigger).toHaveAttribute("aria-expanded", "false");
@@ -139,8 +134,7 @@ test("closing a dirty file can be cancelled", async ({ page }) => {
 
 test("menus fit narrow viewports and dismiss on outside click", async ({ page }) => {
   await page.setViewportSize({ width: 800, height: 600 });
-  await page.getByRole("menubar").getByRole("menuitem", { name: "Help", exact: true }).click();
-  const bounds = await page.getByRole("menu", { name: "Help", exact: true }).boundingBox();
+  const bounds = await (await openMenu(page, "Help")).boundingBox();
   expect(bounds).not.toBeNull();
   expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(800);
   // Dismissed by clicking the explorer's header: it is to the left of any menu dropped from
@@ -164,10 +158,10 @@ test("clipboard selection is preserved when menus take focus", async ({ page, co
 
 test("checkbox menu commands reflect state and Tab exits the menu", async ({ page }) => {
   await newEditor(page);
-  await page.getByRole("menubar").getByRole("menuitem", { name: "View", exact: true }).click();
-  await page.getByRole("menuitemcheckbox", { name: "Word Wrap", exact: true }).click();
+  const view = await openMenu(page, "View");
+  await view.getByRole("menuitemcheckbox", { name: "Word Wrap", exact: true }).click();
   await expect.poll(async () => (await editorOptions(page))?.wordWrap).toBe("on");
-  await page.getByRole("menubar").getByRole("menuitem", { name: "View", exact: true }).click();
+  await openMenu(page, "View");
   await expect(
     page.getByRole("menuitemcheckbox", { name: "Word Wrap", exact: true }),
   ).toHaveAttribute("aria-checked", "true");
@@ -238,7 +232,7 @@ test("desktop File menu reports save failure and only clears dirty state after s
   await expect(appAlert(page)).toContainText("Disk write denied");
   await fillEditor(page, "saved");
   await menu(page, "File", "Save");
-  await page.getByRole("menubar").getByRole("menuitem", { name: "File", exact: true }).click();
+  await openMenu(page, "File");
   await expect(page.getByRole("menuitem", { name: "Save", exact: true })).toHaveAttribute(
     "aria-disabled",
     "true",

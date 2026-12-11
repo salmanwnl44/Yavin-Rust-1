@@ -1,6 +1,6 @@
 import { test, expect } from "@playwright/test";
 import type { Page } from "@playwright/test";
-import { appAlert } from "./editor-harness";
+import { appAlert, menuCommand } from "./editor-harness";
 
 /**
  * The Explorer migrated onto the provider and store: node identity instead of paths, several
@@ -385,8 +385,7 @@ test("Reveal Active File expands and lists every folder above it, in any root", 
   await expect(row(page, "top.ts")).toBeVisible();
   await expect(row(page, "x.ts")).toHaveCount(0);
 
-  await page.getByRole("menubar").getByRole("menuitem", { name: "View", exact: true }).click();
-  await page.getByRole("menuitem", { name: "Reveal Active File in Explorer", exact: true }).click();
+  await menuCommand(page, "View", "Reveal Active File in Explorer");
 
   await expect(row(page, "x.ts")).toBeVisible();
   await expect(row(page, "x.ts")).toHaveAttribute("aria-selected", "true");

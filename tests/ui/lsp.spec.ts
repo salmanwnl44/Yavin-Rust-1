@@ -7,16 +7,9 @@ import {
   editorOptions,
   editorSelections,
   expectText,
+  menuCommand as menu,
   withEditor,
 } from "./editor-harness";
-
-async function menu(page: Page, name: string, action: string) {
-  await page.getByRole("menubar").getByRole("menuitem", { name, exact: true }).click();
-  await page
-    .getByRole("menu", { name, exact: true })
-    .getByRole("menuitem", { name: action, exact: true })
-    .click();
-}
 
 /** `files`, plus `big`: files generated in the page, `size` characters of numbered lines. */
 async function fixture(

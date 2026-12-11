@@ -1,20 +1,12 @@
 import { test, expect } from "@playwright/test";
 import type { Page } from "@playwright/test";
-import { appAlert, expectText, fillEditor } from "./editor-harness";
+import { appAlert, expectText, fillEditor, menuCommand as menu, openMenu } from "./editor-harness";
 
 /**
  * The Document Model as the window uses it: formats kept through a save, external changes
  * followed or held as conflicts, untitled documents saved as files. The native side is a
  * fake whose guarded write refuses exactly as `write_file_guarded` does.
  */
-
-async function menu(page: Page, name: string, action: string) {
-  await page.getByRole("menubar").getByRole("menuitem", { name, exact: true }).click();
-  await page
-    .getByRole("menu", { name, exact: true })
-    .getByRole("menuitem", { name: action, exact: true })
-    .click();
-}
 
 async function fixture(page: Page, files: Record<string, string>) {
   await page.addInitScript((initial) => {
@@ -190,7 +182,7 @@ test("Revert File takes the disk's version, after asking", async ({ page }) => {
   page.once("dialog", (dialog) => void dialog.accept());
   await menu(page, "File", "Revert File");
   await expectText(page, "theirs");
-  await page.getByRole("menubar").getByRole("menuitem", { name: "File", exact: true }).click();
+  await openMenu(page, "File");
   await expect(page.getByRole("menuitem", { name: "Save", exact: true })).toHaveAttribute(
     "aria-disabled",
     "true",

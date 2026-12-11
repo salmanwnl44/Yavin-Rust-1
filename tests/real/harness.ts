@@ -64,11 +64,48 @@ export function children(pid: number): { id: number; path: string }[] {
     });
 }
 /**
+ * Whether this process runs in a session that has an input desktop -- one whose foreground a
+ * window can be given. A runner that executes the suite from a service has none: there
+ * `SetForegroundWindow` reports nothing about the application, only about the machine
+ * (REL-8.1). Asked once per process.
+ */
+let interactive: boolean | null = null;
+export function interactiveSession(): boolean {
+  if (interactive === null) {
+    const script = `
+Add-Type -Namespace Y -Name D -MemberDefinition @"
+[DllImport(\"user32.dll\", SetLastError = true)] public static extern IntPtr OpenInputDesktop(uint f, bool inherit, uint access);
+[DllImport(\"user32.dll\")] public static extern bool CloseDesktop(IntPtr h);
+"@
+$desktop = [Y.D]::OpenInputDesktop(0, $false, 0x0001)
+if ($desktop -ne [IntPtr]::Zero) { [Y.D]::CloseDesktop($desktop) | Out-Null }
+[Environment]::UserInteractive -and $desktop -ne [IntPtr]::Zero`;
+    const out = execFileSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", script], {
+      encoding: "utf8",
+    });
+    interactive = out.trim().endsWith("True");
+  }
+  return interactive;
+}
+
+/**
  * EXT-27: the OS foreground, as a user changes it. Gives the foreground to `pid`'s first visible
  * titled window (restored first if asked), the way Windows lets a background process do so (an
  * Alt press first); returns whether that window is now the foreground one.
+ *
+ * Refuses outright where no session can answer, rather than polling a machine that will always
+ * say false: the tests that change the foreground are tagged `@os-foreground` and are run by
+ * hand (the message names the command), never by the packaged job.
  */
 export function foreground(pid: number, restore = false): boolean {
+  if (!interactiveSession())
+    throw new Error(
+      "Giving a window the foreground needs a session with an input desktop; this one has none, " +
+        "so the answer would say nothing about the application (REL-8.1). The tests that do it " +
+        "are tagged @os-foreground and excluded from this suite's default run: on a machine with " +
+        "a session, run `node scripts/e2e-real-host.mjs --skip-build --project os-foreground` " +
+        "(RELEASE.md, 4d).",
+    );
   const script = `
 Add-Type -Namespace Y -Name W -MemberDefinition @"
 [DllImport(\"user32.dll\")] public static extern bool SetForegroundWindow(IntPtr h);

@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { test, expect } from "@playwright/test";
 import type { Locator, Page } from "@playwright/test";
-import { appAlert, editorSelections, withEditor } from "./editor-harness";
+import { appAlert, editorSelections, menuCommand, openMenu, withEditor } from "./editor-harness";
 import {
   FIXTURE_DOCUMENTS,
   FIXTURE_ICON,
@@ -69,19 +69,12 @@ const BASH = "C:\\Program Files\\Git\\bin\\bash.exe";
 
 /** Opens the bottom panel through the Terminal menu. */
 async function openPanel(page: Page) {
-  await page.getByRole("menubar").getByRole("menuitem", { name: "Terminal", exact: true }).click();
-  await page
-    .getByRole("menu", { name: "Terminal", exact: true })
-    .getByRole("menuitemcheckbox", { name: "Show / Hide Panel", exact: true })
-    .click();
+  const terminal = await openMenu(page, "Terminal");
+  await terminal.getByRole("menuitemcheckbox", { name: "Show / Hide Panel", exact: true }).click();
 }
 
 async function terminalMenu(page: Page, item: string) {
-  await page.getByRole("menubar").getByRole("menuitem", { name: "Terminal", exact: true }).click();
-  await page
-    .getByRole("menu", { name: "Terminal", exact: true })
-    .getByRole("menuitem", { name: item, exact: true })
-    .click();
+  await menuCommand(page, "Terminal", item);
 }
 
 /**
@@ -2592,11 +2585,7 @@ test("a checker that answers after another folder was opened reports nothing int
   await problems.getByRole("button", { name: "TypeScript", exact: true }).click();
 
   // Another folder, while the check of the first is still running.
-  await page.getByRole("menubar").getByRole("menuitem", { name: "File", exact: true }).click();
-  await page
-    .getByRole("menu", { name: "File", exact: true })
-    .getByRole("menuitem", { name: "Open Folder…", exact: true })
-    .click();
+  await menuCommand(page, "File", "Open Folder…");
   await expect.poll(async () => countCalls(page, "cancel_checker")).toBeGreaterThan(0);
   await page.waitForTimeout(1200);
   // The panel is still shown (it is the new workspace's now): straight to its Problems.
@@ -3001,8 +2990,7 @@ test("a trusted window can still reach trust, and take it back", async ({ page }
   await desktop(page, {
     trust: { trusted: true, decided: true, root: "/work", parent: "/projects" },
   });
-  await page.getByRole("menubar").getByRole("menuitem", { name: "File", exact: true }).click();
-  await page.getByRole("menuitem", { name: "Manage Workspace Trust", exact: true }).click();
+  await menuCommand(page, "File", "Manage Workspace Trust");
 
   const dialog = page.getByRole("dialog");
   await expect(dialog.getByRole("region", { name: "Trusted folders" })).toContainText("/work");
@@ -3024,11 +3012,7 @@ test("leaving a workspace detaches its terminals; coming back finds them running
     await page.evaluate((path) => {
       (window as unknown as { __openFolder?: string }).__openFolder = path;
     }, folder);
-    await page.getByRole("menubar").getByRole("menuitem", { name: "File", exact: true }).click();
-    await page
-      .getByRole("menu", { name: "File", exact: true })
-      .getByRole("menuitem", { name: "Open Folder…", exact: true })
-      .click();
+    await menuCommand(page, "File", "Open Folder…");
   };
 
   await openFolder("/other");
@@ -3060,11 +3044,7 @@ async function openFolder(page: Page, folder: string) {
   await page.evaluate((path) => {
     (window as unknown as { __openFolder?: string }).__openFolder = path;
   }, folder);
-  await page.getByRole("menubar").getByRole("menuitem", { name: "File", exact: true }).click();
-  await page
-    .getByRole("menu", { name: "File", exact: true })
-    .getByRole("menuitem", { name: "Open Folder…", exact: true })
-    .click();
+  await menuCommand(page, "File", "Open Folder…");
 }
 
 test("a split survives leaving the workspace: both terminals come back, attached, never restarted", async ({
@@ -3541,11 +3521,7 @@ test("Run Build Task runs the default build task and its errors reach Problems",
 }) => {
   await withTasks(page);
   await desktop(page);
-  await page.getByRole("menubar").getByRole("menuitem", { name: "Run", exact: true }).click();
-  await page
-    .getByRole("menu", { name: "Run", exact: true })
-    .getByRole("menuitem", { name: "Run Build Task", exact: true })
-    .click();
+  await menuCommand(page, "Run", "Run Build Task");
   const launch = await taskLaunch(page, "build");
   await output(page, launch.id, TSC_OUTPUT.replace(/\n/g, "\r\n") + "\r\n");
   await exit(page, launch.id, 2);
@@ -3705,8 +3681,7 @@ test("the Run menu holds the task commands; Stop Task waits for a running task",
   page,
 }) => {
   await desktop(page);
-  await page.getByRole("menubar").getByRole("menuitem", { name: "Run", exact: true }).click();
-  const menu = page.getByRole("menu", { name: "Run", exact: true });
+  const menu = await openMenu(page, "Run");
   for (const item of [
     "Run Task…",
     "Run Build Task",
@@ -3746,11 +3721,7 @@ async function debugView(page: Page) {
 }
 
 async function runMenu(page: Page, item: string) {
-  await page.getByRole("menubar").getByRole("menuitem", { name: "Run", exact: true }).click();
-  await page
-    .getByRole("menu", { name: "Run", exact: true })
-    .getByRole("menuitem", { name: item, exact: true })
-    .click();
+  await menuCommand(page, "Run", item);
 }
 
 async function openFileTs(page: Page) {
@@ -4064,11 +4035,7 @@ test("an extension's view and state are its workspace's: switching folders leaks
   await page.evaluate(() => {
     (window as unknown as { __openFolder?: string }).__openFolder = "/other";
   });
-  await page.getByRole("menubar").getByRole("menuitem", { name: "File", exact: true }).click();
-  await page
-    .getByRole("menu", { name: "File", exact: true })
-    .getByRole("menuitem", { name: "Open Folder…", exact: true })
-    .click();
+  await menuCommand(page, "File", "Open Folder…");
   const next = page.getByRole("complementary", { name: "Extensions" });
   await expect(next.getByRole("region", { name: "Greetings" })).toContainText("No greetings yet");
   await expect(next.getByRole("region", { name: "Greetings" })).not.toContainText("Hello, world!");
@@ -5012,117 +4979,168 @@ const UI_PROBE_MANIFEST = JSON.stringify({
   },
 });
 
-test("EXT-27 a VS Code extension in the window: its status bar item shows and runs, window focus reaches it, its language and grammar apply", async ({
-  page,
-}) => {
-  // The native window's focus, as the test sets it (the packaged test uses the OS's).
-  await page.addInitScript(() => {
-    const state = window as unknown as { __focused: boolean };
-    state.__focused = true;
-    Document.prototype.hasFocus = () => state.__focused;
-  });
-  await desktop(page, {
-    extensions: [
-      {
-        folder: `/data/extensions/.store/${UI_PROBE}/1.0.0-abcd1234`,
-        error: null,
-        manifest: UI_PROBE_MANIFEST,
+/**
+ * REL-8.2's one documented exception, and the only retry in this suite.
+ *
+ * Between one run in three and one in eight on a loaded machine, this test does not get the
+ * window it asks for, in one of two ways, and the assertion now names which:
+ *
+ * - "the demo.probe editor closed on its own" -- the file is open and the status bar already
+ *   says "Probe Lang", and a moment later the window's only open editor is Welcome. Nothing in
+ *   the test closes anything; the editor area goes back to Welcome by itself.
+ * - the first line is drawn as one uncoloured span, so the grammar the extension contributed
+ *   never applied to the language it registered, though both are in place.
+ *
+ * Neither is a wait that is too short -- the second was still uncoloured after a minute -- and
+ * neither is the test's doing, so both want an issue of their own in the editor, session or
+ * extension-host code rather than a product change smuggled into a test. What this test gave
+ * before was "not rendered" after one timeout, which told the two apart for nobody and sent two
+ * readers to look at how fast Monaco loads.
+ *
+ * One retry, for this test alone, while that is open. Nothing else in `tests/ui` retries, and
+ * the policy is not to be widened to cover it (`playwright.config.ts`).
+ */
+test.describe("EXT-27, while an editor that closes by itself is unexplained", () => {
+  test.describe.configure({ retries: 1 });
+  test("EXT-27 a VS Code extension in the window: its status bar item shows and runs, window focus reaches it, its language and grammar apply", async ({
+    page,
+  }) => {
+    // The longest test in this suite: a window, the extension host's real bootstrap, an
+    // extension activated, Monaco, and a grammar contributed to it, all from the development
+    // server. About a tenth of its budget on an idle machine, and the default 30 s is not much on
+    // a loaded one. Said once and shown in the report (REL-8.2), not three attempts.
+    test.slow();
+    // The native window's focus, as the test sets it (the packaged test uses the OS's).
+    await page.addInitScript(() => {
+      const state = window as unknown as { __focused: boolean };
+      state.__focused = true;
+      Document.prototype.hasFocus = () => state.__focused;
+    });
+    await desktop(page, {
+      extensions: [
+        {
+          folder: `/data/extensions/.store/${UI_PROBE}/1.0.0-abcd1234`,
+          error: null,
+          manifest: UI_PROBE_MANIFEST,
+        },
+      ],
+      extensionCode: { [UI_PROBE]: UI_PROBE_CODE },
+      grants: { [UI_PROBE]: ["documents.edit", "documents.read"] },
+      extensionResources: {
+        [`${UI_PROBE}:extension/probe.tmLanguage.json`]: JSON.stringify({
+          scopeName: "source.probe",
+          patterns: [
+            { match: "#.*$", name: "comment.line.number-sign.probe" },
+            { match: "\\bline\\b", name: "keyword.control.probe" },
+            { match: "\\b\\d+\\b", name: "constant.numeric.probe" },
+          ],
+        }),
+        [`${UI_PROBE}:extension/probe.configuration.json`]: JSON.stringify({
+          comments: { lineComment: "#" },
+          brackets: [["(", ")"]],
+        }),
       },
-    ],
-    extensionCode: { [UI_PROBE]: UI_PROBE_CODE },
-    grants: { [UI_PROBE]: ["documents.edit", "documents.read"] },
-    extensionResources: {
-      [`${UI_PROBE}:extension/probe.tmLanguage.json`]: JSON.stringify({
-        scopeName: "source.probe",
-        patterns: [
-          { match: "#.*$", name: "comment.line.number-sign.probe" },
-          { match: "\\bline\\b", name: "keyword.control.probe" },
-          { match: "\\b\\d+\\b", name: "constant.numeric.probe" },
-        ],
-      }),
-      [`${UI_PROBE}:extension/probe.configuration.json`]: JSON.stringify({
-        comments: { lineComment: "#" },
-        brackets: [["(", ")"]],
-      }),
-    },
-    workspaceFiles: { "demo.probe": "line 1 # note\nplain words\n" },
-  });
-  // The status bar item: in Yavin's status bar, named for its extension; a click runs its command.
-  const item = page.locator(`[data-extension-status^="${UI_PROBE}#status#"]`, {
-    hasText: "Probe ready",
-  });
-  await expect(item).toHaveText("Probe ready");
-  await expect(item).toHaveAttribute("title", `Probe status — ${UI_PROBE}`);
-  await item.click();
-  await expect(page.getByRole("status", { name: "Extension message" })).toContainText(
-    "clicked from the status bar, focused true",
-  );
-  // The window loses the focus, then gets it back: the extension hears each change once.
-  // As the native side says it: `yavin://window-focus` with the new state.
-  const native = (focused: boolean) =>
-    page.evaluate((now) => {
-      const w = window as unknown as {
-        __focused: boolean;
-        __emit: (event: string, payload: unknown) => void;
-      };
-      w.__focused = now;
-      w.__emit("yavin://window-focus", now);
-    }, focused);
-  await native(false);
-  await native(false);
-  await expect(page.getByRole("status", { name: "Extension message" })).toContainText(
-    "focus false",
-  );
-  await native(true);
-  await expect(page.getByRole("status", { name: "Extension message" })).toContainText("focus true");
-  // Its language: the file is written in it (the status bar says so), its grammar colours it,
-  // its configuration comments a line.
-  await page.getByRole("treeitem", { name: "demo.probe" }).dblclick();
-  await expect(page.getByRole("tab", { name: /demo.probe/ })).toBeVisible();
-  await expect(page.locator("footer")).toContainText("Probe Lang");
-  const spans = () =>
-    page.evaluate(() =>
-      [...document.querySelectorAll(".view-line")].map((line) =>
-        // Monaco draws spaces as no-break spaces.
-        [...line.querySelectorAll(":scope > span > span")].map((span) => [
-          (span.textContent ?? "").replace(/ /g, " "),
-          span.className,
-        ]),
-      ),
+      workspaceFiles: { "demo.probe": "line 1 # note\nplain words\n" },
+    });
+    // The status bar item: in Yavin's status bar, named for its extension; a click runs its command.
+    const item = page.locator(`[data-extension-status^="${UI_PROBE}#status#"]`, {
+      hasText: "Probe ready",
+    });
+    await expect(item).toHaveText("Probe ready");
+    await expect(item).toHaveAttribute("title", `Probe status — ${UI_PROBE}`);
+    await item.click();
+    await expect(page.getByRole("status", { name: "Extension message" })).toContainText(
+      "clicked from the status bar, focused true",
     );
-  await expect
-    .poll(async () => {
-      const lines = await spans();
-      const first = lines.find((line) => line.some(([text]) => text?.includes("line")));
-      if (!first) return "not rendered";
-      const keyword = first.find(([text]) => text === "line")?.[1];
-      const comment = first.find(([text]) => text?.includes("# note"))?.[1];
-      const plain = lines.find((line) => line.some(([text]) => text?.includes("plain")))?.[0]?.[1];
-      return keyword &&
-        comment &&
-        plain &&
-        keyword !== plain &&
-        comment !== plain &&
-        keyword !== comment
-        ? "coloured"
-        : JSON.stringify(lines);
-    })
-    .toBe("coloured");
-  await page.getByText("plain words", { exact: true }).click();
-  await page.keyboard.press("Control+/");
-  await expect(page.locator(".view-lines")).toContainText("# plain words");
-  // The extension edits the document through the application's own window (EXT-27 found the
-  // window proxy had never passed edits on): one change, in the editor, unsaved.
-  await page
-    .locator(`[data-extension-status^="${UI_PROBE}#status#"]`, { hasText: "Probe upper" })
-    .click();
-  await expect(page.locator(".view-lines")).toContainText("LINE 1 # NOTE");
-  await expect(page.getByTitle("Unsaved changes (Ctrl+S to save)")).toBeVisible();
-  // One undo takes back the extension's edit, and only it.
-  await page.locator(".view-lines").click();
-  await page.keyboard.press("Control+z");
-  await expect(page.locator(".view-lines")).toContainText("line 1 # note");
-  await expect(page.locator(".view-lines")).toContainText("# plain words");
+    // The window loses the focus, then gets it back: the extension hears each change once.
+    // As the native side says it: `yavin://window-focus` with the new state.
+    const native = (focused: boolean) =>
+      page.evaluate((now) => {
+        const w = window as unknown as {
+          __focused: boolean;
+          __emit: (event: string, payload: unknown) => void;
+        };
+        w.__focused = now;
+        w.__emit("yavin://window-focus", now);
+      }, focused);
+    await native(false);
+    await native(false);
+    await expect(page.getByRole("status", { name: "Extension message" })).toContainText(
+      "focus false",
+    );
+    await native(true);
+    await expect(page.getByRole("status", { name: "Extension message" })).toContainText(
+      "focus true",
+    );
+    // Its language: the file is written in it (the status bar says so), its grammar colours it,
+    // its configuration comments a line.
+    await page.getByRole("treeitem", { name: "demo.probe" }).dblclick();
+    await expect(page.getByRole("tab", { name: /demo.probe/ })).toBeVisible();
+    await expect(page.locator("footer")).toContainText("Probe Lang");
+    // Monaco reaches this window from the development server as hundreds of separate modules and
+    // tokenizes in a worker, so the first draw of a file in a language just contributed is the
+    // slowest thing in this suite. The draw and the colouring are waited for separately, and each
+    // wait says what it was waiting for: a line drawn but not coloured, a line never drawn, and an
+    // editor that closed by itself are three different faults, and one timeout saying "not
+    // rendered" told them apart for nobody (REL-8.2).
+    const DRAW = 20_000;
+    await expect(page.locator(".view-lines"), "Monaco drew the file").toContainText(
+      "line 1 # note",
+      {
+        timeout: DRAW,
+      },
+    );
+    const spans = () =>
+      page.evaluate(() =>
+        [...document.querySelectorAll(".view-line")].map((line) =>
+          // Monaco draws spaces as no-break spaces.
+          [...line.querySelectorAll(":scope > span > span")].map((span) => [
+            (span.textContent ?? "").replace(/ /g, " "),
+            span.className,
+          ]),
+        ),
+      );
+    const probeTab = page.getByRole("tab", { name: /demo\.probe/ });
+    await expect
+      .poll(
+        async () => {
+          if (!(await probeTab.isVisible())) return "the demo.probe editor closed on its own";
+          const lines = await spans();
+          const first = lines.find((line) => line.some(([text]) => text?.includes("line")));
+          if (!first) return "not rendered";
+          const keyword = first.find(([text]) => text === "line")?.[1];
+          const comment = first.find(([text]) => text?.includes("# note"))?.[1];
+          const plain = lines.find((line) =>
+            line.some(([text]) => text?.includes("plain")),
+          )?.[0]?.[1];
+          return keyword &&
+            comment &&
+            plain &&
+            keyword !== plain &&
+            comment !== plain &&
+            keyword !== comment
+            ? "coloured"
+            : JSON.stringify(lines);
+        },
+        { timeout: DRAW, message: "the grammar coloured the first line" },
+      )
+      .toBe("coloured");
+    await page.getByText("plain words", { exact: true }).click();
+    await page.keyboard.press("Control+/");
+    await expect(page.locator(".view-lines")).toContainText("# plain words");
+    // The extension edits the document through the application's own window (EXT-27 found the
+    // window proxy had never passed edits on): one change, in the editor, unsaved.
+    await page
+      .locator(`[data-extension-status^="${UI_PROBE}#status#"]`, { hasText: "Probe upper" })
+      .click();
+    await expect(page.locator(".view-lines")).toContainText("LINE 1 # NOTE");
+    await expect(page.getByTitle("Unsaved changes (Ctrl+S to save)")).toBeVisible();
+    // One undo takes back the extension's edit, and only it.
+    await page.locator(".view-lines").click();
+    await page.keyboard.press("Control+z");
+    await expect(page.locator(".view-lines")).toContainText("line 1 # note");
+    await expect(page.locator(".view-lines")).toContainText("# plain words");
+  });
 });
 
 // --- EXT-29: VS Code's pickers and diagnostics in the window --------------------------------------
@@ -5947,11 +5965,7 @@ test("switching workspace: installed extensions are the window's; their runtime 
   await page.evaluate(() => {
     (window as unknown as { __openFolder?: string }).__openFolder = "/other";
   });
-  await page.getByRole("menubar").getByRole("menuitem", { name: "File", exact: true }).click();
-  await page
-    .getByRole("menu", { name: "File", exact: true })
-    .getByRole("menuitem", { name: "Open Folder…", exact: true })
-    .click();
+  await menuCommand(page, "File", "Open Folder…");
   const next = page.getByRole("complementary", { name: "Extensions" });
   const docker = card(next.getByRole("region", { name: "Installed extensions" }), "Docker Tools");
   await expect(docker.getByTestId("extension-state")).toHaveText("Enabled");

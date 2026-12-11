@@ -449,13 +449,20 @@ test("long histories page in and render only the rows in view", async ({ page })
   const list = panel.getByRole("listbox", { name: "Local History entries" });
   await expect(list.getByRole("option").first()).toBeVisible();
   expect(await list.getByRole("option").count()).toBeLessThan(60);
-  await panel.getByRole("button", { name: "Load older entries" }).click();
+  // While there is more, the panel offers to load it.
+  await expect(panel.getByRole("button", { name: "Load older entries" })).toBeVisible();
+  // The next page is asked for by reaching the end, which is the way a pointer can reach it at
+  // all: that button sits after the virtual list's full height inside the same scroller, so
+  // bringing it under the cursor scrolls to the end -- which asks for the page by itself and
+  // takes the button away while the load runs. Clicking it raced its own effect and timed the
+  // test out about one run in six on a loaded machine, which is not something to retry away
+  // (REL-8.2). Asked for by scrolling, the cursor is the one the first page ended at.
+  await list.evaluate((el) => (el.scrollTop = el.scrollHeight));
   await expect.poll(async () => (await calls(page, "localgit_history")).length).toBeGreaterThan(1);
   const second = (await calls(page, "localgit_history")).find((args) => args.cursor);
   expect(second?.cursor).toBe((100).toString(16).padStart(64, "0"));
-  // Scrolled to the end, the rows there are rendered -- still not all of them.
+  // Scrolled to the end again, the rows there are rendered -- still not all of them.
   await list.evaluate((el) => (el.scrollTop = el.scrollHeight));
-  // (Reaching the end also asks for the next page by itself.)
   await expect
     .poll(async () => {
       const label = (await list.getByRole("option").last().getAttribute("aria-label")) ?? "";

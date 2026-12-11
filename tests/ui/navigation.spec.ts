@@ -1,7 +1,7 @@
 import { test, expect } from "@playwright/test";
 import type { Page } from "@playwright/test";
 import { installFakeLsp } from "./lsp-harness";
-import { editorInput } from "./editor-harness";
+import { editorInput, openMenu } from "./editor-harness";
 
 /**
  * Back / Forward navigation history (WS25): a cross-file jump (Go to Definition) is remembered,
@@ -11,11 +11,7 @@ import { editorInput } from "./editor-harness";
  */
 
 async function menu(page: Page, name: string, action: string) {
-  await page.getByRole("menubar").getByRole("menuitem", { name, exact: true }).click();
-  return page
-    .getByRole("menu", { name, exact: true })
-    .getByRole("menuitem", { name: action, exact: true })
-    .first();
+  return (await openMenu(page, name)).getByRole("menuitem", { name: action, exact: true }).first();
 }
 
 async function clickMenu(page: Page, name: string, action: string) {
@@ -92,8 +88,7 @@ test("Go Back and Go Forward are disabled until there is somewhere to go", async
   await fixture(page, { "/work/a.ts": "function helper() {}\n" });
   await openServed(page, "a.ts");
   // Open the Go menu once, then read both entries from it.
-  await page.getByRole("menubar").getByRole("menuitem", { name: "Go", exact: true }).click();
-  const go = page.getByRole("menu", { name: "Go", exact: true });
+  const go = await openMenu(page, "Go");
   await expect(go.getByRole("menuitem", { name: "Go Back", exact: true })).toHaveAttribute(
     "aria-disabled",
     "true",
