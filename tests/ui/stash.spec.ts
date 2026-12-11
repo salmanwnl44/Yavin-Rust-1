@@ -113,13 +113,46 @@ test("dropping a stash asks for confirmation before removing it", async ({ page 
   const region = await panel(page, ["WIP on main: 1a2b3c4 fix the bug"]);
   const section = region.locator("section[aria-label='Stashes']");
 
-  page.once("dialog", (dialog) => void dialog.dismiss());
+  // ED-4.3: the app's own dialog, which names the stash and the act. Cancelled, nothing runs.
   await section.getByLabel("Drop stash 1a2b3c4 fix the bug").click();
+  const dialog = page.getByRole("dialog", { name: "Drop stash" });
+  await expect(dialog).toContainText('Drop the stash "1a2b3c4 fix the bug"?');
+  await expect(dialog).toContainText("cannot be got back");
+  await dialog.getByRole("button", { name: "Cancel" }).click();
   await expect.poll(async () => stashCalls(page, "drop")).toBe(0);
   await expect(section.getByText("1a2b3c4 fix the bug")).toBeVisible();
 
-  page.once("dialog", (dialog) => void dialog.accept());
   await section.getByLabel("Drop stash 1a2b3c4 fix the bug").click();
+  await dialog.getByRole("button", { name: "Drop Stash" }).click();
+  await expect.poll(async () => stashCalls(page, "drop")).toBe(1);
+  await expect(section.getByText("No stashed changes.")).toBeVisible();
+});
+
+test("ED-4.3 a dropped stash cannot be lost to a reflexive Enter", async ({ page }) => {
+  const region = await panel(page, ["WIP on main: 1a2b3c4 fix the bug"]);
+  const section = region.locator("section[aria-label='Stashes']");
+
+  await section.getByLabel("Drop stash 1a2b3c4 fix the bug").click();
+  const dialog = page.getByRole("dialog", { name: "Drop stash" });
+  // The act cannot be taken back, so focus starts on Cancel rather than on the red button:
+  // Enter lands on Cancel, which is the one key the platform's confirm put on OK.
+  await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(dialog).toHaveCount(0);
+  expect(await stashCalls(page, "drop")).toBe(0);
+  await expect(section.getByText("1a2b3c4 fix the bug")).toBeVisible();
+
+  // Escape is as safe as Cancel: it leaves the stash alone too.
+  await section.getByLabel("Drop stash 1a2b3c4 fix the bug").click();
+  await expect(dialog).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  expect(await stashCalls(page, "drop")).toBe(0);
+  await expect(section.getByText("1a2b3c4 fix the bug")).toBeVisible();
+
+  // Asked for deliberately, it is the drop.
+  await section.getByLabel("Drop stash 1a2b3c4 fix the bug").click();
+  await dialog.getByRole("button", { name: "Drop Stash" }).click();
   await expect.poll(async () => stashCalls(page, "drop")).toBe(1);
   await expect(section.getByText("No stashed changes.")).toBeVisible();
 });

@@ -138,6 +138,17 @@ async function searchFor(page: Page, query: string) {
   await box.fill(query);
 }
 const status = (page: Page) => page.locator("[aria-label='Workspace search'] [role=status]");
+
+/**
+ * Answers the app's own confirmation for a replace across files (ED-4.3). It is `danger`, so
+ * focus starts on Cancel and the replace has to be asked for deliberately -- which is also
+ * what `dialog.accept()` used to stand for when the question was the platform's.
+ */
+async function confirmReplaceAll(page: Page) {
+  const dialog = page.getByRole("dialog", { name: "Replace across files" });
+  await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused();
+  await dialog.getByRole("button", { name: "Replace All" }).click();
+}
 const results = (page: Page) => page.locator("[aria-label='Search results']");
 
 const FILES = {
@@ -229,8 +240,8 @@ test("Replace All in an open CRLF document edits the editor's text, not a stale 
   await searchFor(page, "needle");
   await page.getByRole("textbox", { name: "Workspace replacement" }).fill("pin");
   await page.getByRole("checkbox", { name: /a\.ts:2/ }).uncheck();
-  page.once("dialog", (dialog) => void dialog.accept());
   await page.getByTitle("Replace All in Selection").click();
+  await confirmReplaceAll(page);
   await expect(status(page)).toContainText("1 files updated");
   await expect(status(page)).not.toContainText("stale");
   // An undoable edit in the open document; the file on disk is not written behind its back.
@@ -272,8 +283,8 @@ test("ED-3.1 Replace All skips a read-only file, names it, and leaves its docume
   await searchFor(page, "needle");
   await expect(status(page)).toHaveText("3 matches in 3 files");
   await page.getByRole("textbox", { name: "Workspace replacement" }).fill("pin");
-  page.once("dialog", (dialog) => void dialog.accept());
   await page.getByTitle("Replace All in Selection").click();
+  await confirmReplaceAll(page);
   await expect(status(page)).toContainText("2 files updated");
   await expect(status(page)).toContainText("1 file skipped (read-only): locked.ts");
   // The read-only document is untouched: no edit, nothing unsaved, and the file as it was.

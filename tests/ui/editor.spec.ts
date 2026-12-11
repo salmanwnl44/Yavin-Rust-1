@@ -304,8 +304,12 @@ test("the conflict notice's actions resolve it through the document", async ({ p
   await setDisk(page, "/work/b.ts", "theirs");
   await report(page, "modified", "/work/b.ts");
   await expect(note).toContainText("changed on disk");
-  page.once("dialog", (dialog) => void dialog.accept());
   await note.getByRole("button", { name: "Revert File" }).click();
+  // ED-4.3: the app's own dialog asks, and the unrecoverable act is clicked, not typed.
+  await page
+    .getByRole("dialog", { name: "Revert File" })
+    .getByRole("button", { name: "Revert File" })
+    .click();
   await expectText(page, "theirs");
   await expect(note).toHaveCount(0);
   await expect(unsaved(page)).toHaveCount(0);

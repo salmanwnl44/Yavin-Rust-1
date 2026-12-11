@@ -194,8 +194,18 @@ test("Revert File takes the disk's version, after asking", async ({ page }) => {
   await setDisk(page, "/work/a.ts", "theirs");
   await changed(page, "/work/a.ts");
   await expect(appAlert(page)).toContainText("changed on disk");
-  page.once("dialog", (dialog) => void dialog.accept());
   await menu(page, "File", "Revert File");
+  // ED-4.3: the app's own dialog, not the platform's, so the question can say what is lost
+  // and open on Cancel -- a reflexive Enter must not throw the only copy of the edit away.
+  const dialog = page.getByRole("dialog", { name: "Revert File" });
+  await expect(dialog).toContainText("cannot be got back");
+  await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(dialog).toHaveCount(0);
+  await expectText(page, "mine");
+  // Asked for deliberately, it takes the disk's version.
+  await menu(page, "File", "Revert File");
+  await dialog.getByRole("button", { name: "Revert File" }).click();
   await expectText(page, "theirs");
   await openMenu(page, "File");
   await expect(page.getByRole("menuitem", { name: "Save", exact: true })).toHaveAttribute(

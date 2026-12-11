@@ -179,8 +179,12 @@ test("work the user chose to throw away does not come back", async ({ page }) =>
   await fillEditor(page, "a mistake");
   await expect.poll(() => backups(page)).toBe(1);
   // Reverted on purpose: the file's version wins, and there is nothing to rescue.
-  page.once("dialog", (dialog) => void dialog.accept());
   await menu(page, "File", "Revert File");
+  // ED-4.3: the app's own dialog asks, and the unrecoverable act is clicked, not typed.
+  await page
+    .getByRole("dialog", { name: "Revert File" })
+    .getByRole("button", { name: "Revert File" })
+    .click();
   await expectText(page, "one");
   await expect.poll(() => backups(page)).toBe(0);
 
