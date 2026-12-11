@@ -1,5 +1,6 @@
 import { test, expect } from "@playwright/test";
 import type { Page } from "@playwright/test";
+import { openApp } from "./app-harness";
 
 /**
  * The Ports view's kill guard, as the renderer sees it (WS-9.2).
@@ -50,7 +51,7 @@ async function desktop(page: Page, ports: unknown[]) {
       __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener: () => {} },
     });
   }, ports);
-  await page.goto("/");
+  await openApp(page);
   await expect(page.getByRole("menubar")).toBeVisible();
 }
 

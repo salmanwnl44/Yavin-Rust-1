@@ -1,5 +1,6 @@
 import { test, expect } from "@playwright/test";
 import type { Locator, Page } from "@playwright/test";
+import { openApp } from "./app-harness";
 import { appAlert, fillEditor } from "./editor-harness";
 
 /** What the fake Git reports; tests mutate it and refresh to move the repository on. */
@@ -216,7 +217,7 @@ async function panel(page: Page, scenario: Partial<Scenario> = {}) {
       __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener: () => {} },
     });
   }, scenario);
-  await page.goto("/");
+  await openApp(page);
   await page.getByTitle("Source Control (Ctrl+Shift+G)").click();
   const region = page.getByRole("complementary", { name: "Source control" });
   await expect(region).toBeVisible();

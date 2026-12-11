@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { test, expect } from "@playwright/test";
 import type { Locator, Page } from "@playwright/test";
+import { openApp } from "./app-harness";
 import { appAlert, editorSelections, menuCommand, openMenu, withEditor } from "./editor-harness";
 import {
   FIXTURE_DOCUMENTS,
@@ -1268,7 +1269,7 @@ async function desktop(
       },
     },
   );
-  await page.goto("/");
+  await openApp(page);
 }
 
 const calls = (page: Page, command: string) =>
@@ -2093,7 +2094,7 @@ test("copy and paste use the terminal conventions", async ({ page, context }) =>
 
 test("the browser preview says a shell needs the desktop application", async ({ page }) => {
   // No Tauri at all, which is what a browser gets.
-  await page.goto("/");
+  await openApp(page);
   await openPanel(page);
 
   await expect(page.getByText("Open the desktop application to run a shell.")).toBeVisible();

@@ -1,5 +1,6 @@
 import { test, expect } from "@playwright/test";
 import type { Page } from "@playwright/test";
+import { openApp } from "./app-harness";
 import { appAlert } from "./editor-harness";
 
 const deep = "/work/a/b/c/d/e/f/g";
@@ -112,7 +113,7 @@ async function explorer(page: Page, status = "") {
       __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener: () => {} },
     });
   }, status);
-  await page.goto("/");
+  await openApp(page);
   await expect(page.getByLabel("file.ts", { exact: true })).toBeVisible();
 }
 
@@ -196,7 +197,7 @@ test("Git badges cover modified, renamed and conflicted files", async ({ page })
 });
 
 test("without a workspace the Explorer offers to open a folder", async ({ page }) => {
-  await page.goto("/");
+  await openApp(page);
   await expect(page.getByText("You have not yet opened a folder.")).toBeVisible();
   await expect(page.getByTitle("New Folder", { exact: true })).toHaveCount(0);
 });

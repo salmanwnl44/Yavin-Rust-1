@@ -1,5 +1,6 @@
 import { test, expect } from "@playwright/test";
 import type { Page } from "@playwright/test";
+import { openApp } from "./app-harness";
 
 async function panel(page: Page) {
   await page.addInitScript(() => {
@@ -58,7 +59,7 @@ async function panel(page: Page) {
       __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener: () => {} },
     });
   });
-  await page.goto("/");
+  await openApp(page);
   await page.getByTitle("Source Control (Ctrl+Shift+G)").click();
   const region = page.getByRole("complementary", { name: "Source control" });
   await expect(region).toBeVisible();
@@ -146,7 +147,7 @@ test("modified and untracked files share one Changes list", async ({ page }) => 
       __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener: () => {} },
     });
   });
-  await page.goto("/");
+  await openApp(page);
   await page.getByTitle("Source Control (Ctrl+Shift+G)").click();
   const region = page.getByRole("complementary", { name: "Source control" });
   const list = region.getByRole("list", { name: "Changed files" });
@@ -250,7 +251,7 @@ test("a branch behind its upstream shows an Incoming Changes row in the sidebar 
       __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener: () => {} },
     });
   });
-  await page.goto("/");
+  await openApp(page);
   await page.getByTitle("Source Control (Ctrl+Shift+G)").click();
   const region = page.getByRole("complementary", { name: "Source control" });
   await expect(region.getByText("Incoming Changes")).toBeVisible();

@@ -1,5 +1,6 @@
 import { test, expect } from "@playwright/test";
 import type { Page } from "@playwright/test";
+import { openApp } from "./app-harness";
 
 type Call = { command: string; args: Record<string, unknown> };
 
@@ -59,7 +60,7 @@ async function panel(page: Page, initial: string[] = []) {
       JSON.stringify({ repositories: false, changes: true, graph: true, stashes: true }),
     ),
   );
-  await page.goto("/");
+  await openApp(page);
   await page.getByTitle("Source Control (Ctrl+Shift+G)").click();
   const region = page.getByRole("complementary", { name: "Source control" });
   await expect(region).toBeVisible();

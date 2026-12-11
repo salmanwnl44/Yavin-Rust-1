@@ -1,5 +1,6 @@
 import { test, expect } from "@playwright/test";
 import type { Page } from "@playwright/test";
+import { openApp } from "./app-harness";
 
 /**
  * The Explorer on the provider platform: the tree it shows is the provider's projection,
@@ -98,7 +99,7 @@ async function fixture(page: Page, paths: string[], big: Record<string, number> 
     },
     { initial: paths, sizes: big },
   );
-  await page.goto("/");
+  await openApp(page);
   await expect(page.getByRole("tree", { name: "Files" })).toBeVisible();
 }
 

@@ -1,5 +1,6 @@
 import { test, expect } from "@playwright/test";
 import type { Page } from "@playwright/test";
+import { openApp } from "./app-harness";
 import {
   appAlert,
   editorInput,
@@ -140,7 +141,7 @@ async function fixture(
     },
     { initial: files, sizes: big, openDialog: dialog },
   );
-  await page.goto("/");
+  await openApp(page);
   await expect(page.getByText("work", { exact: true }).first()).toBeVisible();
 }
 
