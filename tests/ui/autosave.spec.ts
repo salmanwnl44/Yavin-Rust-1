@@ -1,5 +1,6 @@
 import { test, expect } from "@playwright/test";
 import type { Page } from "@playwright/test";
+import { openApp } from "./app-harness";
 import { fillEditor } from "./editor-harness";
 
 /**
@@ -97,7 +98,7 @@ async function fixture(page: Page, files: Record<string, string>, mode: Mode) {
     },
     [files, mode] as [Record<string, string>, Mode],
   );
-  await page.goto("/");
+  await openApp(page);
   await expect(page.getByText("work", { exact: true }).first()).toBeVisible();
 }
 

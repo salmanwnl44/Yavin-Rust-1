@@ -1,5 +1,6 @@
 import { test, expect } from "@playwright/test";
 import type { Page } from "@playwright/test";
+import { openApp } from "./app-harness";
 import {
   appAlert,
   editorOptions,
@@ -16,7 +17,7 @@ async function newEditor(page: Page) {
   return page.getByRole("textbox", { name: "Untitled.ts", exact: true });
 }
 test.beforeEach(async ({ page }) => {
-  await page.goto("/");
+  await openApp(page);
 });
 
 test("all eight dropdowns open; Escape restores their trigger", async ({ page }) => {

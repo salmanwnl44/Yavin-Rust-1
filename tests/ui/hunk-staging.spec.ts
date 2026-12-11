@@ -1,5 +1,6 @@
 import { test, expect } from "@playwright/test";
 import type { Page } from "@playwright/test";
+import { openApp } from "./app-harness";
 
 const TWO_HUNK_DIFF = [
   "diff --git a/a.ts b/a.ts",
@@ -88,7 +89,7 @@ async function panel(page: Page, bothDiff: string = TWO_HUNK_DIFF) {
     },
     { both: bothDiff, first: FIRST_HUNK_ONLY, second: SECOND_HUNK_ONLY },
   );
-  await page.goto("/");
+  await openApp(page);
   await page.getByTitle("Source Control (Ctrl+Shift+G)").click();
   const region = page.getByRole("complementary", { name: "Source control" });
   await expect(region).toBeVisible();
@@ -231,7 +232,7 @@ test("a staged file's diff offers Unstage Hunk, not Stage or Discard", async ({ 
       __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener: () => {} },
     });
   }, FIRST_HUNK_ONLY);
-  await page.goto("/");
+  await openApp(page);
   await page.getByTitle("Source Control (Ctrl+Shift+G)").click();
   const region = page.getByRole("complementary", { name: "Source control" });
   await region.getByText("a.ts").click();
@@ -298,7 +299,7 @@ test("a staged renamed-and-modified file's diff shows the actual change, not a f
       __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener: () => {} },
     });
   }, RENAME_DIFF);
-  await page.goto("/");
+  await openApp(page);
   await page.getByTitle("Source Control (Ctrl+Shift+G)").click();
   const region = page.getByRole("complementary", { name: "Source control" });
   await region.getByText("b.ts").click();
@@ -370,7 +371,7 @@ test("after a hunk action on a renamed file the reloaded diff is still the renam
       __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener: () => {} },
     });
   }, RENAME_TWO_HUNKS);
-  await page.goto("/");
+  await openApp(page);
   await page.getByTitle("Source Control (Ctrl+Shift+G)").click();
   const region = page.getByRole("complementary", { name: "Source control" });
   await region.getByText("b.ts").click();
@@ -439,7 +440,7 @@ test("a failed hunk stage shows a clear message and reloads the now-provably-sta
       __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener: () => {} },
     });
   }, FIRST_HUNK_ONLY);
-  await page.goto("/");
+  await openApp(page);
   await page.getByTitle("Source Control (Ctrl+Shift+G)").click();
   const region = page.getByRole("complementary", { name: "Source control" });
   await region.getByText("a.ts").click();

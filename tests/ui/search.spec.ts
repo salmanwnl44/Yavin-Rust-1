@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { openApp } from "./app-harness";
 import { appAlert, editorSelections, editorText, menuCommand } from "./editor-harness";
 import { fakeRipgrep } from "../../src/services/search.fake";
 
@@ -116,7 +117,7 @@ async function desktop(
     },
     { initial: files, others: other, ripgrep: fakeRipgrep.toString(), locked: readOnly },
   );
-  await page.goto("/");
+  await openApp(page);
   await expect(page.getByText("work", { exact: true }).first()).toBeVisible();
 }
 

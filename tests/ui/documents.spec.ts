@@ -1,5 +1,6 @@
 import { test, expect } from "@playwright/test";
 import type { Page } from "@playwright/test";
+import { openApp } from "./app-harness";
 import { appAlert, expectText, fillEditor, menuCommand as menu, openMenu } from "./editor-harness";
 
 /**
@@ -108,7 +109,7 @@ async function fixture(page: Page, files: Record<string, string>) {
       __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener: () => {} },
     });
   }, files);
-  await page.goto("/");
+  await openApp(page);
   await expect(page.getByText("work", { exact: true }).first()).toBeVisible();
 }
 

@@ -1,5 +1,6 @@
 import { test, expect } from "@playwright/test";
 import type { Page } from "@playwright/test";
+import { openApp } from "./app-harness";
 
 /**
  * Local History (LG-08) against a scripted native side: the panel shows what the `localgit_*`
@@ -403,7 +404,7 @@ async function open(page: Page, options: Options = {}) {
       __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener: () => {} },
     });
   }, options);
-  await page.goto("/");
+  await openApp(page);
   await page.getByTitle("Local History").click();
   const panel = page.getByRole("complementary", { name: "Local History" });
   await expect(panel).toBeVisible();

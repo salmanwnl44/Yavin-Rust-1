@@ -1,5 +1,6 @@
 import { test, expect } from "@playwright/test";
 import type { Page } from "@playwright/test";
+import { openApp } from "./app-harness";
 import {
   appAlert,
   editorOptions,
@@ -211,7 +212,7 @@ async function desktop(
       __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener: () => {} },
     });
   }, options);
-  await page.goto("/");
+  await openApp(page);
 }
 
 const calls = (page: Page, command: string) =>

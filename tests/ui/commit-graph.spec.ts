@@ -1,5 +1,6 @@
 import { test, expect } from "@playwright/test";
 import type { Locator, Page } from "@playwright/test";
+import { openApp } from "./app-harness";
 
 interface RawLine {
   hash: string;
@@ -106,7 +107,7 @@ async function graph(page: Page, scenario: Scenario) {
       __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener: () => {} },
     });
   }, scenario);
-  await page.goto("/");
+  await openApp(page);
   await page.getByTitle("Source Control (Ctrl+Shift+G)").click();
   const region = page.getByRole("complementary", { name: "Source control" });
   await expect(region).toBeVisible();

@@ -1,4 +1,5 @@
 import { test, expect } from "@playwright/test";
+import { openApp } from "./app-harness";
 
 /**
  * WS28 — accessibility of the window chrome that is not an editor, a menu or a dialog.
@@ -10,7 +11,7 @@ import { test, expect } from "@playwright/test";
  */
 
 test.beforeEach(async ({ page }) => {
-  await page.goto("/");
+  await openApp(page);
 });
 
 test("the Activity Bar is a labelled vertical tablist", async ({ page }) => {
