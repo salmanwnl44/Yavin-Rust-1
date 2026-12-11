@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -17,6 +17,47 @@ import { Repository } from "../repository.ts";
 
 interface Invoker {
   invoke: (command: string, args: Record<string, unknown>) => Promise<unknown>;
+}
+
+/**
+ * REL-5.6: every temporary folder this harness makes, removed when the test ends rather than
+ * when it passes.
+ *
+ * A fixture disposed on a test's last line is disposed only when the test passes, and anything
+ * a test made beside the fixture was never disposed at all. Each fixture therefore gets a
+ * folder of its own that holds everything, every folder is remembered here, and whatever is
+ * left when the process ends is removed then -- so a test that throws before its `finally`,
+ * or has none, leaves nothing behind.
+ *
+ * Set `YAVIN_KEEP_TEST_DIRS` to anything but `0` or the empty string to keep a run's folders
+ * for inspection; each kept path is printed.
+ */
+const made = new Set<string>();
+let sweepRegistered = false;
+
+function keeping(): boolean {
+  const value = process.env.YAVIN_KEEP_TEST_DIRS;
+  return value !== undefined && value !== "" && value !== "0";
+}
+
+/** Removes a folder this harness made, unless the run asked for it to be kept. */
+function discard(folder: string) {
+  made.delete(folder);
+  if (keeping()) {
+    console.error(`YAVIN_KEEP_TEST_DIRS: keeping ${folder}`);
+    return;
+  }
+  rmSync(folder, { recursive: true, force: true });
+}
+
+/** Remembers `folder`, and arranges for whatever is still remembered at exit to be removed. */
+function remember(folder: string) {
+  made.add(folder);
+  if (sweepRegistered) return;
+  sweepRegistered = true;
+  process.once("exit", () => {
+    for (const folder of [...made]) discard(folder);
+  });
 }
 
 const roots = new Map<string, string>();
@@ -37,7 +78,7 @@ function gitEnv(): NodeJS.ProcessEnv {
     const home = mkdtempSync(join(tmpdir(), "yavin-git-home-"));
     const empty = join(home, "gitconfig");
     writeFileSync(empty, "");
-    process.once("exit", () => rmSync(home, { recursive: true, force: true }));
+    remember(home);
     isolated = {
       ...process.env,
       LC_ALL: "C",
@@ -206,7 +247,15 @@ export function realRepo({ autocrlf = false }: RealRepoOptions = {}): RealRepo {
   // The temp directory can be spelled with an 8.3 short name (`C:\Users\RUNNER~1\...` on the
   // CI runner), which Git reports back in long form; a fixture that kept the short spelling
   // compared two names for one folder and failed only on machines that have one.
-  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "yavin-real-")));
+  //
+  // The repository sits *inside* the fixture's folder rather than being it, so that a sibling
+  // a test makes of it -- `${r.root}-linked`, as the worktree tests do -- is inside the folder
+  // too and goes when the fixture does. Those siblings were never disposed: 554 of them had
+  // collected in one temporary folder, eight more for every run (REL-5.6).
+  const holder = realpathSync.native(mkdtempSync(join(tmpdir(), "yavin-real-")));
+  remember(holder);
+  const root = join(holder, "repo");
+  mkdirSync(root);
   git(root, "init", "-q", "-b", "main");
   git(root, "config", "user.email", "t@example.com");
   git(root, "config", "user.name", "Tester");
@@ -224,7 +273,7 @@ export function realRepo({ autocrlf = false }: RealRepoOptions = {}): RealRepo {
     dispose: () => {
       roots.delete(repoId);
       holds.delete(repoId);
-      rmSync(root, { recursive: true, force: true });
+      discard(holder);
     },
   };
 }

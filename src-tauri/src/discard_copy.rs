@@ -118,6 +118,7 @@ mod tests {
                 .as_nanos()
         ));
         fs::create_dir_all(&directory).expect("a folder to work in");
+        let directory = crate::test_scratch::Scratch::new(directory);
         for (what, bytes) in [
             // "café" in Windows-1252: 0xE9 is not valid UTF-8 and decodes to U+FFFD.
             ("windows-1252", vec![b'c', b'a', b'f', 0xE9, b'\n']),

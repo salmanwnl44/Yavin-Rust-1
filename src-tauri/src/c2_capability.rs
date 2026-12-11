@@ -178,6 +178,7 @@ pub async fn c2_grants(authority: State<'_, C2Authority>) -> Result<Vec<C2GrantV
 #[cfg(all(test, windows, feature = "c2-test-profiles"))]
 mod tests {
     use super::*;
+    use crate::test_scratch::Scratch;
     use ide_workspace::broker::{sha256_hex, ProgramId};
     use ide_workspace::c2::C2Profile;
     use ide_workspace::grants::ConsentRequest;
@@ -185,6 +186,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    /// A path, not a folder: the caller guards whatever it creates there.
     fn unique(label: &str) -> PathBuf {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         std::env::temp_dir().join(format!(
@@ -194,18 +196,21 @@ mod tests {
         ))
     }
 
-    fn workspace() -> PathBuf {
+    fn workspace() -> Scratch {
         let dir = unique("ws");
         std::fs::create_dir_all(&dir).unwrap();
-        dir
+        Scratch::new(dir)
     }
 
-    fn files() -> (PathBuf, PathBuf) {
+    /// The two files an authority keeps its state in, and the folders holding them -- which the
+    /// caller holds, so that they go away when the test ends.
+    fn files() -> ([Scratch; 2], PathBuf, PathBuf) {
         let g = unique("grants");
         let j = unique("journal");
         std::fs::create_dir_all(&g).unwrap();
         std::fs::create_dir_all(&j).unwrap();
-        (g.join("c2-grants.json"), j.join("c2-acl-journal.json"))
+        let (grants, journal) = (g.join("c2-grants.json"), j.join("c2-acl-journal.json"));
+        ([Scratch::new(g), Scratch::new(j)], grants, journal)
     }
 
     fn test_profile() -> C2Profile {
@@ -223,9 +228,25 @@ mod tests {
         }
     }
 
-    fn authority_with_profile() -> C2Authority {
-        let (g, j) = files();
-        C2Authority::with_profiles(g, j, vec![test_profile()])
+    /// An authority and the folders its state lives in, which go away when the test ends.
+    struct Authority {
+        authority: C2Authority,
+        _folders: [Scratch; 2],
+    }
+
+    impl std::ops::Deref for Authority {
+        type Target = C2Authority;
+        fn deref(&self) -> &C2Authority {
+            &self.authority
+        }
+    }
+
+    fn authority_with_profile() -> Authority {
+        let (folders, grants, journal) = files();
+        Authority {
+            authority: C2Authority::with_profiles(grants, journal, vec![test_profile()]),
+            _folders: folders,
+        }
     }
 
     fn copy(id: &str) -> HostCopy {
@@ -353,8 +374,8 @@ mod tests {
 
     #[test]
     fn the_production_authority_registers_no_profiles() {
-        let (g, j) = files();
-        let prod = C2Authority::new(g, j);
+        let (_folders, grants, journal) = files();
+        let prod = C2Authority::new(grants, journal);
         assert!(
             prod.profiles().is_empty(),
             "production ships no C2 profiles"
@@ -369,6 +390,5 @@ mod tests {
             &Scripted(true)
         )
         .is_err());
-        let _ = std::fs::remove_dir_all(&ws);
     }
 }
