@@ -13,6 +13,7 @@ pub mod process;
 pub mod recovery;
 pub mod resource_events;
 pub mod sandbox;
+pub mod shared_store;
 pub mod watcher;
 pub mod workspace_acl;
 pub mod workspace_identity;
