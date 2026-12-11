@@ -1,5 +1,5 @@
 import { native } from "./native.ts";
-import type { SearchOptions, ToolOutput } from "./native";
+import type { SearchOptions, SearchOutput } from "./native";
 import { fileUri, resourceId } from "./resource.ts";
 
 export interface SearchHit {
@@ -21,6 +21,11 @@ export interface SearchResult {
   limit?: "hits" | "output" | null;
   /** Some files could not be searched (locked, unreadable); the rest were. */
   unreadable?: boolean;
+  /**
+   * The search ran out of time: how many seconds it ran before it was stopped (WS-5.2). What
+   * is in `hits` is what it had found by then -- a shorter answer, not a failed search.
+   */
+  stoppedAfterSeconds?: number | null;
 }
 
 /** How many matches a search lists. */
@@ -42,19 +47,42 @@ function fileKey(path: string): string {
 
 /** The status line for a finished search: how many, and -- exactly -- why any are missing. */
 export function describeSearchResult(result: SearchResult): string {
-  if (!result.hits.length)
+  const stopped = result.stoppedAfterSeconds;
+  if (!result.hits.length) {
+    // Never a bare "No matches found" for a search that ran out of time: it did not look
+    // everywhere, and saying nothing is there would be saying something false.
+    if (stopped != null)
+      return `No matches found before the search was stopped after ${stopped} seconds`;
     return result.unreadable
       ? "No matches found in the files that could be searched"
       : result.limit === "output"
         ? "No matches found before the search output limit"
         : "No matches found";
+  }
   const files = new Set(result.hits.map((hit) => fileKey(hit.path))).size;
   const notes = [
+    stopped != null ? `stopped after ${stopped} seconds; results incomplete` : "",
     result.limit === "hits" ? `first ${MAX_HITS.toLocaleString("en-US")} shown` : "",
     result.limit === "output" ? "output limit reached; results incomplete" : "",
     result.unreadable ? "some files could not be searched" : "",
   ].filter(Boolean);
   return `${result.hits.length} matches in ${files} files${notes.length ? ` (${notes.join("; ")})` : ""}`;
+}
+
+/**
+ * What the panel says above the results about why they are incomplete, one message per reason
+ * (WS-5.2). The deadline and the output limit are different things and are fixed differently --
+ * one wants a narrower search, the other a smaller one -- so neither is folded into the other
+ * or into a blanket "truncated".
+ */
+export function searchNotices(result: SearchResult): string[] {
+  const narrow = "narrow the search with a folder or a file pattern.";
+  return [
+    result.stoppedAfterSeconds != null
+      ? `Stopped after ${result.stoppedAfterSeconds} seconds — ${narrow}`
+      : "",
+    result.limit === "output" ? `Results truncated at the output limit — ${narrow}` : "",
+  ].filter(Boolean);
 }
 // `ignoreBOM` keeps a leading U+FEFF in the decoded text instead of dropping it (ED-3.2):
 // `byteToColumn` decodes the start of a reported line to count characters, and a mark silently
@@ -69,16 +97,22 @@ export function joinSearchPath(folder: string, relative: string): string {
 }
 
 export function parseFileList(
-  output: ToolOutput,
+  output: SearchOutput,
   folder: string,
 ): { files: string[]; truncated: boolean } {
-  if (output.code > 1 && !output.stdout)
+  const stopped = output.stoppedAfterSeconds ?? null;
+  // A listing stopped at its deadline is not a failed one, whatever exit code being killed
+  // left behind: the names it had written are real names, and they are all whole (the native
+  // side cuts its partial output back to the last complete one).
+  if (output.code > 1 && !output.stdout && stopped == null)
     throw new Error(output.stderr || "Cannot list workspace files");
   const names = output.stdout.split("\0").filter(Boolean);
   if (output.truncated) names.pop(); // The last name may be cut off.
   return {
     files: names.map((name) => joinSearchPath(folder, name)).sort(),
-    truncated: output.truncated || output.code > 1,
+    // Incomplete either way, which is all a file list's callers (quick open, an extension's
+    // `findFiles`) can act on.
+    truncated: output.truncated || stopped != null || output.code > 1,
   };
 }
 
@@ -147,7 +181,11 @@ export async function findFiles(
 export function byteToColumn(text: string, byte: number): number {
   return decoder.decode(encoder.encode(text).slice(0, byte)).length;
 }
-export function parseSearch(output: ToolOutput, folder: string, bufferPath?: string): SearchResult {
+export function parseSearch(
+  output: SearchOutput,
+  folder: string,
+  bufferPath?: string,
+): SearchResult {
   const hits: SearchHit[] = [];
   let skipped = 0;
   let completed = false;
@@ -183,14 +221,21 @@ export function parseSearch(output: ToolOutput, folder: string, bufferPath?: str
       });
     }
   }
+  const stopped = output.stoppedAfterSeconds ?? null;
   // Exit code 2 with a summary means some paths failed (e.g. locked files); without one, rg stopped early.
-  if (output.code > 1 && !completed && !output.truncated)
+  // A search stopped at its deadline has no summary and whatever exit code the kill left: it
+  // is reported as the shorter answer it is, never as a search that failed.
+  if (output.code > 1 && !completed && !output.truncated && stopped == null)
     throw new Error(output.stderr || "Search failed");
   return {
     hits,
-    truncated: output.truncated || output.code > 1,
+    // Something is missing either way; `limit` and `stoppedAfterSeconds` say which.
+    truncated: output.truncated || stopped != null || output.code > 1,
     limit: output.truncated ? "output" : null,
-    unreadable: output.code > 1,
+    // A killed search's exit code is the kill's, not ripgrep's verdict on the files it read,
+    // so it is not read as "some files could not be searched": the deadline is what happened.
+    unreadable: output.code > 1 && stopped == null,
+    stoppedAfterSeconds: stopped,
     warning: [
       output.stderr.trim(),
       skipped ? `${skipped} binary or unsupported records skipped.` : "",
@@ -249,9 +294,17 @@ export async function searchWorkspace(
     ? parseSearch(disk, options.folder)
     : { ...EMPTY_RESULT, limit: null, unreadable: false };
   if (listed) {
-    if (listed.truncated || (listed.code > 1 && !listed.stdout))
+    const listingStopped = listed.stoppedAfterSeconds ?? null;
+    // A list cut off mid-name cannot be told from a complete one, so it still fails the
+    // search; one stopped at its deadline ends on a whole name, so what it holds is used and
+    // the result says the search was cut short.
+    if (listed.truncated || (listed.code > 1 && !listed.stdout && listingStopped == null))
       throw new Error(listed.stderr || "File list is incomplete; narrow search scope");
-    if (listed.code > 1) {
+    if (listingStopped != null) {
+      result.truncated = true;
+      result.stoppedAfterSeconds = Math.max(result.stoppedAfterSeconds ?? 0, listingStopped);
+    }
+    if (listed.code > 1 && listingStopped == null) {
       result.truncated = true;
       result.unreadable = true;
     }
@@ -280,6 +333,11 @@ export async function searchWorkspace(
         result.warning = [result.warning, overlay.warning].filter(Boolean).join(" ");
         result.truncated ||= overlay.truncated;
         if (overlay.limit) result.limit = overlay.limit;
+        if (overlay.stoppedAfterSeconds != null)
+          result.stoppedAfterSeconds = Math.max(
+            result.stoppedAfterSeconds ?? 0,
+            overlay.stoppedAfterSeconds,
+          );
       }
     }
   }

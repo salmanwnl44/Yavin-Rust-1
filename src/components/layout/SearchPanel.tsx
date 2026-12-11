@@ -7,6 +7,7 @@ import {
   describeSearchResult,
   describeSkippedFiles,
   replaceHitsWith,
+  searchNotices,
   searchWorkspace,
   withoutReadOnlyFiles,
 } from "../../services/search";
@@ -480,6 +481,9 @@ export function SearchPanel({
     }
   }, [replace, regex, caseSensitive, query, replacement]);
 
+  /** Why these results are incomplete, one message per reason (WS-5.2). */
+  const notices = useMemo(() => searchNotices(result), [result]);
+
   return (
     <aside
       hidden={!visible}
@@ -885,6 +889,23 @@ export function SearchPanel({
               )}
             </div>
           </div>
+        )}
+
+        {/* Why results are incomplete (WS-5.2): one message per reason, never a blanket note.
+            A search stopped at its deadline and a search cut off at the output limit are
+            different problems with different answers, and both can be true at once. */}
+        {notices.length > 0 && (
+          <ul
+            aria-label="Search notices"
+            className="text-amber-300 text-[11px] bg-amber-500/10 border border-amber-500/20 rounded p-2 space-y-1"
+          >
+            {notices.map((notice) => (
+              <li key={notice} className="leading-tight flex items-start gap-1.5">
+                <span className="text-amber-400 font-bold shrink-0">⚠</span>
+                <span>{notice}</span>
+              </li>
+            ))}
+          </ul>
         )}
 
         {/* Warning Banner */}

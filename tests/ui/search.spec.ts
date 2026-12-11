@@ -362,6 +362,59 @@ test("the status line says why results are missing, not a blanket cap", async ({
   await expect(status(page)).not.toContainText("10,000");
 });
 
+test("WS-5.2 a search stopped at its deadline shows what it found, and says so on its own line", async ({
+  page,
+}) => {
+  await desktop(page, FILES);
+  const record = JSON.stringify({
+    type: "match",
+    data: {
+      path: { text: "a.ts" },
+      lines: { text: "let needle = 2;\n" },
+      line_number: 2,
+      submatches: [{ start: 4, end: 10 }],
+    },
+  });
+  // The native side's answer for a search killed at its deadline: whole records only, the
+  // exit code the kill left behind, and the seconds it ran.
+  await page.evaluate((one) => {
+    (window as unknown as { __searchAnswer: unknown }).__searchAnswer = {
+      stdout: `${one}\n`,
+      stderr: "",
+      code: 1,
+      truncated: false,
+      stoppedAfterSeconds: 120,
+    };
+  }, record);
+  await searchFor(page, "needle");
+  // The match it found is listed, not thrown away with a "Search failed".
+  await expect(results(page).getByTitle(/a\.ts/)).toHaveCount(1);
+  await expect(status(page)).toHaveText(
+    "1 matches in 1 files (stopped after 120 seconds; results incomplete)",
+  );
+  const notices = page.getByRole("list", { name: "Search notices" }).getByRole("listitem");
+  await expect(notices).toHaveText([
+    "⚠Stopped after 120 seconds — narrow the search with a folder or a file pattern.",
+  ]);
+
+  // The deadline and the output limit are two reasons, each with its own message.
+  await page.evaluate((one) => {
+    (window as unknown as { __searchAnswer: unknown }).__searchAnswer = {
+      stdout: `${one}\n`,
+      stderr: "",
+      code: 1,
+      truncated: true,
+      stoppedAfterSeconds: 120,
+    };
+  }, record);
+  await searchFor(page, "needle ");
+  await searchFor(page, "needle");
+  await expect(notices).toHaveText([
+    "⚠Stopped after 120 seconds — narrow the search with a folder or a file pattern.",
+    "⚠Results truncated at the output limit — narrow the search with a folder or a file pattern.",
+  ]);
+});
+
 test("a search of a workspace left behind shows nothing in the next one", async ({ page }) => {
   await desktop(page, FILES, { "C:\\other\\c.ts": "nothing here\n" });
   await page.evaluate(() => {
