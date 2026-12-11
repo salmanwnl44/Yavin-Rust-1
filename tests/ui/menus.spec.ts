@@ -266,7 +266,10 @@ test("Explorer context menu opens with Shift+F10 and is keyboard operable", asyn
   await page.keyboard.press("Shift+F10");
   await expect(page.getByRole("menu", { name: "Actions" })).toBeVisible();
   await page.keyboard.press("End");
-  await expect(page.getByRole("menuitem", { name: "Delete File...", exact: true })).toBeFocused();
+  // The last entry, which is the permanent delete since ED-4.1.
+  await expect(
+    page.getByRole("menuitem", { name: "Delete File Permanently...", exact: true }),
+  ).toBeFocused();
   await page.keyboard.press("Escape");
   await expect(page.getByLabel("file.ts", { exact: true })).toBeFocused();
 });

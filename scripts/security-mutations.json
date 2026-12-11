@@ -3132,6 +3132,24 @@
         "--",
         "revocation_ends_the_channel_and_refuses_further_requests"
       ]
+    },
+    {
+      "id": "ED-4.1 M1",
+      "what": "a delete that cannot be recycled falls through to a delete the user cannot undo",
+      "edits": [
+        {
+          "file": "crates/ide-workspace/src/file_tree.rs",
+          "from": "            return recycle(&validated).map_err(|reason| {\n                format!(\n                    \"{} was not moved to the Recycle Bin: {reason}. Nothing was deleted; \\\n                     delete it permanently if you mean to lose it for good.\",\n                    validated.display()\n                )\n            });",
+          "to": "            if recycle(&validated).is_ok() {\n                return Ok(());\n            }"
+        }
+      ],
+      "args": [
+        "-p",
+        "ide-workspace",
+        "--lib",
+        "--",
+        "file_tree::tests::a_delete_with_no_recycle_bin"
+      ]
     }
   ]
 }

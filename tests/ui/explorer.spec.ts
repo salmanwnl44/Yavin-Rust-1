@@ -161,7 +161,7 @@ test("deleting asks once; Escape cancels and Enter confirms", async ({ page }) =
   };
   await remove();
   const dialog = page.getByRole("dialog", { name: "Delete file" });
-  await expect(dialog).toContainText("Permanently delete");
+  await expect(dialog).toContainText("Recycle Bin");
   await page.keyboard.press("Escape");
   await expect(dialog).toBeHidden();
   expect(await calls(page, "delete_path")).toHaveLength(0);
@@ -262,6 +262,65 @@ test("Ctrl+N creates in the focused folder", async ({ page }) => {
   expect((await calls(page, "create_file")).map((call) => call.args.path)).toEqual([
     "/work/a/inside.ts",
   ]);
+});
+
+/** ED-4.1: which act each delete_path call asked for, in order. */
+const deletes = (page: Page) =>
+  page.evaluate(() =>
+    (
+      window as unknown as {
+        __calls: { command: string; args: { path: string; permanent: boolean } }[];
+      }
+    ).__calls
+      .filter((call) => call.command === "delete_path")
+      .map((call) => ({ path: call.args.path, permanent: call.args.permanent })),
+  );
+
+test("ED-4.1 Delete offers the Recycle Bin, and says so in the button", async ({ page }) => {
+  await explorer(page);
+  await page.getByLabel("new.ts", { exact: true }).focus();
+  await page.keyboard.press("Delete");
+  const dialog = page.getByRole("dialog", { name: "Delete file" });
+  await expect(dialog).toContainText("Move “new.ts” to the Recycle Bin?");
+  const confirm = dialog.getByRole("button", { name: "Move to Recycle Bin" });
+  // Recoverable, so Enter may still confirm it: the button is the one focus starts on.
+  await expect(confirm).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(page.getByLabel("new.ts", { exact: true })).toBeHidden();
+  expect(await deletes(page)).toEqual([{ path: "/work/new.ts", permanent: false }]);
+});
+
+test("ED-4.1 Shift+Delete is a permanent delete, and a reflexive Enter does not do it", async ({
+  page,
+}) => {
+  await explorer(page);
+  await page.getByLabel("new.ts", { exact: true }).focus();
+  await page.keyboard.press("Shift+Delete");
+  const dialog = page.getByRole("dialog", { name: "Permanently delete file" });
+  await expect(dialog).toContainText("Permanently delete “new.ts”? This cannot be undone.");
+  // The destructive button is not the one focus starts on (#288), so Enter cannot delete.
+  await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused();
+  await page.keyboard.press("Enter");
+  expect(await deletes(page)).toEqual([]);
+  await expect(page.getByLabel("new.ts", { exact: true })).toBeVisible();
+
+  // Asked for deliberately, it is the unrecoverable act.
+  await page.getByLabel("new.ts", { exact: true }).focus();
+  await page.keyboard.press("Shift+Delete");
+  await dialog.getByRole("button", { name: "Delete Permanently" }).click();
+  await expect(page.getByLabel("new.ts", { exact: true })).toBeHidden();
+  expect(await deletes(page)).toEqual([{ path: "/work/new.ts", permanent: true }]);
+});
+
+test("ED-4.1 the menu offers the permanent delete as an entry of its own", async ({ page }) => {
+  await explorer(page);
+  await page.getByLabel("file.ts", { exact: true }).focus();
+  await page.keyboard.press("Shift+F10");
+  await page.getByRole("menuitem", { name: "Delete File Permanently...", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Permanently delete file" });
+  await expect(dialog).toContainText("This cannot be undone.");
+  await dialog.getByRole("button", { name: "Delete Permanently" }).click();
+  expect(await deletes(page)).toEqual([{ path: "/work/file.ts", permanent: true }]);
 });
 
 test("Ctrl+click selects several entries and deletes them together", async ({ page }) => {

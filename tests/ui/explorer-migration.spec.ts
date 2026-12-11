@@ -450,7 +450,7 @@ test("deleting a selected entry drops it from the selection", async ({ page }) =
   await row(page, "a.ts").focus();
   await openMenuOn(page, "a.ts");
   await menu(page, "Delete 2 Items...");
-  await page.getByRole("button", { name: "Delete", exact: true }).click();
+  await page.getByRole("button", { name: "Move to Recycle Bin", exact: true }).click();
   await expect(row(page, "a.ts")).toHaveCount(0);
   await expect(row(page, "b.ts")).toHaveCount(0);
   await expect(tree(page).locator('[aria-selected="true"]')).toHaveCount(0);

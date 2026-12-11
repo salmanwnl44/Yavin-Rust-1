@@ -297,7 +297,11 @@ interface Commands {
   create_file_with_content: { args: { path: string; content: string }; result: number };
   create_directory: { args: { path: string }; result: void };
   rename_path: { args: { oldPath: string; newPath: string }; result: void };
-  delete_path: { args: { path: string; recursive: boolean }; result: void };
+  /**
+   * `permanent: false` moves the entry to the Recycle Bin and fails where there is no bin;
+   * `true` deletes it for good (ED-4.1). The window asks the user which act this is.
+   */
+  delete_path: { args: { path: string; recursive: boolean; permanent: boolean }; result: void };
   duplicate_path: { args: { path: string }; result: string };
   copy_path: { args: { src: string; dest: string }; result: void };
   reveal_in_explorer: { args: { path: string }; result: void };

@@ -83,7 +83,8 @@ interface SidebarProps {
   onCreateFile: (path: string) => void;
   onCreateFolder: (path: string) => void;
   onRename: (oldPath: string, newPath: string) => void;
-  onDelete: (targets: DeleteTarget[]) => void;
+  /** `permanent`: gone for good, rather than to the Recycle Bin (ED-4.1). */
+  onDelete: (targets: DeleteTarget[], permanent?: boolean) => void;
   onDuplicate: (path: string) => void;
   onCopyFile: (src: string, dest: string) => void;
   onMoveFile: (src: string, dest: string) => void;
@@ -613,6 +614,16 @@ export function Sidebar(props: SidebarProps) {
           targetsFor(node).map((target) => ({ path: target.path, isDir: target.is_dir })),
         );
     },
+    // The other act (ED-4.1): asked for by itself, never a modifier on the one above that
+    // the user might not have noticed pressing.
+    removePermanently: (file) => {
+      const node = file as ProjectedNode;
+      if (can("delete", node))
+        props.onDelete(
+          targetsFor(node).map((target) => ({ path: target.path, isDir: target.is_dir })),
+          true,
+        );
+    },
     reveal: props.onReveal,
     openFile: (file) => {
       if (can("open", file as ProjectedNode)) props.onOpenFile(file.path, file.name);
@@ -699,7 +710,7 @@ export function Sidebar(props: SidebarProps) {
         return menuActions.rename(node);
       case "Delete":
         stop();
-        return menuActions.remove(node);
+        return event.shiftKey ? menuActions.removePermanently(node) : menuActions.remove(node);
     }
 
     if (modifier) {

@@ -36,6 +36,8 @@ export interface MenuActions {
   rename(node: FileNode): void;
   duplicate(node: FileNode): void;
   remove(node: FileNode): void;
+  /** Deletes for good, bypassing the Recycle Bin (ED-4.1). */
+  removePermanently(node: FileNode): void;
   reveal(path: string): void;
   openFile(node: FileNode): void;
   openFolderDialog(): void;
@@ -161,6 +163,17 @@ function editItems(
           danger: true,
           shortcut: "Delete",
           onClick: () => actions.remove(node),
+        }
+      : undefined,
+    // ED-4.1: the delete above can be taken back out of the Recycle Bin. This one cannot,
+    // so it is its own entry rather than something the first does when a key is held.
+    can("delete")
+      ? {
+          icon: <TrashIcon className="text-red-500" />,
+          label: `Delete ${subject(node, count)} Permanently...`,
+          danger: true,
+          shortcut: "Shift+Delete",
+          onClick: () => actions.removePermanently(node),
         }
       : undefined,
   ];
