@@ -1,6 +1,12 @@
 import { test, expect } from "@playwright/test";
 import type { Page } from "@playwright/test";
-import { appAlert, editorSelections, expectText } from "./editor-harness";
+import {
+  appAlert,
+  editorOptions,
+  editorSelections,
+  expectText,
+  fillEditor,
+} from "./editor-harness";
 
 interface Call {
   command: string;
@@ -13,6 +19,9 @@ interface StoredWorkspace {
   active?: string | null;
   expanded?: string[];
   scroll?: number;
+  untitled?: { key: string; name: string }[];
+  markdown?: { file: string; mode: string }[];
+  editAnyway?: string[];
 }
 
 /**
@@ -32,16 +41,32 @@ async function desktop(
     unopenable?: string[];
     /** Milliseconds each file read takes, for watching what happens during a restore. */
     slowReads?: number;
+    /** Files added to the fixed tree, for a test that needs a Markdown or a read-only one. */
+    extraFiles?: Record<string, string>;
+    /** Paths `is_read_only` reports as read-only on disk. */
+    readOnly?: string[];
+    /**
+     * Keep the session and the backup store in `localStorage`, so that a reload is a real
+     * restart: the window dies with nothing saved and comes back to what it left behind.
+     */
+    persist?: boolean;
   } = {},
 ) {
   await page.addInitScript((setup) => {
     const calls: Call[] = [];
-    let session = {
-      folders: setup.session?.folders ?? [],
-      workspaces: setup.session?.workspaces ?? [],
+    const stored = setup.persist ? localStorage.getItem("__session") : null;
+    let session = stored
+      ? (JSON.parse(stored) as { folders: string[]; workspaces: StoredWorkspace[] })
+      : {
+          folders: setup.session?.folders ?? [],
+          workspaces: setup.session?.workspaces ?? [],
+        };
+    const remember = () => {
+      if (setup.persist) localStorage.setItem("__session", JSON.stringify(session));
     };
     const missing = new Set(setup.missing ?? []);
     const unopenable = new Set(setup.unopenable ?? []);
+    const locked = new Set(setup.readOnly ?? []);
 
     const directories = new Set(["/work", "/work/src", "/work/src/deep", "/other"]);
     const files: Record<string, string> = {
@@ -49,7 +74,17 @@ async function desktop(
       "/work/b.ts": "the contents of b",
       "/work/src/inner.ts": "inner",
       "/other/only.ts": "only",
+      ...setup.extraFiles,
     };
+    /** The backup store (ED-1): one record per document, outliving the window. */
+    interface Backup {
+      workspace: string;
+      key: string;
+      name: string;
+      text: string;
+    }
+    const kept = (): Backup[] => JSON.parse(localStorage.getItem("__backups") ?? "[]");
+    const keep = (records: Backup[]) => localStorage.setItem("__backups", JSON.stringify(records));
 
     const node = (path: string) => ({
       path,
@@ -109,6 +144,7 @@ async function desktop(
                 state,
               ],
             };
+            remember();
             return null;
           }
           if (command === "forget_workspace") {
@@ -116,6 +152,7 @@ async function desktop(
               folders: session.folders.filter((folder) => folder !== args.folder),
               workspaces: session.workspaces.filter((one) => one.folder !== args.folder),
             };
+            remember();
             return session;
           }
           if (command === "open_workspace") {
@@ -144,6 +181,26 @@ async function desktop(
               await new Promise((resolve) => setTimeout(resolve, setup.slowReads));
             return files[path];
           }
+          if (command === "is_read_only") return locked.has(args.path as string);
+          // Hot exit (ED-1): the untitled text the session's own record never holds.
+          if (command === "backup_write") {
+            const backup = args.backup as Backup;
+            keep([
+              ...kept().filter(
+                (one) => !(one.workspace === backup.workspace && one.key === backup.key),
+              ),
+              backup,
+            ]);
+            return null;
+          }
+          if (command === "backup_list")
+            return kept().filter((one) => one.workspace === args.workspace);
+          if (command === "backup_clear") {
+            keep(
+              kept().filter((one) => !(one.workspace === args.workspace && one.key === args.key)),
+            );
+            return null;
+          }
           if (command === "git_open_repo") return { repoId: "/work", root: "/work" };
           if (command === "git_repo_state") return "";
           if (command === "git_exec") return { stdout: "", stderr: "", code: 0, truncated: false };
@@ -162,6 +219,19 @@ const calls = (page: Page, command: string) =>
       (window as unknown as { __calls: Call[] }).__calls.filter((call) => call.command === name),
     command,
   );
+
+/** How many documents the backup store holds: the text a session record never carries. */
+const backupCount = (page: Page) =>
+  page.evaluate(() => (JSON.parse(localStorage.getItem("__backups") ?? "[]") as unknown[]).length);
+
+/** An item in one of the menu bar's menus. */
+async function menu(page: Page, name: string, action: string) {
+  await page.getByRole("menubar").getByRole("menuitem", { name, exact: true }).click();
+  await page
+    .getByRole("menu", { name, exact: true })
+    .getByRole("menuitem", { name: action, exact: true })
+    .click();
+}
 
 const welcome = (page: Page) => page.getByRole("region", { name: "Welcome" });
 const tree = (page: Page) => page.getByRole("tree", { name: "Files" });
@@ -518,17 +588,21 @@ test("what is saved is references and positions only, for this workspace", async
   >;
   expect(state.workspaceId).toBe("file:///work");
   expect(state.layout).toEqual({ sidebarView: "explorer", sidebarOpen: true, panelOpen: false });
-  // Nothing but the session's own fields: no content, terminal, task or debug state.
+  // Nothing but the session's own fields: no content, terminal, task or debug state. An
+  // untitled tab is in there as a key and a name (ED-1.2), never as the text in it.
   expect(Object.keys(state).sort()).toEqual(
     [
       "active",
+      "editAnyway",
       "expanded",
       "files",
       "focused",
       "folder",
       "layout",
+      "markdown",
       "scroll",
       "selected",
+      "untitled",
       "views",
       "workspaceId",
     ].sort(),
@@ -563,4 +637,122 @@ test("two quick switches keep the second folder's tabs: nothing is saved while i
   );
   // Neither folder was ever written as having no tabs.
   expect(saved.filter((state) => !state.files?.length)).toEqual([]);
+});
+
+/**
+ * ED-1.2. Before this, the session record held disk paths and nothing else: an untitled tab
+ * came back only as whatever the backup store happened to list, out of order and never in
+ * front, and a Markdown preview or an Edit Anyway choice did not come back at all.
+ *
+ * Here the two layers meet. The session owns identity, order and UI mode; the backup store
+ * owns the characters -- and between them one untitled tab, not two.
+ */
+test("ED-1.2 an untitled tab, a preview and an Edit Anyway choice all come back", async ({
+  page,
+}) => {
+  await desktop(page, {
+    session: { folders: ["/work"], workspaces: [{ folder: "/work", files: [] }] },
+    extraFiles: { "/work/notes.md": "# notes\n", "/work/locked.ts": "cannot be written" },
+    readOnly: ["/work/locked.ts"],
+    persist: true,
+  });
+  const markdownView = page.getByRole("group", { name: "Markdown view" });
+
+  // A Markdown file, shown as its preview rather than its source.
+  await entry(page, "notes.md").dblclick();
+  await expect(markdownView.getByRole("button", { name: "Preview" })).toBeVisible();
+  await markdownView.getByRole("button", { name: "Preview" }).click();
+  await expect(markdownView.getByRole("button", { name: "Preview" })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+
+  // A read-only file the user chooses to edit anyway.
+  await entry(page, "locked.ts").dblclick();
+  await expect(page.getByText("This file is read-only on disk.")).toBeVisible();
+  await page.getByRole("button", { name: "Edit Anyway" }).click();
+  await expect(page.getByText("This file is read-only on disk.")).toHaveCount(0);
+
+  // And a document that has never been saved anywhere, with something typed into it.
+  await menu(page, "File", "New Text File");
+  await fillEditor(page, "# a thought I had\n");
+  await expect.poll(() => backupCount(page)).toBe(1);
+  // The session has been told about all three.
+  await expect
+    .poll(async () => {
+      const state = (await calls(page, "save_workspace_session")).at(-1)?.args.state as
+        StoredWorkspace | undefined;
+      return {
+        untitled: state?.untitled?.map((tab) => tab.name),
+        markdown: state?.markdown,
+        editAnyway: state?.editAnyway,
+        active: state?.active,
+      };
+    })
+    .toEqual({
+      untitled: ["Untitled-1"],
+      markdown: [{ file: "/work/notes.md", mode: "preview" }],
+      editAnyway: ["/work/locked.ts"],
+      active: "untitled:1",
+    });
+
+  // The window dies the way a crash kills it: a reload, with nothing saved and no prompt.
+  await page.reload();
+
+  // The untitled tab is back, in front, with what was typed into it -- and once only: the
+  // session put the tab there and the backup filled it in, rather than each making its own.
+  await expect(page.getByRole("tab", { name: /Untitled-1/ })).toHaveCount(1);
+  await expectText(page, "# a thought I had\n");
+  // The Markdown file is still shown as a preview.
+  await page.getByRole("tab", { name: /notes\.md/ }).click();
+  await expect(markdownView.getByRole("button", { name: "Preview" })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  // And the read-only file is still unlocked: no notice, and the editor still takes typing.
+  await page.getByRole("tab", { name: /locked\.ts/ }).click();
+  await expectText(page, "cannot be written");
+  await expect(page.getByText("This file is read-only on disk.")).toHaveCount(0);
+  await expect.poll(async () => (await editorOptions(page))?.readOnly).toBe(false);
+});
+
+test("ED-1.2 an untitled tab with nothing typed into it still comes back", async ({ page }) => {
+  await desktop(page, {
+    session: { folders: ["/work"], workspaces: [{ folder: "/work", files: ["/work/a.ts"] }] },
+    persist: true,
+  });
+  await expect(page.getByRole("tab", { name: /a\.ts/ })).toBeVisible();
+  await menu(page, "File", "New Text File");
+  await expect(page.getByRole("tab", { name: /Untitled-1/ })).toBeVisible();
+  await expect
+    .poll(async () => {
+      const state = (await calls(page, "save_workspace_session")).at(-1)?.args.state as
+        StoredWorkspace | undefined;
+      return state?.untitled?.length;
+    })
+    .toBe(1);
+  // Nothing was typed, so there is nothing for the backup store to keep: the session record
+  // is the only thing that knows this tab existed.
+  expect(await backupCount(page)).toBe(0);
+
+  await page.reload();
+  await expect(page.getByRole("tab", { name: /Untitled-1/ })).toHaveCount(1);
+  await expect(page.getByRole("tab", { name: /a\.ts/ })).toBeVisible();
+});
+
+test("ED-1.2 an untitled tab the session forgot is still rescued by its backup alone", async ({
+  page,
+}) => {
+  // No session at all -- a development build's fallback folder, or a session file that was set
+  // aside. The backup store is still the one copy of what was typed, and must still bring it
+  // back: nothing here may depend on a session entry existing to pair with.
+  await desktop(page, { defaultWorkspace: "/work", persist: true });
+  await menu(page, "File", "New Text File");
+  await fillEditor(page, "orphaned, but not lost");
+  await expect.poll(() => backupCount(page)).toBe(1);
+  await page.evaluate(() => localStorage.removeItem("__session"));
+
+  await page.reload();
+  await expect(page.getByRole("tab", { name: /Untitled-1/ })).toHaveCount(1);
+  await expectText(page, "orphaned, but not lost");
 });

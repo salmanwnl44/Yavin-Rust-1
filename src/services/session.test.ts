@@ -91,3 +91,94 @@ test("views and the layout are read back, and damaged entries of them drop out",
   assert.equal(none.layout, null);
   assert.equal(other.workspaceId, undefined);
 });
+
+test("ED-1.2 untitled tabs are read back, and a damaged entry loses that entry only", () => {
+  const session = asSession({
+    folders: ["/work"],
+    workspaces: [
+      {
+        folder: "/work",
+        files: ["/work/a.ts"],
+        untitled: [
+          { key: "untitled:1", name: "Untitled-1" },
+          // No name, no key, a key that is not one, a name with a newline in it, not an
+          // object at all, and the same key twice: each drops out on its own.
+          { key: "untitled:2" },
+          { name: "Untitled-3" },
+          { key: "/work/b.ts", name: "b.ts" },
+          { key: "untitled:4", name: "two\nlines" },
+          "nonsense",
+          { key: "untitled:5", name: "Untitled-5" },
+          { key: "untitled:5", name: "a second one under the same key" },
+        ],
+      },
+    ],
+  });
+  const [work] = session.workspaces;
+  assert.deepEqual(work.untitled, [
+    { key: "untitled:1", name: "Untitled-1" },
+    { key: "untitled:5", name: "Untitled-5" },
+  ]);
+  assert.deepEqual(work.files, ["/work/a.ts"], "the file list is untouched by any of it");
+});
+
+test("ED-1.2 an untitled tab may be the one in front", () => {
+  const open = asSession({
+    workspaces: [
+      {
+        folder: "/work",
+        files: ["/work/a.ts"],
+        active: "untitled:1",
+        untitled: [{ key: "untitled:1", name: "Untitled-1" }],
+      },
+    ],
+  });
+  assert.equal(open.workspaces[0].active, "untitled:1");
+  // But only one that came back: an untitled tab that dropped out cannot be in front either.
+  const gone = asSession({
+    workspaces: [{ folder: "/work", files: ["/work/a.ts"], active: "untitled:9" }],
+  });
+  assert.equal(gone.workspaces[0].active, null);
+});
+
+test("ED-1.2 Markdown modes and Edit Anyway are read back for open tabs only", () => {
+  const session = asSession({
+    workspaces: [
+      {
+        folder: "/work",
+        files: ["/work/r.md", "/work/a.ts"],
+        untitled: [{ key: "untitled:1", name: "Untitled-1" }],
+        markdown: [
+          { file: "/work/r.md", mode: "preview" },
+          { file: "untitled:1", mode: "split" },
+          // Not open, not a mode, a mode long enough to be prose, not an object: each alone.
+          { file: "/work/closed.md", mode: "preview" },
+          { file: "/work/a.ts", mode: "PREVIEW!" },
+          { file: "/work/a.ts", mode: "x".repeat(64) },
+          null,
+          // The first entry for a tab wins; a second says nothing new.
+          { file: "/work/r.md", mode: "edit" },
+        ],
+        editAnyway: ["/work/a.ts", "/work/closed.ts", "untitled:1", 7, "/work/a.ts"],
+      },
+    ],
+  });
+  const [work] = session.workspaces;
+  assert.deepEqual(work.markdown, [
+    { file: "/work/r.md", mode: "preview" },
+    { file: "untitled:1", mode: "split" },
+  ]);
+  // Only a file on disk can be read-only, so only a file can have been unlocked.
+  assert.deepEqual(work.editAnyway, ["/work/a.ts"]);
+});
+
+test("ED-1.2 a session written before any of this is read as having none of it", () => {
+  const session = asSession({
+    workspaces: [{ folder: "/work", files: ["/work/a.ts"], active: "/work/a.ts" }],
+  });
+  const [work] = session.workspaces;
+  assert.deepEqual(work.untitled, []);
+  assert.deepEqual(work.markdown, []);
+  assert.deepEqual(work.editAnyway, []);
+  assert.equal(work.active, "/work/a.ts");
+});

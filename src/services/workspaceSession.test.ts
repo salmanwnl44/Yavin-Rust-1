@@ -21,11 +21,13 @@ const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 /** What the window holds, as plain values a test changes between snapshots. */
 function window() {
   const now = {
-    tabs: [] as { key: string; path: string; disk: boolean }[],
+    tabs: [] as { key: string; path: string; name: string; disk: boolean; untitled: boolean }[],
     active: null as string | null,
     expanded: [] as string[],
     views: new Map<string, unknown>(),
     layout: { sidebarView: "explorer", sidebarOpen: true, panelOpen: false },
+    markdown: [] as { key: string; mode: string }[],
+    editAnyway: [] as string[],
   };
   const parts = (): SessionParts => ({
     tabs: now.tabs,
@@ -33,9 +35,28 @@ function window() {
     explorer: { expanded: now.expanded, scroll: 0, selected: [], focused: null },
     viewState: (key) => now.views.get(key) ?? null,
     layout: now.layout,
+    markdown: now.markdown,
+    editAnyway: now.editAnyway,
   });
   return { now, parts };
 }
+
+/** A tab for a file on disk, as the window would offer it. */
+const fileTab = (path: string, key = path) => ({
+  key,
+  path,
+  name: path.slice(path.replace(/\\/g, "/").lastIndexOf("/") + 1),
+  disk: true,
+  untitled: false,
+});
+/** A tab for a document that was never saved anywhere. */
+const untitledTab = (key: string, name: string) => ({
+  key,
+  path: key,
+  name,
+  disk: false,
+  untitled: true,
+});
 
 function coordinator(delay = 5) {
   const ui = window();
@@ -105,7 +126,7 @@ test("create, restore, active, save, dispose -- and a session is restored only o
     SessionError,
   );
 
-  t.ui.now.tabs = [{ key: "C:/work/a/x.py", path: "C:/work/a/x.py", disk: true }];
+  t.ui.now.tabs = [fileTab("C:/work/a/x.py")];
   session.markDirty();
   await wait(20);
   assert.equal(t.written.length, 1);
@@ -143,7 +164,7 @@ test("a burst of changes is written once, with the last state; a later one is wr
   const session = t.sessions.begin({ folder: "C:/work/a", workspaceId: A, saved: null });
   await session.restore(async () => {});
   for (const name of ["x", "y", "z"]) {
-    t.ui.now.tabs = [...t.ui.now.tabs, { key: name, path: `C:/work/a/${name}.py`, disk: true }];
+    t.ui.now.tabs = [...t.ui.now.tabs, fileTab(`C:/work/a/${name}.py`, name)];
     session.markDirty();
   }
   assert.equal(t.written.length, 0, "nothing while the changes are still arriving");
@@ -152,7 +173,7 @@ test("a burst of changes is written once, with the last state; a later one is wr
   assert.equal(t.written[0].files.length, 3);
   // A change after the burst is written too. It has to be a change: a record the same as the
   // one already written is not written again.
-  t.ui.now.tabs = [...t.ui.now.tabs, { key: "w", path: "C:/work/a/w.py", disk: true }];
+  t.ui.now.tabs = [...t.ui.now.tabs, fileTab("C:/work/a/w.py", "w")];
   session.markDirty();
   await wait(40);
   assert.equal(t.written.length, 2);
@@ -180,7 +201,7 @@ test("switching A → B saves A as it was and ends it; A's late restore result i
   const t = coordinator();
   const a = t.sessions.begin({ folder: "C:/work/a", workspaceId: A, saved: null });
   await a.restore(async () => {});
-  t.ui.now.tabs = [{ key: "C:/work/a/x.py", path: "C:/work/a/x.py", disk: true }];
+  t.ui.now.tabs = [fileTab("C:/work/a/x.py")];
   t.ui.now.active = "C:/work/a/x.py";
   a.markDirty();
 
@@ -286,12 +307,12 @@ test("a saved record is restored only into its own workspace", () => {
 test("a snapshot holds serializable references only: files by resource, the active one, views, layout", () => {
   const ui = window();
   ui.now.tabs = [
-    { key: "C:/work/a/x.py", path: "C:/work/a/x.py", disk: true },
+    fileTab("C:/work/a/x.py"),
     // The same file spelled another way: one entry.
-    { key: "c:\\work\\A\\X.py", path: "c:\\work\\A\\X.py", disk: true },
+    fileTab("c:\\work\\A\\X.py"),
     // Untitled and proposed documents have nothing on disk: DocumentService's alone.
-    { key: "untitled:1", path: "untitled:1", disk: false },
-    { key: "C:/work/a/y.py", path: "C:/work/a/y.py", disk: true },
+    untitledTab("untitled:1", "Untitled-1"),
+    fileTab("C:/work/a/y.py"),
   ];
   ui.now.active = "c:\\work\\A\\X.py";
   ui.now.views.set("C:/work/a/x.py", engineState(40, 7, 30));
@@ -320,6 +341,72 @@ test("a snapshot holds serializable references only: files by resource, the acti
   ])
     assert.ok(!text.includes(forbidden), forbidden);
   assert.ok(resourceId(fileUri(record.files[0])));
+  // An untitled tab is remembered as a key and a name, never as text (ED-1.2).
+  assert.deepEqual(record.untitled, [{ key: "untitled:1", name: "Untitled-1" }]);
+});
+
+test("ED-1.2 a snapshot keeps untitled tabs in order beside the files, by key and name only", () => {
+  const ui = window();
+  ui.now.tabs = [
+    untitledTab("untitled:2", "Untitled-2"),
+    fileTab("C:/work/a/x.py"),
+    untitledTab("untitled:1", "notes.md"),
+    // A proposal is a suggestion about a file, not a document of the user's: not kept at all.
+    {
+      key: "proposed:1",
+      path: "proposed:1",
+      name: "x.py (proposed)",
+      disk: false,
+      untitled: false,
+    },
+  ];
+  const record = snapshotSession({ folder: "C:/work/a", workspaceId: A }, ui.parts());
+  assert.deepEqual(record.files, ["C:/work/a/x.py"]);
+  assert.deepEqual(record.untitled, [
+    { key: "untitled:2", name: "Untitled-2" },
+    { key: "untitled:1", name: "notes.md" },
+  ]);
+  assert.ok(!JSON.stringify(record).includes("proposed"));
+});
+
+test("ED-1.2 an untitled tab can be the one in front, and says so by its key", () => {
+  const ui = window();
+  ui.now.tabs = [fileTab("C:/work/a/x.py"), untitledTab("untitled:3", "Untitled-3")];
+  ui.now.active = "untitled:3";
+  const record = snapshotSession({ folder: "C:/work/a", workspaceId: A }, ui.parts());
+  assert.equal(record.active, "untitled:3");
+
+  // And an active tab that was not kept is nobody: a proposal in front leaves no active tab.
+  ui.now.tabs = [
+    fileTab("C:/work/a/x.py"),
+    { key: "proposed:1", path: "proposed:1", name: "p", disk: false, untitled: false },
+  ];
+  ui.now.active = "proposed:1";
+  assert.equal(snapshotSession({ folder: "C:/work/a", workspaceId: A }, ui.parts()).active, null);
+});
+
+test("ED-1.2 Markdown modes and Edit Anyway are kept for the tabs that came back, and no others", () => {
+  const ui = window();
+  ui.now.tabs = [fileTab("C:/work/a/r.md"), untitledTab("untitled:1", "Untitled-1")];
+  ui.now.markdown = [
+    { key: "C:/work/a/r.md", mode: "preview" },
+    { key: "untitled:1", mode: "split" },
+    // A tab that has since been closed: there is nothing to set it on.
+    { key: "C:/work/a/gone.md", mode: "preview" },
+  ];
+  ui.now.editAnyway = [
+    "C:/work/a/r.md",
+    "C:/work/a/r.md",
+    "C:/work/a/gone.md",
+    // Read-only is a property of a file: an untitled document was never one.
+    "untitled:1",
+  ];
+  const record = snapshotSession({ folder: "C:/work/a", workspaceId: A }, ui.parts());
+  assert.deepEqual(record.markdown, [
+    { file: "C:/work/a/r.md", mode: "preview" },
+    { file: "untitled:1", mode: "split" },
+  ]);
+  assert.deepEqual(record.editAnyway, ["C:/work/a/r.md"]);
 });
 
 test("a view round-trips to the engine's shape; a selection keeps its anchor; junk is no view", () => {
@@ -359,18 +446,20 @@ test("a view round-trips to the engine's shape; a selection keeps its anchor; ju
     assert.equal(fileViewOf("f", junk), null);
 });
 
-test("large working sets are bounded: at most 50 files are remembered", () => {
+test("large working sets are bounded: 50 files, and 20 untitled tabs on a cap of their own", () => {
   const ui = window();
-  ui.now.tabs = Array.from({ length: 80 }, (_, i) => ({
-    key: `k${i}`,
-    path: `C:/work/a/f${i}.py`,
-    disk: true,
-  }));
+  ui.now.tabs = [
+    ...Array.from({ length: 80 }, (_, i) => fileTab(`C:/work/a/f${i}.py`, `k${i}`)),
+    // Behind the 80 files, where a single shared cap would have lost every one of them.
+    ...Array.from({ length: 30 }, (_, i) => untitledTab(`untitled:${i}`, `Untitled-${i}`)),
+  ];
   const record = snapshotSession(
     { folder: "C:/work/a", workspaceId: A as WorkspaceId },
     ui.parts(),
   );
   assert.equal(record.files.length, 50);
+  assert.equal(record.untitled?.length, 20);
+  assert.equal(record.untitled?.[0]?.key, "untitled:0", "the first scratch tabs, in order");
 });
 
 test("ED-10 a change made while a save is on its way is saved when that save ends", async () => {
@@ -416,7 +505,7 @@ test("ED-10 the workspace being left is saved as it stands, though only the curs
   const t = coordinator();
   const session = t.sessions.begin({ folder: "C:/work/a", workspaceId: A, saved: null });
   await session.restore(async () => {});
-  t.ui.now.tabs = [{ key: "x", path: "C:/work/a/x.py", disk: true }];
+  t.ui.now.tabs = [fileTab("C:/work/a/x.py", "x")];
   t.ui.now.views.set("x", engineState(42, 3));
   session.markDirty();
   await wait(20);

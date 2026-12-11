@@ -47,6 +47,17 @@ export interface BackupOptions {
   report?: (error: unknown) => void;
 }
 
+/** How `restore` is told which document a record belongs to, when the window already has one. */
+export interface RestoreOptions {
+  /**
+   * The document this record's text belongs in, if the window already holds it. The session
+   * reopens the untitled tabs it remembers (ED-1.2), so by the time a restore runs, the tab is
+   * usually already there under a new key, waiting for its characters. Returning null -- or
+   * offering no `adopt` at all, as a window with no saved session does -- makes a new document.
+   */
+  adopt?(record: BackupRecord): TextDocument | null;
+}
+
 /** What `restore` found and brought back. */
 export interface Restored {
   readonly document: TextDocument;
@@ -170,8 +181,12 @@ export function createBackupKeeper(
      * at and decide about. A file whose text already matches its backup needs no rescuing, so
      * its record is simply forgotten; one that cannot be opened at all (deleted, or on a drive
      * that is not there) comes back as an untitled document rather than being dropped.
+     *
+     * Identity and order are the session's (`workspaceSession.ts`): where the session has
+     * already put a tab back, `into.adopt` hands over the document it made and this fills
+     * in the text, so the two layers produce one tab rather than two.
      */
-    async restore(): Promise<Restored[]> {
+    async restore(into: RestoreOptions = {}): Promise<Restored[]> {
       const workspace = options.workspace();
       let records: readonly BackupRecord[] = [];
       try {
@@ -188,7 +203,11 @@ export function createBackupKeeper(
         if (stopped) break;
         try {
           const file = !record.key.startsWith("untitled:");
-          const opened = file ? await documents.open(record.key).catch(() => null) : null;
+          // A tab the session already put back takes the text; otherwise the file is reopened,
+          // and an untitled record with no tab waiting makes a document of its own.
+          const adopted = file ? null : (into.adopt?.(record) ?? null);
+          const opened =
+            adopted ?? (file ? await documents.open(record.key).catch(() => null) : null);
           const document = opened
             ? documents.edit(opened.key, record.text)
             : documents.edit(

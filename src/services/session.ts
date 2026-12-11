@@ -33,6 +33,30 @@ export interface FileView {
   scrollLeft: number;
 }
 
+/**
+ * An editor tab for a document that has never been saved anywhere (ED-1.2): the key the
+ * document service had for it, and the name the tab showed.
+ *
+ * Only identity: the text is the backup store's (`services/backups.ts`), which is matched to
+ * this entry by `key` when the folder is opened again. A session never holds document content.
+ */
+export interface UntitledTab {
+  key: string;
+  name: string;
+}
+
+/**
+ * How one Markdown document was being shown (ED-1.2) -- its source, its preview, or both.
+ *
+ * `file` is the tab's key: a file's path, or an untitled document's key. `mode` is left as the
+ * bounded string it was written as; which modes exist is the editor's vocabulary, not the
+ * session's, and a mode this build does not know is simply not applied.
+ */
+export interface MarkdownView {
+  file: string;
+  mode: string;
+}
+
 /** How the window was laid out around the editor: which side view, and whether each part showed. */
 export interface WindowLayout {
   /** The Activity Bar view in the side bar ("explorer", "search", "git", "run", "debug"...). */
@@ -51,7 +75,7 @@ export interface WorkspaceSession {
   workspaceId?: string;
   /** Open editor tabs, in tab order. */
   files: string[];
-  /** The tab that was in front. Always one of `files`, or null. */
+  /** The tab that was in front: one of `files`, or one of `untitled`'s keys, or null. */
   active: string | null;
   /** Directories the explorer had unfolded. */
   expanded: string[];
@@ -65,6 +89,15 @@ export interface WorkspaceSession {
   views?: FileView[];
   /** The side bar and panel (IDE-06). */
   layout?: WindowLayout | null;
+  /**
+   * Tabs for documents never saved anywhere, in tab order (ED-1.2). Missing from sessions
+   * written before they were kept, when such a tab simply did not come back.
+   */
+  untitled?: UntitledTab[];
+  /** How each Markdown document was shown, for those not in the editor's default view (ED-1.2). */
+  markdown?: MarkdownView[];
+  /** Read-only files the user chose to edit anyway (ED-1.2), by tab key. */
+  editAnyway?: string[];
 }
 
 export interface Session {
@@ -111,6 +144,36 @@ function asFileView(value: unknown, files: readonly string[]): FileView | null {
   return view;
 }
 
+/** The key the document service gives a document that has never been saved: `untitled:<n>`. */
+const UNTITLED_KEY = /^untitled:[0-9]{1,9}$/;
+/** A tab's name, as it is drawn: one line, and short enough to be one. */
+const TAB_NAME = /^[^\u0000-\u001f\u007f]{1,120}$/;
+/** A view mode, as the editor spells its own: a short word, never a sentence. */
+const VIEW_MODE = /^[a-z]{1,32}$/;
+
+/** One untitled tab, or null when the entry is not one (hand-edited, or from a newer build). */
+function asUntitledTab(value: unknown): UntitledTab | null {
+  const raw = (value ?? {}) as Partial<Record<keyof UntitledTab, unknown>>;
+  if (typeof raw.key !== "string" || !UNTITLED_KEY.test(raw.key)) return null;
+  if (typeof raw.name !== "string" || !TAB_NAME.test(raw.name)) return null;
+  return { key: raw.key, name: raw.name };
+}
+
+/** One Markdown view mode, or null. `open` is the tabs that came back: others have nothing to set. */
+function asMarkdownView(value: unknown, open: ReadonlySet<string>): MarkdownView | null {
+  const raw = (value ?? {}) as Partial<Record<keyof MarkdownView, unknown>>;
+  if (typeof raw.file !== "string" || !open.has(raw.file)) return null;
+  if (typeof raw.mode !== "string" || !VIEW_MODE.test(raw.mode)) return null;
+  return { file: raw.file, mode: raw.mode };
+}
+
+/** The entries of `values` that `open` holds, each once, in the order they were written. */
+function openOnly(values: readonly string[], open: ReadonlySet<string>): string[] {
+  const kept = new Set<string>();
+  for (const value of values) if (open.has(value)) kept.add(value);
+  return [...kept];
+}
+
 /** A built-in view (`explorer`, `source-control`), or an extension's (`ext:publisher.name-view`). */
 const SIDEBAR_VIEW = /^(?:[a-z-]{1,32}|ext:[A-Za-z0-9._-]{1,96})$/;
 
@@ -147,11 +210,25 @@ export function asSession(value: unknown): Session {
       if (typeof state.folder !== "string" || !state.folder) return null;
       const files = strings(state.files);
       const active = typeof state.active === "string" ? state.active : null;
+      // Untitled tabs are remembered by key, not by path (ED-1.2); one key is one tab.
+      const untitledByKey = new Map<string, UntitledTab>();
+      for (const entry of Array.isArray(state.untitled) ? state.untitled : []) {
+        const tab = asUntitledTab(entry);
+        if (tab && !untitledByKey.has(tab.key)) untitledByKey.set(tab.key, tab);
+      }
+      const untitled = [...untitledByKey.values()];
+      /** Every tab that came back, by the key the window will have for it. */
+      const open = new Set([...files, ...untitledByKey.keys()]);
+      const markdownByFile = new Map<string, MarkdownView>();
+      for (const entry of Array.isArray(state.markdown) ? state.markdown : []) {
+        const view = asMarkdownView(entry, open);
+        if (view && !markdownByFile.has(view.file)) markdownByFile.set(view.file, view);
+      }
       const result: WorkspaceSession = {
         folder: state.folder,
         files,
         // A tab that is not open cannot be the one in front.
-        active: active && files.includes(active) ? active : null,
+        active: active && open.has(active) ? active : null,
         expanded: strings(state.expanded),
         scroll: typeof state.scroll === "number" && state.scroll >= 0 ? state.scroll : 0,
         selected: strings(state.selected),
@@ -160,6 +237,10 @@ export function asSession(value: unknown): Session {
           .map((view) => asFileView(view, files))
           .filter((view): view is FileView => view !== null),
         layout: asLayout(state.layout),
+        untitled,
+        markdown: [...markdownByFile.values()],
+        // Read-only is a property of a file on disk, so only a file can be unlocked.
+        editAnyway: openOnly(strings(state.editAnyway), new Set(files)),
       };
       if (typeof state.workspaceId === "string" && state.workspaceId)
         result.workspaceId = state.workspaceId;
