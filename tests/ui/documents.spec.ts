@@ -89,8 +89,11 @@ async function fixture(page: Page, files: Record<string, string>) {
             return ++operation;
           }
           if (command === "save_workspace_session") {
-            const w = window as unknown as { __sessionWrites: number };
+            const w = window as unknown as { __sessionWrites: number; __sessionRecords: string[] };
             w.__sessionWrites = (w.__sessionWrites ?? 0) + 1;
+            // The record too, not only the count: a count cannot say what a write was for, and
+            // telling the writes of opening apart from a write typing caused needs that.
+            (w.__sessionRecords ??= []).push(JSON.stringify(args.state));
             return null;
           }
           if (command === "save_file_dialog") {
@@ -266,36 +269,30 @@ test("typing does not rewrite the session", async ({ page }) => {
     page.evaluate(() => (window as unknown as { __sessionWrites?: number }).__sessionWrites ?? 0);
   // Opening the file is a change to the session; let every write it leads to be written.
   await expect.poll(writes).toBeGreaterThan(0);
-  // Drain what the session still owes, rather than waiting out the debounce and hoping.
-  // Going hidden is the one moment the app takes a snapshot and awaits the write it starts
-  // (`session.ts`: `markDirty()` then `flush()`), which leaves the session clean with no timer
-  // pending. Waiting instead for a quiet window does not: a write owed from opening is
-  // debounced by 400ms, a starved timer can fire it long after any fixed wait, and the record
-  // it writes then carries the cursor -- which moved -- so it is not the record already on
-  // disk and the write is really made. A count of writes cannot tell that one apart from a
-  // write typing caused, and it was blamed on typing under load.
-  await page.evaluate(() => {
-    Object.defineProperty(document, "visibilityState", {
-      configurable: true,
-      get: () => "hidden",
-    });
-    document.dispatchEvent(new Event("visibilitychange"));
-    // An own property shadows the prototype's getter; deleting it gives the real one back.
-    delete (document as unknown as Record<string, unknown>).visibilityState;
-  });
-  // -1 so the first reading is never mistaken for a settled one.
-  let before = -1;
-  await expect
-    .poll(
-      async () => {
-        const now = await writes();
-        const settled = now === before;
-        before = now;
-        return settled;
-      },
-      { intervals: [600, 600, 600, 600, 600] },
-    )
-    .toBe(true);
+  // Opening a file is not done when its first session write lands. The editor reports its view
+  // state -- cursor, scroll -- separately, and the write carrying that comes later; under load,
+  // after anything this test would otherwise do. Measured, rather than reasoned about: the
+  // second write differs from the first in exactly one thing, `views[0]` for a.ts appearing,
+  // with the cursor still at line 1 column 1. It is the opening's own write, not typing's.
+  //
+  // So the barrier is that write itself. Waiting for it is also what stops this test passing
+  // for the wrong reason: with only a quiet window to go on, it passed whenever that write had
+  // simply not arrived yet, and typing was never given anything to disturb.
+  const viewOnDisk = () =>
+    page.evaluate(() =>
+      ((window as unknown as { __sessionRecords?: string[] }).__sessionRecords ?? []).some((r) =>
+        r.includes('"file":"/work/a.ts"'),
+      ),
+    );
+  await expect.poll(viewOnDisk).toBe(true);
+  // Then drain whatever else the opening still owes, and wait for the drain:
+  // `__yavinFlushSession` is the window's own hide-time drain as a promise (development builds
+  // only), and it resolves when the session has nothing pending. Dispatching `visibilitychange`
+  // only starts that drain, since the handler returns before the write it begins.
+  await page.evaluate(() =>
+    (window as unknown as { __yavinFlushSession: () => Promise<void> }).__yavinFlushSession(),
+  );
+  const before = await writes();
   await editor.pressSequentially("typing");
   await page.waitForTimeout(600);
   // Nothing was owed, so a write here is one typing caused.
