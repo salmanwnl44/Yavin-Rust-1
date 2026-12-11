@@ -1676,6 +1676,15 @@ impl Yavin {
     }
 }
 
+/// Off Windows there is no AppContainer for a process to be in: the extension sandbox is
+/// Windows-only (REL-10, `sandbox.rs`). Nothing is sandboxed, and the conformance record says
+/// so rather than leaving the fact out -- a report that silently drops a field off one platform
+/// is worse than one that states the plain answer.
+#[cfg(not(windows))]
+fn sandboxed(_pid: u32) -> bool {
+    false
+}
+
 /// Whether `pid` runs in an AppContainer, in a job (EXT-10).
 #[cfg(windows)]
 fn sandboxed(pid: u32) -> bool {

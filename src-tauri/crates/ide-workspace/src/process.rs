@@ -524,6 +524,9 @@ enum Stopped {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Only the Windows test below uses it: the one thing that needs a `PathBuf` here is the
+    // extended-length form, which does not exist off Windows.
+    #[cfg(windows)]
     use std::path::PathBuf;
     use std::sync::atomic::AtomicBool;
 

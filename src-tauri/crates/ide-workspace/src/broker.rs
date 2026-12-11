@@ -326,6 +326,10 @@ fn build_argv(template: &[Slot], values: &[SlotValue]) -> Result<Vec<String>, C1
 /// Reserves one of at most `max` concurrent slots in `counter`, backing out atomically if the
 /// reservation would exceed the cap. `true` if a slot was taken (the caller must release it with
 /// one `fetch_sub`). Pulled out, and cross-platform, so the cap is tested without processes.
+///
+/// Off Windows the only caller is that test: `imp::run` there refuses before it would reserve
+/// anything. The cap is still tested on every platform, which is the point of pulling it out.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn try_acquire(counter: &AtomicU32, max: u32) -> bool {
     if counter.fetch_add(1, Ordering::AcqRel) >= max {
         counter.fetch_sub(1, Ordering::AcqRel);
@@ -335,10 +339,18 @@ fn try_acquire(counter: &AtomicU32, max: u32) -> bool {
 }
 
 /// The container name for C1 (one per class; per-extension containers are E4, Q11).
+///
+/// Windows-only, like the container it names: off Windows every C1 run is refused before
+/// anything would be launched, so there is nothing to name.
+#[cfg(windows)]
 const CONTAINER: &str = "Yavin.BrokerC1";
 
 /// A program whose extension marks it as a script Windows runs through an interpreter rather than
 /// a PE image Yavin controls (§9.3). Refused as a C1 program.
+///
+/// The list is Windows's own idea of what it runs through an interpreter, and so is the check:
+/// off Windows the run is refused whatever the program is.
+#[cfg(windows)]
 const REFUSED_EXTENSIONS: &[&str] = &["cmd", "bat", "ps1", "vbs", "js", "lnk", "url", "msi"];
 
 #[cfg(not(windows))]

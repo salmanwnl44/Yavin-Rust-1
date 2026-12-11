@@ -13,6 +13,10 @@
 use tauri::{AppHandle, WebviewWindow};
 
 /// The event that says the window's focus changed: `true` (focused) or `false`.
+///
+/// Emitted only by the Windows hook: off Windows nothing watches for the change yet, so the
+/// window has to ask with [`window_focused`] instead of being told (REL-10).
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const EVENT: &str = "yavin://window-focus";
 
 /// Whether the window is the foreground one now.

@@ -1991,6 +1991,7 @@ fn a_task_line_reaches_bash_cmd_and_powershell_intact_with_its_exit_code() {
 // --- Run/Tasks Module 01: what real tools print through this native terminal ------------------
 
 /// Where the captured bytes are kept: next to the task layer that will read them.
+#[cfg(windows)] // only `capture_real_task_tool_output` uses this, and the fixtures record ConPTY
 fn pty_fixture_dir() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
@@ -2002,6 +2003,7 @@ fn pty_fixture_dir() -> std::path::PathBuf {
 }
 
 /// A program's first line of `--version`, for the record.
+#[cfg(windows)] // only `capture_real_task_tool_output` uses this, and the fixtures record ConPTY
 fn tool_version(program: &str, args: &[&str]) -> String {
     let mut command = std::process::Command::new(if cfg!(windows) { "cmd" } else { "sh" });
     let line = [program]
@@ -2033,6 +2035,7 @@ fn tool_version(program: &str, args: &[&str]) -> String {
 /// <line>` in a terminal of its own, with a lifecycle subscriber and an acknowledging output
 /// subscriber -- at `cols` columns, in `cwd`. Stops when the shell ends, or once `until` has been
 /// printed (then the session is killed: a watch never ends). The exact bytes and exit code.
+#[cfg(windows)] // only `capture_real_task_tool_output` uses this, and the fixtures record ConPTY
 fn capture_task_line(
     session: &str,
     line: &str,
@@ -2092,6 +2095,7 @@ fn capture_task_line(
 }
 
 /// A long name, so diagnostics are wider than 80 columns and any wrapping shows.
+#[cfg(windows)] // only `capture_real_task_tool_output` uses this, and the fixtures record ConPTY
 const LONG_NAME: &str =
     "aDeliberatelyLongIdentifierSoThatTheDiagnosticLineIsWiderThanEightyColumnsInTheTerminal";
 
