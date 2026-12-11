@@ -1091,10 +1091,12 @@ const STATUS: &[FlagRule] = &[
     flag("-uall"),
     flag("--untracked-files=no"),
 ];
+// Deliberately not `--show-toplevel` or `--absolute-git-dir`. Yavin does run both, but never
+// from TypeScript: discovering a work tree's top level and a worktree's git dir is Rust's own
+// bookkeeping, which calls `run` directly and is not validated by this list at all. Listing
+// them granted a flag no builder sends (`argvParity.test.ts`).
 const REV_PARSE: &[FlagRule] = &[
-    flag("--show-toplevel"),
     flag("--verify"),
-    flag("--absolute-git-dir"),
     flag("--git-common-dir"),
     flag("--is-shallow-repository"),
 ];
@@ -1141,8 +1143,6 @@ const PULL: &[FlagRule] = &[
 // no-force-push guarantee this file's other comments describe is unaffected.
 const PUSH: &[FlagRule] = &[flag("--set-upstream"), flag("--delete"), flag("--tags")];
 const SHOW: &[FlagRule] = &[
-    flag("--stat"),
-    flag("--oneline"),
     prefix_flag("--pretty="),
     flag("--numstat"),
     // NUL-terminated records so paths need no unquoting (see `parseCommitDetails`).
@@ -1182,18 +1182,17 @@ const LS_FILES: &[FlagRule] = &[flag("-u"), flag("-z")];
 // through untouched (even if it starts with '-') for Git's own check to accept/reject.
 const CHECK_REF_FORMAT: &[FlagRule] = &[value_flag("--branch")];
 const SYMBOLIC_REF: &[FlagRule] = &[flag("--short")];
-// `--skip` is meaningless for `merge` (Git has no multi-commit sequence for it to
-// advance past) -- allowing it here is still safe, since `merge --skip` simply fails
-// with Git's own argument error; `Repository.skip()` never issues it for merge in the
-// first place (a client-side guard, since Git's own error text here is generic, not
-// semantically clear the way its worktree-exclusivity/unresolved-conflict refusals are).
+// Abandoning one commit of a sequence and carrying on, for the three subcommands that have a
+// sequence. `merge` has none for `--skip` to advance past, and `Repository.skip()` refuses to
+// ask it of one, so merge has a list of its own rather than a flag Git would reject with a
+// generic argument error.
 const ABORT_CONTINUE: &[FlagRule] = &[flag("--abort"), flag("--continue"), flag("--skip")];
+const MERGE: &[FlagRule] = &[flag("--abort"), flag("--continue")];
 // `--all` (every ref, for the graph's "All" scope) and a single trailing branch name
 // (its "pick a branch" scope) are the only two ways `graphLog`'s ref scope can widen
 // past the implicit HEAD-only default; `validate_shape` pins the exact shape.
 const LOG: &[FlagRule] = &[
     value_flag("-n"),
-    value_flag("--skip"),
     flag("--topo-order"),
     flag("--all"),
     prefix_flag("--pretty="),
@@ -1253,7 +1252,7 @@ fn rules_for(subcommand: &str) -> Option<&'static [FlagRule]> {
         "check-ref-format" => CHECK_REF_FORMAT,
         "symbolic-ref" => SYMBOLIC_REF,
         "rebase" => ABORT_CONTINUE,
-        "merge" => ABORT_CONTINUE,
+        "merge" => MERGE,
         "cherry-pick" => ABORT_CONTINUE,
         "revert" => ABORT_CONTINUE,
         "log" => LOG,
@@ -4204,7 +4203,10 @@ mod tests {
     }
 
     /// Every argv shape `repository.ts` actually sends. If someone tightens `validate_shape`
-    /// and breaks a real call, this fails here instead of in front of a user.
+    /// and breaks a real call, this fails here instead of in front of a user. The shapes are
+    /// written out because `validate_shape` is about positionals, which a builder assembles from
+    /// paths and names; that the two sides agree on the *subcommands and flags* is proved
+    /// against `repository.ts` itself, by `src/services/git/argvParity.test.ts`.
     #[test]
     fn every_repository_argv_shape_still_validates() {
         let shapes: &[&[&str]] = &[
@@ -4313,8 +4315,7 @@ mod tests {
             &[
                 "log",
                 "--topo-order",
-                "--skip",
-                "0",
+                "--decorate=full",
                 "-n",
                 "300",
                 "--pretty=format:%H",
@@ -4323,8 +4324,7 @@ mod tests {
             &[
                 "log",
                 "--topo-order",
-                "--skip",
-                "0",
+                "--decorate=full",
                 "-n",
                 "300",
                 "--all",
@@ -4334,8 +4334,7 @@ mod tests {
             &[
                 "log",
                 "--topo-order",
-                "--skip",
-                "0",
+                "--decorate=full",
                 "-n",
                 "300",
                 "--pretty=format:%H",
