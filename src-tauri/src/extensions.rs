@@ -232,13 +232,14 @@ fn read_inside(folder: &Path, main: &str, max: u64) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_scratch::Scratch;
 
-    fn temp(name: &str) -> PathBuf {
+    fn temp(name: &str) -> Scratch {
         let dir =
             std::env::temp_dir().join(format!("yavin-extensions-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        dir
+        Scratch::new(dir)
     }
 
     #[test]

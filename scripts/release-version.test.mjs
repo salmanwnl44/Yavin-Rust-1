@@ -48,27 +48,36 @@ test("EXT-24 a release: the tag is v<version>, and the version is above every ot
 
 test("EXT-24 the window's code spells the version out nowhere: it reads it from appVersion.ts", async () => {
   const { hardcoded } = await import("./release-version.mjs");
-  const { mkdtempSync, writeFileSync } = await import("node:fs");
+  const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
   const { join } = await import("node:path");
   const { tmpdir } = await import("node:os");
   const dir = mkdtempSync(join(tmpdir(), "yavin-version-"));
-  const files = ["title.tsx", "lsp.ts", "other.ts"].map((name) => join(dir, name));
-  writeFileSync(files[0], "<span>v2.2.0</span>");
-  writeFileSync(files[1], 'clientInfo: { version: "2.2.0" }');
-  writeFileSync(files[2], 'const api = "^2.0.0"; const read = APP_VERSION;');
-  assert.deepEqual(hardcoded("2.2.0", files), files.slice(0, 2));
+  try {
+    const files = ["title.tsx", "lsp.ts", "other.ts"].map((name) => join(dir, name));
+    writeFileSync(files[0], "<span>v2.2.0</span>");
+    writeFileSync(files[1], 'clientInfo: { version: "2.2.0" }');
+    writeFileSync(files[2], 'const api = "^2.0.0"; const read = APP_VERSION;');
+    assert.deepEqual(hardcoded("2.2.0", files), files.slice(0, 2));
+  } finally {
+    // REL-5.6: on the way out however the test ended, not on its last line.
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("native code never takes the product version from the crate", async () => {
   const { crateVersioned } = await import("./release-version.mjs");
-  const { mkdtempSync, writeFileSync } = await import("node:fs");
+  const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
   const { join } = await import("node:path");
   const { tmpdir } = await import("node:os");
   const dir = mkdtempSync(join(tmpdir(), "yavin-version-"));
-  const files = ["agent.rs", "report.rs"].map((name) => join(dir, name));
-  writeFileSync(files[0], 'user_agent(concat!("Yavin/", env!("CARGO_PKG_VERSION")))');
-  writeFileSync(files[1], 'render(env!("YAVIN_VERSION"))');
-  assert.deepEqual(crateVersioned(files), [files[0]]);
+  try {
+    const files = ["agent.rs", "report.rs"].map((name) => join(dir, name));
+    writeFileSync(files[0], 'user_agent(concat!("Yavin/", env!("CARGO_PKG_VERSION")))');
+    writeFileSync(files[1], 'render(env!("YAVIN_VERSION"))');
+    assert.deepEqual(crateVersioned(files), [files[0]]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("EXT-24 the production configuration has nothing only a test build may have", async () => {

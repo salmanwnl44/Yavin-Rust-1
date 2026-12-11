@@ -1,19 +1,21 @@
 //! EXT-31: extension webviews -- tokens, paths, the policy, the page, files, ownership.
 
 use super::*;
+use crate::test_scratch::Scratch;
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 const OTHER: &str = "fedcba9876543210fedcba9876543210";
 
-fn temp(name: &str) -> PathBuf {
+fn temp(name: &str) -> Scratch {
     let dir = std::env::temp_dir().join(format!("yavin-webview-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    dir
+    Scratch::new(dir)
 }
 
-/// An extension copy with a media folder, a script, and a secret beside the copy.
-fn copy(name: &str) -> PathBuf {
+/// An extension copy with a media folder, a script, and a secret beside the copy. The folder
+/// the copy is in comes back with it, so that it goes away when the test ends.
+fn copy(name: &str) -> (Scratch, PathBuf) {
     let dir = temp(name);
     let copy = dir.join("copy");
     std::fs::create_dir_all(copy.join("extension/media")).unwrap();
@@ -21,7 +23,7 @@ fn copy(name: &str) -> PathBuf {
     std::fs::write(copy.join("extension/media/logo.svg"), "<svg/>").unwrap();
     std::fs::write(copy.join("extension/package.json"), "{}").unwrap();
     std::fs::write(dir.join("secret.txt"), "outside the copy").unwrap();
-    copy
+    (dir, copy)
 }
 
 fn request(path: &str) -> Request<Vec<u8>> {
@@ -182,7 +184,7 @@ fn saved_state_cannot_close_the_bootstrap_script() {
 #[test]
 fn a_panel_is_bound_once_to_its_window_and_extension_and_bounded() {
     let webviews = Webviews::default();
-    let c = copy("bind");
+    let (_folder, c) = copy("bind");
     let open = |window: &str, token: &str, html: String, state: Option<String>| {
         webviews.open(
             window,
@@ -312,7 +314,7 @@ fn a_panel_is_bound_once_to_its_window_and_extension_and_bounded() {
 #[test]
 fn a_page_is_served_only_to_its_window_with_its_policy() {
     let webviews = Webviews::default();
-    let c = copy("serve");
+    let (_folder, c) = copy("serve");
     webviews
         .open(
             "main",
@@ -349,7 +351,7 @@ fn a_page_is_served_only_to_its_window_with_its_policy() {
 #[test]
 fn files_come_only_from_inside_the_copy_and_its_roots() {
     let webviews = Webviews::default();
-    let c = copy("files");
+    let (_folder, c) = copy("files");
     webviews
         .open(
             "main",
@@ -427,7 +429,7 @@ fn files_come_only_from_inside_the_copy_and_its_roots() {
 #[cfg(windows)]
 #[test]
 fn a_link_inside_the_copy_that_leads_out_of_it_is_not_followed() {
-    let c = copy("link");
+    let (_folder, c) = copy("link");
     let outside = c.parent().unwrap().join("outside");
     std::fs::create_dir_all(&outside).unwrap();
     std::fs::write(outside.join("x.txt"), "outside").unwrap();
@@ -450,7 +452,7 @@ fn a_link_inside_the_copy_that_leads_out_of_it_is_not_followed() {
 /// the empty string names nothing.
 #[test]
 fn a_named_root_bounds_what_is_served() {
-    let c = copy("roots");
+    let (_folder, c) = copy("roots");
     std::fs::create_dir_all(c.join("extension").join("media")).unwrap();
     std::fs::create_dir_all(c.join("extension").join("secret")).unwrap();
     std::fs::write(c.join("extension/media/in.txt"), "served").unwrap();
@@ -482,13 +484,14 @@ fn a_named_root_bounds_what_is_served() {
 
 #[test]
 fn a_frame_may_navigate_only_to_a_live_panels_page() {
+    let (_folder, page) = copy("nav");
     let webviews = Webviews::default();
     webviews
         .open(
             "main",
             TOKEN,
             "acme.web",
-            copy("nav"),
+            page,
             String::new(),
             None,
             true,
@@ -538,13 +541,14 @@ fn files_are_served_with_their_types() {
 
 #[test]
 fn only_a_get_for_the_webview_origin_is_answered() {
+    let (_folder, page) = copy("origin");
     let webviews = Webviews::default();
     webviews
         .open(
             "main",
             TOKEN,
             "acme.web",
-            copy("origin"),
+            page,
             "<p>x</p>".into(),
             None,
             true,

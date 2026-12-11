@@ -362,11 +362,14 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_scratch::Scratch;
     use std::fs;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+    /// A folder for one test. The caller guards it with a [`Scratch`], because these tests pass
+    /// `&PathBuf` on to the watcher and so keep the path itself.
     fn temp_dir(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -445,6 +448,7 @@ mod tests {
     #[test]
     fn a_real_repository_reports_correctly_classified_ref_changes() {
         let root = temp_dir("git");
+        let _scratch = Scratch::new(root.clone());
         fs::create_dir_all(root.join("refs/heads")).unwrap();
         fs::create_dir_all(root.join("refs/remotes/origin")).unwrap();
         fs::create_dir_all(root.join("logs/refs")).unwrap();
@@ -486,6 +490,7 @@ mod tests {
     #[test]
     fn objects_directory_changes_produce_no_events_at_all() {
         let root = temp_dir("git-objects");
+        let _scratch = Scratch::new(root.clone());
         fs::create_dir_all(root.join("refs/heads")).unwrap();
         fs::create_dir_all(root.join("objects/ab")).unwrap();
         fs::write(root.join("HEAD"), "ref: refs/heads/main\n").unwrap();
@@ -519,6 +524,7 @@ mod tests {
     #[test]
     fn a_rapid_burst_of_ref_changes_coalesces_instead_of_reporting_once_per_write() {
         let root = temp_dir("git-burst");
+        let _scratch = Scratch::new(root.clone());
         fs::create_dir_all(root.join("refs/heads")).unwrap();
         fs::write(root.join("HEAD"), "ref: refs/heads/main\n").unwrap();
 
@@ -554,6 +560,7 @@ mod tests {
     #[test]
     fn a_watcher_restart_never_leaks_a_prior_bursts_pending_events() {
         let root = temp_dir("git-restart");
+        let _scratch = Scratch::new(root.clone());
         fs::create_dir_all(root.join("refs/heads")).unwrap();
         fs::write(root.join("HEAD"), "ref: refs/heads/main\n").unwrap();
 
@@ -739,6 +746,7 @@ mod tests {
     #[test]
     fn a_watch_that_cannot_be_registered_degrades_the_state_without_losing_the_rest() {
         let root = temp_dir("git-register");
+        let _scratch = Scratch::new(root.clone());
         fs::create_dir_all(root.join("refs/heads")).unwrap();
         fs::create_dir_all(root.join("logs/refs")).unwrap();
         fs::write(root.join("HEAD"), "ref: refs/heads/main\n").unwrap();
@@ -782,6 +790,7 @@ mod tests {
     #[test]
     fn a_watcher_asked_about_a_worktree_that_is_not_there_says_so_and_watches_the_rest() {
         let root = temp_dir("git-degraded");
+        let _scratch = Scratch::new(root.clone());
         fs::create_dir_all(root.join("refs/heads")).unwrap();
         fs::write(root.join("HEAD"), "ref: refs/heads/main\n").unwrap();
 
@@ -843,6 +852,7 @@ mod tests {
     #[test]
     fn an_error_in_place_of_an_event_degrades_the_watch_without_stopping_it() {
         let common = temp_dir("git-error");
+        let _scratch = Scratch::new(common.clone());
         let (sender, receiver) = channel();
         let written = common.clone();
         let feeder = std::thread::spawn(move || {

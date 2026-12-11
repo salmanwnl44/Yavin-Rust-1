@@ -1121,6 +1121,7 @@ pub fn pick_save_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_scratch::Scratch;
     use std::env;
 
     #[test]
@@ -1146,6 +1147,7 @@ mod tests {
                 .as_nanos()
         ));
         fs::create_dir_all(&tmp_dir).unwrap();
+        let _scratch = Scratch::new(tmp_dir.clone());
 
         let mgr = WorkspaceManager::new(&tmp_dir).unwrap();
 
@@ -1179,6 +1181,7 @@ mod tests {
         let tmp_dir = env::temp_dir().join(format!("yavin-image-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp_dir);
         fs::create_dir_all(&tmp_dir).unwrap();
+        let _scratch = Scratch::new(tmp_dir.clone());
         let mgr = WorkspaceManager::new(tmp_dir.clone()).unwrap();
         let png = tmp_dir.join("Logo.PNG");
         fs::write(&png, [0x89, b'P', b'N', b'G', 0, 1, 2]).unwrap();
@@ -1206,6 +1209,7 @@ mod tests {
         let tmp_dir = env::temp_dir().join(format!("yavin-readonly-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp_dir);
         fs::create_dir_all(&tmp_dir).unwrap();
+        let _scratch = Scratch::new(tmp_dir.clone());
         let mgr = WorkspaceManager::new(tmp_dir.clone()).unwrap();
         let path = tmp_dir.join("locked.txt");
         fs::write(&path, "text").unwrap();
@@ -1232,6 +1236,7 @@ mod tests {
         let tmp_dir = env::temp_dir().join(format!("yavin-latin1-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp_dir);
         fs::create_dir_all(&tmp_dir).unwrap();
+        let _scratch = Scratch::new(tmp_dir.clone());
         let mgr = WorkspaceManager::new(tmp_dir.clone()).unwrap();
         // "café" in Latin-1: not binary (no NUL), but not UTF-8 either. Never decoded lossily --
         // that text, saved back, would destroy the original bytes.
@@ -1253,6 +1258,7 @@ mod tests {
                 .as_nanos()
         ));
         fs::create_dir_all(&tmp_dir).unwrap();
+        let _scratch = Scratch::new(tmp_dir.clone());
 
         let mgr = WorkspaceManager::new(&tmp_dir).unwrap();
 
@@ -1513,7 +1519,7 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 
-    fn unique_temp_dir(label: &str) -> PathBuf {
+    fn unique_temp_dir(label: &str) -> Scratch {
         let dir = env::temp_dir().join(format!(
             "yavin_{label}_{}",
             std::time::SystemTime::now()
@@ -1522,7 +1528,7 @@ mod tests {
                 .as_nanos()
         ));
         fs::create_dir_all(&dir).unwrap();
-        dir
+        Scratch::new(dir)
     }
 
     /// WS-2: a save replaces a file's content and nothing else about it. The saved file used
@@ -1848,6 +1854,7 @@ mod tests {
                 .as_nanos()
         ));
         fs::create_dir_all(&tmp_dir).unwrap();
+        let _scratch = Scratch::new(tmp_dir.clone());
 
         let mgr = WorkspaceManager::new(&tmp_dir).unwrap();
 
