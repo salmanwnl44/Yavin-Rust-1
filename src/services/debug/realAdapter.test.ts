@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, readdirSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -133,7 +133,13 @@ test(
   "debugpy: a real session from initialize to terminated, through DebugService",
   { skip: !debugpy && "debugpy is not available" },
   async () => {
-    const folder = await mkdtemp(join(tmpdir(), "yavin-debugpy-"));
+    // Resolved, not just created: `tmpdir()` is an 8.3 short name under any user profile whose
+    // name is longer than eight characters -- `C:\Users\RUNNER~1\...` on a CI runner, and the
+    // same shape on an ordinary development machine -- while debugpy reports the long form, so
+    // the frame's resource would never match a breakpoint's built from the short one. The
+    // product never compares those two: a workspace root reaches it through `canonicalize`,
+    // which gives the long form. The fixture matches that.
+    const folder = await realpath(await mkdtemp(join(tmpdir(), "yavin-debugpy-")));
     let service: DebugService | null = null;
     try {
       await writeFile(join(folder, "app.py"), PROGRAM);

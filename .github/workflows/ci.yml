@@ -66,6 +66,11 @@ jobs:
       # end-to-end debug session (IDE-05) skipped here and the run still said "pass"; ruff is
       # what the checkers tests match output from. Pinned, like every other toolchain (REL-3).
       - run: python -m pip install --disable-pip-version-check debugpy==1.8.22 ruff==0.17.7
+      # ripgrep too: `ED-3.2 real ripgrep drops the byte order mark` skipped itself here with
+      # "ripgrep is not in this checkout", which only the skip check below made visible. The
+      # `rust` and `ui` jobs already run this script.
+      - run: ./scripts/setup-search.ps1
+        shell: pwsh
       # Runs the suite, and fails on a skip or a todo that is not named in the script with the
       # reason this run cannot decide it. Replaces a bare `npm test`, rather than running
       # beside it, so the suite is not run twice per job; `npm test` stays the local command.
