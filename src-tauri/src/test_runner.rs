@@ -190,12 +190,45 @@ pub struct TestRuns {
     next_id: AtomicU64,
 }
 
-/// What `TestRuns::register` returns: whether the run was admitted (within the concurrency bound),
-/// its native id, and its cancel flag.
-struct Admission {
-    id: u64,
+/// What `TestRuns::register` returns: the run's cancel flag, and -- when the run was admitted at
+/// all, within the concurrency bound -- the slot it holds. The flag of a refused admission is one
+/// nobody else can see, so setting it cancels nothing.
+///
+/// The run's id is not here: it is in the slot, which is the only thing that needs it now that
+/// giving the slot back is the guard's job rather than a caller's.
+struct Admission<'a> {
     cancel: Arc<AtomicBool>,
-    admitted: bool,
+    slot: Option<SlotGuard<'a>>,
+}
+
+impl Admission<'_> {
+    /// Whether there was room for this run. A refused admission holds no slot, so dropping it
+    /// releases nothing.
+    fn admitted(&self) -> bool {
+        self.slot.is_some()
+    }
+}
+
+/// Holds a run's place in the pool for as long as the run exists (WS-5).
+///
+/// The place used to be given back by a statement after the run's future resolved. That is right
+/// for every value the future can return, and wrong for the two ways it can end without
+/// returning one: closing the window abandons the command's future, and a panic unwinds straight
+/// past the statement. Either leaves a slot held by a run that no longer exists, and
+/// `MAX_CONCURRENT_RUNS` of those mean no test can be started again until Yavin is restarted.
+///
+/// Because the guard is what frees the slot, a caller that drops the `Admission` without keeping
+/// it has released the run -- which is why the tests below bind every admission they mean to
+/// hold, rather than reading a field off a temporary.
+struct SlotGuard<'a> {
+    runs: &'a TestRuns,
+    id: u64,
+}
+
+impl Drop for SlotGuard<'_> {
+    fn drop(&mut self) {
+        self.runs.deregister(self.id);
+    }
 }
 
 impl TestRuns {
@@ -208,16 +241,15 @@ impl TestRuns {
     /// Admit a run for `root`, unless the concurrency bound is already reached. A new run first
     /// cancels any run the same workspace already has going (one Test Explorer, one run per
     /// workspace: a second start supersedes the first, as the checkers do).
-    fn register(&self, root: &Path) -> Admission {
+    fn register(&self, root: &Path) -> Admission<'_> {
         let mut runs = self.guard();
         for run in runs.iter().filter(|r| r.root == root) {
             run.cancel.store(true, Ordering::Relaxed);
         }
         if runs.len() >= MAX_CONCURRENT_RUNS {
             return Admission {
-                id: 0,
                 cancel: Arc::new(AtomicBool::new(false)),
-                admitted: false,
+                slot: None,
             };
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
@@ -227,10 +259,13 @@ impl TestRuns {
             cancel: cancel.clone(),
             root: root.to_path_buf(),
         });
+        // The lock is released before the guard exists, which is safe: the guard only ever
+        // takes the lock again, in `deregister`, and nothing between here and the caller can
+        // drop it.
+        drop(runs);
         Admission {
-            id,
             cancel,
-            admitted: true,
+            slot: Some(SlotGuard { runs: self, id }),
         }
     }
 
@@ -1045,13 +1080,15 @@ pub async fn run_test(
 
     // Register (bounds concurrency; supersedes any run this workspace already has going).
     let admission = runs.register(&root);
-    if !admission.admitted {
+    if !admission.admitted() {
         return Err(
             "Too many test runs are already in progress. Try again in a moment.".to_string(),
         );
     }
-    let id = admission.id;
-    let cancel = admission.cancel;
+    let cancel = admission.cancel.clone();
+    // Held to the end of this function, and given back by being dropped -- including when this
+    // future is abandoned rather than resolved, which is what closing the window does to it.
+    let _slot = admission;
 
     let adapter_id = adapter.clone();
     let run_root = root.clone();
@@ -1074,9 +1111,6 @@ pub async fn run_test(
     .await
     .map_err(|e| e.to_string());
 
-    // Deregister this run by its own id, whatever the outcome, so it can no longer be cancelled;
-    // a newer run that superseded it keeps its own registration.
-    runs.deregister(id);
     // The strategy goes back with the run: the renderer picks its parser from it rather than
     // guessing at the text, so a format added here later cannot be misread as an older one.
     let mut output = finished??;
@@ -1821,11 +1855,15 @@ mod tests {
     fn a_run_registers_with_a_live_flag_and_deregisters_by_id() {
         let runs = TestRuns::default();
         let a = runs.register(&root("one"));
-        assert!(a.admitted);
+        assert!(a.admitted());
         assert!(!a.cancel.load(Ordering::Relaxed));
         assert_eq!(runs.guard().len(), 1);
-        runs.deregister(a.id);
-        assert_eq!(runs.guard().len(), 0);
+        drop(a);
+        assert_eq!(
+            runs.guard().len(),
+            0,
+            "the slot goes back when the run ends"
+        );
     }
 
     #[test]
@@ -1882,11 +1920,11 @@ mod tests {
         let runs = TestRuns::default();
         let first = runs.register(&root("w"));
         let second = runs.register(&root("w"));
-        runs.deregister(first.id); // the old run finishes late
+        drop(first); // the old run finishes late
         let remaining = runs.guard();
         assert_eq!(remaining.len(), 1);
-        assert_eq!(
-            remaining[0].id, second.id,
+        assert!(
+            Arc::ptr_eq(&remaining[0].cancel, &second.cancel),
             "the newer run is still registered"
         );
     }
@@ -1894,16 +1932,61 @@ mod tests {
     #[test]
     fn concurrency_is_bounded() {
         let runs = TestRuns::default();
-        let mut admitted = 0;
-        for i in 0..(MAX_CONCURRENT_RUNS + 3) {
-            if runs.register(&root(&format!("w{i}"))).admitted {
-                admitted += 1;
-            }
-        }
+        // Held, not dropped: an admission gives its slot back as soon as it goes out of scope,
+        // so reading a field off a temporary would free the slot it just took.
+        let held: Vec<_> = (0..(MAX_CONCURRENT_RUNS + 3))
+            .map(|i| runs.register(&root(&format!("w{i}"))))
+            .collect();
         assert_eq!(
-            admitted, MAX_CONCURRENT_RUNS,
+            held.iter().filter(|a| a.admitted()).count(),
+            MAX_CONCURRENT_RUNS,
             "runs past the bound are refused"
         );
+    }
+
+    /// WS-5: the slot comes back when a run is abandoned rather than finished.
+    #[test]
+    fn a_run_that_is_dropped_without_finishing_gives_its_slot_back() {
+        let runs = TestRuns::default();
+        {
+            let _held = runs.register(&root("w"));
+            assert_eq!(runs.guard().len(), 1);
+        }
+        // Nothing said "deregister": the admission went out of scope, which is exactly what
+        // happens to this command's future when the window it was invoked from closes.
+        assert_eq!(runs.guard().len(), 0);
+    }
+
+    /// WS-5: a panic between taking a slot and giving it back does not keep the slot.
+    #[test]
+    fn a_panic_during_a_run_does_not_keep_the_slot() {
+        let runs = TestRuns::default();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = runs.register(&root("w"));
+            assert_eq!(runs.guard().len(), 1);
+            panic!("the run's body panicked");
+        }));
+        assert!(outcome.is_err(), "the panic is caught, not swallowed");
+        assert_eq!(
+            runs.guard().len(),
+            0,
+            "unwinding past the old release statement used to hold the slot for ever"
+        );
+    }
+
+    /// WS-5: and the pool cannot be filled up by runs that all died that way.
+    #[test]
+    fn a_pool_full_of_panicking_runs_ends_up_empty_and_admits_again() {
+        let runs = TestRuns::default();
+        for i in 0..MAX_CONCURRENT_RUNS {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _held = runs.register(&root(&format!("w{i}")));
+                panic!("every single one of them");
+            }));
+        }
+        assert_eq!(runs.guard().len(), 0);
+        let after = runs.register(&root("the next one the user starts"));
+        assert!(after.admitted(), "a test run can still be started");
     }
 
     #[test]
