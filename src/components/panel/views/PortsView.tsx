@@ -1,11 +1,68 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { native } from "../../../services/native";
-import type { ListeningPort } from "../../../services/native";
+import type { ListeningPort, OwningFeature } from "../../../services/native";
+import { commandRegistry } from "../../../services/commandRegistry";
 import { EmptyView } from "./EmptyView";
 
 /** A localhost URL for a port, which is what "open" means for a service on this machine. */
 function addressFor(port: ListeningPort): string {
   return `http://localhost:${port.port}`;
+}
+
+/**
+ * Yavin's own processes, as the view names them, and the command that ends one (WS-9.2).
+ *
+ * The feature's own command is offered instead of a kill, because it ends the process *and*
+ * everything Yavin keeps about it -- the session, its output, its job object. Terminating the
+ * process behind the feature's back would leave Yavin still listing a session that is gone.
+ */
+const FEATURES: Record<OwningFeature, { what: string; command: string; action: string }> = {
+  debugSession: { what: "debug session", command: "debug.stop", action: "Stop Debugging" },
+  terminal: { what: "terminal", command: "terminal.kill", action: "Kill Terminal" },
+  languageServer: {
+    what: "language server",
+    command: "lsp.restart",
+    action: "Restart Language Servers",
+  },
+  extensionHost: {
+    what: "extension host",
+    command: "extensions.reload",
+    action: "Reload Extensions",
+  },
+};
+
+/**
+ * Whether the view offers to end this process at all. Yavin itself and what started Yavin are
+ * refused by the native guard as well; offering a button that can only fail would be worse
+ * than offering none. A process Yavin is running is ended through its own feature instead.
+ */
+function stoppable(port: ListeningPort): boolean {
+  return (
+    port.owner !== "system" &&
+    port.owner !== "yavin" &&
+    port.owner !== "startedYavin" &&
+    port.owner !== "yavinFeature"
+  );
+}
+
+/** The Origin column: the classification the native side sent, in words. */
+function originOf(port: ListeningPort): string {
+  const feature = port.feature ? FEATURES[port.feature] : null;
+  switch (port.owner) {
+    case "system":
+      return "The operating system";
+    case "yavin":
+      return "Yavin itself";
+    case "startedYavin":
+      return "Started Yavin";
+    case "yavinFeature":
+      return feature ? `Yavin\u2019s ${feature.what}` : "Yavin\u2019s own";
+    case "startedByYavin":
+      return feature ? `Started in Yavin\u2019s ${feature.what}` : "Started by Yavin";
+    default:
+      // Everything here was found by looking, not forwarded by the user.
+      return "Detected";
+  }
 }
 
 /**
@@ -29,7 +86,7 @@ export function PortsView() {
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(0);
 
-  /** Guards the poll: enumerating shells out to two processes and can outlast the interval. */
+  /** Guards the poll: a listing reads the whole process table and can outlast the interval. */
   const inFlight = useRef(false);
   const mounted = useRef(true);
   useEffect(() => {
@@ -40,9 +97,8 @@ export function PortsView() {
   }, []);
 
   const refresh = useCallback(async () => {
-    // A slow `netstat` + `tasklist` can take longer than the poll interval; without this the
-    // calls overlap and an older result can land after a newer one, flipping the table back
-    // to stale data.
+    // A listing can take longer than the poll interval; without this the calls overlap and an
+    // older result can land after a newer one, flipping the table back to stale data.
     if (inFlight.current) return;
     inFlight.current = true;
     setBusy(true);
@@ -61,8 +117,7 @@ export function PortsView() {
 
   useEffect(() => {
     // Only the global (machine-wide) scope enumerates ports. The local scope is a planned
-    // placeholder, so there is nothing to poll — and this avoids shelling out to netstat/tasklist
-    // while it is shown.
+    // placeholder, so there is nothing to poll while it is shown.
     if (scope !== "global") return;
     void refresh();
     // Ports come and go as servers start and stop, so the list refreshes itself. Five seconds
@@ -72,19 +127,37 @@ export function PortsView() {
     return () => clearInterval(timer);
   }, [refresh, scope]);
 
-  const stop = async (port: ListeningPort) => {
+  /**
+   * Ends the process on a port. `tree` is the second, explicit action: it ends everything the
+   * process started as well, which a dev server with worker children needs and nothing else
+   * should get by accident (WS-9.2).
+   */
+  const stop = async (port: ListeningPort, tree = false) => {
+    const named = port.process || "the process";
     if (
       !window.confirm(
-        `Stop ${port.process || "the process"} listening on port ${port.port}? Any unsaved work in it is lost.`,
+        tree
+          ? `Stop ${named} listening on port ${port.port} and every process it started? Any unsaved work in them is lost.`
+          : `Stop ${named} listening on port ${port.port}? Any unsaved work in it is lost. Anything it started keeps running.`,
       )
     )
       return;
     try {
-      await native("stop_listening_process", { port: port.port, pid: port.pid });
+      await native(tree ? "stop_listening_process_tree" : "stop_listening_process", {
+        port: port.port,
+        pid: port.pid,
+      });
       await refresh();
     } catch (reason) {
       setError(String(reason));
     }
+  };
+
+  /** Runs the owning feature's own stop command, for a process Yavin is running. */
+  const stopFeature = (feature: OwningFeature) => {
+    const { command, action } = FEATURES[feature];
+    if (!commandRegistry.execute(command))
+      setError(`${action} is not available right now, so nothing was stopped.`);
   };
 
   // The two scopes the panel offers. "Global" is the ready machine-wide list; "Local" is a
@@ -198,10 +271,7 @@ export function PortsView() {
                     {port.process || <span className="text-zinc-600">Unknown</span>}
                     <span className="ml-1.5 text-zinc-600">pid {port.pid}</span>
                   </td>
-                  <td className="px-3 py-1 text-zinc-500">
-                    {/* Everything here was found by looking, not forwarded by the user. */}
-                    Detected
-                  </td>
+                  <td className="px-3 py-1 text-zinc-500">{originOf(port)}</td>
                   <td className="px-3 py-1">
                     <div className="flex items-center justify-end gap-1 opacity-0 transition-opacity group-hover/row:opacity-100 focus-within:opacity-100">
                       <button
@@ -232,14 +302,39 @@ export function PortsView() {
                       >
                         {copied === port.port ? "Copied" : "Copy"}
                       </button>
-                      <button
-                        title={`Stop the process listening on port ${port.port}`}
-                        aria-label={`Stop the process on port ${port.port}`}
-                        onClick={() => void stop(port)}
-                        className="rounded px-1.5 py-0.5 text-zinc-500 hover:bg-[#161616] hover:text-red-400"
-                      >
-                        Stop
-                      </button>
+                      {/* WS-9.2: what is offered follows the classification. A process Yavin
+                          is running gets that feature's own stop; Yavin itself and whatever
+                          started Yavin get neither action, because ending them ends Yavin. */}
+                      {port.owner === "yavinFeature" && port.feature && (
+                        <button
+                          title={`${FEATURES[port.feature].action} — port ${port.port} belongs to Yavin\u2019s ${FEATURES[port.feature].what}`}
+                          aria-label={`${FEATURES[port.feature].action} for the process on port ${port.port}`}
+                          onClick={() => stopFeature(port.feature as OwningFeature)}
+                          className="rounded px-1.5 py-0.5 text-zinc-500 hover:bg-[#161616] hover:text-zinc-200"
+                        >
+                          {FEATURES[port.feature].action}
+                        </button>
+                      )}
+                      {stoppable(port) && (
+                        <>
+                          <button
+                            title={`Stop the process listening on port ${port.port}. Anything it started keeps running.`}
+                            aria-label={`Stop the process on port ${port.port}`}
+                            onClick={() => void stop(port)}
+                            className="rounded px-1.5 py-0.5 text-zinc-500 hover:bg-[#161616] hover:text-red-400"
+                          >
+                            Stop
+                          </button>
+                          <button
+                            title={`Stop the process on port ${port.port} and every process it started`}
+                            aria-label={`Stop port ${port.port} and everything it started`}
+                            onClick={() => void stop(port, true)}
+                            className="rounded px-1.5 py-0.5 text-zinc-500 hover:bg-[#161616] hover:text-red-400"
+                          >
+                            Stop Tree
+                          </button>
+                        </>
+                      )}
                     </div>
                   </td>
                 </tr>

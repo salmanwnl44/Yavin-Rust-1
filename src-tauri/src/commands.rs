@@ -131,6 +131,7 @@ pub const COMMANDS: &[&str] = &[
     "cargo_test_executable",
     "list_listening_ports",
     "stop_listening_process",
+    "stop_listening_process_tree",
     "git_repo_state",
     "git_watch_repo",
     "git_unwatch_repo",
