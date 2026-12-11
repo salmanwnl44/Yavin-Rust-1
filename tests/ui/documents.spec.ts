@@ -194,8 +194,18 @@ test("Revert File takes the disk's version, after asking", async ({ page }) => {
   await setDisk(page, "/work/a.ts", "theirs");
   await changed(page, "/work/a.ts");
   await expect(appAlert(page)).toContainText("changed on disk");
-  page.once("dialog", (dialog) => void dialog.accept());
   await menu(page, "File", "Revert File");
+  // ED-4.3: the app's own dialog, not the platform's, so the question can say what is lost
+  // and open on Cancel -- a reflexive Enter must not throw the only copy of the edit away.
+  const dialog = page.getByRole("dialog", { name: "Revert File" });
+  await expect(dialog).toContainText("cannot be got back");
+  await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(dialog).toHaveCount(0);
+  await expectText(page, "mine");
+  // Asked for deliberately, it takes the disk's version.
+  await menu(page, "File", "Revert File");
+  await dialog.getByRole("button", { name: "Revert File" }).click();
   await expectText(page, "theirs");
   await openMenu(page, "File");
   await expect(page.getByRole("menuitem", { name: "Save", exact: true })).toHaveAttribute(
@@ -256,6 +266,23 @@ test("typing does not rewrite the session", async ({ page }) => {
     page.evaluate(() => (window as unknown as { __sessionWrites?: number }).__sessionWrites ?? 0);
   // Opening the file is a change to the session; let every write it leads to be written.
   await expect.poll(writes).toBeGreaterThan(0);
+  // Drain what the session still owes, rather than waiting out the debounce and hoping.
+  // Going hidden is the one moment the app takes a snapshot and awaits the write it starts
+  // (`session.ts`: `markDirty()` then `flush()`), which leaves the session clean with no timer
+  // pending. Waiting instead for a quiet window does not: a write owed from opening is
+  // debounced by 400ms, a starved timer can fire it long after any fixed wait, and the record
+  // it writes then carries the cursor -- which moved -- so it is not the record already on
+  // disk and the write is really made. A count of writes cannot tell that one apart from a
+  // write typing caused, and it was blamed on typing under load.
+  await page.evaluate(() => {
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => "hidden",
+    });
+    document.dispatchEvent(new Event("visibilitychange"));
+    // An own property shadows the prototype's getter; deleting it gives the real one back.
+    delete (document as unknown as Record<string, unknown>).visibilityState;
+  });
   // -1 so the first reading is never mistaken for a settled one.
   let before = -1;
   await expect
@@ -271,5 +298,6 @@ test("typing does not rewrite the session", async ({ page }) => {
     .toBe(true);
   await editor.pressSequentially("typing");
   await page.waitForTimeout(600);
+  // Nothing was owed, so a write here is one typing caused.
   expect(await writes()).toBe(before);
 });

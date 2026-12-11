@@ -123,6 +123,33 @@ test("staging one hunk sends only that hunk's patch and leaves the other unstage
   await expect(diffView.getByText("TWO", { exact: true })).toHaveCount(0);
 });
 
+test("ED-4.3 Discard Hunk asks through the app's dialog, and a reflexive Enter does not discard", async ({
+  page,
+}) => {
+  const region = await panel(page);
+  await region.getByText("a.ts").click();
+
+  const diffView = page.locator("section[aria-label='Git diff editor']");
+  const discard = diffView.getByRole("button", { name: "Discard Hunk" }).first();
+  await discard.click();
+
+  // The question used to be the platform's `confirm`, which puts its default on OK: the one
+  // confirmation in the diff view whose own text said "This cannot be undone" was the one a
+  // reflexive Enter did. Now it is the app's dialog, and focus starts on Cancel.
+  const dialog = page.getByRole("dialog", { name: "Discard hunk" });
+  await expect(dialog).toContainText("cannot be got back");
+  await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(dialog).toHaveCount(0);
+  expect(await applyCalls(page)).toEqual([]);
+
+  // Asked for deliberately, it discards exactly the hunk whose button was clicked.
+  await discard.click();
+  await dialog.getByRole("button", { name: "Discard Hunk" }).click();
+  await expect.poll(async () => (await applyCalls(page)).length).toBe(1);
+  assertPatchContainsOnlyFirstHunk(await applyCalls(page));
+});
+
 test("a file open in an editor keeps its hunk actions until it has unsaved edits", async ({
   page,
 }) => {
