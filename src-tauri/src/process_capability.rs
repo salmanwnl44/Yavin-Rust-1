@@ -19,17 +19,13 @@
 //! authorization and its tests are all in place for when the first profile is approved.
 
 use crate::extension_permissions::Denial;
-use crate::extension_service::ExtensionService;
 use crate::extension_service::HostCopy;
 use ide_workspace::broker::{C1Broker, C1Code, C1Error, SlotValue};
-use ide_workspace::grants::{
-    Approver, DialogApprover, Grant, GrantAuthority, GrantRequest, LaunchKey, Scope,
-};
+use ide_workspace::grants::{Approver, GrantAuthority, GrantRequest, LaunchKey, Scope};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use tauri::{AppHandle, Manager, State};
 
 /// The C1 process capability: the broker (profiles + sandbox) and the grant authority, together.
 pub struct ProcessCapability {
@@ -57,10 +53,6 @@ impl ProcessCapability {
             broker: C1Broker::new(profiles),
             grants: GrantAuthority::new(grants_file),
         }
-    }
-
-    pub fn grants(&self) -> &GrantAuthority {
-        &self.grants
     }
 
     /// The installed-copy identity a grant binds to: version and package hash, from the native
@@ -117,6 +109,10 @@ impl ProcessCapability {
     /// Records consent for the extension `copy` to run `profile`, through `approver` (a native
     /// dialog). The program and identity are native; the grant binds to them. Fails if there is no
     /// such profile, the approver withholds approval, or the grant cannot be saved.
+    /// No command calls this since WS-12.1 unregistered the consent commands: only the
+    /// `#[cfg(test)]` seam below does, and #30 restores a production caller with the first
+    /// profile that ships.
+    #[allow(dead_code)]
     pub fn request_consent(
         &self,
         copy: &HostCopy,
@@ -231,47 +227,6 @@ impl ProcessRequest {
             input,
         })
     }
-}
-
-/// The workspace Yavin has open now (a C1 grant is bound to it where the profile says).
-fn open_workspace(app: &AppHandle) -> Option<String> {
-    let state = app.state::<crate::Workspace>();
-    let open = state.0.lock().ok()?;
-    open.as_ref()
-        .map(|manager| manager.root().display().to_string())
-}
-
-/// EXT-33 E4: the window asks the user to allow an extension to run a filter. The window only
-/// triggers this; the decision is the native dialog's, and identity is the loaded copy's -- so an
-/// extension cannot approve itself and the renderer cannot forge approval.
-#[tauri::command]
-pub async fn process_request_consent(
-    app: AppHandle,
-    capability: State<'_, ProcessCapability>,
-    service: State<'_, ExtensionService>,
-    id: String,
-    profile: String,
-) -> Result<(), String> {
-    let copy = service.host_copy(&id)?;
-    let workspace = open_workspace(&app);
-    capability.request_consent(&copy, workspace.as_deref(), &profile, None, &DialogApprover)
-}
-
-/// EXT-33 E4: the window revokes a grant. Running processes under it end before this returns.
-#[tauri::command]
-pub async fn process_revoke(
-    capability: State<'_, ProcessCapability>,
-    grant_id: u64,
-) -> Result<(), String> {
-    capability.grants().revoke(grant_id)
-}
-
-/// EXT-33 E4: the grants in force, for a management view.
-#[tauri::command]
-pub async fn process_grants(
-    capability: State<'_, ProcessCapability>,
-) -> Result<Vec<Grant>, String> {
-    capability.grants().grants()
 }
 
 #[cfg(test)]
