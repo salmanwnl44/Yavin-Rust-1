@@ -15,33 +15,37 @@
 //!   people to click Trust without reading. What is blocked is running the project's
 //!   toolchain.
 
-use crate::config::write_atomically;
 use crate::paths::normalise;
 use crate::{with_workspace, Workspace};
-use ide_workspace::durable::{read_versioned, BadVersion, Loaded};
+use ide_workspace::durable::BadVersion;
+use ide_workspace::shared_store::{Codec, SharedStore, StoreError};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::OnceLock;
 use tauri::{AppHandle, Manager, State};
 
 /// What the user has decided about a folder. A remembered "restricted" is why opening the
 /// same folder again does not ask a second time.
 #[derive(Clone, Copy, PartialEq)]
-enum Decision {
+pub enum Decision {
     Trusted,
     Restricted,
 }
 
+/// The decisions, shared with every other Yavin window (WS-6.2).
+///
+/// A `SharedStore` rather than a cached copy behind a `Mutex`, because the cached copy was the
+/// bug: two windows each read the file once, and the second to record a decision wrote its own
+/// list over the first's, losing a decision the user had just made. Every write here re-reads
+/// the file under the lock and applies the change to what is actually there.
+///
+/// Built on first use, because the file lives in the app config directory and that is not
+/// known until there is an `AppHandle`.
 #[derive(Default)]
-pub struct Trust(pub Mutex<Option<Store>>);
+pub struct Trust(pub OnceLock<SharedStore<Entries>>);
 
-pub struct Store {
-    file: PathBuf,
-    entries: Vec<(Decision, PathBuf)>,
-    /// False when the file on disk could be neither read nor set aside: saving would destroy
-    /// decisions the user made, so this run does not save.
-    writable: bool,
-}
+/// The decisions as they are held: one per folder, longest match winning.
+pub type Entries = Vec<(Decision, PathBuf)>;
 
 /// Whether `folder` is `ancestor` or sits underneath it. Compared per segment so
 /// `/work/project-two` is not treated as living inside `/work/project`.
@@ -92,73 +96,50 @@ fn parse_trust(text: &str, version: u32) -> Option<Vec<(Decision, PathBuf)>> {
     Some(entries)
 }
 
-impl Store {
-    /// Reads the decisions. A file that cannot be read as any version -- or that a newer
-    /// Yavin wrote -- is moved aside (`trusted-folders.txt.corrupt-<ms>.bak`), and the store
-    /// starts empty: nothing trusted, which asks again rather than assuming.
-    fn load(file: PathBuf) -> Store {
-        let loaded = read_versioned(&file, TRUST_VERSION, trust_version, parse_trust);
-        if let Loaded::Corrupt { backup } | Loaded::Future { backup, .. } = &loaded {
-            eprintln!(
-                "The trust settings could not be read and were set aside{}",
-                backup
-                    .as_ref()
-                    .map(|b| format!(" as {}", b.display()))
-                    .unwrap_or_default()
-            );
-        }
-        let writable = loaded.can_replace();
-        let entries = loaded.value().unwrap_or_default();
-        Store {
-            file,
-            entries,
-            writable,
-        }
-    }
+/// The bytes for `entries`.
+///
+/// Written atomically by the store. A torn write here is worse than losing the file:
+/// truncation just after a path separator would leave an entry covering more than the user
+/// agreed to.
+fn encode_trust(entries: &Entries) -> Result<Vec<u8>, String> {
+    let text: String = std::iter::once(format!("{TRUST_HEADER}{TRUST_VERSION}\n"))
+        .chain(entries.iter().map(|(decision, path)| {
+            let kind = match decision {
+                Decision::Trusted => "trust",
+                Decision::Restricted => "restrict",
+            };
+            format!("{kind}\t{}\n", path.to_string_lossy())
+        }))
+        .collect();
+    Ok(text.into_bytes())
+}
 
-    /// Written atomically. A torn write here is worse than losing the file: truncation just
-    /// after a path separator would leave an entry covering more than the user agreed to.
-    fn save(&self) -> Result<(), String> {
-        if !self.writable {
-            return Err(
-                "The trust settings could not be read at startup, so they are not overwritten."
-                    .into(),
-            );
-        }
-        let text: String = std::iter::once(format!("{TRUST_HEADER}{TRUST_VERSION}\n"))
-            .chain(self.entries.iter().map(|(decision, path)| {
-                let kind = match decision {
-                    Decision::Trusted => "trust",
-                    Decision::Restricted => "restrict",
-                };
-                format!("{kind}\t{}\n", path.to_string_lossy())
-            }))
-            .collect();
-        write_atomically(&self.file, &text).map_err(|e| format!("Cannot save trust settings: {e}"))
-    }
+/// The decision covering `folder`: its own, or the nearest ancestor's. The longest match
+/// wins, so trusting a parent and then restricting one project inside it behaves the way
+/// it reads.
+fn decision_for(entries: &[(Decision, PathBuf)], folder: &Path) -> Option<Decision> {
+    let wanted = normalise(folder);
+    entries
+        .iter()
+        .filter(|(_, path)| within(&normalise(path), &wanted))
+        .max_by_key(|(_, path)| normalise(path).len())
+        .map(|(decision, _)| *decision)
+}
 
-    /// The decision covering `folder`: its own, or the nearest ancestor's. The longest match
-    /// wins, so trusting a parent and then restricting one project inside it behaves the way
-    /// it reads.
-    fn decision_for(&self, folder: &Path) -> Option<Decision> {
-        let wanted = normalise(folder);
-        self.entries
-            .iter()
-            .filter(|(_, path)| within(&normalise(path), &wanted))
-            .max_by_key(|(_, path)| normalise(path).len())
-            .map(|(decision, _)| *decision)
-    }
+/// Records `decision` for `folder`, replacing whatever was said about that folder before.
+///
+/// Written to be applied to the list as it is on disk at the moment of the write, not to a
+/// copy read earlier: that is what lets two windows each record a different folder and keep
+/// both.
+fn remember(entries: &mut Entries, folder: &Path, decision: Decision) {
+    let wanted = normalise(folder);
+    entries.retain(|(_, path)| normalise(path) != wanted);
+    entries.push((decision, folder.to_path_buf()));
+}
 
-    fn remember(&mut self, folder: &Path, decision: Decision) {
-        let wanted = normalise(folder);
-        self.entries.retain(|(_, path)| normalise(path) != wanted);
-        self.entries.push((decision, folder.to_path_buf()));
-    }
-
-    fn forget(&mut self, folder: &Path) {
-        let wanted = normalise(folder);
-        self.entries.retain(|(_, path)| normalise(path) != wanted);
-    }
+fn forget(entries: &mut Entries, folder: &Path) {
+    let wanted = normalise(folder);
+    entries.retain(|(_, path)| normalise(path) != wanted);
 }
 
 #[derive(Serialize)]
@@ -174,26 +155,59 @@ pub struct TrustState {
     pub parent: Option<String>,
 }
 
+/// The shared store over the trust file, built on first use.
+///
+/// Two windows that build one each still share the lock and the generation counter, which live
+/// beside the file, so there is nothing to coordinate here.
 fn store<'a>(
     app: &AppHandle,
     trust: &'a State<'_, Trust>,
-) -> Result<std::sync::MutexGuard<'a, Option<Store>>, String> {
-    let mut guard = trust.0.lock().map_err(|e| e.to_string())?;
-    if guard.is_none() {
-        let directory = app
-            .path()
-            .app_config_dir()
-            .map_err(|e| format!("Cannot find the settings folder: {e}"))?;
-        *guard = Some(Store::load(directory.join("trusted-folders.txt")));
+) -> Result<&'a SharedStore<Entries>, String> {
+    if let Some(built) = trust.0.get() {
+        return Ok(built);
     }
-    Ok(guard)
+    let directory = app
+        .path()
+        .app_config_dir()
+        .map_err(|e| format!("Cannot find the settings folder: {e}"))?;
+    let built = SharedStore::new(
+        directory.join("trusted-folders.txt"),
+        Codec {
+            current: TRUST_VERSION,
+            version_of: trust_version,
+            parse: parse_trust,
+            encode: encode_trust,
+        },
+    );
+    // A race here builds two and keeps one; the one dropped held nothing but a path and four
+    // function pointers.
+    Ok(trust.0.get_or_init(|| built))
+}
+
+/// A refusal as the user hears it.
+///
+/// `NotWritable` keeps the wording the old `save` had, because it is the case that needs
+/// explaining: the decisions are still on disk, and this run will not write over them.
+fn why(error: StoreError) -> String {
+    match error {
+        StoreError::NotWritable => {
+            "The trust settings could not be read, so they are not overwritten.".into()
+        }
+        StoreError::Busy => {
+            "Another Yavin window is writing the trust settings. Try again in a moment.".into()
+        }
+        StoreError::Stale { .. } => {
+            "The trust settings changed while this was being saved. Try again.".into()
+        }
+        StoreError::Io(e) => format!("Cannot save trust settings: {e}"),
+    }
 }
 
 fn workspace_root(state: &State<'_, Workspace>) -> Option<PathBuf> {
     with_workspace(state, |manager| Ok(manager.root().to_path_buf())).ok()
 }
 
-fn state_for(store: &Store, root: Option<PathBuf>) -> TrustState {
+fn state_for(entries: &[(Decision, PathBuf)], root: Option<PathBuf>) -> TrustState {
     let Some(root) = root else {
         // No folder open: nothing untrusted can be in scope.
         return TrustState {
@@ -203,7 +217,7 @@ fn state_for(store: &Store, root: Option<PathBuf>) -> TrustState {
             parent: None,
         };
     };
-    let decision = store.decision_for(&root);
+    let decision = decision_for(entries, &root);
     TrustState {
         trusted: decision == Some(Decision::Trusted),
         decided: decision.is_some(),
@@ -218,11 +232,8 @@ pub fn workspace_trust(
     state: State<'_, Workspace>,
     trust: State<'_, Trust>,
 ) -> Result<TrustState, String> {
-    let guard = store(&app, &trust)?;
-    Ok(state_for(
-        guard.as_ref().expect("loaded"),
-        workspace_root(&state),
-    ))
+    let entries = store(&app, &trust)?.read().map_err(why)?;
+    Ok(state_for(&entries, workspace_root(&state)))
 }
 
 /// Records the decision for the open folder, or for its parent when `parent` is set -- the
@@ -249,18 +260,21 @@ pub fn set_workspace_trust(
         return Err("That folder's name cannot be stored in the trust settings.".into());
     }
 
-    let mut guard = store(&app, &trust)?;
-    let held = guard.as_mut().expect("loaded");
-    held.remember(
-        &target,
-        if trusted {
-            Decision::Trusted
-        } else {
-            Decision::Restricted
-        },
-    );
-    held.save()?;
-    Ok(stop_untrusted(&app, state_for(held, Some(root))))
+    // The decision is applied to the file as it is, under the lock, and the state reported
+    // back is built from the merged list: another window's decision made in the meantime is
+    // still there afterwards, and is accounted for in what this window shows.
+    let decision = if trusted {
+        Decision::Trusted
+    } else {
+        Decision::Restricted
+    };
+    let state = store(&app, &trust)?
+        .update(|entries| {
+            remember(entries, &target, decision);
+            state_for(entries, Some(root))
+        })
+        .map_err(why)?;
+    Ok(stop_untrusted(&app, state))
 }
 
 /// Extensions' code stops with the trust that let it run (EXT-07): natively, whatever the
@@ -276,11 +290,8 @@ fn stop_untrusted(app: &AppHandle, state: TrustState) -> TrustState {
 
 #[tauri::command(async)]
 pub fn trusted_folders(app: AppHandle, trust: State<'_, Trust>) -> Result<Vec<String>, String> {
-    let guard = store(&app, &trust)?;
-    Ok(guard
-        .as_ref()
-        .expect("loaded")
-        .entries
+    let entries = store(&app, &trust)?.read().map_err(why)?;
+    Ok(entries
         .iter()
         .filter(|(decision, _)| *decision == Decision::Trusted)
         .map(|(_, path)| ide_workspace::file_tree::clean_path_str(path))
@@ -294,14 +305,14 @@ pub fn forget_trusted_folder(
     trust: State<'_, Trust>,
     folder: String,
 ) -> Result<TrustState, String> {
-    let mut guard = store(&app, &trust)?;
-    let held = guard.as_mut().expect("loaded");
-    held.forget(Path::new(&folder));
-    held.save()?;
-    Ok(stop_untrusted(
-        &app,
-        state_for(held, workspace_root(&state)),
-    ))
+    let root = workspace_root(&state);
+    let state = store(&app, &trust)?
+        .update(|entries| {
+            forget(entries, Path::new(&folder));
+            state_for(entries, root)
+        })
+        .map_err(why)?;
+    Ok(stop_untrusted(&app, state))
 }
 
 /// Whether the open folder may have its own toolchain run.
@@ -315,8 +326,8 @@ pub fn is_trusted(
     state: &State<'_, Workspace>,
     trust: &State<'_, Trust>,
 ) -> Result<bool, String> {
-    let guard = store(app, trust)?;
-    Ok(state_for(guard.as_ref().expect("loaded"), workspace_root(state)).trusted)
+    let entries = store(app, trust)?.read().map_err(why)?;
+    Ok(state_for(&entries, workspace_root(state)).trusted)
 }
 
 /// Whether `path` -- a specific folder, which may differ from the open workspace -- has been
@@ -327,8 +338,8 @@ pub fn is_path_trusted(
     trust: &State<'_, Trust>,
     path: &Path,
 ) -> Result<bool, String> {
-    let guard = store(app, trust)?;
-    Ok(guard.as_ref().expect("loaded").decision_for(path) == Some(Decision::Trusted))
+    let entries = store(app, trust)?.read().map_err(why)?;
+    Ok(decision_for(&entries, path) == Some(Decision::Trusted))
 }
 
 /// Refuses when the open folder has not been trusted. Called by anything that would run the
@@ -349,8 +360,29 @@ mod tests {
     use super::*;
     use std::fs;
 
-    fn store_at(dir: &Path) -> Store {
-        Store::load(dir.join("trusted-folders.txt"))
+    /// A store over a real file, for the tests that are about what reaches disk.
+    fn store_at(dir: &Path) -> SharedStore<Entries> {
+        SharedStore::new(
+            dir.join("trusted-folders.txt"),
+            Codec {
+                current: TRUST_VERSION,
+                version_of: trust_version,
+                parse: parse_trust,
+                encode: encode_trust,
+            },
+        )
+    }
+
+    /// Records a decision through the store, as a window does.
+    fn record(store: &SharedStore<Entries>, folder: &str, decision: Decision) {
+        store
+            .update(|entries| remember(entries, Path::new(folder), decision))
+            .expect("the decision was recorded");
+    }
+
+    /// What is on disk now.
+    fn entries_of(store: &SharedStore<Entries>) -> Entries {
+        (*store.read().expect("the decisions read")).clone()
     }
 
     fn temp() -> crate::test_scratch::Scratch {
@@ -368,32 +400,27 @@ mod tests {
 
     #[test]
     fn an_undecided_folder_is_neither_trusted_nor_remembered() {
-        let dir = temp();
-        let store = store_at(&dir);
-        let state = state_for(&store, Some(PathBuf::from("/work/project")));
+        let state = state_for(&Entries::new(), Some(PathBuf::from("/work/project")));
         assert!(!state.trusted, "nothing is trusted until it is said to be");
         assert!(!state.decided, "so the user is asked");
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_window_with_no_folder_open_is_trusted() {
         // There is no untrusted content in scope, so there is nothing to protect against.
-        let dir = temp();
-        let state = state_for(&store_at(&dir), None);
+        let state = state_for(&Entries::new(), None);
         assert!(state.trusted && state.decided);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_decision_survives_a_restart() {
         let dir = temp();
-        let mut store = store_at(&dir);
-        store.remember(Path::new("/work/project"), Decision::Trusted);
-        store.remember(Path::new("/work/other"), Decision::Restricted);
-        store.save().unwrap();
+        let store = store_at(&dir);
+        record(&store, "/work/project", Decision::Trusted);
+        record(&store, "/work/other", Decision::Restricted);
 
-        let reloaded = store_at(&dir);
+        // A second store over the same file is a second window reading it fresh.
+        let reloaded = entries_of(&store_at(&dir));
         assert!(state_for(&reloaded, Some(PathBuf::from("/work/project"))).trusted);
         let other = state_for(&reloaded, Some(PathBuf::from("/work/other")));
         assert!(!other.trusted);
@@ -404,60 +431,62 @@ mod tests {
 
     #[test]
     fn trusting_a_parent_covers_the_projects_inside_it() {
-        let dir = temp();
-        let mut store = store_at(&dir);
-        store.remember(Path::new("/work"), Decision::Trusted);
-        assert!(state_for(&store, Some(PathBuf::from("/work/project"))).trusted);
-        assert!(state_for(&store, Some(PathBuf::from("/work/a/b/c"))).trusted);
+        let mut entries = Entries::new();
+        remember(&mut entries, Path::new("/work"), Decision::Trusted);
+        assert!(state_for(&entries, Some(PathBuf::from("/work/project"))).trusted);
+        assert!(state_for(&entries, Some(PathBuf::from("/work/a/b/c"))).trusted);
         // But not a sibling of the trusted folder that merely shares a prefix.
-        assert!(!state_for(&store, Some(PathBuf::from("/workshop"))).trusted);
-        let _ = fs::remove_dir_all(&dir);
+        assert!(!state_for(&entries, Some(PathBuf::from("/workshop"))).trusted);
     }
 
     #[test]
     fn a_nearer_decision_beats_an_inherited_one() {
         // Trust everything under /work, except this one project.
-        let dir = temp();
-        let mut store = store_at(&dir);
-        store.remember(Path::new("/work"), Decision::Trusted);
-        store.remember(Path::new("/work/sketchy"), Decision::Restricted);
-        assert!(state_for(&store, Some(PathBuf::from("/work/mine"))).trusted);
-        assert!(!state_for(&store, Some(PathBuf::from("/work/sketchy"))).trusted);
-        assert!(!state_for(&store, Some(PathBuf::from("/work/sketchy/deep"))).trusted);
-        let _ = fs::remove_dir_all(&dir);
+        let mut entries = Entries::new();
+        remember(&mut entries, Path::new("/work"), Decision::Trusted);
+        remember(
+            &mut entries,
+            Path::new("/work/sketchy"),
+            Decision::Restricted,
+        );
+        assert!(state_for(&entries, Some(PathBuf::from("/work/mine"))).trusted);
+        assert!(!state_for(&entries, Some(PathBuf::from("/work/sketchy"))).trusted);
+        assert!(!state_for(&entries, Some(PathBuf::from("/work/sketchy/deep"))).trusted);
     }
 
     #[test]
     fn the_same_folder_spelled_differently_is_the_same_folder() {
         // Windows hands back either separator and either case.
-        let dir = temp();
-        let mut store = store_at(&dir);
-        store.remember(Path::new("C:\\Work\\Project"), Decision::Trusted);
-        assert!(state_for(&store, Some(PathBuf::from("c:/work/project"))).trusted);
-        assert!(state_for(&store, Some(PathBuf::from("C:/Work/Project/src"))).trusted);
-        let _ = fs::remove_dir_all(&dir);
+        let mut entries = Entries::new();
+        remember(
+            &mut entries,
+            Path::new("C:\\Work\\Project"),
+            Decision::Trusted,
+        );
+        assert!(state_for(&entries, Some(PathBuf::from("c:/work/project"))).trusted);
+        assert!(state_for(&entries, Some(PathBuf::from("C:/Work/Project/src"))).trusted);
     }
 
     #[test]
     fn deciding_again_replaces_the_previous_answer_rather_than_stacking() {
-        let dir = temp();
-        let mut store = store_at(&dir);
-        store.remember(Path::new("/work/project"), Decision::Trusted);
-        store.remember(Path::new("/work/project"), Decision::Restricted);
-        assert_eq!(store.entries.len(), 1);
-        assert!(!state_for(&store, Some(PathBuf::from("/work/project"))).trusted);
-        let _ = fs::remove_dir_all(&dir);
+        let mut entries = Entries::new();
+        remember(&mut entries, Path::new("/work/project"), Decision::Trusted);
+        remember(
+            &mut entries,
+            Path::new("/work/project"),
+            Decision::Restricted,
+        );
+        assert_eq!(entries.len(), 1);
+        assert!(!state_for(&entries, Some(PathBuf::from("/work/project"))).trusted);
     }
 
     #[test]
     fn forgetting_a_folder_returns_it_to_undecided() {
-        let dir = temp();
-        let mut store = store_at(&dir);
-        store.remember(Path::new("/work/project"), Decision::Trusted);
-        store.forget(Path::new("/work/project"));
-        let state = state_for(&store, Some(PathBuf::from("/work/project")));
+        let mut entries = Entries::new();
+        remember(&mut entries, Path::new("/work/project"), Decision::Trusted);
+        forget(&mut entries, Path::new("/work/project"));
+        let state = state_for(&entries, Some(PathBuf::from("/work/project")));
         assert!(!state.trusted && !state.decided);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -465,26 +494,31 @@ mod tests {
         // The store records the canonical root (`\\?\C:\...` on Windows); the trust list in the
         // UI shows, and sends back, the cleaned `C:/...`. Forgetting used to match nothing.
         let dir = temp();
-        let mut store = store_at(&dir);
-        store.remember(Path::new(r"\\?\C:\Work\Project"), Decision::Trusted);
-        store.save().unwrap();
-        let mut reloaded = store_at(&dir);
-        assert!(state_for(&reloaded, Some(PathBuf::from("C:/Work/Project"))).trusted);
-        reloaded.forget(Path::new("C:/Work/Project"));
-        assert!(reloaded.entries.is_empty());
+        let store = store_at(&dir);
+        record(&store, r"\\?\C:\Work\Project", Decision::Trusted);
+        let reloaded = store_at(&dir);
+        assert!(
+            state_for(
+                &entries_of(&reloaded),
+                Some(PathBuf::from("C:/Work/Project"))
+            )
+            .trusted
+        );
+        reloaded
+            .update(|entries| forget(entries, Path::new("C:/Work/Project")))
+            .expect("forgotten");
+        assert!(entries_of(&reloaded).is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn an_extended_length_decision_covers_only_its_own_folder_and_below() {
-        let dir = temp();
-        let mut store = store_at(&dir);
-        store.remember(Path::new(r"\\?\C:\Work"), Decision::Trusted);
-        assert!(state_for(&store, Some(PathBuf::from(r"\\?\C:\Work\a"))).trusted);
-        assert!(state_for(&store, Some(PathBuf::from("c:/work/a"))).trusted);
-        assert!(!state_for(&store, Some(PathBuf::from(r"\\?\C:\Work2"))).trusted);
-        assert!(!state_for(&store, Some(PathBuf::from("C:/Work2/a"))).trusted);
-        let _ = fs::remove_dir_all(&dir);
+        let mut entries = Entries::new();
+        remember(&mut entries, Path::new(r"\\?\C:\Work"), Decision::Trusted);
+        assert!(state_for(&entries, Some(PathBuf::from(r"\\?\C:\Work\a"))).trusted);
+        assert!(state_for(&entries, Some(PathBuf::from("c:/work/a"))).trusted);
+        assert!(!state_for(&entries, Some(PathBuf::from(r"\\?\C:\Work2"))).trusted);
+        assert!(!state_for(&entries, Some(PathBuf::from("C:/Work2/a"))).trusted);
     }
 
     #[test]
@@ -497,7 +531,7 @@ mod tests {
         )
         .unwrap();
         let store = store_at(&dir);
-        assert!(!state_for(&store, Some(PathBuf::from("/work/project"))).trusted);
+        assert!(!state_for(&entries_of(&store), Some(PathBuf::from("/work/project"))).trusted);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -512,12 +546,17 @@ mod tests {
     #[test]
     fn decisions_are_written_under_a_version_line_and_read_back() {
         let dir = temp();
-        let mut store = store_at(&dir);
-        store.remember(Path::new("/work/project"), Decision::Trusted);
-        store.save().unwrap();
+        let store = store_at(&dir);
+        record(&store, "/work/project", Decision::Trusted);
         let text = fs::read_to_string(dir.join("trusted-folders.txt")).unwrap();
         assert_eq!(text.lines().next(), Some("# yavin-trust 1"));
-        assert!(state_for(&store_at(&dir), Some(PathBuf::from("/work/project"))).trusted);
+        assert!(
+            state_for(
+                &entries_of(&store_at(&dir)),
+                Some(PathBuf::from("/work/project"))
+            )
+            .trusted
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -525,7 +564,13 @@ mod tests {
     fn a_file_from_before_versions_is_read_as_it_stands() {
         let dir = temp();
         fs::write(dir.join("trusted-folders.txt"), "trust\t/work/old\n").unwrap();
-        assert!(state_for(&store_at(&dir), Some(PathBuf::from("/work/old"))).trusted);
+        assert!(
+            state_for(
+                &entries_of(&store_at(&dir)),
+                Some(PathBuf::from("/work/old"))
+            )
+            .trusted
+        );
         assert!(backups(&dir).is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -542,7 +587,7 @@ mod tests {
             let store = store_at(&dir);
             // Unknown means untrusted: the user is asked again, never assumed.
             assert!(
-                !state_for(&store, Some(PathBuf::from("/work/a"))).trusted,
+                !state_for(&entries_of(&store), Some(PathBuf::from("/work/a"))).trusted,
                 "{label}"
             );
             let kept = backups(&dir);
@@ -554,6 +599,37 @@ mod tests {
             );
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    /// WS-6.2, and the reason for the whole change: two windows each recording a decision keep
+    /// both.
+    ///
+    /// B is built, and reads, *before* A writes -- so B holds a cached list that does not have
+    /// A's decision in it. The old store wrote that cached list back and A's decision was
+    /// gone; the user had trusted a folder, been told it was trusted, and found it untrusted
+    /// next time. The write now re-reads under the lock and applies the change to what is
+    /// there, so B's write carries A's decision too.
+    #[test]
+    fn a_decision_from_another_window_survives_this_window_recording_one() {
+        let dir = temp();
+        let a = store_at(&dir);
+        let b = store_at(&dir);
+        // B reads first, so what it holds is the empty list.
+        assert!(entries_of(&b).is_empty());
+
+        record(&a, "/work/x", Decision::Trusted);
+        record(&b, "/work/y", Decision::Restricted);
+
+        // Read afresh, as a third window would.
+        let both = entries_of(&store_at(&dir));
+        assert_eq!(both.len(), 2, "both decisions are on disk");
+        assert!(
+            state_for(&both, Some(PathBuf::from("/work/x"))).trusted,
+            "the decision made in the other window is still there"
+        );
+        let y = state_for(&both, Some(PathBuf::from("/work/y")));
+        assert!(!y.trusted && y.decided);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// As for the session: a file another program holds unreadable is not replaced.
@@ -569,11 +645,12 @@ mod tests {
             .share_mode(0x4) // FILE_SHARE_DELETE
             .open(&file)
             .unwrap();
-        let mut store = store_at(&dir);
-        store.remember(Path::new("/work/project"), Decision::Trusted);
-        let saved = store.save();
+        let store = store_at(&dir);
+        let saved = store
+            .update(|entries| remember(entries, Path::new("/work/project"), Decision::Trusted));
         drop(held);
-        assert!(saved.is_err());
+        // `NotWritable`: the file could be neither read nor set aside, so it stands as it is.
+        assert_eq!(saved.err(), Some(StoreError::NotWritable));
         assert!(fs::read_to_string(&file)
             .unwrap()
             .contains("/work/precious"));

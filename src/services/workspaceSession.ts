@@ -293,6 +293,17 @@ export interface SessionCoordinatorOptions {
    * session in step: a folder reopened later in the run comes back as it was a moment ago.
    */
   written?(state: WorkspaceSession): void;
+  /**
+   * Told why a write failed, when one does.
+   *
+   * The failure is never passed on to whatever the user was doing -- the cost of a lost
+   * session record is reopening a folder by hand, which is not worth interrupting anyone over
+   * -- but it is not nothing either, and silence made "my tabs keep coming back wrong"
+   * unanswerable. WS-6.2 gave the native side reasons worth telling apart: another window
+   * holding the file for a moment is ordinary and passes, while a session file that cannot be
+   * read at all means no record will be kept for the rest of this run.
+   */
+  onWriteFailed?(error: unknown): void;
   /** Debounce for saves (default 400 ms). */
   delay?: number;
 }
@@ -353,11 +364,13 @@ export function createSessionCoordinator(options: SessionCoordinatorOptions) {
       writing = writing
         .then(() => options.write(record))
         // A failed save is not worth interrupting anyone over: the cost is reopening by hand.
+        // It is still said out loud, once per reason, so it can be answered.
         .then(
           () => undefined,
-          () => {
+          (error: unknown) => {
             // It was not written after all: the next record is written whatever it says.
             onDisk = null;
+            options.onWriteFailed?.(error);
           },
         )
         .finally(() => {

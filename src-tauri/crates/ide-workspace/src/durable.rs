@@ -327,6 +327,18 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
+    /// A first run has no config directory at all, so the write makes one. Moved here from
+    /// `src-tauri/src/config.rs` when that module's one function stopped having callers: this
+    /// is the only test of the `create_dir_all` that every caller depends on.
+    #[test]
+    fn the_directory_is_created_when_it_is_not_there_yet() {
+        let dir = temp("fresh");
+        let file = dir.join("nested").join("deeper").join("state.json");
+        write_durably(&file, b"contents").unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "contents");
+        fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn a_crash_mid_write_leaves_the_old_file_whole_and_its_temporary_is_swept() {
         let dir = temp("crash");
