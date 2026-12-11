@@ -958,19 +958,21 @@ pub fn localgit_cancel(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_scratch::Scratch;
 
-    fn temp(label: &str) -> PathBuf {
+    fn temp(label: &str) -> Scratch {
         let dir = std::env::temp_dir()
             .canonicalize()
             .unwrap()
             .join(format!("yavin-localgit-app-{label}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("project")).unwrap();
-        dir
+        Scratch::new(dir)
     }
 
     /// A `LocalGit` with one open store and one handle on it, as `localgit_open` leaves it.
-    fn opened(label: &str) -> (LocalGit, String, PathBuf) {
+    /// The guard comes back with the rest: the store's folder is removed when the test ends.
+    fn opened(label: &str) -> (LocalGit, String, PathBuf, Scratch) {
         let dir = temp(label);
         let project = dir.join("project");
         let spec = WorkspaceSpec::from_paths(&[&project]).unwrap();
@@ -1008,12 +1010,12 @@ mod tests {
                 },
             );
         }
-        (local_git, handle, project)
+        (local_git, handle, project, dir)
     }
 
     #[test]
     fn leaving_the_workspace_cancels_its_jobs_and_refuses_their_results() {
-        let (local_git, handle, _) = opened("revoke");
+        let (local_git, handle, _, _dir) = opened("revoke");
         let flag = local_git.start_job(&handle, "job-1", false).unwrap();
         local_git.revoke_except(Some("some other workspace"));
         assert!(flag.load(Ordering::SeqCst));
@@ -1025,7 +1027,7 @@ mod tests {
 
     #[test]
     fn a_newer_status_cancels_the_one_in_flight() {
-        let (local_git, handle, _) = opened("supersede");
+        let (local_git, handle, _, _dir) = opened("supersede");
         let first = local_git.start_job(&handle, "status-1", true).unwrap();
         let snapshot = local_git.start_job(&handle, "snap-1", false).unwrap();
         let second = local_git.start_job(&handle, "status-2", true).unwrap();
@@ -1043,7 +1045,7 @@ mod tests {
 
     #[test]
     fn a_snapshot_names_pooled_versions_and_the_pool_forgets_the_rest() {
-        let (local_git, handle, project) = opened("pool");
+        let (local_git, handle, project, _dir) = opened("pool");
         let path = |name: &str| ide_workspace::file_tree::clean_path_str(project.join(name));
         {
             let mut inner = local_git.inner.lock().unwrap();
@@ -1080,7 +1082,7 @@ mod tests {
 
     #[test]
     fn watcher_output_reaches_the_store_of_the_folder_it_watches() {
-        let (local_git, handle, project) = opened("observe");
+        let (local_git, handle, project, _dir) = opened("observe");
         let root = ide_workspace::file_tree::clean_path_str(&project);
         std::fs::write(project.join("a.txt"), "a").unwrap();
         local_git.observe(&WatchOutput::Status(
@@ -1522,8 +1524,10 @@ pub fn localgit_restore(
 #[cfg(test)]
 mod lg03_tests {
     use super::*;
+    use crate::test_scratch::Scratch;
 
-    fn store_for(label: &str) -> Store {
+    /// The store and the folder it lives in, which goes away when the test ends.
+    fn store_for(label: &str) -> (Store, Scratch) {
         let dir = std::env::temp_dir().canonicalize().unwrap().join(format!(
             "yavin-localgit-lg03-{label}-{}",
             std::process::id()
@@ -1533,16 +1537,19 @@ mod lg03_tests {
         let spec = WorkspaceSpec::from_paths(&[dir.join("project")]).unwrap();
         let repo = Repository::open(&dir.join("base"), &spec, OpenOptions::default()).unwrap();
         let engine = SnapshotEngine::new(Vec::new(), repo.meta().max_blob_bytes);
-        Store {
-            repo: Arc::new(Mutex::new(repo)),
-            engine: Arc::new(engine),
-            mutating: Arc::new(Mutex::new(())),
-        }
+        (
+            Store {
+                repo: Arc::new(Mutex::new(repo)),
+                engine: Arc::new(engine),
+                mutating: Arc::new(Mutex::new(())),
+            },
+            Scratch::new(dir),
+        )
     }
 
     #[test]
     fn a_second_change_while_one_runs_is_refused_not_queued() {
-        let store = store_for("busy");
+        let (store, _dir) = store_for("busy");
         let first = exclusive(&store).unwrap();
         // Commit + restore, restore + restore, commit + commit: all the same lock.
         let second = exclusive(&store);
@@ -3479,6 +3486,7 @@ mod lg05_push_tests {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::test_scratch::Scratch::new(dir);
         let project = dir.join("project");
         std::fs::create_dir_all(&project).unwrap();
         let spec = WorkspaceSpec::from_paths(&[&project]).unwrap();
@@ -3761,6 +3769,7 @@ mod lg06_isolation_tests {
             .unwrap()
             .join(format!("yavin-localgit-lg06-iso-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::test_scratch::Scratch::new(dir);
         let (a_project, b_project) = (dir.join("a"), dir.join("b"));
         put(&a_project.join("f.txt"), "one");
         put(&b_project.join("f.txt"), "b's own");
@@ -3944,6 +3953,7 @@ mod lg07_isolation_tests {
             .unwrap()
             .join(format!("yavin-localgit-lg07-iso-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::test_scratch::Scratch::new(dir);
         let (a_project, b_project) = (dir.join("a"), dir.join("b"));
         put(&a_project.join("f.txt"), "a");
         put(&b_project.join("f.txt"), "b");

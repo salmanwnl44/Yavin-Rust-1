@@ -604,6 +604,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("yavin-dap-avail-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_scratch::Scratch::new(dir);
         let path = std::env::var_os("PATH");
         let node = find("node").unwrap();
         // With `node` installed but js-debug absent, the node adapter is NOT available: its TCP
@@ -639,6 +640,7 @@ mod tests {
     fn only_an_existing_python_interpreter_may_be_chosen() {
         let dir = std::env::temp_dir().join(format!("yavin-dap-python-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_scratch::Scratch::new(dir);
         let python = dir.join(if cfg!(windows) {
             "python.exe"
         } else {
@@ -929,6 +931,7 @@ server.listen(port, host);
         let dir = std::env::temp_dir().join(format!("yavin-dap-tcp-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_scratch::Scratch::new(dir);
         let script = dir.join("fake-dap-server.js");
         std::fs::write(&script, FAKE_DAP_SERVER).unwrap();
 

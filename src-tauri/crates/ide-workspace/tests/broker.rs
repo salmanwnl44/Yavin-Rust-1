@@ -6,6 +6,9 @@
 //! fail-closed behaviour.
 #![cfg(windows)]
 
+mod common;
+
+use common::Scratch;
 use ide_workspace::broker::{self, C1Broker, C1Code, C1Profile, ProgramId, Slot, SlotValue};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -67,6 +70,7 @@ fn a_brokered_filter_is_sandboxed_and_sees_only_its_stdin() {
     // A user file outside the sandbox the probe will try to read.
     let dir = std::env::temp_dir().join(format!("yavin-broker-secret-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
+    let dir = Scratch::new(dir);
     std::fs::write(dir.join("secret.txt"), "top secret").unwrap();
     // A listener on loopback the probe will try to reach.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -150,6 +154,7 @@ fn a_substituted_or_mismatched_program_is_refused() {
     // A script, not a PE image: refused as a program (resolution, §9.3).
     let dir = std::env::temp_dir().join(format!("yavin-broker-script-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
+    let dir = Scratch::new(dir);
     let script = dir.join("filter.cmd");
     std::fs::write(&script, "@echo off\r\n").unwrap();
     let sham = C1Profile {
@@ -176,6 +181,7 @@ fn a_substituted_or_mismatched_program_is_refused() {
 fn a_non_program_file_is_refused() {
     let dir = std::env::temp_dir().join(format!("yavin-broker-fake-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
+    let dir = Scratch::new(dir);
     let fake = dir.join("filter.exe");
     std::fs::write(&fake, b"this is not a PE image").unwrap();
     let profile = C1Profile {

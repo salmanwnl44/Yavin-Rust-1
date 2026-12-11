@@ -232,10 +232,12 @@ impl ProcessRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_scratch::Scratch;
     use ide_workspace::broker::{C1Profile, ProgramId};
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    fn grants_file() -> PathBuf {
+    /// The folder (which the caller holds) and the grants file in it (which the authority owns).
+    fn grants_file() -> (Scratch, PathBuf) {
         static N: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
             "yavin-e4-{}-{}",
@@ -244,7 +246,8 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        dir.join("grants.json")
+        let file = dir.join("grants.json");
+        (Scratch::new(dir), file)
     }
 
     fn copy(id: &str) -> HostCopy {
@@ -287,14 +290,16 @@ mod tests {
     #[test]
     fn an_unknown_profile_is_refused() {
         // Production ships no profiles: every run is UnknownProfile.
-        let cap = ProcessCapability::new(grants_file());
+        let (_folder, grants) = grants_file();
+        let cap = ProcessCapability::new(grants);
         let e = run(&cap, &copy("acme.fmt")).unwrap_err();
         assert_eq!(e.code, "UnknownProfile");
     }
 
     #[test]
     fn without_a_grant_the_broker_is_never_reached() {
-        let cap = ProcessCapability::with_profiles(grants_file(), profile_with_missing_program());
+        let (_folder, grants) = grants_file();
+        let cap = ProcessCapability::with_profiles(grants, profile_with_missing_program());
         // No grant: PermissionDenied, decided before the program is even looked at.
         let e = run(&cap, &copy("acme.fmt")).unwrap_err();
         assert_eq!(e.code, "PermissionDenied");
@@ -302,7 +307,8 @@ mod tests {
 
     #[test]
     fn a_grant_lets_it_reach_the_broker_which_verifies_the_program() {
-        let cap = ProcessCapability::with_profiles(grants_file(), profile_with_missing_program());
+        let (_folder, grants) = grants_file();
+        let cap = ProcessCapability::with_profiles(grants, profile_with_missing_program());
         let c = copy("acme.fmt");
         cap.grant_for_test(&c, None, "probe");
         // Authorised: it reaches the broker, which refuses the missing program (no process starts).
@@ -312,7 +318,8 @@ mod tests {
 
     #[test]
     fn identity_comes_from_the_copy_not_the_request() {
-        let cap = ProcessCapability::with_profiles(grants_file(), profile_with_missing_program());
+        let (_folder, grants) = grants_file();
+        let cap = ProcessCapability::with_profiles(grants, profile_with_missing_program());
         // Grant is for acme.fmt only.
         cap.grant_for_test(&copy("acme.fmt"), None, "probe");
         // The authorised extension reaches the broker (ExecutableNotFound).
@@ -330,7 +337,8 @@ mod tests {
 
     #[test]
     fn an_updated_copy_loses_the_grant() {
-        let cap = ProcessCapability::with_profiles(grants_file(), profile_with_missing_program());
+        let (_folder, grants) = grants_file();
+        let cap = ProcessCapability::with_profiles(grants, profile_with_missing_program());
         cap.grant_for_test(&copy("acme.fmt"), None, "probe");
         let mut updated = copy("acme.fmt");
         updated.version = "2.0.0".into(); // a new copy id
@@ -339,7 +347,8 @@ mod tests {
 
     #[test]
     fn malformed_slots_are_refused() {
-        let cap = ProcessCapability::with_profiles(grants_file(), profile_with_missing_program());
+        let (_folder, grants) = grants_file();
+        let cap = ProcessCapability::with_profiles(grants, profile_with_missing_program());
         let c = copy("acme.fmt");
         cap.grant_for_test(&c, None, "probe");
         for bad in [
@@ -355,7 +364,8 @@ mod tests {
 
     #[test]
     fn a_workspace_bound_grant_does_not_apply_elsewhere() {
-        let cap = ProcessCapability::with_profiles(grants_file(), profile_with_missing_program());
+        let (_folder, grants) = grants_file();
+        let cap = ProcessCapability::with_profiles(grants, profile_with_missing_program());
         let c = copy("acme.fmt");
         cap.grant_for_test(&c, Some("C:/work/a"), "probe");
         // In the granted workspace: reaches the broker.

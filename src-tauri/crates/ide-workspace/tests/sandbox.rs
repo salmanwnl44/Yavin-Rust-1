@@ -4,10 +4,13 @@
 //! refusal is the operating system's.
 #![cfg(windows)]
 
+mod common;
+
+use common::Scratch;
 use ide_workspace::sandbox::{self, cpu_rate_for, SandboxPolicy};
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 const MIB: u64 = 1 << 20;
@@ -76,7 +79,7 @@ fn probe(input: &str, policy: &SandboxPolicy) -> (HashMap<String, String>, Optio
 
 /// A folder of this test's own, outside the sandbox: in the user's temporary folder (inside the
 /// user profile) and in the Cargo target folder (beside the repository).
-fn secrets() -> (PathBuf, PathBuf) {
+fn secrets() -> (Scratch, Scratch) {
     let profile = std::env::temp_dir().join(format!("yavin-sandbox-{}", std::process::id()));
     let repository = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("yavin-sandbox-{}", std::process::id()));
@@ -84,7 +87,7 @@ fn secrets() -> (PathBuf, PathBuf) {
         std::fs::create_dir_all(folder).unwrap();
         std::fs::write(folder.join("secret.txt"), "a credential").unwrap();
     }
-    (profile, repository)
+    (Scratch::new(profile), Scratch::new(repository))
 }
 
 /// Everything the sandbox must refuse, tried from inside it -- and what it must allow.

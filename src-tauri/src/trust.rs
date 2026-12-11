@@ -353,7 +353,7 @@ mod tests {
         Store::load(dir.join("trusted-folders.txt"))
     }
 
-    fn temp() -> PathBuf {
+    fn temp() -> crate::test_scratch::Scratch {
         // One directory per test. Tests run in parallel threads, and a directory shared
         // between them that each one wipes on entry meant they deleted each other's files:
         // an occasional failure in whichever test happened to lose the race.
@@ -363,7 +363,7 @@ mod tests {
             std::env::temp_dir().join(format!("yavin-trust-{}-{ordinal}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        dir
+        crate::test_scratch::Scratch::new(dir)
     }
 
     #[test]

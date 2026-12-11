@@ -1466,6 +1466,7 @@ mod tests {
     fn a_file_selector_is_the_plain_path_of_the_validated_file() {
         let dir = std::env::temp_dir().join(format!("yavin-selector-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_scratch::Scratch::new(dir);
         let file = dir.join("a.test.ts");
         std::fs::write(&file, "").unwrap();
         // What validation returns: the canonical, extended-length path.
@@ -2137,6 +2138,7 @@ mod real_tests {
         let base = std::env::temp_dir().join(format!("yavin-report-in-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
+        let base = crate::test_scratch::Scratch::new(base);
 
         let fresh = report_in(base.join("new")).expect("a name nothing holds");
         assert!(fresh.parent().unwrap().is_dir());

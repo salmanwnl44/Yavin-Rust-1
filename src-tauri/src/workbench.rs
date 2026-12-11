@@ -457,6 +457,7 @@ pub fn write_file_guarded(
 #[cfg(test)]
 mod search_tests {
     use super::*;
+    use crate::test_scratch::Scratch;
     use ide_workspace::file_tree::WorkspaceManager;
     use std::path::{Path, PathBuf};
 
@@ -486,36 +487,8 @@ mod search_tests {
         binary
     }
 
-    /// A test's workspace folder, removed when the test ends -- passed or failed. Removal is
-    /// retried briefly: on Windows a file ripgrep just read can stay locked for a moment.
-    struct TempRoot(PathBuf);
-
-    impl std::ops::Deref for TempRoot {
-        type Target = Path;
-        fn deref(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl AsRef<Path> for TempRoot {
-        fn as_ref(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempRoot {
-        fn drop(&mut self) {
-            for _ in 0..40 {
-                if std::fs::remove_dir_all(&self.0).is_ok() || !self.0.exists() {
-                    return;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-        }
-    }
-
     /// A small workspace: ordinary, hidden, ignored, binary and repository-metadata files.
-    fn workspace(name: &str) -> TempRoot {
+    fn workspace(name: &str) -> Scratch {
         let root = std::env::temp_dir().join(format!("yavin-search-{name}-{}", std::process::id()));
         for dir in ["src", ".hidden", "build", ".git", "nested/.git"] {
             std::fs::create_dir_all(root.join(dir)).unwrap();
@@ -532,7 +505,7 @@ mod search_tests {
         write("blob.bin", b"needle\x00\x01\x02 binary");
         write(".git/config", b"needle in the repository\n");
         write("nested/.git/HEAD", b"needle nested\n");
-        TempRoot(root)
+        Scratch::new(root)
     }
 
     fn run(root: &Path, request: SearchOptions) -> ToolOutput {
@@ -977,24 +950,9 @@ mod search_tests {
 #[cfg(test)]
 mod guard_tests {
     use super::*;
+    use crate::test_scratch::Scratch;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::AtomicU64;
-
-    /// A test's folder, removed when the test ends -- passed, failed or panicked (#532).
-    struct Scratch(PathBuf);
-
-    impl std::ops::Deref for Scratch {
-        type Target = Path;
-        fn deref(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
 
     fn temp(label: &str) -> Scratch {
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -1005,7 +963,7 @@ mod guard_tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        Scratch(dir)
+        Scratch::new(dir)
     }
 
     /// A file holding exactly `raw`.
