@@ -560,3 +560,35 @@ test("ED-10 a flush with a save already on its way writes what was pending befor
   assert.equal(written[1].layout?.sidebarView, "search");
   await saving;
 });
+
+test("WS-6.2 a write that fails is reported, and does not fail what the user was doing", async () => {
+  const ui = window();
+  const said: unknown[] = [];
+  let refuse = true;
+  const sessions = createSessionCoordinator({
+    write: () => (refuse ? Promise.reject(new Error("NotWritable")) : Promise.resolve()),
+    onWriteFailed: (error) => said.push(error),
+    snapshot: (owner) => snapshotSession(owner, ui.parts()),
+    delay: 5,
+  });
+  const a = sessions.begin({ folder: "C:/work/a", workspaceId: A, saved: null });
+  await a.restore(async () => {});
+
+  a.markDirty();
+  // The failure reaches nobody as a rejection: `flush` is what the window waits on as it
+  // closes, and a session file that cannot be written must not stop it closing.
+  await a.flush();
+  assert.equal(said.length, 1, "reported");
+  assert.equal((said[0] as Error).message, "NotWritable");
+  assert.equal(a.state(), "active", "and the session is usable again, not stuck saving");
+
+  // The record was not written, so the next one is written whatever it says -- the same
+  // snapshot would otherwise be skipped as already on disk and the folder would never be
+  // recorded at all once the file became writable again.
+  refuse = false;
+  a.markDirty();
+  await a.flush();
+  assert.equal(said.length, 1, "nothing new to report");
+  const after = ui.parts();
+  assert.ok(after, "the window is still working");
+});

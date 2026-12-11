@@ -52,7 +52,6 @@ mod c2_capability;
 mod checkers;
 #[cfg(test)]
 mod commands;
-mod config;
 mod dap;
 mod discard_copy;
 mod extension_dependencies;
