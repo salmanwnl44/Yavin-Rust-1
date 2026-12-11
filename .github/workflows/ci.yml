@@ -110,9 +110,16 @@ jobs:
         working-directory: src-tauri
       - run: cargo clippy --workspace --all-targets --locked --features test-registry -- -D warnings
         working-directory: src-tauri
+      # The contained-server suites (`crates/ide-workspace/tests/c2.rs` and the
+      # `c2_capability.rs` tests), whose counts C2_RELEASE_READINESS.md cites as evidence.
+      # Kept a separate invocation from `test-registry` so a failure names which profile broke.
+      - run: cargo clippy --workspace --all-targets --locked --features c2-test-profiles -- -D warnings
+        working-directory: src-tauri
       - run: cargo test --workspace --locked
         working-directory: src-tauri
       - run: cargo test --workspace --locked --features test-registry
+        working-directory: src-tauri
+      - run: cargo test --workspace --locked --features c2-test-profiles
         working-directory: src-tauri
       # The terminal's output stress tests (up to 50 MB through the bounded stream), kept out of
       # the default run for time; real shells and process containment run above, on Windows.
