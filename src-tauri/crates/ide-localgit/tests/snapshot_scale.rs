@@ -23,6 +23,8 @@ fn peak_memory_mb() -> f64 {
         GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: `PROCESS_MEMORY_COUNTERS` is a plain structure of integers, for which all zeroes
+    // is a valid value; `cb` is then set to its size, as the API requires.
     let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
     counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
     // SAFETY: a valid, sized PROCESS_MEMORY_COUNTERS for the current process's pseudo-handle.

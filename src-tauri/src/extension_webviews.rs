@@ -549,6 +549,10 @@ pub fn attach(webview: &tauri::Webview, app: tauri::AppHandle) {
     use windows::core::{Interface, HSTRING, PWSTR};
     use windows::Win32::UI::Shell::SHCreateMemStream;
     let label = webview.label().to_string();
+    // SAFETY: everything in this closure is a COM call on the WebView2 controller that
+    // `with_webview` hands over, which Tauri guarantees is live and on the webview's own thread
+    // for the duration of the call; every interface is used only inside that window, and each
+    // `Ok(..)` is checked before the value behind it is touched.
     let _ = webview.with_webview(move |platform| unsafe {
         let Ok(core) = platform.controller().CoreWebView2() else {
             return;

@@ -280,6 +280,8 @@ pub mod dpapi {
     fn take(out: CRYPT_INTEGER_BLOB) -> Vec<u8> {
         // SAFETY: DPAPI allocated `cbData` bytes at `pbData` (LocalAlloc); copied, then freed.
         let bytes = unsafe { std::slice::from_raw_parts(out.pbData, out.cbData as usize) }.to_vec();
+        // SAFETY: the same allocation, freed exactly once now that it has been copied, and not
+        // read again afterwards.
         unsafe { LocalFree(out.pbData as _) };
         bytes
     }

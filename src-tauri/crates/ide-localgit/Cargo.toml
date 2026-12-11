@@ -30,3 +30,7 @@ ide-localgit = { path = ".", features = ["fault-injection"] }
 [target.'cfg(windows)'.dev-dependencies]
 # The scale tests report the process's peak memory.
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
+
+# REL-3: see the workspace lint table -- a crate is not covered unless it opts in here.
+[lints]
+workspace = true

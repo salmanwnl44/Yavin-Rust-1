@@ -140,8 +140,13 @@ pub mod job {
     /// A job whose processes end when it is dropped (or when this process ends).
     pub struct Job(HANDLE);
 
-    // A job handle may be used from any thread.
+    // SAFETY: the one field is a Win32 job-object handle, which the kernel owns and which may
+    // be used from any thread -- there is no thread affinity and no interior mutability on this
+    // side of it. `Job` exposes no way to copy or close the handle, so the only close is its own
+    // `Drop`, which runs once. The operations performed through it (assign a process, set the
+    // kill-on-close limit) are themselves safe to call concurrently.
     unsafe impl Send for Job {}
+    // SAFETY: as above -- a shared reference offers nothing that is not thread-safe.
     unsafe impl Sync for Job {}
 
     impl Job {

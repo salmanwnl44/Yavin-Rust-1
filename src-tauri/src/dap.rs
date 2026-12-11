@@ -258,9 +258,11 @@ fn tcp_endpoints(
     if code != 0 {
         return Err(unreadable(&format!("could not be read (error {code})")));
     }
-    // Safety: on success the buffer holds a `MIB_TCPTABLE_OWNER_PID` whose `dwNumEntries` rows
-    // follow it, and only that many are read.
+    // SAFETY: the call above reported success, so the buffer holds a `MIB_TCPTABLE_OWNER_PID`;
+    // the buffer outlives this borrow and nothing else holds it.
     let table = unsafe { &*buffer.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>() };
+    // SAFETY: that structure is followed by exactly `dwNumEntries` rows, written by the same
+    // call, and only that many are read.
     let rows: &[MIB_TCPROW_OWNER_PID] =
         unsafe { std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize) };
     Ok(rows.to_vec())
