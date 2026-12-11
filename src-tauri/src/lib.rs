@@ -132,7 +132,7 @@ use lsp::{
     lsp_choose_program, lsp_send, lsp_servers, lsp_start, lsp_stop, lsp_stop_all, LspSessions,
     ProjectServers,
 };
-use ports::{list_listening_ports, stop_listening_process};
+use ports::{list_listening_ports, stop_listening_process, stop_listening_process_tree};
 use session::{forget_workspace, read_session, save_workspace_session, Sessions};
 use terminal::{
     terminal_ack, terminal_close, terminal_close_all, terminal_kill, terminal_open,
@@ -1278,6 +1278,7 @@ pub fn run() {
             cargo_test_executable,
             list_listening_ports,
             stop_listening_process,
+            stop_listening_process_tree,
             git_repo_state,
             git_watch_repo,
             git_unwatch_repo,

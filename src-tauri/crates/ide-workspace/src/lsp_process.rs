@@ -86,6 +86,20 @@ impl Running {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).0.len()
     }
 
+    /// The process id of every server still listed, for the Ports view's kill guard (WS-9.2):
+    /// it has to be able to tell a server Yavin started from an unrelated program on a port.
+    ///
+    /// The listed servers are taken out from under the lock before any of them is asked for
+    /// its id, because asking locks that server's own process -- and nesting the two locks
+    /// here would be a second order for them.
+    pub fn pids(&self) -> Vec<u32> {
+        let listed: Vec<Arc<ServerProcess>> = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.0.values().cloned().collect()
+        };
+        listed.iter().filter_map(|process| process.id()).collect()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
