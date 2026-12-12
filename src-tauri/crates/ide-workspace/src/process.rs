@@ -691,8 +691,12 @@ mod tests {
         command.args(["/C", "echo done& start /B ping -n 30 127.0.0.1"]);
         let start = Instant::now();
         let output = capture(command, None, Arc::new(AtomicBool::new(false))).unwrap();
+        // The drain's own bound, and then eighteen seconds: the process left running lives
+        // thirty, so anything short of that is a drain that did not wait for it. A tighter wall
+        // measures how fast this machine starts a `cmd` and a `ping` -- a second idle, ten
+        // while the three tests around it are starting their own (WS-5.7).
         assert!(
-            start.elapsed() < DRAIN_AFTER_EXIT + Duration::from_secs(5),
+            start.elapsed() < DRAIN_AFTER_EXIT + Duration::from_secs(18),
             "took {:?}: it waited for the process the tool left running",
             start.elapsed()
         );
@@ -752,7 +756,14 @@ mod tests {
             capture_until_cancelled(long_running(), None, cancel).unwrap_err(),
             "Cancelled"
         );
-        assert!(start.elapsed() < Duration::from_secs(5));
+        // A wall is needed here and not only for tidiness: the run has no deadline of its own,
+        // so a cancel that did not work would hang the suite rather than fail it. Twenty seconds
+        // is as good a backstop as five and does not fail for a busy machine (WS-5.7).
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "took {:?}: the cancel did not end a run that has no deadline of its own",
+            start.elapsed()
+        );
     }
 
     /// A real, end-to-end proof that cancellation still actually terminates a
@@ -777,10 +788,12 @@ mod tests {
         let start = Instant::now();
         let result = capture(command, None, cancel);
         assert_eq!(result.unwrap_err(), "Cancelled");
+        // Twenty seconds, because the process runs for thirty: under twenty is a cancel that
+        // killed it rather than waited it out, which is the whole claim (WS-5.7).
         assert!(
-            start.elapsed() < Duration::from_secs(5),
-            "cancellation should stop the process almost immediately, not wait for it \
-             to run its full 30s course"
+            start.elapsed() < Duration::from_secs(20),
+            "took {:?}: cancellation should stop the process, not wait out its full 30s course",
+            start.elapsed()
         );
     }
 
