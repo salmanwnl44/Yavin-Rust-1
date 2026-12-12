@@ -663,12 +663,19 @@ mod tests {
         });
 
         let mut command = Command::new("cmd");
+        // The grandchild lives about thirty seconds and holds the pipes the whole time.
         command.args(["/C", "ping", "-n", "30", "127.0.0.1"]);
         let start = Instant::now();
         let result = capture(command, None, cancel);
         assert_eq!(result.unwrap_err(), "Cancelled");
+        // Twenty seconds, because the grandchild lives for thirty: anything under twenty is a
+        // cancel that did not wait for it, which is the whole claim. A tighter wall measures how
+        // fast this machine spawns and tears down `cmd /C ping` instead -- under a second idle,
+        // and five under a full workspace run, which is what failed this at five seconds. A
+        // cancel being quick is worth having and is not what this test is for; it would need its
+        // own measurement, run alone.
         assert!(
-            start.elapsed() < Duration::from_secs(5),
+            start.elapsed() < Duration::from_secs(20),
             "cancel took {:?}; it must not wait for the grandchild to exit",
             start.elapsed()
         );

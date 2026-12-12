@@ -45,11 +45,82 @@
   const post = (message) => send(stringify(assign({}, message, ids)));
   let nextRequest = 1;
   const pending = new Map();
+  /** How long a call may go unanswered before it rejects. 0 means never, which is for tests. */
+  const answerWithin = Number(init.answerMs) || 0;
+  /**
+   * How many calls may be waiting at once.
+   *
+   * A cap because a leak here is unbounded memory inside a runtime whose memory limit does not
+   * account for it, and because hundreds of calls waiting at once is not a thing any extension
+   * means to do: it is a loop that has got away.
+   *
+   * The same number as the frames one entry may send (`MAX_OUTGOING` in `runtime.rs`), where
+   * the issue proposed a few thousand. It is one bound seen from two sides: a waiting call is a
+   * request frame that went out, so a cap above the frame budget could never be reached inside
+   * one entry -- the outbox would refuse the requests first, and refusing settles them, so
+   * `pending` would shrink rather than fill, and the larger number would be decoration. This
+   * way the two agree, and the one that reports the burst is the one that names it for what it
+   * is: too many calls waiting, not too many messages sent.
+   */
+  const MAX_PENDING = 1000;
+  /** The sweep that rejects calls nothing answered, or 0 when none is armed. */
+  let sweeping = 0;
+
+  /**
+   * Rejects every call that has waited longer than it may, and arms itself again if any are
+   * left (HOST-2.3).
+   *
+   * One sweep for all the waiting calls rather than a timer each, which is where this departs
+   * from the issue's design: the host allows a thousand timers *in total*, and a timer per call
+   * would have a call's deadline competing for that budget with the extension's own timers --
+   * so a loop of calls could make `setTimeout` throw inside unrelated code. One timer cannot.
+   */
+  const sweepUnanswered = () => {
+    sweeping = 0;
+    const now = Date.now();
+    for (const [requestId, waiting] of [...pending]) {
+      if (now - waiting.at < answerWithin) continue;
+      pending.delete(requestId);
+      const error = new Error(
+        `Yavin did not answer ${waiting.method} within ${answerWithin}ms.`,
+      );
+      error.code = "NoAnswer";
+      waiting.reject(error);
+    }
+    if (pending.size) armSweep();
+  };
+
+  /** Arms the sweep, if a deadline applies and one is not armed already. */
+  const armSweep = () => {
+    // `hostTimeout` is the host's own scheduler, taken before any extension code runs: a call
+    // that cannot time out because the extension replaced `globalThis.setTimeout` is exactly
+    // what this guards against. Declared below, and read when this runs, which is later.
+    if (answerWithin <= 0 || sweeping) return;
+    try {
+      sweeping = hostTimeout(sweepUnanswered, answerWithin);
+    } catch (noTimers) {
+      // The timer budget is full. The calls stay pending, and the next call to settle arms the
+      // sweep again; nothing is lost but promptness, which is not what this is for.
+      void noTimers;
+      sweeping = 0;
+    }
+  };
+
   /** Yavin is asked something; the answer resolves the promise (or rejects with its error). */
   const call = (method, params) =>
     new Promise((resolve, reject) => {
+      if (pending.size >= MAX_PENDING) {
+        reject(
+          Object.assign(
+            new Error(`${MAX_PENDING} calls are already waiting for an answer from Yavin.`),
+            { code: "TooManyPendingCalls" },
+          ),
+        );
+        return;
+      }
       const requestId = `h${nextRequest++}`;
-      pending.set(requestId, { resolve, reject });
+      pending.set(requestId, { resolve, reject, method, at: Date.now() });
+      armSweep();
       post({ type: "request", requestId, method, params: params === undefined ? null : params });
     });
   const failure = (error) => ({
@@ -146,6 +217,10 @@
     const id = timer && typeof timer === "object" ? timer._id : Number(timer);
     if (timers.delete(id)) clearTimer(id);
   };
+  // The glue's own timer, for the call sweep (HOST-2.3). Taken from `schedule` rather than from
+  // `globalThis.setTimeout`, which is the same function now and is an extension's to replace
+  // the moment its code runs.
+  const hostTimeout = schedule(false);
   globalThis.setTimeout = schedule(false);
   globalThis.setInterval = schedule(true);
   globalThis.clearTimeout = cancel;
@@ -366,17 +441,64 @@
     trace: (...parts) => log("info")("Trace:", ...parts, `\n${new Error().stack ?? ""}`),
   });
 
+  /**
+   * Answers `requestId`, and if the answer itself cannot be written, says so in its place.
+   *
+   * `post` stringifies, so a cycle or a BigInt anywhere in the result throws before a single
+   * byte is written (HOST-2.3). The request was then answered by silence: whatever awaited it
+   * waited for ever, and the extension's author had nothing to go on. The engine's own words
+   * are the useful part of this -- "Converting circular structure to JSON" says more than any
+   * wording of ours would.
+   */
+  const answer = (requestId, message) => {
+    try {
+      post(message);
+      return;
+    } catch (error) {
+      try {
+        post({
+          type: "response",
+          requestId,
+          ok: false,
+          error: {
+            code: "NotSerialisable",
+            message: `the result could not be serialised: ${String((error && error.message) || error)}`,
+          },
+        });
+        return;
+      } catch (second) {
+        // Even the refusal could not be written. A log is the last thing left that is not
+        // silence: the call is lost, and that much is at least said out loud.
+        try {
+          post({
+            type: "log",
+            level: "error",
+            text: `The answer to ${requestId} could not be sent: ${String((second && second.message) || second)}`,
+          });
+        } catch (nothingLeft) {
+          void nothingLeft;
+        }
+      }
+    }
+  };
+
   const reply = (requestId, run) => {
     let result;
     try {
       result = run();
     } catch (error) {
-      post({ type: "response", requestId, ok: false, error: failure(error) });
+      answer(requestId, { type: "response", requestId, ok: false, error: failure(error) });
       return;
     }
     Promise.resolve(result).then(
-      (value) => post({ type: "response", requestId, ok: true, result: value === undefined ? null : value }),
-      (error) => post({ type: "response", requestId, ok: false, error: failure(error) }),
+      (value) =>
+        answer(requestId, {
+          type: "response",
+          requestId,
+          ok: true,
+          result: value === undefined ? null : value,
+        }),
+      (error) => answer(requestId, { type: "response", requestId, ok: false, error: failure(error) }),
     );
   };
 

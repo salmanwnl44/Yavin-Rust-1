@@ -583,6 +583,15 @@ fn write_through_temporary(path: &Path, temp_path: &Path, content: &str) -> Resu
         .write_all(content.as_bytes())
         .and_then(|()| temp_file.flush())
         .and_then(|()| temp_file.sync_all());
+    // What the filesystem records about the file being replaced, carried on to the file that
+    // replaces it (WS-2.1). Through the handle, while it is still open, so nothing can take the
+    // temporary file's place between its mode being set and the rename that puts it in place.
+    #[cfg(unix)]
+    let carried = if written.is_ok() {
+        carry_over_metadata(&temp_file, path)
+    } else {
+        Ok(())
+    };
     // Closed before anything else: Windows refuses to remove a file that is still open, so a
     // failed write used to leave its temporary file behind.
     drop(temp_file);
@@ -590,11 +599,64 @@ fn write_through_temporary(path: &Path, temp_path: &Path, content: &str) -> Resu
         let _ = fs::remove_file(&temp_path);
         return Err(format!("Failed to write the saved file: {error}"));
     }
+    #[cfg(unix)]
+    if let Err(error) = carried {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error);
+    }
 
     put_in_place(&temp_path, path).inspect_err(|_| {
         let _ = fs::remove_file(&temp_path);
     })?;
 
+    Ok(())
+}
+
+/// Carries the mode and, where it can, the owner of the file at `destination` on to `temp`,
+/// which is about to be renamed over it (WS-2.1).
+///
+/// The temporary file is created fresh, so without this a save hands the file the saving user's
+/// umask: an executable script comes back un-runnable, and a file somebody deliberately kept at
+/// `0600` comes back readable by everyone. On Windows nothing is needed here -- `ReplaceFileW`
+/// keeps the ACLs, the attributes, the creation time and the alternate data streams of the file
+/// it replaces, which is why that arm replaces rather than renames.
+///
+/// Mode is carried; owner is attempted. An ordinary editor is not privileged enough to give a
+/// file away, and refusing to save over `EPERM` would be worse than saving a file whose owner is
+/// the person who saved it -- which is what every editor without privileges does.
+#[cfg(unix)]
+fn carry_over_metadata(temp: &File, destination: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    // Nothing there to carry anything from: a new file gets the umask, which is right for it.
+    let Ok(metadata) = fs::symlink_metadata(destination) else {
+        return Ok(());
+    };
+    // A symbolic link's own mode is `0777` on every filesystem that has one and says nothing
+    // about the file that will stand where the link stood. Carrying it would be the one way
+    // this function could make a file *more* open than the umask left it.
+    if metadata.file_type().is_symlink() {
+        return Ok(());
+    }
+
+    let mode = metadata.permissions().mode() & 0o7777;
+    if let Err(error) = temp.set_permissions(fs::Permissions::from_mode(mode)) {
+        // A filesystem that will not take a mode cannot be losing one either: on FAT and the
+        // like every file's mode comes from how the volume was mounted, and is the same after
+        // the rename as before it. What must not happen quietly is a file somebody kept private
+        // coming back readable, so that -- and only that -- fails the save.
+        let widened = temp
+            .metadata()
+            .map(|is| is.permissions().mode() & 0o777 & !mode)
+            .unwrap_or(0);
+        if widened != 0 {
+            return Err(format!(
+                "Failed to save with the file's own permissions ({mode:o}): {error}"
+            ));
+        }
+    }
+    // Best effort, and deliberately not reported: see above.
+    let _ = std::os::unix::fs::fchown(temp, Some(metadata.uid()), Some(metadata.gid()));
     Ok(())
 }
 
@@ -1897,5 +1959,121 @@ mod tests {
         assert!(!renamed.exists());
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    /// WS-2.1: what the filesystem records about a file outlives a save of it.
+    ///
+    /// Yavin ships on Windows, where `ReplaceFileW` keeps all of this by itself. These run on
+    /// the Unix arm, which renames a freshly created temporary file into place -- so without
+    /// `carry_over_metadata` a save hands the file the saving user's umask.
+    #[cfg(unix)]
+    mod unix_metadata {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+
+        fn scratch(name: &str) -> Scratch {
+            let dir = env::temp_dir().join(format!("yavin-ws21-{name}-{}", temp_nonce()));
+            fs::create_dir_all(&dir).unwrap();
+            Scratch::new(dir)
+        }
+
+        fn save(path: &Path, text: &str) -> Result<(), String> {
+            atomic_write_file_via(path, &temp_path_for(path, temp_nonce()), text)
+        }
+
+        fn mode_of(path: &Path) -> u32 {
+            fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
+        }
+
+        fn at_mode(path: &Path, mode: u32) {
+            fs::write(path, "before\n").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(mode_of(path), mode, "the fixture itself is at {mode:o}");
+        }
+
+        #[test]
+        fn an_executable_script_can_still_be_run_after_it_is_saved() {
+            let dir = scratch("exec");
+            let script = dir.join("build.sh");
+            at_mode(&script, 0o755);
+
+            save(&script, "#!/bin/sh\necho hello\n").unwrap();
+
+            assert_eq!(mode_of(&script), 0o755, "still executable");
+            assert_eq!(
+                fs::read_to_string(&script).unwrap(),
+                "#!/bin/sh\necho hello\n"
+            );
+        }
+
+        #[test]
+        fn a_file_kept_private_is_still_private_after_it_is_saved() {
+            // The one that matters: a save that widened this would publish whatever is in it to
+            // every user on the machine, and nothing in the editor would say so.
+            let dir = scratch("private");
+            let secret = dir.join("credentials");
+            at_mode(&secret, 0o600);
+
+            save(&secret, "token = 2\n").unwrap();
+
+            assert_eq!(mode_of(&secret), 0o600, "still readable by its owner alone");
+        }
+
+        #[test]
+        fn a_file_that_was_not_there_is_created_at_the_umask_like_any_other() {
+            // Compared with a file the standard library creates in the same folder, so the
+            // assertion holds whatever the umask of the machine running it is.
+            let dir = scratch("new");
+            let saved = dir.join("new.txt");
+            save(&saved, "one\n").unwrap();
+
+            let ordinary = dir.join("ordinary.txt");
+            File::create(&ordinary).unwrap();
+
+            assert_eq!(mode_of(&saved), mode_of(&ordinary));
+        }
+
+        #[test]
+        fn a_symbolic_link_does_not_give_its_own_mode_to_the_file_that_replaces_it() {
+            // A link's own mode is 0777, and a save replaces the link with a regular file (the
+            // rename always did, and writing through it would write outside the path that was
+            // validated). Carrying 0777 over would be the one way this could leave a file more
+            // open than the umask would have.
+            let dir = scratch("link");
+            let target = dir.join("target.txt");
+            fs::write(&target, "elsewhere\n").unwrap();
+            let link = dir.join("link.txt");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert_eq!(mode_of(&link), 0o777, "the link itself is 0777");
+
+            save(&link, "saved\n").unwrap();
+
+            let ordinary = dir.join("ordinary.txt");
+            File::create(&ordinary).unwrap();
+            assert!(!fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert_eq!(mode_of(&link), mode_of(&ordinary), "the umask, not 0777");
+            assert_eq!(
+                fs::read_to_string(&target).unwrap(),
+                "elsewhere\n",
+                "and what the link led to is untouched"
+            );
+        }
+
+        #[test]
+        fn the_mode_is_taken_from_the_file_being_replaced_and_not_from_the_folder() {
+            // A folder is 0755 and the file inside it 0640: a save that read the wrong one
+            // would pass the two tests above and still be wrong.
+            let dir = scratch("folder");
+            fs::set_permissions(&*dir, fs::Permissions::from_mode(0o755)).unwrap();
+            let file = dir.join("notes.md");
+            at_mode(&file, 0o640);
+
+            save(&file, "text\n").unwrap();
+
+            assert_eq!(mode_of(&file), 0o640);
+        }
     }
 }

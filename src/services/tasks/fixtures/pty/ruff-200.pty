@@ -1,0 +1,26 @@
+[6n[?9001h[?1004h[m]0;C:\windows\system32\cmd.exe[?25h[?25l[91m]8;id=23936-1;https://docs.astral.sh/ruff/rules/unused-import\[1mF401[m]8;;\ [[96m[1m*[m][1m `os` imported but unused[22m
+ [94m[1m--> [mapp.py:1:8
+  [94m[1m|
+1[m [94m[1m|[m import os
+  [94m[1m|[m        [91m[1m^^[96m
+help[m[1m: Remove unused import: `os`[94m
+ [m [94m[1m|
+ [m [31m[1m-[m [31mimport os[94m[1m
+1[m [94m[1m|
+ [m [94m[1m|[91m]8;id=23936-2;https://docs.astral.sh/ruff/rules/unused-variable\[12;1HF841[m]8;;\[1m Local variable `adeliberatelylongidentifiersothatthediagnosticlineiswiderthaneightycolumnsintheterminal` is assigned to but never used[22m
+ [94m[1m--> [mapp.py:5:5
+  [94m[1m|
+4[m [94m[1m|[m def greet(name):[94m[1m
+5[m [94m[1m|[m     adeliberatelylongidentifiersothatthediagnosticlineiswiderthaneightycolumnsintheterminal = 1
+  [94m[1m|[m     [91m[1m^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^[94m
+6[m [94m[1m|[m     print(f"hello {name}")
+  [94m[1m|[96m
+help[m[1m: Remove assignment to unused variable `adeliberatelylongidentifiersothatthediagnosticlineiswiderthaneightycolumnsintheterminal`[94m
+ [m [94m[1m|
+4[m [94m[1m|[m def greet(name):[94m[1m
+ [m [31m[1m-[m     [31madeliberatelylongidentifiersothatthediagnosticlineiswiderthaneightycolumnsintheterminal = 1[94m[1m
+5[m [94m[1m|[m     print(f"hello {name}")[94m[1m
+ [m [94m[1m|[33m
+note[m[1m: This is an unsafe fix and may change runtime behavior[22m[28;1HFound 2 errors.
+[[36m*[m] 1 fixable with `--fix` (1 unsafe fix available with `--fix --unsafe-fixes`).
+[?25h[?9001l[?1004l
