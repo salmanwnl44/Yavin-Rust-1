@@ -271,14 +271,26 @@ fn stale_malformed_unknown_and_oversized_messages_are_refused_and_the_host_lives
         json!({"type": "request", "requestId": "g", "method": "activate", "params": {}}),
     );
     assert_eq!(host.recv()["error"]["code"], "NotLoaded");
-    // An extension trying to send more than the message limit is cut short with an error.
-    host.load("acme.big", "module.exports.activate = function (c, yavin) { yavin.window.showInformationMessage('x'.repeat(2 * 1024 * 1024)); };");
+    // An extension trying to send more than the message limit is told so, where it is waiting
+    // (HOST-2.2). It used to be Yavin that was told, by a bare `error` frame naming nothing, and
+    // the extension's own promise waited for ever.
+    host.load(
+        "acme.big",
+        r#"module.exports.activate = function (c, yavin) {
+             return yavin.window
+               .showInformationMessage("x".repeat(2 * 1024 * 1024))
+               .then(function () { return "sent"; }, function (e) { return "refused:" + (e && e.code); });
+           };"#,
+    );
     host.to(
         "acme.big",
         json!({"type": "request", "requestId": "b1", "method": "activate", "params": {}}),
     );
-    let too_big = host.until(|m| m["type"] == "error");
-    assert_eq!(too_big["error"]["code"], "MessageTooLarge");
+    let answered = host.until(|m| m["type"] == "response" && m["requestId"] == "b1");
+    assert_eq!(
+        answered["result"], "refused:MessageTooLarge",
+        "the extension's own call is answered: {answered}"
+    );
     // Still alive.
     assert_eq!(
         host.ask("acme.greeter", "ok", "activate", json!({}), json!(null))["ok"],
@@ -487,5 +499,83 @@ fn deep_recursion_is_an_error_and_the_host_lives() {
     assert_eq!(
         host.ask("acme.greeter", "g1", "activate", json!({}), json!(null))["ok"],
         true
+    );
+}
+
+/// HOST-2.2: a result too large to send is still an answer to the request that asked for it.
+///
+/// A bare `error` frame went out in its place, carrying no `requestId`, so Yavin's caller waited
+/// out its ten seconds for a result that had been computed and thrown away. The answer now keeps
+/// its identity and says what happened to it.
+#[test]
+fn an_oversized_response_is_an_error_response_with_its_request_id() {
+    let mut host = Host::start();
+    host.load(
+        "acme.verbose",
+        r#"module.exports.activate = function (context, yavin) {
+             context.subscriptions.push(
+               yavin.commands.registerCommand("acme.verbose.everything", function () {
+                 return "x".repeat(2 * 1024 * 1024);
+               }),
+             );
+           };"#,
+    );
+    assert_eq!(
+        host.ask("acme.verbose", "a", "activate", json!({}), json!(null))["ok"],
+        true
+    );
+
+    host.to(
+        "acme.verbose",
+        json!({"type": "request", "requestId": "big-one", "method": "command.run",
+               "params": {"id": "acme.verbose.everything", "args": []}}),
+    );
+    let answered = host.until(|m| m["type"] == "response" && m["requestId"] == "big-one");
+    assert_eq!(answered["ok"], false, "{answered}");
+    assert_eq!(answered["error"]["code"], "MessageTooLarge");
+    let message = answered["error"]["message"].as_str().unwrap_or_default();
+    // The frame, not the string inside it: a couple of hundred bytes of protocol around the
+    // two megabytes of text, which is what the limit is actually measured against.
+    assert!(
+        message.contains("209") && message.contains("1048576"),
+        "it says roughly how big it was and exactly what the limit is: {message}"
+    );
+
+    // And the host is still answering for that extension afterwards.
+    assert_eq!(
+        host.ask(
+            "acme.verbose",
+            "after",
+            "command.run",
+            json!({"id": "acme.verbose.everything", "args": []}),
+            json!(null)
+        )["error"]["code"],
+        "MessageTooLarge",
+        "the same again, rather than a host that has stopped"
+    );
+}
+
+/// HOST-2.2: an oversized frame while an extension is loading does not stop it loading.
+///
+/// The replacement used to be an `error` frame, and on the native side every `error` cleared the
+/// loading entry -- so the `loaded` that followed belonged to nothing and was dropped. A log line
+/// over a megabyte at module scope was enough to stop an extension loading, with nothing to say
+/// why. The replacement is now a log, because that is what it is news about.
+#[test]
+fn an_oversized_frame_during_load_does_not_lose_the_loaded() {
+    let mut host = Host::start();
+    host.to(
+        "acme.loud",
+        json!({"type": "load", "extensionPath": "C:/ext",
+               "code": "console.log('y'.repeat(2 * 1024 * 1024));\nmodule.exports.activate = function () { return 1; };"}),
+    );
+
+    let loaded = host.until(|m| m["type"] == "loaded" || m["type"] == "error");
+    assert_eq!(loaded["type"], "loaded", "it loaded: {loaded}");
+
+    // And it works, which is the point of it having loaded.
+    assert_eq!(
+        host.ask("acme.loud", "go", "activate", json!({}), json!(null))["result"],
+        json!(1)
     );
 }

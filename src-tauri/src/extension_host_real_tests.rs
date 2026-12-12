@@ -585,6 +585,42 @@ impl Yavin {
     }
 }
 
+/// HOST-2.2, native and host together: an oversized frame while an extension is loading does
+/// not stop it loading, and the window hears about the frame rather than about a failed load.
+///
+/// The two halves of this are tested on their own -- `Shared::screen`'s rule in
+/// `extension_host.rs`, and the host's replacement in `ide-plugin-host`'s own suite -- and this
+/// is the one that would have caught the defect, because it needed them to disagree: the host
+/// sent an `error` where it meant "one message was too big", and the native side read every
+/// `error` as "the load failed".
+#[test]
+fn a_non_fatal_error_frame_during_load_still_lets_the_extension_load() {
+    let yavin = Yavin::new(
+        "nonfatal",
+        &[(
+            "acme.loud",
+            // Over the one-megabyte frame limit, written while the module is being loaded.
+            "console.log('y'.repeat(2 * 1024 * 1024));\nmodule.exports.activate = function () { return 41 + 1; };",
+        )],
+    );
+    let session = yavin.start();
+    yavin.handshake(session, 7101, 2000);
+
+    assert_eq!(
+        yavin.load(session, 7101, "acme.loud")["type"],
+        "loaded",
+        "the oversized log did not take the load with it"
+    );
+    let activated = yavin
+        .ask(session, 7101, "acme.loud", "a", "activate", json!({}))
+        .0;
+    assert_eq!(activated["ok"], true, "{activated}");
+    assert_eq!(
+        activated["result"], 42,
+        "and it is the extension's own code answering"
+    );
+}
+
 /// An extension whose activation throws fails alone; the sample in the same host activates.
 #[test]
 fn an_activation_failure_stays_with_its_extension() {

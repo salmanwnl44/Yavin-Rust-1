@@ -5,7 +5,7 @@
 //! `MAX_TIMERS` per extension, an interval at least `MIN_INTERVAL_MS` -- and fire as entries of
 //! their own (`fire_due`), under the same deadline as any message. Nothing waits in the script.
 
-use crate::protocol::{from_extension, HostLimits};
+use crate::protocol::{from_extension, HostLimits, MAX_MESSAGE};
 use crate::worker::{FromWorker, Worker, WorkerRequest, WorkerRequests};
 use rquickjs::{Context, Ctx, Function, Persistent, Runtime};
 use serde_json::{json, Value};
@@ -56,6 +56,10 @@ const MAX_OUTGOING_BYTES: usize = 16 * 1024 * 1024;
 /// queue is what keeps a log and the answer after it in the order the extension wrote them.
 const RESERVED_SLOTS: usize = MAX_OUTGOING / 10;
 const RESERVED_BYTES: usize = 1024 * 1024;
+/// What a replacement frame is charged against the step's byte budget. Generous on purpose: the
+/// real ones are a few hundred bytes, and over-charging a frame that stands in for an oversized
+/// one cannot let the budget be exceeded, while under-charging could.
+const REPLACEMENT_BYTES: usize = 4096;
 
 /// How many frames are parsed after even the reserve is spent, to recover the `requestId` of a
 /// request that has to be answered rather than dropped.
@@ -114,6 +118,9 @@ pub struct ExtensionRuntime {
     /// A request that is simply dropped leaves a promise inside the extension that nothing will
     /// ever settle, which is a hang and not a lost message.
     refused: Rc<RefCell<VecDeque<String>>>,
+    /// Requests of the extension's own refused for being over `MAX_MESSAGE`, by id: a separate
+    /// queue from `refused` so each is answered with the reason that is actually true of it.
+    too_large: Rc<RefCell<VecDeque<String>>>,
     timers: Rc<RefCell<BTreeMap<u32, Timer>>>,
     /// Promises rejected with no handler yet (EXT-28), and why: said after the entry's jobs.
     rejected: Rejected,
@@ -251,6 +258,7 @@ impl ExtensionRuntime {
         let dropped: Rc<Cell<usize>> = Rc::new(Cell::new(0));
         let unparseable: Rc<RefCell<Unparseable>> = Rc::new(RefCell::new(Unparseable::default()));
         let refused: Rc<RefCell<VecDeque<String>>> = Rc::new(RefCell::new(VecDeque::new()));
+        let too_large: Rc<RefCell<VecDeque<String>>> = Rc::new(RefCell::new(VecDeque::new()));
         let init = json!({
             "extensionId": extension_id,
             "workspaceId": workspace_id,
@@ -276,9 +284,59 @@ impl ExtensionRuntime {
             let counted = dropped.clone();
             let not_json = unparseable.clone();
             let turned_away = refused.clone();
+            let oversized = too_large.clone();
             let send = Function::new(ctx.clone(), move |text: String| {
                 let length = text.len();
                 let mut queue = sink.borrow_mut();
+                // One frame over the whole-message limit cannot be sent however much room is
+                // left, so it is settled here rather than at the write: here the request's id is
+                // still to hand, and answering it is what keeps the extension's promise from
+                // waiting for ever (HOST-2.2). Parsed, and only this one is -- it is a single
+                // frame and what it was decides who is owed an answer for it.
+                if length > MAX_MESSAGE {
+                    let frame = serde_json::from_str::<Value>(&text).ok();
+                    let kind = frame
+                        .as_ref()
+                        .and_then(|frame| frame.get("type"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let id = frame
+                        .as_ref()
+                        .and_then(|frame| frame.get("requestId"))
+                        .and_then(Value::as_str);
+                    match (kind, id) {
+                        // The extension awaits this one: it is answered where it waits.
+                        ("request", Some(id)) => {
+                            let mut ids = oversized.borrow_mut();
+                            if ids.len() < MAX_REFUSALS {
+                                ids.push_back(id.to_string());
+                                return;
+                            }
+                        }
+                        // Yavin awaits this one, and knows it only by its id. A short answer
+                        // carrying that id goes out in the oversized one's place, because the
+                        // alternative is a caller over there waiting out its ten seconds for a
+                        // result that was computed and never sent.
+                        ("response", Some(id)) => {
+                            waiting.set(waiting.get() + REPLACEMENT_BYTES);
+                            queue.push(json!({
+                                "type": "response",
+                                "requestId": id,
+                                "ok": false,
+                                "error": error(
+                                    "MessageTooLarge",
+                                    format!("The answer was {length} bytes, over the {MAX_MESSAGE}-byte limit for one message, and was not sent."),
+                                ),
+                            }));
+                            return;
+                        }
+                        _ => {}
+                    }
+                    // A log, an event, or a frame too broken to say what it was: nobody is
+                    // waiting on it, and the step's own count says one was not sent.
+                    counted.set(counted.get() + 1);
+                    return;
+                }
                 // Measured before anything is parsed, as it always was: a message over the whole
                 // budget costs its own length and no more, never a parsed copy of itself.
                 if queue.len() >= MAX_OUTGOING || waiting.get() + length > MAX_OUTGOING_BYTES {
@@ -451,6 +509,7 @@ impl ExtensionRuntime {
             dropped,
             unparseable,
             refused,
+            too_large,
             timers,
             rejected,
             requests,
@@ -732,6 +791,17 @@ impl ExtensionRuntime {
         // Answered rather than dropped, and on the next turn rather than now: an error reply
         // settles the promise where the extension awaits it, instead of throwing at whatever
         // line of its code happened to call `send`.
+        for id in std::mem::take(&mut *self.too_large.borrow_mut()) {
+            self.notices.push_back(json!({
+                "type": "response",
+                "requestId": id,
+                "ok": false,
+                "error": error(
+                    "MessageTooLarge",
+                    format!("The call was over the {MAX_MESSAGE}-byte limit for one message and was not sent."),
+                ),
+            }));
+        }
         for id in std::mem::take(&mut *self.refused.borrow_mut()) {
             self.notices.push_back(json!({
                 "type": "response",
