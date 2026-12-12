@@ -197,9 +197,57 @@ test("A6 (AUTHORED fixture -- eslint is not installed here): eslint's default st
   );
 });
 
-test.todo(
-  "A7 ruff's default output: NOT CAPTURED -- ruff is not installed here, and its default format differs between versions; a real capture is needed before the matcher is changed",
-);
+for (const cols of [80, 200]) {
+  test(`A7 (real PTY, ${cols} cols): ruff's concise output -- the format the matcher was written for`, () => {
+    // Captured: `ruff check --output-format concise .` printed
+    // `app.py:1:8: F401 [*] \`os\` imported but unused`, with the rule code wrapped in an OSC 8
+    // hyperlink to its documentation. Nothing in the pattern allows for that, and nothing has
+    // to: the text layer drops OSC strings along with the colours before a line is matched.
+    const found = matched(["ruff"], fixture(`ruff-concise-${cols}.pty`));
+    assert.deepEqual(
+      found.map((d) => [d.file, d.line, d.column, d.severity, d.code]),
+      [
+        ["app.py", 1, 8, "warning", "F401"],
+        ["app.py", 5, 5, "warning", "F841"],
+      ],
+    );
+    assert.match(found[1].message, new RegExp(`\`${LONG_NAME.toLowerCase()}\``));
+  });
+
+  test(`A7 (real PTY, ${cols} cols): ruff's default output -- what a plain \`ruff check\` task prints`, () => {
+    // Captured: `ruff check .`, which since ruff 0.9 defaults to the `full` format -- the code
+    // and message on one line, the location on the next, under a rustc-style code frame:
+    //
+    //     F401 [*] `os` imported but unused
+    //      --> app.py:1:8
+    //
+    // The matcher was written for `--output-format concise` only, and `discovery.ts` picks it
+    // for any task whose command contains `ruff` as a word. So a person whose task is the
+    // obvious `ruff check` got an empty Problems panel and no indication of why: the run
+    // finished, the output was there, and nothing in it was a diagnostic as far as Yavin knew.
+    const found = matched(["ruff"], fixture(`ruff-${cols}.pty`));
+    assert.deepEqual(
+      found.map((d) => [d.file, d.line, d.column, d.severity, d.code]),
+      [
+        ["app.py", 1, 8, "warning", "F401"],
+        ["app.py", 5, 5, "warning", "F841"],
+      ],
+    );
+    // The code frame quotes the source, including a line that looks like a diagnostic of its
+    // own once the gutter is gone. Nothing from inside the frame is a finding.
+    assert.equal(found.length, 2);
+  });
+}
+
+test("A7 (real PTY): cargo's own output is not read as ruff findings", () => {
+  // Ruff's default format is two lines, the second of which is `--> file:line:col` -- and that
+  // is cargo's and rustc's line too. What keeps the two apart is the line above it: ruff names
+  // a rule code there (`F401`), rustc names a severity (`error[E0425]:`). A task can carry both
+  // matchers, so this is checked against cargo's real bytes rather than argued about.
+  for (const name of ["cargo-80.pty", "cargo-200.pty", "cargo-short-80.pty", "tsc-80.pty"]) {
+    assert.deepEqual(matched(["ruff"], fixture(name)), [], `${name} holds no ruff finding`);
+  }
+});
 
 // --- B. One task, two executions at once ------------------------------------------------------------
 

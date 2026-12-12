@@ -25,14 +25,9 @@ const app = fileURLToPath(new URL("..", import.meta.url));
  * reason belongs here only when the run genuinely cannot decide the test, never to quiet one.
  */
 const ALLOWED = [
-  {
-    // REL-5.2 left this one: ruff's default output has never been captured, and the matcher
-    // cannot be written against a guess. The capture needs a pinned ruff, which the typescript
-    // job now installs, so the next run of it can record the real output.
-    reason: "",
-    directive: "TODO",
-    test: "A7 ruff's default output",
-  },
+  // Empty, and meant to stay that way. The last entry here was ruff's default output, which was
+  // captured and turned into a test by REL-5.4; an exemption that outlives its skip covers the
+  // next one to arrive under the same name, so this check refuses an entry nothing reports.
 ];
 
 const { scripts } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));

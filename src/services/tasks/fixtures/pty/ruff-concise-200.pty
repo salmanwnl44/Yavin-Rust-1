@@ -1,0 +1,5 @@
+[6n[?9001h[?1004h[m]0;C:\windows\system32\cmd.exe[?25h[1mapp.py[36m[22m:[m1[36m:[m8[36m: [31m]8;id=13976-1;https://docs.astral.sh/ruff/rules/unused-import\[1mF401[m]8;;\ [[36m*[m] `os` imported but unused[1m
+app.py[36m[22m:[m5[36m:[m5[36m: [31m]8;id=13976-2;https://docs.astral.sh/ruff/rules/unused-variable\[1mF841[m]8;;\ Local variable `adeliberatelylongidentifiersothatthediagnosticlineiswiderthaneightycolumnsintheterminal` is assigned to but never used
+Found 2 errors.
+[[36m*[m] 1 fixable with `--fix` (1 unsafe fix available with `--fix --unsafe-fixes`).
+[?9001l[?1004l

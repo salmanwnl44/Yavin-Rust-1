@@ -2099,14 +2099,14 @@ fn capture_task_line(
 const LONG_NAME: &str =
     "aDeliberatelyLongIdentifierSoThatTheDiagnosticLineIsWiderThanEightyColumnsInTheTerminal";
 
-/// Captures what `tsc` (the repository's own) and `cargo` print when run as tasks through the
+/// Captures what `tsc` (the repository's own), `cargo` and `ruff` print when run as tasks through the
 /// real PTY, at 80 and 200 columns, into `src/services/tasks/fixtures/pty/` with a manifest
 /// (`capture.json`) of the versions and exit codes. Evidence for the problem matchers (Run/Tasks
 /// Module 01), not a check of Yavin: run on purpose, it rewrites the fixtures --
 /// `cargo test --lib capture_real_task_tool_output -- --ignored --nocapture`.
 #[test]
 #[cfg(windows)] // the fixtures record ConPTY
-#[ignore = "writes fixtures; needs node, the repository's typescript and cargo"]
+#[ignore = "writes fixtures; needs node, the repository's typescript, cargo and ruff"]
 fn capture_real_task_tool_output() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let tsc = repo
@@ -2154,10 +2154,24 @@ fn capture_real_task_tool_output() {
     )
     .unwrap();
 
+    // A Python file with two findings, one of whose messages is wider than 80 columns. Ruff is
+    // the one tool here whose *default* output is not the format a checker asks for, so both are
+    // captured: the matcher has to read what a person's `ruff check` task prints as well.
+    let py = work.join("py");
+    std::fs::create_dir_all(&py).unwrap();
+    std::fs::write(
+        py.join("app.py"),
+        format!(
+            "import os\n\n\ndef greet(name):\n    {} = 1\n    print(f\"hello {{name}}\")\n",
+            LONG_NAME.to_lowercase()
+        ),
+    )
+    .unwrap();
+
     let out = pty_fixture_dir();
     std::fs::create_dir_all(&out).unwrap();
     let mut manifest = vec![];
-    let cases: [(&str, String, &Path, Option<&str>); 4] = [
+    let cases: [(&str, String, &Path, Option<&str>); 6] = [
         ("tsc", format!("{tsc} --noEmit -p ."), &ts, None),
         (
             "tsc-watch",
@@ -2176,6 +2190,15 @@ fn capture_real_task_tool_output() {
             "cargo-short",
             "cargo check --message-format short --target-dir target-short".into(),
             &rs,
+            None,
+        ),
+        // `python -m ruff` rather than `ruff`, so the capture does not depend on where pip put
+        // the shim; the bytes a task sees are the same either way.
+        ("ruff", "python -m ruff check .".into(), &py, None),
+        (
+            "ruff-concise",
+            "python -m ruff check --output-format concise .".into(),
+            &py,
             None,
         ),
     ];
@@ -2209,6 +2232,7 @@ fn capture_real_task_tool_output() {
             "node": tool_version("node", &["--version"]),
             "cargo": tool_version("cargo", &["--version"]),
             "rustc": tool_version("rustc", &["--version"]),
+            "ruff": tool_version("python", &["-m", "ruff", "--version"]),
         },
         "longName": LONG_NAME,
         "captures": manifest,
