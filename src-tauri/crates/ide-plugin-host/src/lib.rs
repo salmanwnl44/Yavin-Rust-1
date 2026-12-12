@@ -138,17 +138,153 @@ fn pump(
 /// Input as it arrives: framed messages, the end of input, or a stream that cannot be read.
 enum Input {
     Messages(Vec<String>),
+    /// What was shed because more was waiting than the host will hold, and the answers owed for
+    /// it (HOST-3.3). Sent after the frames it was shed alongside, so what is kept is handled
+    /// first and the news of the rest follows it.
+    Shed(Shed),
     End,
     Broken,
+}
+
+/// How many frames, and how many bytes of them, may be waiting for the loop at once.
+///
+/// Both, because eight thousand one-byte frames and eight thousand one-megabyte frames are not
+/// the same amount of memory -- the lesson `MAX_OUTGOING_BYTES` already carries on the way out.
+/// Well under the four thousand ninety-six frames Yavin's own writer queues before it gives up
+/// on the host, so the host sheds long before Yavin's side comes near its own limit.
+const MAX_INBOX_MESSAGES: usize = 8192;
+const MAX_INBOX_BYTES: usize = 64 * 1024 * 1024;
+
+/// What is kept back from events for the frames nothing else can stand in for.
+///
+/// Without a reserve, a flood of events fills the inbox and the request behind them is refused
+/// for want of room -- the flood having cost nothing itself, since an event is the one thing
+/// here that may be dropped. So events stop at the reserve and everything else may use it, the
+/// same shape `RESERVED_SLOTS` keeps on the way out (`runtime.rs`).
+const RESERVED_INBOX_MESSAGES: usize = 1024;
+const RESERVED_INBOX_BYTES: usize = 8 * 1024 * 1024;
+
+/// What one episode of shedding let go, and what it owes for it.
+#[derive(Default, Debug, PartialEq)]
+struct Shed {
+    events: usize,
+    requests: usize,
+    /// A response for each request shed: the extension would otherwise be waiting on a call
+    /// that nothing will ever answer, which is the one thing #86 settled may not happen.
+    answers: Vec<Value>,
+}
+
+impl Shed {
+    fn nothing(&self) -> bool {
+        self.events == 0 && self.requests == 0
+    }
+}
+
+/// What may be let go when more is waiting than the host will hold.
+enum Afford {
+    /// An event: nobody is waiting on it, and the window can send it again.
+    Event,
+    /// A request, with the answer owed for not handling it.
+    Request(Value),
+    /// Lifecycle (`init`, `load`, `unload`, `shutdown`), a `response` something is waiting on,
+    /// or a frame too broken to say which -- that last one is kept because the loop's own
+    /// `MalformedMessage` is what tells Yavin its stream has gone wrong.
+    Keep,
+}
+
+fn afford(text: &str) -> Afford {
+    let Ok(frame) = serde_json::from_str::<Value>(text) else {
+        return Afford::Keep;
+    };
+    match frame.get("type").and_then(Value::as_str) {
+        Some("event") => Afford::Event,
+        Some("request") => match frame.get("requestId") {
+            Some(id) => Afford::Request(json!({
+                "type": "response",
+                "requestId": id,
+                "extensionId": frame.get("extensionId"),
+                "workspaceId": frame.get("workspaceId"),
+                "hostGeneration": frame.get("hostGeneration"),
+                "ok": false,
+                "error": {"code": "HostBusy", "message": format!(
+                    "The host had {MAX_INBOX_MESSAGES} messages waiting and did not handle this one.",
+                )},
+            })),
+            // A request with no id is nobody's answer to wait for; the loop refuses it.
+            None => Afford::Keep,
+        },
+        _ => Afford::Keep,
+    }
+}
+
+/// Keeps what has to be handled and sheds what can be afforded (HOST-3.3).
+///
+/// `waiting` and `waiting_bytes` are what has already been handed to the loop and not yet taken
+/// off its hands. What is shed is therefore the newest rather than the oldest, which the issue
+/// asked for the other way round: the oldest are already with the loop and not this thread's to
+/// take back, and shedding the newest leaves what is kept in the order it arrived.
+fn bound(messages: Vec<String>, waiting: usize, waiting_bytes: usize) -> (Vec<String>, Shed) {
+    let mut kept = Vec::with_capacity(messages.len());
+    let mut shed = Shed::default();
+    let mut frames = waiting;
+    let mut bytes = waiting_bytes;
+    for text in messages {
+        let length = text.len();
+        // The usual case, and the only one that costs nothing: there is room outside the
+        // reserve, so nothing has to be looked at to know it can be kept.
+        if frames < MAX_INBOX_MESSAGES - RESERVED_INBOX_MESSAGES
+            && bytes + length < MAX_INBOX_BYTES - RESERVED_INBOX_BYTES
+        {
+            frames += 1;
+            bytes += length;
+            kept.push(text);
+            continue;
+        }
+        let full = frames >= MAX_INBOX_MESSAGES || bytes + length > MAX_INBOX_BYTES;
+        match afford(&text) {
+            // An event stops at the reserve: nobody is waiting on it, and the window can send
+            // it again when the host has caught up.
+            Afford::Event => {
+                shed.events += 1;
+                continue;
+            }
+            // A request may use the reserve, and is refused only when even that is gone.
+            Afford::Request(answer) if full => {
+                shed.answers.push(answer);
+                shed.requests += 1;
+                continue;
+            }
+            // Into the reserve: a request, an answer something waits on, a load, a shutdown, or
+            // a frame too broken to say which. The bound is a bound on what can be afforded,
+            // not a licence to lose any of these.
+            Afford::Request(_) | Afford::Keep => {
+                frames += 1;
+                bytes += length;
+                kept.push(text);
+            }
+        }
+    }
+    (kept, shed)
 }
 
 /// Runs the host on `input`/`output` until `shutdown` or end of input. Returns the exit code.
 pub fn run(mut input: impl Read + Send + 'static, mut output: impl Write) -> i32 {
     // Input is read on a thread of its own, so the loop can wake for a timer that is due.
     let (sender, inbox) = channel();
+    // What the loop has taken off this thread's hands. The reader goes on reading whatever
+    // happens -- a host that stops reading its own input gets a pipe full, and then Yavin's
+    // writer gives up on it and ends it, which is worse than anything this bound prevents --
+    // so the bound is kept by shedding what can be afforded, not by waiting (HOST-3.3).
+    let taken = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let taken_bytes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let handled = taken.clone();
+    let handled_bytes = taken_bytes.clone();
     std::thread::spawn(move || {
+        use std::sync::atomic::Ordering::Relaxed;
         let mut reader = FrameReader::default();
         let mut buffer = vec![0u8; 64 * 1024];
+        let mut sent = 0usize;
+        let mut sent_bytes = 0usize;
         loop {
             let next = match input.read(&mut buffer) {
                 Ok(0) | Err(_) => Input::End,
@@ -157,6 +293,22 @@ pub fn run(mut input: impl Read + Send + 'static, mut output: impl Write) -> i32
                     // The stream cannot be resynchronized: the host ends, and Yavin sees it end.
                     Err(_) => Input::Broken,
                 },
+            };
+            let next = match next {
+                Input::Messages(messages) => {
+                    let (kept, shed) = bound(
+                        messages,
+                        sent.saturating_sub(handled.load(Relaxed)),
+                        sent_bytes.saturating_sub(handled_bytes.load(Relaxed)),
+                    );
+                    sent += kept.len();
+                    sent_bytes += kept.iter().map(String::len).sum::<usize>();
+                    if !shed.nothing() && sender.send(Input::Shed(shed)).is_err() {
+                        return;
+                    }
+                    Input::Messages(kept)
+                }
+                other => other,
             };
             let last = !matches!(next, Input::Messages(_));
             if sender.send(next).is_err() || last {
@@ -177,7 +329,27 @@ pub fn run(mut input: impl Read + Send + 'static, mut output: impl Write) -> i32
             None => inbox.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
         let messages = match next {
-            Ok(Input::Messages(messages)) => messages,
+            Ok(Input::Messages(messages)) => {
+                use std::sync::atomic::Ordering::Relaxed;
+                taken.fetch_add(messages.len(), Relaxed);
+                taken_bytes.fetch_add(messages.iter().map(String::len).sum::<usize>(), Relaxed);
+                messages
+            }
+            Ok(Input::Shed(shed)) => {
+                // One line for the episode, not one per frame: a flood reported frame by frame
+                // is a second flood. The answers go out whatever happens to the line.
+                for answer in &shed.answers {
+                    write(&mut output, answer);
+                }
+                write(
+                    &mut output,
+                    &json!({"type": "log", "level": "warn", "text": format!(
+                        "The host had more waiting than it will hold: {} events were dropped and {} requests refused.",
+                        shed.events, shed.requests,
+                    )}),
+                );
+                continue;
+            }
             Ok(Input::End) | Err(RecvTimeoutError::Disconnected) => return 0,
             Ok(Input::Broken) => return 2,
             Err(RecvTimeoutError::Timeout) => {
@@ -357,5 +529,97 @@ pub fn run(mut input: impl Read + Send + 'static, mut output: impl Write) -> i32
         if let Some(host) = identity.as_ref() {
             pump(&mut extensions, host, &watchdog, &mut output);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(i: usize) -> String {
+        json!({"type": "event", "extensionId": "acme.probe", "event": "documents.change", "payload": i})
+            .to_string()
+    }
+    fn request(i: usize) -> String {
+        json!({"type": "request", "extensionId": "acme.probe", "requestId": format!("r{i}"), "method": "activate"})
+            .to_string()
+    }
+
+    /// HOST-3.3: what the inbox keeps when more arrives than it will hold.
+    #[test]
+    fn events_stop_at_the_reserve_and_everything_else_may_use_it() {
+        // Nothing waiting: everything is kept.
+        let (kept, shed) = bound((0..100).map(event).collect(), 0, 0);
+        assert_eq!(kept.len(), 100);
+        assert_eq!(shed, Shed::default());
+
+        // Full to the reserve: an event is shed, and a request is not.
+        let at_reserve = MAX_INBOX_MESSAGES - RESERVED_INBOX_MESSAGES;
+        let (kept, shed) = bound(vec![event(1), request(1)], at_reserve, 0);
+        assert_eq!(shed.events, 1, "the event stops at the reserve");
+        assert_eq!(shed.requests, 0);
+        assert_eq!(kept, vec![request(1)], "the request goes into the reserve");
+
+        // Full to the brim: the request is refused, and answered.
+        let (kept, shed) = bound(vec![request(2)], MAX_INBOX_MESSAGES, 0);
+        assert!(kept.is_empty());
+        assert_eq!(shed.requests, 1);
+        assert_eq!(shed.answers[0]["requestId"], "r2");
+        assert_eq!(shed.answers[0]["ok"], false);
+        assert_eq!(shed.answers[0]["error"]["code"], "HostBusy");
+        assert_eq!(
+            shed.answers[0]["extensionId"], "acme.probe",
+            "answered to the extension it was for"
+        );
+    }
+
+    /// Nothing that something is waiting on, or that the session depends on, is ever shed --
+    /// however full the inbox is.
+    #[test]
+    fn a_load_a_shutdown_and_an_answer_are_never_shed() {
+        let keepers = [
+            json!({"type": "init", "workspaceId": "w"}).to_string(),
+            json!({"type": "load", "extensionId": "acme.probe", "code": "0"}).to_string(),
+            json!({"type": "unload", "extensionId": "acme.probe"}).to_string(),
+            json!({"type": "shutdown"}).to_string(),
+            json!({"type": "response", "requestId": "h1", "ok": true, "result": null}).to_string(),
+            // Too broken to say what it is: kept, because the loop's own refusal is what tells
+            // Yavin its stream has gone wrong.
+            "{not json".to_string(),
+            // A request with no id: nobody is waiting on an answer, so the loop refuses it.
+            json!({"type": "request", "method": "activate"}).to_string(),
+        ];
+        let (kept, shed) = bound(
+            keepers.to_vec(),
+            MAX_INBOX_MESSAGES * 2,
+            MAX_INBOX_BYTES * 2,
+        );
+        assert_eq!(kept, keepers.to_vec(), "every one of them kept");
+        assert!(shed.nothing(), "{shed:?}");
+    }
+
+    /// The byte bound bites as well as the frame bound: a thousand frames of a megabyte are not
+    /// a thousand frames of a byte, which is the lesson `MAX_OUTGOING_BYTES` already carries.
+    #[test]
+    fn the_bound_is_bytes_as_well_as_frames() {
+        let big = json!({"type": "event", "extensionId": "acme.probe", "payload": "x".repeat(2 * 1024 * 1024)})
+            .to_string();
+        let (kept, shed) = bound(
+            vec![big.clone(), big],
+            0,
+            MAX_INBOX_BYTES - RESERVED_INBOX_BYTES,
+        );
+        assert!(kept.is_empty(), "both are over the byte reserve");
+        assert_eq!(shed.events, 2);
+
+        // And the brim is in bytes too: one frame of two megabytes arriving on a nearly full
+        // inbox is refused on its size, with four thousand frames of room left over.
+        let call = json!({"type": "request", "extensionId": "acme.probe", "requestId": "fat",
+                          "method": "documents.put", "params": "x".repeat(2 * 1024 * 1024)})
+        .to_string();
+        let (kept, shed) = bound(vec![call], 4096, MAX_INBOX_BYTES - 1024);
+        assert!(kept.is_empty(), "there are frames to spare and no bytes");
+        assert_eq!(shed.requests, 1);
+        assert_eq!(shed.answers[0]["requestId"], "fat");
     }
 }

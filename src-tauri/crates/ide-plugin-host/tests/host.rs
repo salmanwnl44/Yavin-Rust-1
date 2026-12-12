@@ -489,3 +489,141 @@ fn deep_recursion_is_an_error_and_the_host_lives() {
         true
     );
 }
+
+/// HOST-3.3: a flood of events is shed, and nothing waiting on an answer is lost with it.
+///
+/// The inbox was unbounded: whatever Yavin wrote, the host held, and a window that fell behind
+/// on a chatty workspace could grow the host's memory without limit -- memory the extension's own
+/// limit does not account for, because none of it is the extension's.
+#[test]
+fn a_flooded_inbox_sheds_events_and_keeps_every_response() {
+    let mut host = Host::start();
+    host.load("acme.greeter", GREETER);
+    assert_eq!(
+        host.ask("acme.greeter", "up", "activate", json!({}), json!(null))["ok"],
+        true
+    );
+
+    // Fifty thousand events in one go, and then a request. The host must answer the request.
+    let mut flood = Vec::new();
+    for i in 0..50_000 {
+        flood.extend_from_slice(&frame(
+            &json!({"type": "event", "extensionId": "acme.greeter", "workspaceId": WS,
+                    "hostGeneration": 3, "event": "documents.change",
+                    "payload": {"uri": format!("file://c:/work/{i}.txt")}})
+            .to_string(),
+        ));
+    }
+    host.stdin.write_all(&flood).unwrap();
+    host.stdin.flush().unwrap();
+    host.to(
+        "acme.greeter",
+        json!({"type": "request", "requestId": "after-the-flood", "method": "command.run",
+               "params": {"id": "acme.greeter.greet", "args": ["world"]}}),
+    );
+
+    let answered = host.until(|m| m["type"] == "response" && m["requestId"] == "after-the-flood");
+    assert_eq!(
+        answered["result"], "hello world from C:/work",
+        "the request behind fifty thousand events is answered: {answered}"
+    );
+}
+
+/// HOST-3.3: a request the host will not handle is refused, not dropped.
+///
+/// Shedding a request silently would leave Yavin's caller waiting out its timeout for an answer
+/// nothing was ever going to send -- the failure #86 settled may not happen, arriving by another
+/// road.
+#[test]
+fn a_shed_request_is_answered_not_dropped() {
+    let mut host = Host::start();
+    host.load("acme.greeter", GREETER);
+
+    // More requests in one go than the host will hold, each with an id of its own.
+    let mut flood = Vec::new();
+    for i in 0..12_000 {
+        flood.extend_from_slice(&frame(
+            &json!({"type": "request", "extensionId": "acme.greeter", "workspaceId": WS,
+                    "hostGeneration": 3, "requestId": format!("r{i}"), "method": "activate",
+                    "params": {}})
+            .to_string(),
+        ));
+    }
+    host.stdin.write_all(&flood).unwrap();
+    host.stdin.flush().unwrap();
+
+    // Every one of them is answered, however it is answered.
+    let mut answered = std::collections::HashSet::new();
+    let mut refused = 0;
+    while answered.len() < 12_000 {
+        let message = host.recv();
+        if message["type"] == "request" {
+            let id = message["requestId"].clone();
+            host.to(
+                "acme.greeter",
+                json!({"type": "response", "requestId": id, "ok": true, "result": null}),
+            );
+            continue;
+        }
+        if message["type"] != "response" {
+            continue;
+        }
+        if message["error"]["code"] == "HostBusy" {
+            refused += 1;
+        }
+        answered.insert(
+            message["requestId"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+        );
+    }
+    assert_eq!(answered.len(), 12_000, "every request got an answer");
+    assert!(
+        refused > 0,
+        "and some of them were refused, which is the point"
+    );
+}
+
+/// HOST-3.3: the host is never killed by its own back-pressure.
+///
+/// The regression test for the failure the other design would have introduced. A host that stops
+/// reading its input lets the pipe fill, and then Yavin's writer -- which gives up on a host it
+/// cannot write to -- ends it. So this writes far more than the host will hold and asks it to
+/// work afterwards.
+#[test]
+fn the_host_is_never_killed_by_its_own_back_pressure() {
+    let mut host = Host::start();
+    host.load("acme.greeter", GREETER);
+    assert_eq!(
+        host.ask("acme.greeter", "up", "activate", json!({}), json!(null))["ok"],
+        true
+    );
+
+    // Roughly 100 MiB of events: fifty rounds of two thousand frames of a kilobyte each. Every
+    // round on its own is three times the host's frame bound, so the rounds are about the host
+    // going on working under a flood that does not stop, not about the total.
+    let payload = "p".repeat(1024);
+    for round in 0..50 {
+        let mut batch = Vec::new();
+        for i in 0..2_000 {
+            batch.extend_from_slice(&frame(
+                &json!({"type": "event", "extensionId": "acme.greeter", "workspaceId": WS,
+                        "hostGeneration": 3, "event": "documents.change",
+                        "payload": {"uri": format!("file://c:/work/{round}-{i}.txt"), "text": &payload}})
+                .to_string(),
+            ));
+        }
+        host.stdin.write_all(&batch).unwrap();
+        host.stdin.flush().unwrap();
+    }
+
+    // Still there, and still the extension's own code answering.
+    host.to(
+        "acme.greeter",
+        json!({"type": "request", "requestId": "alive", "method": "command.run",
+               "params": {"id": "acme.greeter.greet", "args": ["world"]}}),
+    );
+    let answered = host.until(|m| m["type"] == "response" && m["requestId"] == "alive");
+    assert_eq!(answered["result"], "hello world from C:/work", "{answered}");
+}
