@@ -125,12 +125,60 @@ test("a page that floods the window is cut off at 500 messages a second, and sai
   const shown = await panel(w);
   w.webviews.setShown(shown.id);
   const frame = w.frame(shown.id);
+  // On the store's own clock, which the test holds still: each of these is dispatched into the
+  // real host, and five hundred of those can take longer than a second on a loaded machine. Wall
+  // time would make this a measurement of the machine -- and a window the clock empties mid-burst
+  // would let the flood through, which is the defect below.
   for (let i = 0; i < 700; i++) frame.post("message", i);
   await waitFor(() => w.webviewWarnings.length > 0, "the warning");
   await new Promise((resolve) => setTimeout(resolve, 100));
   const got = (await w.step("return T.got.length;")) as number;
   assert.ok(got <= 500 && got >= 400, `${got} delivered`);
   assert.equal(w.webviewWarnings.filter((x) => /500 messages a second/.test(x)).length, 1);
+});
+
+test("a flood that crosses a second is still cut off: the window is the traffic's, not the clock's", async (t) => {
+  const w = await ready();
+  t.after(() => w.manager.dispose());
+  const shown = await panel(w);
+  w.webviews.setShown(shown.id);
+  const frame = w.frame(shown.id);
+
+  // Up to 200ms before a clock second, so that the 400ms below crosses it.
+  w.webviewClock.advance(800);
+  // Four hundred, then the clock crosses the second, then four hundred more: eight hundred
+  // messages in 400ms of the store's time. Counted per clock second that was two sets of four
+  // hundred, each under the cap, and the page flooded the window with nothing said.
+  for (let i = 0; i < 400; i++) frame.post("message", i);
+  w.webviewClock.advance(400);
+  for (let i = 400; i < 800; i++) frame.post("message", i);
+
+  await waitFor(() => w.webviewWarnings.length > 0, "the warning");
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  const got = (await w.step("return T.got.length;")) as number;
+  assert.ok(got <= 500 && got >= 400, `${got} delivered`);
+  assert.equal(w.webviewWarnings.filter((x) => /500 messages a second/.test(x)).length, 1);
+});
+
+test("a page under the cap is not cut off for sending either side of a second", async (t) => {
+  const w = await ready();
+  t.after(() => w.manager.dispose());
+  const shown = await panel(w);
+  w.webviews.setShown(shown.id);
+  const frame = w.frame(shown.id);
+
+  // Four hundred a second, twice: a rate under the cap, and the window moves on with it.
+  for (let i = 0; i < 400; i++) frame.post("message", i);
+  w.webviewClock.advance(1100);
+  for (let i = 400; i < 800; i++) frame.post("message", i);
+
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.deepEqual(
+    w.webviewWarnings.filter((x) => /500 messages a second/.test(x)),
+    [],
+    "nothing was dropped, so nothing is said",
+  );
+  assert.equal(await w.step("return T.got.length;"), 800);
 });
 
 test("setState is kept for the page's next load, bounded and JSON", async (t) => {

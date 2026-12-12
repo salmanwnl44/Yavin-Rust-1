@@ -107,7 +107,12 @@ interface Live {
   queue: unknown[];
   state: string | null;
   stateTimer: ReturnType<typeof setTimeout> | null;
-  budget: { second: number; count: number; warned: boolean };
+  /**
+   * Messages counted since `since`, which is when the first of them arrived -- not the start of
+   * a clock second. A window anchored to the traffic cannot be escaped by straddling, and is
+   * the same shape as `restores` below.
+   */
+  budget: { since: number; count: number; warned: boolean };
   /** When its page was served again after leaving (`frameLoaded`), in the last minute. */
   restores: number[];
   /** Its frame's loads, counted: only the latest is judged. */
@@ -131,9 +136,12 @@ export function jsonWithin(value: unknown, max: number): string | null {
 export function createWebviewStore(
   native: WebviewNative,
   warn: (text: string) => void = () => {},
-  options: { readyGraceMs?: number } = {},
+  options: { readyGraceMs?: number; now?: () => number } = {},
 ) {
   const graceMs = options.readyGraceMs ?? READY_GRACE_MS;
+  // The clock the rate limits are measured against. A test gives its own, so that what is
+  // measured is the limit and not how fast the machine can dispatch five hundred messages.
+  const now = options.now ?? Date.now;
   const live = new Map<string, Live>();
   let shown: string | null = null;
   let snapshot: readonly WebviewPanel[] = [];
@@ -263,7 +271,7 @@ export function createWebviewStore(
         queue: [],
         state: null,
         stateTimer: null,
-        budget: { second: 0, count: 0, warned: false },
+        budget: { since: 0, count: 0, warned: false },
         restores: [],
         loads: 0,
         answered: 0,
@@ -415,8 +423,11 @@ export function createWebviewStore(
       }
       if (!one.ready) return;
       if (kind === "message") {
-        const second = Math.floor(Date.now() / 1000);
-        if (one.budget.second !== second) one.budget = { ...one.budget, second, count: 0 };
+        // A window that opens with the first message, rather than one the clock opens for
+        // everybody at once: five hundred messages either side of a clock second are a
+        // thousand in no time at all, and a bucket the clock empties would pass them.
+        const at = now();
+        if (at - one.budget.since >= 1000) one.budget = { ...one.budget, since: at, count: 0 };
         if (++one.budget.count > FRAME_MESSAGES_PER_SECOND) {
           if (!one.budget.warned) {
             one.budget.warned = true;
@@ -491,18 +502,18 @@ export function createWebviewStore(
   function serveAgain(id: string, one: Live, why: string, keepQueue = false) {
     // Not our page: nothing more is sent to it.
     one.ready = false;
-    const now = Date.now();
-    one.restores = one.restores.filter((at) => now - at < 60_000);
+    const since = now();
+    one.restores = one.restores.filter((at) => since - at < 60_000);
     if (one.restores.length >= MAX_RESTORES_PER_MINUTE) {
       if (one.restores.length === MAX_RESTORES_PER_MINUTE) {
-        one.restores.push(now);
+        one.restores.push(since);
         warn(
           `The webview "${one.panel.title}" (${one.panel.extensionId}) keeps leaving its page: it is not shown again for now.`,
         );
       }
       return;
     }
-    one.restores.push(now);
+    one.restores.push(since);
     warn(
       `The webview "${one.panel.title}" (${one.panel.extensionId}) ${why}; its page was shown again.`,
     );
