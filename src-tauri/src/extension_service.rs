@@ -1233,8 +1233,9 @@ impl ExtensionService {
                         &mut inventory,
                         None,
                         format!(
-                            "The extension inventory {what}, and so was its last good copy; it was restored from {}, which an older Yavin had set aside{}.",
+                            "The extension inventory {what}, and so was its last good copy; it was restored from {}, {}{}.",
                             found.file,
+                            whose(&found.file),
                             when(found.at)
                         ),
                     );
@@ -1441,9 +1442,32 @@ impl ExtensionService {
                 };
             }
         }
+        // What a restore kept, once it is older than it is offered for, goes -- and the copies
+        // only it named go with it, because the sweep below no longer sees them referenced
+        // (EXT-2.2). Done before `referenced` is built, so both happen in one pass.
+        let now = ide_workspace::durable::now_millis();
+        if let Ok(entries) = fs::read_dir(root) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !is_replaced(&name) {
+                    continue;
+                }
+                // A clock that has gone backwards leaves the file alone rather than removing
+                // something a person may still want: the next sweep settles it.
+                if set_aside_at(&name).is_some_and(|at| {
+                    now.saturating_sub(u128::from(at)) > u128::from(RESTORABLE_FOR_MS)
+                }) {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
         // Store copies nothing references. The operations left in the inventory at this point
         // are the ones a live owner holds, and the copy such an operation may still roll back
         // to is referenced by it -- so it is not unreferenced, whatever the extensions say.
+        //
+        // And every copy an inventory still offered for restoring names: a restore that cannot
+        // be gone back on is not a restore, and going back to an inventory whose copies were
+        // swept would leave it naming folders that are no longer there.
         let referenced: HashSet<String> = inventory
             .extensions
             .values()
@@ -1453,6 +1477,13 @@ impl ExtensionService {
                     .operations
                     .values()
                     .flat_map(|operation| folders_of(operation.before.as_ref())),
+            )
+            .chain(
+                set_aside(root)
+                    .iter()
+                    .flat_map(|(_, kept)| kept.extensions.values())
+                    .flat_map(|record| folders_of(Some(record)))
+                    .collect::<Vec<_>>(),
             )
             .collect();
         if let Ok(ids) = fs::read_dir(root.join(STORE)) {
@@ -2846,7 +2877,7 @@ impl ExtensionService {
             let (found, mut inventory) = set_aside(&paths.root)
                 .into_iter()
                 .find(|(found, _)| found.file == file)
-                .ok_or_else(|| format!("SetAsideUnavailable: {file} is not an inventory set aside by an older Yavin that this Yavin can read; nothing was changed."))?;
+                .ok_or_else(|| format!("SetAsideUnavailable: {file} is not an inventory this Yavin has set aside and can read; nothing was changed."))?;
             let replaced = paths.root.join(format!(
                 "{INVENTORY}.replaced-{}.bak",
                 ide_workspace::durable::now_millis()
@@ -2862,8 +2893,9 @@ impl ExtensionService {
                 &mut inventory,
                 None,
                 format!(
-                    "The extension inventory was restored from {}, which an older Yavin had set aside{}; the one it replaced was kept as {}.",
+                    "The extension inventory was restored from {}, {}{}; the one it replaced was kept as {}.",
                     found.file,
+                    whose(&found.file),
                     when(found.at),
                     display(&replaced)
                 ),
@@ -3721,8 +3753,46 @@ fn set_aside_at(name: &str) -> Option<u64> {
             .strip_prefix(&format!("{base}."))?
             .strip_suffix(".bak")?;
         let (label, at) = rest.rsplit_once('-')?;
-        let ours = label == "corrupt" || label.strip_prefix('v').is_some_and(digits);
+        // `replaced` is this Yavin's own: what a restore kept of the inventory it replaced
+        // (EXT-2.2). Offering it back is what makes a restore something you can go back on --
+        // before this, the file was written and then never looked at again, so restoring the
+        // wrong inventory was final. `migrated`, `restored` and `dismissed` stay refused: each
+        // marks a file that has already been dealt with, and offering one again would be
+        // offering the same decision twice.
+        let ours = label == "corrupt"
+            || label == "replaced"
+            || label.strip_prefix('v').is_some_and(digits);
         (ours && digits(at)).then(|| at.parse().ok()).flatten()
+    })
+}
+
+/// How long a `replaced-*.bak` is offered, and the copies only it names kept with it.
+///
+/// A bound is not optional here: sparing every copy any restorable backup names is what makes a
+/// restore reversible, and without an age the store keeps every version of every extension that
+/// was ever installed. Thirty days is long enough to notice that a restore was the wrong one.
+const RESTORABLE_FOR_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+
+/// Who set a kept inventory aside, for the sentence that says where a restore came from.
+///
+/// Calling this Yavin's own `replaced-*.bak` "set aside by an older Yavin" was wrong the moment
+/// EXT-2.2 made those restorable, and a message that says the wrong thing about where a person's
+/// extensions just came from is worse than no message.
+fn whose(file: &str) -> &'static str {
+    if is_replaced(file) {
+        "which this Yavin kept when the inventory was last restored"
+    } else {
+        "which an older Yavin had set aside"
+    }
+}
+
+/// Whether `name` is one of this Yavin's own `replaced-*.bak` files.
+fn is_replaced(name: &str) -> bool {
+    [INVENTORY, LAST_GOOD].iter().any(|base| {
+        name.strip_prefix(&format!("{base}."))
+            .and_then(|rest| rest.strip_suffix(".bak"))
+            .and_then(|rest| rest.rsplit_once('-'))
+            .is_some_and(|(label, _)| label == "replaced")
     })
 }
 
