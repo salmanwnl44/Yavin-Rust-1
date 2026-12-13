@@ -5062,3 +5062,131 @@ fn a_window_that_has_not_read_the_inventory_is_told_nothing() {
     assert_eq!(listed(&fresh), vec!["acme.hello".to_string()]);
     assert!(!fresh.written_elsewhere(), "and it is current now");
 }
+
+// --- EXT-3.1: a read error is not a downgrade -------------------------------------------------
+
+/// A file of the copy in use, held so that nothing else can read it -- which is what a scanner,
+/// a backup agent or another Yavin writing the same file looks like from here.
+#[cfg(windows)]
+fn held_so_nothing_can_read_it(path: &std::path::Path) -> fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(path)
+        .expect("the file is there to hold")
+}
+
+#[cfg(windows)]
+fn active_folder(fx: &Fixture, id: &str) -> std::path::PathBuf {
+    join(&fx.root, &inventory(fx).extensions[id].active.folder)
+}
+
+/// EXT-3.1: a copy that cannot be read for a passing reason is tried again, and the version in
+/// use is still the version in use.
+///
+/// Reading a copy's files to check them against what was installed used to have two outcomes:
+/// the digest, or "its files changed". A sharing violation -- a scanner holding one file for a
+/// moment, which on Windows is ordinary -- came back as the second, so Yavin downgraded the
+/// extension to its previous version, wrote that in the inventory, and left the newer copy for
+/// the sweep to delete. Nothing about the copy had changed.
+#[cfg(windows)]
+#[test]
+fn a_copy_that_cannot_be_read_for_a_moment_is_tried_again() {
+    let fx = fixture("ext31-retry");
+    let service = fx.service();
+    install(&fx, &service, "acme.hello", "1.0.0");
+    install(&fx, &service, "acme.hello", "2.0.0");
+    let folder = active_folder(&fx, "acme.hello");
+    assert!(
+        inventory(&fx).extensions["acme.hello"]
+            .active
+            .files_sha256
+            .is_some(),
+        "the digest is what the read is for"
+    );
+
+    // Held for long enough to fail the first read and let a later one through.
+    let held = held_so_nothing_can_read_it(&folder.join("extension.js"));
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        drop(held);
+    });
+
+    let listing = service.list(None).unwrap();
+    let entry = listing
+        .extensions
+        .iter()
+        .find(|e| e.id.as_deref() == Some("acme.hello"))
+        .expect("listed");
+    assert_eq!(entry.error, None, "{:?}", entry.error);
+    assert_eq!(
+        inventory(&fx).extensions["acme.hello"].active.version,
+        "2.0.0",
+        "still the version that was installed"
+    );
+    assert!(
+        inventory(&fx).extensions["acme.hello"].replaced.is_none(),
+        "and nothing was recorded as replaced"
+    );
+    service.host_copy("acme.hello").unwrap();
+}
+
+/// EXT-3.1: a copy that cannot be read at all leaves the record alone and says so.
+///
+/// The second half of the same rule: when the retries do not help either, Yavin still knows
+/// nothing about whether the copy changed -- so it writes nothing, keeps the copy, and tells the
+/// window it could not be read rather than that it was tampered with.
+#[cfg(windows)]
+#[test]
+fn a_copy_that_cannot_be_read_at_all_is_said_to_be_unavailable_and_nothing_is_written() {
+    let fx = fixture("ext31-unavailable");
+    let service = fx.service();
+    install(&fx, &service, "acme.hello", "1.0.0");
+    install(&fx, &service, "acme.hello", "2.0.0");
+    let folder = active_folder(&fx, "acme.hello");
+    let before = fs::read_to_string(fx.root.join(INVENTORY)).unwrap();
+
+    let held = held_so_nothing_can_read_it(&folder.join("extension.js"));
+
+    let listing = service.list(None).unwrap();
+    let entry = listing
+        .extensions
+        .iter()
+        .find(|e| e.id.as_deref() == Some("acme.hello"))
+        .expect("listed");
+    let said = entry.error.clone().unwrap_or_default();
+    assert!(
+        said.contains("could not be read just now"),
+        "it says what happened: {said}"
+    );
+    assert!(
+        !said.contains("files changed"),
+        "and does not call it a change: {said}"
+    );
+    assert_eq!(
+        fs::read_to_string(fx.root.join(INVENTORY)).unwrap(),
+        before,
+        "the inventory on disk is untouched"
+    );
+    assert_eq!(
+        inventory(&fx).extensions["acme.hello"].active.version,
+        "2.0.0",
+        "the record still names the copy that was installed"
+    );
+    assert!(
+        folder.join("extension.js").exists(),
+        "and its copy is there"
+    );
+
+    // Released: the next look is ordinary, with nothing to undo.
+    drop(held);
+    let listing = service.list(None).unwrap();
+    let entry = listing
+        .extensions
+        .iter()
+        .find(|e| e.id.as_deref() == Some("acme.hello"))
+        .expect("listed");
+    assert_eq!(entry.error, None, "{:?}", entry.error);
+    service.host_copy("acme.hello").unwrap();
+}
