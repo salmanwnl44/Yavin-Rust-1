@@ -224,6 +224,22 @@ impl HostResources {
 /// are answered `TooManyRequests` at once.
 pub const MAX_PENDING: usize = 256;
 
+/// How many of those one extension may hold (EXT-4.1).
+///
+/// A host-wide ceiling alone let one extension fill it and then every other extension's next
+/// request was refused -- and told, in a message naming the extension that asked rather than the
+/// one that had taken the room. A share each, with the ceiling kept as what bounds the host's
+/// memory when many extensions each sit just under their own.
+pub const MAX_PENDING_PER_EXTENSION: usize = 64;
+
+/// How long an entry waits for the window before the host gives up on it (EXT-4.1).
+///
+/// Longer than the five minutes an extension's own call waits (HOST-2.3), on purpose: the
+/// extension's deadline should be the one that settles its promise, because it can say which
+/// call it was. This is the backstop that keeps the map from holding entries nothing will ever
+/// answer -- a window that closed with a quick-pick open, a request whose answer was dropped.
+const PENDING_FOR: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
 /// How many messages a host may send: a burst of `BUDGET_BURST`, then `BUDGET_RATE` a second.
 /// Past it, messages are dropped (a request is answered `RateLimited`) and the window is told
 /// once per burst.
@@ -356,6 +372,19 @@ fn verify_read(
 }
 
 /// One host's permission state: its authority, and what each extension it loaded is.
+/// A request of an extension's that the window has not answered yet (EXT-4.1).
+struct Waiting {
+    /// What it needed, checked again when the answer comes back (EXT-16).
+    capability: Option<String>,
+    /// When the host stops waiting for it.
+    until: std::time::Instant,
+    /// Its id as the host sent it -- the value, not the key, which is that value's JSON text --
+    /// so the answer owed for it carries the id the extension is waiting on.
+    requested: Value,
+    workspace_id: Option<String>,
+    generation: Option<u64>,
+}
+
 struct Shared {
     authority: Arc<dyn HostAuthority>,
     /// Replaced or stopped (EXT-08): nothing it sends is heard, nothing is sent to it.
@@ -376,7 +405,10 @@ struct Shared {
     resources: HostResources,
     /// Requests of its extensions passed to the window and not yet answered, by (id,
     /// requestId), with the capability each needed (EXT-16: checked again on the answer).
-    pending: Mutex<HashMap<(String, String), Option<String>>>,
+    pending: Mutex<HashMap<(String, String), Waiting>>,
+    /// Answers owed for entries the sweep let go, for the session to send (EXT-4.1). `screen`
+    /// cannot send them itself: the channel to the host belongs to the session, not here.
+    timed_out: Mutex<Vec<String>>,
     /// Its messages' budget.
     budget: Mutex<Budget>,
     /// Its window and session, for what it records (EXT-14).
@@ -402,6 +434,7 @@ impl Shared {
         Shared {
             resources,
             pending: Mutex::new(HashMap::new()),
+            timed_out: Mutex::new(Vec::new()),
             budget: Mutex::new(Budget::new()),
             owner: Mutex::new(None),
             authority,
@@ -519,6 +552,63 @@ impl Shared {
     /// A message from the host, decided: passed to the window, dropped (a retired host, a
     /// stamp that is not this session's, an extension this session does not hold), or a
     /// refused request (the answer to the extension, and what the window is told).
+    /// Lets go of entries nothing is going to answer, and owes each of them an answer
+    /// (EXT-4.1).
+    ///
+    /// An entry was released by a window's answer, an unload or the host exiting, and by nothing
+    /// else -- so a window closed with a quick-pick open, or an answer dropped on the way back,
+    /// left the entry in the map for the life of the host and its share of the cap with it.
+    ///
+    /// Run when a request is screened, which is when the room is wanted. A host that has gone
+    /// quiet keeps its entries until it speaks again, and that is all right: the extension's own
+    /// call gives up after five minutes (HOST-2.3) and says which call it was, which is a better
+    /// answer than this one. This is about the room, not about the promise.
+    fn give_up_on_what_will_not_be_answered(
+        &self,
+        pending: &mut HashMap<(String, String), Waiting>,
+    ) {
+        let now = std::time::Instant::now();
+        let gone: Vec<(String, String)> = pending
+            .iter()
+            .filter(|(_, waiting)| waiting.until <= now)
+            .map(|(key, _)| key.clone())
+            .collect();
+        if gone.is_empty() {
+            return;
+        }
+        let mut owed = held(&self.timed_out);
+        for key in &gone {
+            let Some(waiting) = pending.remove(key) else {
+                continue;
+            };
+            owed.push(
+                json!({
+                    "type": "response",
+                    "extensionId": key.0,
+                    "workspaceId": waiting.workspace_id,
+                    "hostGeneration": waiting.generation,
+                    "requestId": waiting.requested,
+                    "ok": false,
+                    "error": {"code": "RequestTimedOut", "message": "The window did not answer this request, and the host stopped waiting for it."},
+                })
+                .to_string(),
+            );
+        }
+        // One line for the sweep, not one per entry, as the budget path does.
+        let names: std::collections::BTreeSet<&str> =
+            gone.iter().map(|(id, _)| id.as_str()).collect();
+        self.note(
+            "RequestTimedOut",
+            "request",
+            None,
+            Some(format!(
+                "{} requests of {} were not answered and are no longer waited for",
+                gone.len(),
+                names.into_iter().collect::<Vec<_>>().join(", ")
+            )),
+        );
+    }
+
     fn screen(&self, text: &str) -> Screened {
         if self.retired() {
             return Screened::Drop;
@@ -728,19 +818,42 @@ impl Shared {
             return Screened::Refuse(answer.to_string(), told);
         }
         let decided = self.decide(id, method, &params).and_then(|capability| {
-            // Allowed: it waits for the window, within the bound (EXT-10).
+            // Allowed: it waits for the window, within the bounds (EXT-10, EXT-4.1).
             let key = (id.to_string(), request_key(&value));
             let mut pending = held(&self.pending);
-            if pending.len() >= MAX_PENDING && !pending.contains_key(&key) {
+            self.give_up_on_what_will_not_be_answered(&mut pending);
+            let mine = pending.keys().filter(|(of, _)| of == id).count();
+            if mine >= MAX_PENDING_PER_EXTENSION && !pending.contains_key(&key) {
                 return Err((
                     Denial::new(
                         "TooManyRequests",
-                        format!("{id} has {MAX_PENDING} requests waiting already."),
+                        format!("{id} has {MAX_PENDING_PER_EXTENSION} requests waiting already, which is as many as one extension may have."),
                     ),
                     None,
                 ));
             }
-            pending.insert(key, capability);
+            if pending.len() >= MAX_PENDING && !pending.contains_key(&key) {
+                return Err((
+                    Denial::new(
+                        "TooManyRequests",
+                        format!("the extensions in this host have {MAX_PENDING} requests waiting already, which is as many as a host may have."),
+                    ),
+                    None,
+                ));
+            }
+            pending.insert(
+                key,
+                Waiting {
+                    capability,
+                    until: std::time::Instant::now() + PENDING_FOR,
+                    requested: value.get("requestId").cloned().unwrap_or(Value::Null),
+                    workspace_id: value
+                        .get("workspaceId")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    generation: value.get("hostGeneration").and_then(Value::as_u64),
+                },
+            );
             Ok(())
         });
         let Err((denial, capability)) = decided else {
@@ -966,7 +1079,15 @@ impl ServerEvents for Session {
             }
             return;
         }
-        match self.shared.screen(&message) {
+        let screened = self.shared.screen(&message);
+        // What the sweep inside `screen` owes (EXT-4.1): `screen` cannot send these itself,
+        // because the channel to the host is the session's. Sent before this message's own
+        // answer, so an extension hears that its old request was given up on before it hears
+        // about the new one.
+        for owed in std::mem::take(&mut *held(&self.shared.timed_out)) {
+            let _ = self.answers.try_send(owed);
+        }
+        match screened {
             Screened::Pass => self.events.message(self.session, message),
             Screened::Drop => {}
             Screened::Refuse(answer, denied) => {
@@ -1554,7 +1675,10 @@ fn prepare(shared: &Shared, message: &str) -> Result<String, String> {
             let copy = shared
                 .loaded(&id)
                 .ok_or_else(|| format!("NotLoaded: {id} is not loaded in this host."))?;
-            match shared.authority.allow(&copy, capability.as_deref()) {
+            match shared
+                .authority
+                .allow(&copy, capability.capability.as_deref())
+            {
                 Ok(()) => Ok(message.to_string()),
                 Err(denial) => {
                     shared.note(
@@ -2248,18 +2372,67 @@ mod tests {
         let ask = |n: usize| {
             json!({"type": "request", "requestId": format!("r{n}"), "method": "commands.execute", "params": {"id": "acme.probe.go"}, "extensionId": "acme.probe", "workspaceId": "w", "hostGeneration": 1}).to_string()
         };
-        for n in 0..MAX_PENDING {
+        // Its own share first (EXT-4.1), which is what it may have whatever the others do.
+        for n in 0..MAX_PENDING_PER_EXTENSION {
             assert!(shared.screen(&ask(n)).is_pass(), "request {n}");
         }
-        let (answer, told) = shared.screen(&ask(MAX_PENDING)).refused();
+        let (answer, told) = shared.screen(&ask(MAX_PENDING_PER_EXTENSION)).refused();
         assert!(answer.contains("TooManyRequests"), "{answer}");
+        assert!(
+            answer.contains("acme.probe") && answer.contains("one extension may have"),
+            "it names the extension that is over, and which cap: {answer}"
+        );
         assert!(told.is_none());
+        // Another extension's requests are not refused for this one's doing (EXT-4.1): room is
+        // counted per extension, so filling a share is not filling the host.
+        {
+            let pending = held(&shared.pending);
+            assert_eq!(pending.len(), MAX_PENDING_PER_EXTENSION);
+            assert!(
+                pending.len() < MAX_PENDING,
+                "the host still has room for other extensions"
+            );
+        }
         // The same request again is not a new one.
         assert!(shared.screen(&ask(0)).is_pass());
         let answered = json!({"type": "response", "requestId": "r0", "ok": true, "result": null, "extensionId": "acme.probe", "workspaceId": "w", "hostGeneration": 1}).to_string();
         prepare(&shared, &answered).unwrap();
-        assert!(shared.screen(&ask(MAX_PENDING)).is_pass(), "room again");
-        assert!(!shared.screen(&ask(MAX_PENDING + 1)).is_pass());
+        assert!(
+            shared.screen(&ask(MAX_PENDING_PER_EXTENSION)).is_pass(),
+            "room again"
+        );
+        assert!(!shared.screen(&ask(MAX_PENDING_PER_EXTENSION + 1)).is_pass());
+        // And the host's own ceiling, which is what bounds its memory when many extensions each
+        // sit just under their share. Filled with other extensions' entries, since this one
+        // cannot reach it alone any more -- which is the point of the share.
+        {
+            let mut pending = held(&shared.pending);
+            // This one back under its own share, so the ceiling is what it meets and not its
+            // share again.
+            pending.retain(|(of, _), _| of != "acme.probe");
+            for n in 0..MAX_PENDING {
+                if pending.len() >= MAX_PENDING {
+                    break;
+                }
+                let key = (format!("acme.other{n}"), format!("x{n}"));
+                pending.insert(
+                    key,
+                    Waiting {
+                        capability: None,
+                        until: std::time::Instant::now() + PENDING_FOR,
+                        requested: json!(format!("x{n}")),
+                        workspace_id: Some("w".to_string()),
+                        generation: Some(1),
+                    },
+                );
+            }
+        }
+        let (answer, _) = shared.screen(&ask(MAX_PENDING_PER_EXTENSION + 2)).refused();
+        assert!(
+            answer.contains("a host may have"),
+            "the host-wide ceiling says so, and says which: {answer}"
+        );
+        held(&shared.pending).retain(|(of, _), _| of == "acme.probe");
         // Unloaded: what it asked waits no more.
         let unload = json!({"type": "unload", "extensionId": "acme.probe", "workspaceId": "w", "hostGeneration": 1}).to_string();
         prepare(&shared, &unload).unwrap();
@@ -2267,6 +2440,63 @@ mod tests {
             .screen(&json!({"type": "unloaded", "extensionId": "acme.probe"}).to_string())
             .is_pass());
         assert!(held(&shared.pending).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// EXT-4.1: a request the window never answers stops being waited for.
+    ///
+    /// An entry was released by an answer, an unload, or the host exiting -- and by nothing
+    /// else. So a window closed with a quick-pick open, or an answer dropped on the way back,
+    /// left the entry there for the life of the host, holding part of its extension's share of
+    /// the room for ever.
+    #[test]
+    fn a_request_the_window_never_answers_stops_being_waited_for() {
+        let (dir, authority) = scratch_authority("timeout", PROBE_MANIFEST);
+        let shared = Shared::new(authority);
+        let load = json!({"type": "load", "extensionId": "acme.probe", "workspaceId": "w", "hostGeneration": 1}).to_string();
+        prepare(&shared, &load).unwrap();
+        assert!(shared
+            .screen(&json!({"type": "loaded", "extensionId": "acme.probe"}).to_string())
+            .is_pass());
+        let ask = |n: usize| {
+            json!({"type": "request", "requestId": format!("r{n}"), "method": "commands.execute", "params": {"id": "acme.probe.go"}, "extensionId": "acme.probe", "workspaceId": "w", "hostGeneration": 1}).to_string()
+        };
+
+        // Its whole share, waiting, and the oldest of them long past its deadline. The clock is
+        // driven by hand, as the budget tests do: the deadline is ten minutes and a test that
+        // waited for it would be a test nobody runs.
+        for n in 0..MAX_PENDING_PER_EXTENSION {
+            assert!(shared.screen(&ask(n)).is_pass());
+        }
+        {
+            let mut pending = held(&shared.pending);
+            let old = pending
+                .get_mut(&("acme.probe".to_string(), "\"r0\"".to_string()))
+                .expect("waiting");
+            old.until = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        }
+
+        // Full, and yet there is room: the one nothing will answer is let go of.
+        assert!(
+            shared.screen(&ask(MAX_PENDING_PER_EXTENSION)).is_pass(),
+            "the room the expired entry held is free"
+        );
+        assert!(
+            !held(&shared.pending).contains_key(&("acme.probe".to_string(), "\"r0\"".to_string())),
+            "and the expired entry is gone"
+        );
+
+        // And it is answered, not merely forgotten: an extension waiting on that promise is
+        // told, rather than waiting on the host for the rest of the session.
+        let owed = std::mem::take(&mut *held(&shared.timed_out));
+        assert_eq!(owed.len(), 1, "{owed:?}");
+        let answer: Value = serde_json::from_str(&owed[0]).unwrap();
+        assert_eq!(answer["requestId"], "r0");
+        assert_eq!(answer["extensionId"], "acme.probe");
+        assert_eq!(answer["ok"], false);
+        assert_eq!(answer["error"]["code"], "RequestTimedOut");
+        assert_eq!(answer["workspaceId"], "w", "stamped as this session's");
+        assert_eq!(answer["hostGeneration"], 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 
