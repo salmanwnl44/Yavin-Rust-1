@@ -77,6 +77,19 @@ use tauri::{AppHandle, Manager, State};
 
 pub const INVENTORY: &str = "inventory.json";
 pub const STORE: &str = ".store";
+
+/// How many times a passing read failure is tried again inside one reconcile, and how long it
+/// waits between tries (EXT-3.1). Short on purpose: the inventory lock is held while it waits.
+const DIGEST_RETRIES: u32 = 2;
+const DIGEST_RETRY_WAIT: std::time::Duration = std::time::Duration::from_millis(40);
+
+/// Why a copy cannot be used right now (EXT-3.1).
+enum Unusable {
+    /// It is not the copy that was recorded, and the inventory should say so.
+    Changed(String),
+    /// It could not be read at this moment, and nothing about the record is to be concluded.
+    Unavailable(String),
+}
 pub const STAGING: &str = ".staging";
 
 /// The file an operation's owner holds open, inside its staging folder, for as long as the
@@ -2396,7 +2409,7 @@ impl ExtensionService {
 
     /// The files digest of the copy in `folder` (`tree_digest`), computed again only when a
     /// file of it changed (`tree_fingerprint`).
-    fn files_digest(&self, folder: &Path) -> Result<String, String> {
+    fn files_digest(&self, folder: &Path) -> Result<String, crate::extension_package::TreeError> {
         let fingerprint = crate::extension_package::tree_fingerprint(folder)?;
         if let Some((seen, digest)) = self
             .digests
@@ -3266,19 +3279,41 @@ impl ExtensionService {
             .map(|inv| inv.extensions.clone().into_iter().collect())
             .unwrap_or_default();
         for (id, record) in records {
-            let usable = |copy: &Copy| {
+            // Three answers, not two (EXT-3.1). "Its files changed" rewrites the inventory and
+            // tells the person their copy is not the package that was verified; "it could not be
+            // read just now" must do neither, because it says nothing about whether the copy
+            // changed. A file held open for a moment by a scanner used to be reported as the
+            // first, which downgraded the extension and left the newer copy to be swept.
+            let usable = |copy: &Copy| -> Result<String, Unusable> {
                 if !folder_ok(&copy.folder) {
-                    return Err(
+                    return Err(Unusable::Changed(
                         "its recorded folder is not inside Yavin's extensions folder".to_string(),
-                    );
+                    ));
                 }
-                let text = read_copy(&join(root, &copy.folder), &id, Some(&copy.version))?;
+                let text = read_copy(&join(root, &copy.folder), &id, Some(&copy.version))
+                    .map_err(Unusable::Changed)?;
                 // Its files are still the ones put in place (EXT-15): else it is not the copy
                 // that was verified -- not used, not listed as signed, its grants not applied.
                 if let Some(expected) = &copy.files_sha256 {
-                    let actual = self.files_digest(&join(root, &copy.folder))?;
+                    // A read that failed for a passing reason is tried again, twice, within this
+                    // call. Longer than that belongs to the next reconcile and not to a held
+                    // lock: nothing else can make progress while this one waits.
+                    let mut attempt = 0;
+                    let actual = loop {
+                        match self.files_digest(&join(root, &copy.folder)) {
+                            Ok(digest) => break digest,
+                            Err(error) if error.is_transient() && attempt < DIGEST_RETRIES => {
+                                attempt += 1;
+                                std::thread::sleep(DIGEST_RETRY_WAIT);
+                            }
+                            Err(error) if error.is_transient() => {
+                                return Err(Unusable::Unavailable(error.why().to_string()));
+                            }
+                            Err(error) => return Err(Unusable::Changed(error.why().to_string())),
+                        }
+                    };
                     if !actual.eq_ignore_ascii_case(expected) {
-                        return Err("its files changed since it was installed (they are not the package that was verified)".to_string());
+                        return Err(Unusable::Changed("its files changed since it was installed (they are not the package that was verified)".to_string()));
                     }
                 }
                 Ok(text)
@@ -3328,7 +3363,22 @@ impl ExtensionService {
                         })?;
                     }
                 }
-                Err(why) => {
+                // Not this copy's fault and not this moment's business: the record stays
+                // exactly as it is, nothing is written, and the window is told it cannot be
+                // read right now rather than that it changed (EXT-3.1).
+                Err(Unusable::Unavailable(why)) => {
+                    self.diagnostics().record(
+                        Event::new("CopyUnavailable", "reconcile")
+                            .extension(&id)
+                            .version(&record.active.version)
+                            .detail(&why),
+                    );
+                    entry.error = Some(format!(
+                        "{id} {} could not be read just now ({why}); nothing was changed. It is tried again when the extensions are next looked at.",
+                        record.active.version
+                    ));
+                }
+                Err(Unusable::Changed(why)) => {
                     let fallback = record.previous.as_ref().and_then(|previous| {
                         usable(previous).ok().map(|text| (previous.clone(), text))
                     });
