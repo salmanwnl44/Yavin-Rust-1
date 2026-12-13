@@ -497,11 +497,19 @@ pub fn run(mut input: impl Read + Send + 'static, mut output: impl Write) -> i32
                         );
                         continue;
                     }
+                    // The load this message belongs to, if Yavin named one (EXT-4.3). Echoed back
+                    // on the answers to it, so an answer to a load that has been superseded can
+                    // be told from an answer to the one in hand. The host does not read it and
+                    // does not mind its absence: it is Yavin's own bookkeeping, carried.
+                    let load_token = message.get("loadToken").cloned();
                     let stamp = |mut message: Value| {
                         if let Some(object) = message.as_object_mut() {
                             object.insert("extensionId".into(), json!(extension_id));
                             object.insert("workspaceId".into(), json!(host.workspace_id));
                             object.insert("hostGeneration".into(), json!(host.generation));
+                            if let Some(token) = &load_token {
+                                object.insert("loadToken".into(), token.clone());
+                            }
                         }
                         message
                     };
