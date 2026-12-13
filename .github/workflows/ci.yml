@@ -62,6 +62,12 @@ jobs:
       - run: npm run format:check
       # The extension host's JavaScript, assembled as the host assembles it (HOST-11).
       - run: node scripts/check-host-js.mjs
+      # The window's command type against the native command list (WS-12.3). The parity check
+      # is asserted inside the suite as well, by `check-commands.test.mjs`; this run is for the
+      # warnings, which print the commands typed and invoked nowhere -- the state that let eight
+      # of them sit registered and uncalled until an audit found them. A warning, not a failure:
+      # a command added in one change and wired up in the next is normal.
+      - run: node scripts/check-commands.mjs
       # The tools the suite needs to decide every test it holds. Without debugpy, the golden
       # end-to-end debug session (IDE-05) skipped here and the run still said "pass"; ruff is
       # what the checkers tests match output from. Pinned, like every other toolchain (REL-3).
