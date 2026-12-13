@@ -554,7 +554,14 @@ impl Shared {
                 };
             }
             ("error", Some(id)) => {
-                held(&self.loading).remove(id);
+                // Only an error that says the load failed ends the load (HOST-2.2). Any other
+                // error frame is news about one message, and a load in flight still has its
+                // `loaded` to come: clearing the entry here left that `loaded` with nothing to
+                // find at the arm above, so it was dropped and the extension never loaded --
+                // an oversized log line at module scope was enough to do it.
+                if ends_a_load(&value) {
+                    held(&self.loading).remove(id);
+                }
                 return Screened::Pass;
             }
             // What only a loaded extension's code says: from one this session holds, or nothing.
@@ -778,6 +785,24 @@ fn request_key(value: &Value) -> String {
         .get("requestId")
         .map(Value::to_string)
         .unwrap_or_default()
+}
+
+/// Whether an `error` frame from the host says that a load did not happen (HOST-2.2).
+///
+/// The host has two codes for that -- `LoadFailed` for an extension whose own code would not
+/// load, `HostFailed` for the runtime underneath it -- and uses others for news that has nothing
+/// to do with a load: `MessageTooLarge` for a frame it could not send, `Timeout` for a step that
+/// ran too long. A frame with no code at all is treated as fatal, because an error that cannot
+/// say what went wrong is not one to go on waiting through.
+fn ends_a_load(message: &Value) -> bool {
+    match message
+        .get("error")
+        .and_then(|error| error.get("code"))
+        .and_then(Value::as_str)
+    {
+        Some(code) => matches!(code, "LoadFailed" | "HostFailed"),
+        None => true,
+    }
 }
 
 /// What becomes of a message from the host (`Shared::screen`).
@@ -2480,6 +2505,38 @@ mod tests {
     /// What an extension is, in a host, is what the host says it loaded: a load that fails
     /// leaves nothing recorded (its requests are not checked against a copy it does not run),
     /// and only a successful one is.
+    /// HOST-2.2: an error that is not a load failure does not end a load.
+    ///
+    /// Every `error` frame used to clear the loading entry, so the `loaded` that followed found
+    /// nothing to belong to and was dropped. An extension that logged a line over a megabyte at
+    /// module scope -- or whose first step ran long enough to time out -- therefore never
+    /// loaded, with no sign of why: the frame that stopped it was news about one message.
+    #[test]
+    fn an_error_that_is_not_a_load_failure_leaves_the_load_to_finish() {
+        let (dir, authority) = scratch_authority("nonfatal", PROBE_MANIFEST);
+        let shared = Shared::new(authority);
+        let load = json!({"type": "load", "extensionId": "acme.probe", "workspaceId": "w", "hostGeneration": 1}).to_string();
+        prepare(&shared, &load).unwrap();
+
+        for code in ["MessageTooLarge", "Timeout"] {
+            assert!(
+                shared
+                    .screen(&json!({"type": "error", "extensionId": "acme.probe", "error": {"code": code, "message": "x"}}).to_string())
+                    .is_pass(),
+                "{code} is passed on to the window"
+            );
+        }
+        assert!(shared
+            .screen(&json!({"type": "loaded", "extensionId": "acme.probe"}).to_string())
+            .is_pass());
+        assert_eq!(
+            shared.loaded("acme.probe").unwrap().version,
+            "1.0.0",
+            "the load it was still waiting for finished"
+        );
+        drop(dir);
+    }
+
     #[test]
     fn a_load_counts_only_once_the_host_has_made_it() {
         let (dir, authority) = scratch_authority("load", PROBE_MANIFEST);

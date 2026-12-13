@@ -57,21 +57,78 @@ struct Identity {
     limits: HostLimits,
 }
 
-/// Writes one message, bounded: an oversized one is replaced by an error saying so.
+/// Writes one message, bounded: an oversized one is replaced by something of its own kind
+/// saying so, rather than by a bare `error` (HOST-2.2).
+///
+/// The replacement keeps the frame's identity, and that matters more than it looks. A bare
+/// `error` told Yavin that *something* was too big and left whatever was waiting to wait: a
+/// `response` substituted by an `error` lost the `requestId` its caller was waiting on, and an
+/// `error` arriving while an extension was loading was read by the native side as the load
+/// having failed -- so an oversized log line at module scope could stop an extension loading.
+///
+/// The runtime settles an extension's own oversized frames before they ever reach here, where
+/// the promise that is waiting is still to hand (`runtime.rs`). This is the backstop for the
+/// rest: frames the host itself makes, and anything the runtime did not catch.
 fn write(out: &mut impl Write, message: &Value) {
-    let mut text = message.to_string();
-    if text.len() > MAX_MESSAGE {
-        text = json!({
-            "type": "error",
-            "extensionId": message.get("extensionId"),
-            "workspaceId": message.get("workspaceId"),
-            "hostGeneration": message.get("hostGeneration"),
-            "error": {"code": "MessageTooLarge", "message": format!("A message of {} bytes was not sent (the limit is {}).", text.len(), MAX_MESSAGE)},
-        })
-        .to_string();
-    }
+    let text = message.to_string();
+    let text = if text.len() > MAX_MESSAGE {
+        replacement_for(message, text.len()).to_string()
+    } else {
+        text
+    };
     let _ = out.write_all(&frame(&text));
     let _ = out.flush();
+}
+
+/// The most of a `requestId` that is echoed back in a replacement frame.
+///
+/// A replacement must itself be under `MAX_MESSAGE`, and the one part of it that comes from the
+/// oversized frame is the id. Yavin's own ids are a letter and a number; anything longer than
+/// this is not an id this host issued, and a truncated one answers nothing -- but an id that
+/// made the replacement oversized in its turn would have nothing answer at all.
+const MAX_ECHOED_ID: usize = 256;
+
+/// What goes out in place of a frame too large to send: the same kind of frame, so that what is
+/// waiting on it is answered and nothing reads it as something it is not.
+fn replacement_for(message: &Value, length: usize) -> Value {
+    let kind = message.get("type").and_then(Value::as_str).unwrap_or("");
+    let too_large =
+        format!("A message of {length} bytes was not sent (the limit is {MAX_MESSAGE}).");
+    let mut replacement = match kind {
+        // Somebody is waiting on this one, and knows it only by its id.
+        "response" => {
+            let id = message
+                .get("requestId")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            json!({
+                "type": "response",
+                "requestId": &id[..id.len().min(MAX_ECHOED_ID)],
+                "ok": false,
+                "error": {"code": "MessageTooLarge", "message": too_large},
+            })
+        }
+        // Nobody waits on these, so the news of it is the news itself, and stays a log: an
+        // `error` frame here is what a load failure looks like to the native side.
+        "log" | "event" => {
+            json!({"type": "log", "level": "warn", "text": too_large})
+        }
+        // `ready`, `loaded` and `unloaded` are the host's own and a few dozen bytes by
+        // construction, so arriving here means something is wrong in a way an `error` describes.
+        _ => json!({
+            "type": "error",
+            "error": {"code": "MessageTooLarge", "message": too_large},
+        }),
+    };
+    // The identity every frame from the host carries, kept from the frame being replaced.
+    if let Some(object) = replacement.as_object_mut() {
+        for field in ["extensionId", "workspaceId", "hostGeneration"] {
+            if let Some(value) = message.get(field) {
+                object.insert(field.into(), value.clone());
+            }
+        }
+    }
+    replacement
 }
 
 /// Stamps what an extension sent with its identity, as every message from the host is.
@@ -621,5 +678,87 @@ mod tests {
         assert!(kept.is_empty(), "there are frames to spare and no bytes");
         assert_eq!(shed.requests, 1);
         assert_eq!(shed.answers[0]["requestId"], "fat");
+    }
+
+    /// HOST-2.2: a replacement for an oversized frame is itself always sendable.
+    ///
+    /// The one part of it that comes from the frame being replaced is the `requestId`, so a
+    /// caller that invented a megabyte-long id would otherwise produce a replacement as
+    /// unsendable as the frame it stands in for -- and then nothing at all would be sent, which
+    /// is the failure this whole flow exists to end.
+    #[test]
+    fn no_replacement_is_itself_too_large_to_send() {
+        let huge = "i".repeat(4 * MAX_MESSAGE);
+        for kind in [
+            "response", "log", "event", "ready", "loaded", "unloaded", "",
+        ] {
+            let oversized = json!({
+                "type": kind,
+                "requestId": &huge,
+                "extensionId": "acme.probe",
+                "workspaceId": "file://c:/work",
+                "hostGeneration": 3,
+                "text": &huge,
+            });
+            let replacement = replacement_for(&oversized, oversized.to_string().len());
+            let length = replacement.to_string().len();
+            assert!(
+                length <= MAX_MESSAGE,
+                "the replacement for a {kind} frame is {length} bytes"
+            );
+            // And it is still the kind of frame something was waiting on.
+            match kind {
+                "response" => {
+                    assert_eq!(replacement["type"], "response");
+                    assert_eq!(replacement["ok"], false);
+                    assert_eq!(
+                        replacement["requestId"].as_str().map(str::len),
+                        Some(MAX_ECHOED_ID)
+                    );
+                }
+                "log" | "event" => assert_eq!(replacement["type"], "log"),
+                _ => assert_eq!(replacement["type"], "error"),
+            }
+            assert_eq!(
+                replacement["error"]["code"]
+                    .as_str()
+                    .or(replacement["level"].as_str()),
+                Some(if kind == "log" || kind == "event" {
+                    "warn"
+                } else {
+                    "MessageTooLarge"
+                })
+            );
+            // The identity every frame from the host carries is kept, whatever the kind.
+            assert_eq!(replacement["extensionId"], "acme.probe");
+            assert_eq!(replacement["hostGeneration"], 3);
+        }
+    }
+
+    /// A frame of exactly the limit is sent, and one byte over is replaced: the boundary is
+    /// where it is said to be.
+    #[test]
+    fn the_limit_is_the_limit_and_not_one_byte_either_side() {
+        let mut sent = Vec::new();
+        // `{"type":"log","text":"…"}` -- the padding makes the whole frame exactly the limit.
+        let shell = json!({"type": "log", "text": ""}).to_string().len();
+        let at_limit = json!({"type": "log", "text": "a".repeat(MAX_MESSAGE - shell)});
+        assert_eq!(at_limit.to_string().len(), MAX_MESSAGE);
+        write(&mut sent, &at_limit);
+        assert!(
+            sent.len() > MAX_MESSAGE,
+            "it went out whole, header and all: {} bytes",
+            sent.len()
+        );
+
+        let mut replaced = Vec::new();
+        let over = json!({"type": "log", "text": "a".repeat(MAX_MESSAGE - shell + 1)});
+        assert_eq!(over.to_string().len(), MAX_MESSAGE + 1);
+        write(&mut replaced, &over);
+        assert!(
+            replaced.len() < 1024,
+            "one byte over and what went out is the replacement: {} bytes",
+            replaced.len()
+        );
     }
 }
