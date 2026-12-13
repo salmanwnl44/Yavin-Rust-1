@@ -77,6 +77,19 @@ use tauri::{AppHandle, Manager, State};
 
 pub const INVENTORY: &str = "inventory.json";
 pub const STORE: &str = ".store";
+
+/// How many times a passing read failure is tried again inside one reconcile, and how long it
+/// waits between tries (EXT-3.1). Short on purpose: the inventory lock is held while it waits.
+const DIGEST_RETRIES: u32 = 2;
+const DIGEST_RETRY_WAIT: std::time::Duration = std::time::Duration::from_millis(40);
+
+/// Why a copy cannot be used right now (EXT-3.1).
+enum Unusable {
+    /// It is not the copy that was recorded, and the inventory should say so.
+    Changed(String),
+    /// It could not be read at this moment, and nothing about the record is to be concluded.
+    Unavailable(String),
+}
 pub const STAGING: &str = ".staging";
 
 /// The file an operation's owner holds open, inside its staging folder, for as long as the
@@ -1233,8 +1246,9 @@ impl ExtensionService {
                         &mut inventory,
                         None,
                         format!(
-                            "The extension inventory {what}, and so was its last good copy; it was restored from {}, which an older Yavin had set aside{}.",
+                            "The extension inventory {what}, and so was its last good copy; it was restored from {}, {}{}.",
                             found.file,
+                            whose(&found.file),
                             when(found.at)
                         ),
                     );
@@ -1441,9 +1455,32 @@ impl ExtensionService {
                 };
             }
         }
+        // What a restore kept, once it is older than it is offered for, goes -- and the copies
+        // only it named go with it, because the sweep below no longer sees them referenced
+        // (EXT-2.2). Done before `referenced` is built, so both happen in one pass.
+        let now = ide_workspace::durable::now_millis();
+        if let Ok(entries) = fs::read_dir(root) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !is_replaced(&name) {
+                    continue;
+                }
+                // A clock that has gone backwards leaves the file alone rather than removing
+                // something a person may still want: the next sweep settles it.
+                if set_aside_at(&name).is_some_and(|at| {
+                    now.saturating_sub(u128::from(at)) > u128::from(RESTORABLE_FOR_MS)
+                }) {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
         // Store copies nothing references. The operations left in the inventory at this point
         // are the ones a live owner holds, and the copy such an operation may still roll back
         // to is referenced by it -- so it is not unreferenced, whatever the extensions say.
+        //
+        // And every copy an inventory still offered for restoring names: a restore that cannot
+        // be gone back on is not a restore, and going back to an inventory whose copies were
+        // swept would leave it naming folders that are no longer there.
         let referenced: HashSet<String> = inventory
             .extensions
             .values()
@@ -1453,6 +1490,13 @@ impl ExtensionService {
                     .operations
                     .values()
                     .flat_map(|operation| folders_of(operation.before.as_ref())),
+            )
+            .chain(
+                set_aside(root)
+                    .iter()
+                    .flat_map(|(_, kept)| kept.extensions.values())
+                    .flat_map(|record| folders_of(Some(record)))
+                    .collect::<Vec<_>>(),
             )
             .collect();
         if let Ok(ids) = fs::read_dir(root.join(STORE)) {
@@ -2396,7 +2440,7 @@ impl ExtensionService {
 
     /// The files digest of the copy in `folder` (`tree_digest`), computed again only when a
     /// file of it changed (`tree_fingerprint`).
-    fn files_digest(&self, folder: &Path) -> Result<String, String> {
+    fn files_digest(&self, folder: &Path) -> Result<String, crate::extension_package::TreeError> {
         let fingerprint = crate::extension_package::tree_fingerprint(folder)?;
         if let Some((seen, digest)) = self
             .digests
@@ -2846,7 +2890,7 @@ impl ExtensionService {
             let (found, mut inventory) = set_aside(&paths.root)
                 .into_iter()
                 .find(|(found, _)| found.file == file)
-                .ok_or_else(|| format!("SetAsideUnavailable: {file} is not an inventory set aside by an older Yavin that this Yavin can read; nothing was changed."))?;
+                .ok_or_else(|| format!("SetAsideUnavailable: {file} is not an inventory this Yavin has set aside and can read; nothing was changed."))?;
             let replaced = paths.root.join(format!(
                 "{INVENTORY}.replaced-{}.bak",
                 ide_workspace::durable::now_millis()
@@ -2862,8 +2906,9 @@ impl ExtensionService {
                 &mut inventory,
                 None,
                 format!(
-                    "The extension inventory was restored from {}, which an older Yavin had set aside{}; the one it replaced was kept as {}.",
+                    "The extension inventory was restored from {}, {}{}; the one it replaced was kept as {}.",
                     found.file,
+                    whose(&found.file),
                     when(found.at),
                     display(&replaced)
                 ),
@@ -3266,19 +3311,41 @@ impl ExtensionService {
             .map(|inv| inv.extensions.clone().into_iter().collect())
             .unwrap_or_default();
         for (id, record) in records {
-            let usable = |copy: &Copy| {
+            // Three answers, not two (EXT-3.1). "Its files changed" rewrites the inventory and
+            // tells the person their copy is not the package that was verified; "it could not be
+            // read just now" must do neither, because it says nothing about whether the copy
+            // changed. A file held open for a moment by a scanner used to be reported as the
+            // first, which downgraded the extension and left the newer copy to be swept.
+            let usable = |copy: &Copy| -> Result<String, Unusable> {
                 if !folder_ok(&copy.folder) {
-                    return Err(
+                    return Err(Unusable::Changed(
                         "its recorded folder is not inside Yavin's extensions folder".to_string(),
-                    );
+                    ));
                 }
-                let text = read_copy(&join(root, &copy.folder), &id, Some(&copy.version))?;
+                let text = read_copy(&join(root, &copy.folder), &id, Some(&copy.version))
+                    .map_err(Unusable::Changed)?;
                 // Its files are still the ones put in place (EXT-15): else it is not the copy
                 // that was verified -- not used, not listed as signed, its grants not applied.
                 if let Some(expected) = &copy.files_sha256 {
-                    let actual = self.files_digest(&join(root, &copy.folder))?;
+                    // A read that failed for a passing reason is tried again, twice, within this
+                    // call. Longer than that belongs to the next reconcile and not to a held
+                    // lock: nothing else can make progress while this one waits.
+                    let mut attempt = 0;
+                    let actual = loop {
+                        match self.files_digest(&join(root, &copy.folder)) {
+                            Ok(digest) => break digest,
+                            Err(error) if error.is_transient() && attempt < DIGEST_RETRIES => {
+                                attempt += 1;
+                                std::thread::sleep(DIGEST_RETRY_WAIT);
+                            }
+                            Err(error) if error.is_transient() => {
+                                return Err(Unusable::Unavailable(error.why().to_string()));
+                            }
+                            Err(error) => return Err(Unusable::Changed(error.why().to_string())),
+                        }
+                    };
                     if !actual.eq_ignore_ascii_case(expected) {
-                        return Err("its files changed since it was installed (they are not the package that was verified)".to_string());
+                        return Err(Unusable::Changed("its files changed since it was installed (they are not the package that was verified)".to_string()));
                     }
                 }
                 Ok(text)
@@ -3328,7 +3395,22 @@ impl ExtensionService {
                         })?;
                     }
                 }
-                Err(why) => {
+                // Not this copy's fault and not this moment's business: the record stays
+                // exactly as it is, nothing is written, and the window is told it cannot be
+                // read right now rather than that it changed (EXT-3.1).
+                Err(Unusable::Unavailable(why)) => {
+                    self.diagnostics().record(
+                        Event::new("CopyUnavailable", "reconcile")
+                            .extension(&id)
+                            .version(&record.active.version)
+                            .detail(&why),
+                    );
+                    entry.error = Some(format!(
+                        "{id} {} could not be read just now ({why}); nothing was changed. It is tried again when the extensions are next looked at.",
+                        record.active.version
+                    ));
+                }
+                Err(Unusable::Changed(why)) => {
                     let fallback = record.previous.as_ref().and_then(|previous| {
                         usable(previous).ok().map(|text| (previous.clone(), text))
                     });
@@ -3721,8 +3803,46 @@ fn set_aside_at(name: &str) -> Option<u64> {
             .strip_prefix(&format!("{base}."))?
             .strip_suffix(".bak")?;
         let (label, at) = rest.rsplit_once('-')?;
-        let ours = label == "corrupt" || label.strip_prefix('v').is_some_and(digits);
+        // `replaced` is this Yavin's own: what a restore kept of the inventory it replaced
+        // (EXT-2.2). Offering it back is what makes a restore something you can go back on --
+        // before this, the file was written and then never looked at again, so restoring the
+        // wrong inventory was final. `migrated`, `restored` and `dismissed` stay refused: each
+        // marks a file that has already been dealt with, and offering one again would be
+        // offering the same decision twice.
+        let ours = label == "corrupt"
+            || label == "replaced"
+            || label.strip_prefix('v').is_some_and(digits);
         (ours && digits(at)).then(|| at.parse().ok()).flatten()
+    })
+}
+
+/// How long a `replaced-*.bak` is offered, and the copies only it names kept with it.
+///
+/// A bound is not optional here: sparing every copy any restorable backup names is what makes a
+/// restore reversible, and without an age the store keeps every version of every extension that
+/// was ever installed. Thirty days is long enough to notice that a restore was the wrong one.
+const RESTORABLE_FOR_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+
+/// Who set a kept inventory aside, for the sentence that says where a restore came from.
+///
+/// Calling this Yavin's own `replaced-*.bak` "set aside by an older Yavin" was wrong the moment
+/// EXT-2.2 made those restorable, and a message that says the wrong thing about where a person's
+/// extensions just came from is worse than no message.
+fn whose(file: &str) -> &'static str {
+    if is_replaced(file) {
+        "which this Yavin kept when the inventory was last restored"
+    } else {
+        "which an older Yavin had set aside"
+    }
+}
+
+/// Whether `name` is one of this Yavin's own `replaced-*.bak` files.
+fn is_replaced(name: &str) -> bool {
+    [INVENTORY, LAST_GOOD].iter().any(|base| {
+        name.strip_prefix(&format!("{base}."))
+            .and_then(|rest| rest.strip_suffix(".bak"))
+            .and_then(|rest| rest.rsplit_once('-'))
+            .is_some_and(|(label, _)| label == "replaced")
     })
 }
 
