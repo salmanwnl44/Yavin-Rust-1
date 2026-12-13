@@ -2857,7 +2857,6 @@ impl ExtensionService {
                 })?;
             }
             inventory = sanitized(inventory);
-            self.recover(paths, &mut inventory);
             self.check_policies(paths, &mut inventory);
             note(
                 &mut inventory,
@@ -2869,7 +2868,21 @@ impl ExtensionService {
                     display(&replaced)
                 ),
             );
+            self.crash("restoring")?;
             self.save_sealed(paths, &mut inventory)?;
+            // Durable: the restore has happened and cannot be lost now, which is what makes
+            // removing anything safe (EXT-2.1). `recover` completes interrupted operations and
+            // sweeps copies the inventory does not name, and it used to run before this save --
+            // so a save that failed left the inventory on disk naming folders that were already
+            // gone, and the window offering a restore that could no longer work.
+            let saved = inventory.clone();
+            self.recover(paths, &mut inventory);
+            if inventory != saved {
+                // `recover` notes what it did, so what is in memory is no longer what was
+                // saved. Written again, as `lock` does for the same reason; `recover` is
+                // idempotent, so a crash between the two saves is settled at the next start.
+                self.save_sealed(paths, &mut inventory)?;
+            }
             inner.inventory = Some(inventory);
             mark_set_aside(&paths.root, &found.file, "restored");
         }
