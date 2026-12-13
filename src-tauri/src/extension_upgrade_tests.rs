@@ -57,6 +57,29 @@ fn restart(
 }
 
 /// What a user would lose: installed records, enabled state, grants, profiles and settings.
+/// Every copy's folder under `.store`, as `<id>/<version>-<sha8>`, sorted.
+fn store_folders(fx: &Fixture) -> Vec<String> {
+    let mut folders = vec![];
+    let store = fx.root.join(crate::extension_service::STORE);
+    let Ok(ids) = fs::read_dir(&store) else {
+        return folders;
+    };
+    for id in ids.flatten() {
+        let Ok(copies) = fs::read_dir(id.path()) else {
+            continue;
+        };
+        for copy in copies.flatten() {
+            folders.push(format!(
+                "{}/{}",
+                id.file_name().to_string_lossy(),
+                copy.file_name().to_string_lossy()
+            ));
+        }
+    }
+    folders.sort();
+    folders
+}
+
 fn held(inventory: &Inventory) -> serde_json::Value {
     serde_json::json!({
         "extensions": inventory.extensions,
@@ -460,6 +483,72 @@ fn ext21_damaged_inventories_and_their_backups() {
 /// applied -- and restoring it brings back grants, profiles, settings and records, verified as
 /// always; the inventory it replaces is kept; secrets were never touched. Keeping the current
 /// one instead is offered too. Nothing but such a file can be restored.
+/// EXT-2.1: a restore that cannot be made durable removes nothing.
+///
+/// `recover` sweeps copies the inventory does not name, and it used to run *before* the restored
+/// inventory was saved. A save that failed therefore left the store already swept against an
+/// inventory that was never written: the folders were gone, the inventory on disk still named
+/// them, and the window went on offering a restore that could no longer work. The order is now
+/// the other way round, and this is what that buys.
+#[test]
+fn ext21_a_restore_that_cannot_be_saved_leaves_every_copy_where_it_was() {
+    let fx = fixture("ext21-save-fails");
+    let backend = rich(&fx);
+    let names = older_yavin_set_aside(&fx, "v3", true);
+
+    // An extension installed after the set-aside inventory was written, so that inventory does
+    // not name its copy -- which is what gives `recover`'s sweep something to delete, and so
+    // what makes the order under test visible at all.
+    let service = restart(&fx, &backend);
+    install(&fx, &service, "acme.later", "1.0.0");
+    let later = store_folders(&fx)
+        .into_iter()
+        .find(|folder| folder.starts_with("acme.later/"))
+        .expect("its copy is on disk");
+
+    let before_inventory = fs::read_to_string(fx.root.join(INVENTORY)).unwrap();
+    let before_store = store_folders(&fx);
+    let offered = service.list(None).unwrap().set_aside.expect("offered");
+    assert_eq!(offered.file, names[0]);
+
+    *service.crash_at.lock().unwrap() = Some("restoring");
+    let failed = service.restore_set_aside(&offered.file).unwrap_err();
+    assert!(failed.starts_with("Crashed"), "{failed}");
+
+    assert_eq!(
+        store_folders(&fx),
+        before_store,
+        "every copy is where it was, {later} among them"
+    );
+    assert!(
+        fx.root
+            .join(crate::extension_service::STORE)
+            .join(later.replace('/', "\\"))
+            .exists(),
+        "{later} is on disk: the sweep for the inventory that was never written did not run"
+    );
+    assert_eq!(
+        fs::read_to_string(fx.root.join(INVENTORY)).unwrap(),
+        before_inventory,
+        "and the inventory on disk is the one it was"
+    );
+    *service.crash_at.lock().unwrap() = None;
+    let listing = service.list(None).unwrap();
+    assert_eq!(
+        listing.extensions.len(),
+        4,
+        "the four it had are still what it has"
+    );
+    assert_eq!(
+        listing.set_aside.map(|s| s.file),
+        Some(names[0].clone()),
+        "and the restore is still offered, not half done"
+    );
+    // And it works when it is allowed to: the failure left nothing in the way.
+    service.restore_set_aside(&names[0]).unwrap();
+    service.host_copy("acme.hello").unwrap();
+}
+
 #[test]
 fn ext21_what_an_older_yavin_set_aside_is_offered_and_restored() {
     for label in ["corrupt", "v3"] {
