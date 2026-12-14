@@ -6,7 +6,7 @@ import { fileUri, formatUri, resourceId, type ResourceId } from "../resource.ts"
 import { createSettingsRegistry } from "../settings/settings.ts";
 import type { WorkspaceId } from "../terminalProtocol.ts";
 import { ExtensionError } from "./errors.ts";
-import { canMoveExtension } from "./host.ts";
+import { canMoveExtension, createExtensionHost, DEFAULT_TIMEOUTS } from "./host.ts";
 import { createInProcessTransport } from "./inProcessHost.ts";
 import { CRASH_LIMIT, createExtensionHostManager } from "./manager.ts";
 import { EXTENSION_API, readManifest, satisfies } from "./manifest.ts";
@@ -2147,4 +2147,173 @@ test("EXT-22 an installed copy's provenance is the inventory's -- where it came 
   // Nothing said: nothing shown, never a guess.
   await rediscoverExtensions(t.registry, async () => listing(null));
   assert.equal(t.registry.get("acme.hello")!.provenance, null);
+});
+
+// --- FEXT-1.1: a host start that fails can be tried again ------------------------------------
+
+/**
+ * A host of one's own, over a transport the test controls, for the starts that go wrong.
+ * `createInProcessTransport` answers `init` the moment it arrives, which is the one thing these
+ * cases need not to happen.
+ */
+async function startingHost(
+  transport: { start(): Promise<Record<string, unknown>> },
+  overrides: Record<string, unknown> = {},
+) {
+  const crashes: string[] = [];
+  const registry = createExtensionRegistry({
+    settings: createSettingsRegistry([], memoryStorage()),
+    storage: memoryStorage(),
+  });
+  // One extension to ask for, so that `activate` reaches the host rather than refusing here.
+  const { discoverExtensions } = await import("./discovery.ts");
+  await discoverExtensions(registry, async () => ({
+    root: "C:/data/extensions",
+    skipped: 0,
+    // Two, because an extension that failed to activate is not activated again by itself --
+    // so asking for the second is how the test asks the host to start a second time.
+    extensions: ["acme.hello", "acme.second"].map((id) => ({
+      id,
+      folder: `C:/data/extensions/.store/${id}/1.0.0-abababab`,
+      manifest: JSON.stringify(
+        manifest({
+          publisher: "acme",
+          name: id.split(".")[1],
+          // Its own id's namespace: a contribution named for another extension is refused.
+          activationEvents: [`onCommand:${id}.go`],
+          contributes: { commands: [{ command: `${id}.go`, title: "Go" }] },
+        }),
+      ),
+      error: null,
+      integrity: { state: "verified" as const, reason: null, runs: true },
+      provenance: null,
+    })),
+  }));
+  const host = createExtensionHost({
+    registry,
+    settings: createSettingsRegistry([], memoryStorage()),
+    storage: createExtensionStorage(memoryStorage()),
+    workspace: A,
+    folder: "C:/work",
+    generation: 1,
+    // deno-lint-ignore no-explicit-any -- the test's own channel, not a real transport
+    transport: transport as any,
+    trusted: async () => true,
+    window: null,
+    decorations: createDecorationStore(),
+    providers: createProviderRegistry(),
+    notify: () => {},
+    timeouts: { ...DEFAULT_TIMEOUTS, start: 30, firstStart: 30, load: 30, ...overrides },
+    onCrash: (reason: string) => crashes.push(reason),
+  });
+  return { host, crashes };
+}
+
+/** A channel that starts and then says nothing at all. */
+function silentChannel(sent: string[] = []) {
+  return {
+    async send(text: string) {
+      sent.push(text);
+    },
+    async stop() {},
+    onMessage: () => () => {},
+    onExit: () => () => {},
+  };
+}
+
+test("FEXT-1.1 a host that never says it is ready fails, and the next call starts afresh", async () => {
+  let starts = 0;
+  const stopped: number[] = [];
+  const { host, crashes } = await startingHost({
+    async start() {
+      const at = ++starts;
+      return {
+        ...silentChannel(),
+        async stop() {
+          stopped.push(at);
+        },
+      };
+    },
+  });
+
+  // Nothing answers `ready`, so the start fails at its deadline.
+  await assert.rejects(() => host.activate("acme.hello"), /did not start|ActivationFailed/);
+  assert.equal(stopped.length, 1, "the process it started was stopped");
+  assert.deepEqual(crashes.length, 1, "and counted as a crash, so the manager can decide");
+  assert.equal(host.getSnapshot().host, "crashed");
+
+  // And this is the point of it: the next call starts a new one rather than being handed the
+  // same failure for ever. Before, `starting` held the rejected promise and this window could
+  // never start a host again.
+  await assert.rejects(() => host.activate("acme.second"), /did not start|ActivationFailed/);
+  assert.equal(starts, 2, "it tried again");
+  assert.equal(stopped.length, 2, "and cleaned up after that one too");
+  await host.dispose();
+});
+
+test("FEXT-1.1 a send that fails during start cleans up and leaves nothing rejecting into nobody", async () => {
+  const unhandled: unknown[] = [];
+  const watch = (reason: unknown) => unhandled.push(reason);
+  process.on("unhandledRejection", watch);
+  try {
+    let stops = 0;
+    const { host, crashes } = await startingHost({
+      async start() {
+        return {
+          async send() {
+            throw new Error("the pipe is gone");
+          },
+          async stop() {
+            stops++;
+          },
+          onMessage: () => () => {},
+          onExit: () => () => {},
+        };
+      },
+    });
+
+    await assert.rejects(() => host.activate("acme.hello"), /the pipe is gone/);
+    assert.equal(stops, 1, "the process is stopped");
+    assert.equal(crashes.length, 1);
+
+    // The `ready` waiter was created before the send, so a send that rejects used to leave it
+    // behind with its timer running -- rejecting later into nobody.
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    assert.deepEqual(unhandled, [], "nothing rejected into nobody");
+    await host.dispose();
+  } finally {
+    process.off("unhandledRejection", watch);
+  }
+});
+
+test("FEXT-1.1 disposing while something waits on the host rejects it at once", async () => {
+  const unhandled: unknown[] = [];
+  const watch = (reason: unknown) => unhandled.push(reason);
+  process.on("unhandledRejection", watch);
+  try {
+    const { host } = await startingHost(
+      {
+        async start() {
+          return silentChannel();
+        },
+      },
+      { start: 5_000, firstStart: 5_000 },
+    );
+    // A start in flight, waiting on `ready` with a long deadline. Waited for rather than
+    // guessed at: the start has several awaits of its own before the wait exists.
+    const starting = host.activate("acme.hello");
+    for (let n = 0; n < 200 && host.getSnapshot().host !== "starting"; n++)
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.equal(host.getSnapshot().host, "starting", "the start is in flight");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    await host.dispose();
+    await assert.rejects(() => starting, /HostDisposed|stopped|ended/);
+
+    // And its timer is gone: nothing fires later into a window that has closed.
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.deepEqual(unhandled, []);
+  } finally {
+    process.off("unhandledRejection", watch);
+  }
 });

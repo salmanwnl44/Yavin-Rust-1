@@ -118,6 +118,13 @@ export interface HostSnapshot {
 
 export interface HostTimeouts {
   start: number;
+  /**
+   * The first host of a session (FEXT-1.1), which is slower than the rest: the process has not
+   * been run before, so its code is read from disk cold, and on Windows a scanner reads it too.
+   * The ten seconds that are plenty for a replacement host are not always enough for the first,
+   * and a start that times out is reported as a host that crashed.
+   */
+  firstStart: number;
   load: number;
   activate: number;
   deactivate: number;
@@ -130,6 +137,7 @@ export interface HostTimeouts {
 
 export const DEFAULT_TIMEOUTS: HostTimeouts = {
   start: 10_000,
+  firstStart: 30_000,
   load: 10_000,
   activate: 10_000,
   deactivate: 3_000,
@@ -399,6 +407,35 @@ export function createExtensionHost(options: ExtensionHostOptions) {
       });
     });
 
+  /**
+   * Waits for `key`, having sent `message` -- and if the send fails, cancels the wait before the
+   * failure is rethrown (FEXT-1.1).
+   *
+   * The wait has to be in place before the message goes, because the answer can arrive while
+   * `send` is still resolving. But a send that rejects used to leave the waiter behind with its
+   * timer running: nothing was awaiting it any more, so when the timer fired it rejected into
+   * nobody, which Node reports as an unhandled rejection and which in a packaged build is a
+   * crash dialog about a promise.
+   */
+  const sendAndWait = async (
+    key: string,
+    ms: number,
+    what: string,
+    message: Record<string, unknown>,
+  ): Promise<void> => {
+    const answered = wait(key, ms, what);
+    try {
+      await send(message);
+    } catch (error) {
+      // Cancels the timer and takes the entry out, and the rejection it raises is this one --
+      // caught here, because the failure to report is the send's.
+      waiters.get(key)?.reject(error as Error);
+      await answered.catch(() => undefined);
+      throw error;
+    }
+    await answered;
+  };
+
   const ensureHost = (): Promise<HostChannel> => {
     if (finished)
       return Promise.reject(
@@ -431,37 +468,83 @@ export function createExtensionHost(options: ExtensionHostOptions) {
         await started.stop();
         throw new ExtensionError("HostDisposed", null, "The workspace was closed.");
       }
-      channel = started;
-      stops.push(started.onMessage(receive), started.onExit(onExit));
-      // What the host process writes to stderr (a panic, a runtime error): to the Extension Host
-      // channel, and the last of it into a crash's reason (EXT-05).
-      if (started.onLog)
-        stops.push(
-          started.onLog((line) => {
-            lastOutput = line;
-            logHost(`host: ${line}`);
-          }),
-        );
-      // What the native side refused (EXT-07): the extension was answered there.
-      if (started.onDenied)
-        stops.push(
-          started.onDenied(({ extensionId, ...refusal }) => {
-            if (running.has(extensionId)) refuse(extensionId, refusal);
-          }),
-        );
-      const ready = wait("ready", timeouts.start, "start");
-      await send({
-        type: "init",
-        apiVersion: EXTENSION_API,
-        workspaceFolder: options.folder,
-        limits: {},
-      });
-      await ready;
-      hostState = "running";
-      publish();
-      return started;
+      try {
+        return await settle(started);
+      } catch (error) {
+        await failStart(started, error as Error);
+        throw error;
+      }
     })();
     return starting;
+  };
+
+  /**
+   * Everything between a started process and a host that is running, in one place with one
+   * failure path (FEXT-1.1).
+   *
+   * All of this used to sit outside the only `try` in `ensureHost`, which wrapped
+   * `transport.start()` alone. So an `init` that would not send, or a host that never answered
+   * `ready`, left `starting` holding a rejected promise -- and `ensureHost` returns `starting`
+   * when it is set, so every later call got that same rejection back and this window could never
+   * start a host again. The process was left running, its listeners registered, with nothing
+   * holding it.
+   */
+  const settle = async (started: HostChannel): Promise<HostChannel> => {
+    channel = started;
+    stops.push(started.onMessage(receive), started.onExit(onExit));
+    // What the host process writes to stderr (a panic, a runtime error): to the Extension Host
+    // channel, and the last of it into a crash's reason (EXT-05).
+    if (started.onLog)
+      stops.push(
+        started.onLog((line) => {
+          lastOutput = line;
+          logHost(`host: ${line}`);
+        }),
+      );
+    // What the native side refused (EXT-07): the extension was answered there.
+    if (started.onDenied)
+      stops.push(
+        started.onDenied(({ extensionId, ...refusal }) => {
+          if (running.has(extensionId)) refuse(extensionId, refusal);
+        }),
+      );
+    // The first host of a session is given longer: a process that has not run before is read
+    // from disk cold, and that is not the same as replacing one (FEXT-1.1).
+    const first = options.generation % 1000 === 1;
+    await sendAndWait("ready", first ? timeouts.firstStart : timeouts.start, "start", {
+      type: "init",
+      apiVersion: EXTENSION_API,
+      workspaceFolder: options.folder,
+      limits: {},
+    });
+    hostState = "running";
+    publish();
+    return started;
+  };
+
+  /**
+   * A start that got as far as a process and no further: the process is stopped, everything
+   * registered for it is unregistered, everyone waiting on it is told, and the next call to
+   * `ensureHost` starts afresh rather than being handed this failure again (FEXT-1.1).
+   */
+  const failStart = async (started: HostChannel, error: Error) => {
+    for (const stop of stops.splice(0)) stop();
+    await started.stop().catch(() => undefined);
+    if (channel === started) channel = null;
+    for (const [, waiting] of waiters) waiting.reject(error);
+    waiters.clear();
+    for (const [, waiting] of pending) {
+      clearTimeout(waiting.timer);
+      waiting.reject(error);
+    }
+    pending.clear();
+    starting = null;
+    hostState = "crashed";
+    hostReason = error.message;
+    // Counted as a crash, because that is what it is: the manager decides whether to make
+    // another host, and a start that dies has to reach that decision like any other end.
+    options.onCrash?.(error.message);
+    publish();
   };
 
   /** Asks an extension something; the answer is its result, or a typed error. */
@@ -2129,7 +2212,13 @@ export function createExtensionHost(options: ExtensionHostOptions) {
     async dispose(): Promise<void> {
       if (finished) return;
       stopFollowing();
-      for (const one of [...running.values()].reverse()) await deactivate(one);
+      // Deactivating talks to the host and waits for its answers. A host that never became
+      // ready cannot answer any of them, so waiting would mean closing a window took as long as
+      // the start it was still waiting for -- up to thirty seconds of a window that will not
+      // close (FEXT-1.1). There is nothing running over there to deactivate either way.
+      if (hostState === "running")
+        for (const one of [...running.values()].reverse()) await deactivate(one);
+      else for (const one of [...running.values()].reverse()) move(one, "disposed");
       finished = true;
       hostState = "stopped";
       for (const [, waiting] of pending) {
@@ -2143,6 +2232,12 @@ export function createExtensionHost(options: ExtensionHostOptions) {
         );
       }
       pending.clear();
+      // And whoever is waiting on the host itself, not on an extension (FEXT-1.1): a `load:`
+      // wait, or a `ready`. Their timers were left running, so each one rejected later into
+      // nobody -- an unhandled rejection after the window had already closed.
+      for (const [, waiting] of waiters)
+        waiting.reject(new ExtensionError("HostDisposed", null, "The extension host was stopped."));
+      waiters.clear();
       if (channel) {
         await channel.send(writeHostMessage({ type: "shutdown" })).catch(() => undefined);
         for (const stop of stops.splice(0)) stop();
