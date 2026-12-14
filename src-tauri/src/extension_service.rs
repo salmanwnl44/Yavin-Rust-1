@@ -653,6 +653,15 @@ struct Inner {
     /// (EXT-1.2). Another window's recovery asks the OS for these, and leaves alone what it
     /// cannot have. Dropping a handle here is what makes an operation reclaimable.
     owned: HashMap<String, File>,
+    /// What `reconcile` last produced, and the inventory generation it was computed from
+    /// (EXT-3.2). Every read used to walk every copy's files again -- so opening a workspace
+    /// with twenty extensions hashed twenty trees for each of `host_copy`, `resource_of`,
+    /// `list` and `declared_settings`, several times over during start-up.
+    ///
+    /// Keyed on the generation rather than on a dirty flag, so it is as correct when another
+    /// window writes the inventory as when this one does: `lock` replaces the cached inventory
+    /// and its generation together, and a key that no longer matches is simply not used.
+    reconciled: Option<(u64, (Vec<Listed>, usize))>,
 }
 
 /// Whether some window still holds `op`: its lock file is there, and cannot be taken.
@@ -707,6 +716,10 @@ pub struct ExtensionService {
     /// Test only: the step at which to stop as if Yavin crashed there.
     #[cfg(test)]
     pub crash_at: Mutex<Option<&'static str>>,
+    /// Test only: how many times `reconcile` has walked the copies (EXT-3.2), so a test can
+    /// show that reading twice does not read the files twice.
+    #[cfg(test)]
+    pub reconciles: std::sync::atomic::AtomicU64,
     /// Test only: instead of `ABANDONED_AFTER`.
     #[cfg(test)]
     pub abandoned_after: Mutex<Option<Duration>>,
@@ -1080,8 +1093,8 @@ impl ExtensionService {
             if restored || inventory != before {
                 self.save_sealed(paths, &mut inventory)?;
             }
-            inner.inventory = Some(inventory);
-            inner.generation = inventory_lock(paths).generation();
+            let generation = inventory_lock(paths).generation();
+            Self::hold(&mut inner, inventory, generation);
         } else if let Some(generation) = inventory_lock(paths).generation() {
             // Another window has written since this one last looked (EXT-1.1): the cached copy
             // is replaced before it is handed out, so a window that has been open all along
@@ -1096,8 +1109,7 @@ impl ExtensionService {
                 // still a whole inventory that was true, and is better than refusing to list
                 // anything. Every write re-reads under the lock regardless.
                 if let Ok(inventory) = self.on_disk(paths) {
-                    inner.inventory = Some(inventory);
-                    inner.generation = Some(generation);
+                    Self::hold(&mut inner, inventory, Some(generation));
                 }
             }
         }
@@ -1597,8 +1609,7 @@ impl ExtensionService {
             Ok((result, next, generation))
         });
         let (result, next, generation) = held.map_err(busy_or_failed)?;
-        inner.inventory = Some(next);
-        inner.generation = Some(generation);
+        Self::hold(inner, next, Some(generation));
         Ok(result)
     }
 
@@ -2419,7 +2430,7 @@ impl ExtensionService {
     ) -> Result<BTreeMap<String, profiles::SettingKind>, String> {
         let id = canonical_id(requested)
             .ok_or_else(|| format!("InvalidRequest: \"{requested}\" is not an extension id."))?;
-        let (listed, _) = self.reconcile(inner, paths)?;
+        let (listed, _) = self.reconciled(inner, paths)?;
         let manifest = listed
             .iter()
             .find(|one| one.id.as_deref() == Some(id.as_str()) && one.error.is_none())
@@ -2928,7 +2939,7 @@ impl ExtensionService {
                 // idempotent, so a crash between the two saves is settled at the next start.
                 self.save_sealed(paths, &mut inventory)?;
             }
-            inner.inventory = Some(inventory);
+            Self::hold(&mut inner, inventory, None);
             mark_set_aside(&paths.root, &found.file, "restored");
         }
         self.grants_revision.fetch_add(1, Ordering::SeqCst);
@@ -2990,7 +3001,7 @@ impl ExtensionService {
             )?;
             self.recover(paths, &mut inventory);
             self.save_sealed(paths, &mut inventory)?;
-            inner.inventory = Some(inventory);
+            Self::hold(&mut inner, inventory, None);
         }
         self.grants_revision.fetch_add(1, Ordering::SeqCst);
         self.list(None)
@@ -3002,7 +3013,7 @@ impl ExtensionService {
         let id = canonical_id(requested)
             .ok_or_else(|| format!("UnknownExtension: \"{requested}\" is not an extension id."))?;
         let (mut inner, paths) = self.lock()?;
-        let (listed, _) = self.reconcile(&mut inner, paths)?;
+        let (listed, _) = self.reconciled(&mut inner, paths)?;
         drop(inner);
         let chosen = listed
             .into_iter()
@@ -3096,7 +3107,19 @@ impl ExtensionService {
             ));
         }
         let (mut inner, paths) = self.lock()?;
-        let (listed, _) = self.reconcile(&mut inner, paths)?;
+        let (listed, _) = self.reconciled(&mut inner, paths)?;
+        // The one place a cached answer is not trusted on its own (EXT-3.2). Everywhere else it
+        // is a listing; here it decides which bytes are about to run, so the copy this call is
+        // about is checked again -- one tree, not every tree, and the fingerprint memo makes it
+        // nothing at all when the files have not been touched. If it no longer matches, the
+        // cache is dropped and the whole thing is worked out properly, which is what produces
+        // the fallback to the previous version and the record of it.
+        let listed = if self.files_bound(&listed, &id, paths, &inner) {
+            listed
+        } else {
+            inner.reconciled = None;
+            self.reconcile(&mut inner, paths)?.0
+        };
         let disabled = inner
             .inventory
             .as_ref()
@@ -3198,7 +3221,85 @@ impl ExtensionService {
     /// The disk and the inventory, made to agree; what to list. Root folders the inventory
     /// does not know are adopted; other copies of a recorded id are shadowed; an unusable
     /// active copy falls back to the previous one, or the install is reported broken.
+    /// `reconcile`, or what it said last time if nothing has been written since (EXT-3.2).
+    ///
+    /// For the paths that only read. What this gives up is stated plainly: a copy whose files
+    /// are tampered with between two reads is caught at the next write rather than on every
+    /// read. That is the trade, and it is a small one -- `authorize` checks the loaded copy's
+    /// identity on every single request the extension makes, which is where it matters.
+    fn reconciled(&self, inner: &mut Inner, paths: &Paths) -> Result<(Vec<Listed>, usize), String> {
+        if let (Some(generation), Some((at, cached))) =
+            (inner.generation, inner.reconciled.as_ref())
+        {
+            if *at == generation {
+                return Ok(cached.clone());
+            }
+        }
+        let fresh = self.reconcile(inner, paths)?;
+        // `reconcile` writes in its fallback paths, so the generation to key on is the one
+        // after it, not before; a generation that is not known yet is not cached under.
+        if let Some(generation) = inner.generation {
+            inner.reconciled = Some((generation, fresh.clone()));
+        }
+        Ok(fresh)
+    }
+
+    /// Whether the copy `listed` holds for `id` still has the files its record was made for.
+    ///
+    /// True when there is nothing to check -- no entry, no copy, no recorded digest -- because
+    /// the question is whether a cached answer has gone stale, and an answer that never rested
+    /// on a digest cannot have. A read that fails for a passing reason also answers true: the
+    /// cache is no more wrong than it was a moment ago, and working the whole thing out again
+    /// would only reach the same unreadable file.
+    ///
+    /// The inventory comes from the guard the caller is holding. Taking the lock again here
+    /// would wait on the caller for ever.
+    fn files_bound(&self, listed: &[Listed], id: &str, paths: &Paths, inner: &Inner) -> bool {
+        let Some(entry) = listed
+            .iter()
+            .find(|one| one.id.as_deref() == Some(id) && one.error.is_none())
+        else {
+            return true;
+        };
+        let Some(folder) = entry.copy.as_ref().and_then(|copy| copy.stored.as_ref()) else {
+            return true;
+        };
+        let Some(expected) = inner
+            .inventory
+            .as_ref()
+            .and_then(|inv| inv.extensions.get(id))
+            .and_then(|record| record.active.files_sha256.clone())
+        else {
+            return true;
+        };
+        match self.files_digest(&join(&paths.root, folder)) {
+            Ok(actual) => actual.eq_ignore_ascii_case(&expected),
+            Err(error) => error.is_transient(),
+        }
+    }
+
+    /// Takes a different inventory as the cached one, with what is known about its generation.
+    ///
+    /// The only way `Inner`'s inventory is replaced, so that what `reconcile` worked out about
+    /// the one before it cannot outlive it (EXT-3.2). `restore_set_aside` and `start_over` put a
+    /// different inventory in place without the on-disk counter moving under them, so a cache
+    /// keyed on the generation alone would have been served for the wrong inventory -- and the
+    /// next person to add such a path would have had to notice. Here there is nothing to notice.
+    fn hold(inner: &mut Inner, inventory: Inventory, generation: Option<u64>) {
+        inner.inventory = Some(inventory);
+        inner.generation = generation;
+        // Belt and braces, and said so rather than implied: no test can show this line matters,
+        // because `reconciled` serves nothing when the generation is unknown and every path
+        // that moves the inventory either moves the generation with it or leaves it unknown. It
+        // stays because the cheap way to get this wrong is a future path that puts a new
+        // inventory in place under a generation it has seen before.
+        inner.reconciled = None;
+    }
+
     fn reconcile(&self, inner: &mut Inner, paths: &Paths) -> Result<(Vec<Listed>, usize), String> {
+        #[cfg(test)]
+        self.reconciles
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let root = &paths.root;
         // The trust key (EXT-19): each copy's record is checked under it. None to be had: no
         // record verifies, and no extension code runs.
