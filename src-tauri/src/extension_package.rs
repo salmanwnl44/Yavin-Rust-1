@@ -321,16 +321,81 @@ const TREE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Every plain file under `folder`, by its `/`-separated path, sorted -- or why the folder is
 /// not a plain tree of files (a link, a reparse point, too much).
-fn tree_files(folder: &Path) -> Result<Vec<(String, std::path::PathBuf, fs::Metadata)>, String> {
+/// Why a copy's files did not yield a digest (EXT-3.1).
+///
+/// The difference decides what Yavin is allowed to conclude. "Its files changed" is a report
+/// that the copy is not the package that was verified, and acting on it rewrites the inventory.
+/// "It could not be read just now" says nothing at all about whether the copy changed -- another
+/// process has a file open, a volume is busy, a read was interrupted -- and treating that as a
+/// change meant an antivirus scanner holding one file for a moment could silently downgrade an
+/// extension to its previous version and leave the newer copy to be swept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TreeError {
+    /// Nothing is known: whatever stopped the read may be gone a moment later.
+    Transient(String),
+    /// What is on disk is not what should be there: something is missing, or is a link, or the
+    /// copy's own shape is wrong.
+    Unreadable(String),
+}
+
+impl TreeError {
+    pub fn is_transient(&self) -> bool {
+        matches!(self, TreeError::Transient(_))
+    }
+
+    /// Whichever it is, what to say about it.
+    pub fn why(&self) -> &str {
+        match self {
+            TreeError::Transient(why) | TreeError::Unreadable(why) => why,
+        }
+    }
+
+    /// An I/O error while reading a copy, sorted into the two.
+    fn of(error: &std::io::Error, what: String) -> TreeError {
+        use std::io::ErrorKind;
+        // `PermissionDenied` covers the access denial an antivirus scanner or a backup agent
+        // causes; 32 and 33 are Windows' sharing and lock violations, which have no `ErrorKind`
+        // of their own and are the ordinary way a file being written elsewhere reads here.
+        let passing = matches!(
+            error.kind(),
+            ErrorKind::PermissionDenied
+                | ErrorKind::Interrupted
+                | ErrorKind::TimedOut
+                | ErrorKind::WouldBlock
+        ) || matches!(error.raw_os_error(), Some(32) | Some(33));
+        if passing {
+            TreeError::Transient(what)
+        } else {
+            TreeError::Unreadable(what)
+        }
+    }
+}
+
+impl std::fmt::Display for TreeError {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(self.why())
+    }
+}
+
+/// So that every caller that only wants a sentence keeps working unchanged, `?` included.
+impl From<TreeError> for String {
+    fn from(error: TreeError) -> String {
+        error.why().to_string()
+    }
+}
+
+fn tree_files(folder: &Path) -> Result<Vec<(String, std::path::PathBuf, fs::Metadata)>, TreeError> {
     let mut found = Vec::new();
     let mut pending = vec![(String::new(), folder.to_path_buf())];
     let mut total = 0u64;
     while let Some((prefix, dir)) = pending.pop() {
-        let entries = fs::read_dir(&dir).map_err(|e| format!("its files cannot be read ({e})"))?;
+        let entries = fs::read_dir(&dir)
+            .map_err(|e| TreeError::of(&e, format!("its files cannot be read ({e})")))?;
         for entry in entries {
-            let entry = entry.map_err(|e| format!("its files cannot be read ({e})"))?;
+            let entry =
+                entry.map_err(|e| TreeError::of(&e, format!("its files cannot be read ({e})")))?;
             let meta = fs::symlink_metadata(entry.path())
-                .map_err(|e| format!("its files cannot be read ({e})"))?;
+                .map_err(|e| TreeError::of(&e, format!("its files cannot be read ({e})")))?;
             let name = entry.file_name().to_string_lossy().into_owned();
             let path = if prefix.is_empty() {
                 name
@@ -345,7 +410,7 @@ fn tree_files(folder: &Path) -> Result<Vec<(String, std::path::PathBuf, fs::Meta
             #[cfg(not(windows))]
             let reparse = false;
             if meta.file_type().is_symlink() || reparse {
-                return Err(format!("it holds a link ({path})"));
+                return Err(TreeError::Unreadable(format!("it holds a link ({path})")));
             }
             if meta.is_dir() {
                 pending.push((path, entry.path()));
@@ -353,10 +418,14 @@ fn tree_files(folder: &Path) -> Result<Vec<(String, std::path::PathBuf, fs::Meta
                 total += meta.len();
                 found.push((path, entry.path(), meta));
                 if found.len() > TREE_FILES || total > TREE_BYTES {
-                    return Err("it holds more than an installed copy can".into());
+                    return Err(TreeError::Unreadable(
+                        "it holds more than an installed copy can".into(),
+                    ));
                 }
             } else {
-                return Err(format!("it holds something that is not a file ({path})"));
+                return Err(TreeError::Unreadable(format!(
+                    "it holds something that is not a file ({path})"
+                )));
             }
         }
     }
@@ -367,21 +436,39 @@ fn tree_files(folder: &Path) -> Result<Vec<(String, std::path::PathBuf, fs::Meta
 /// A digest of an installed copy's files (EXT-15): every file's path, size and SHA-256, in path
 /// order. The package's signature and checksum authenticate the archive; this is what binds the
 /// files unpacked from it -- recorded when the copy is put in place, checked whenever it is used.
-pub fn tree_digest(folder: &Path) -> Result<String, String> {
+pub fn tree_digest(folder: &Path) -> Result<String, TreeError> {
     let mut hasher = Sha256::new();
     for (path, file, meta) in tree_files(folder)? {
         hasher.update(path.as_bytes());
         hasher.update([0]);
         hasher.update(meta.len().to_le_bytes());
-        hasher.update(sha256_file(&file)?.as_bytes());
+        hasher.update(sha256_of(&file)?.as_bytes());
         hasher.update(b"\n");
+    }
+    Ok(hex(&hasher.finalize()))
+}
+
+/// `sha256_file`, saying which kind of failure it was (EXT-3.1).
+fn sha256_of(path: &Path) -> Result<String, TreeError> {
+    let mut file = fs::File::open(path)
+        .map_err(|e| TreeError::of(&e, format!("its files cannot be read ({e})")))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let count = file
+            .read(&mut buffer)
+            .map_err(|e| TreeError::of(&e, format!("its files cannot be read ({e})")))?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
     }
     Ok(hex(&hasher.finalize()))
 }
 
 /// How many bytes of files `folder` holds, all the way down. For deciding whether hashing it is
 /// worth it before the hashing starts.
-pub fn tree_size(folder: &Path) -> Result<u64, String> {
+pub fn tree_size(folder: &Path) -> Result<u64, TreeError> {
     Ok(tree_files(folder)?
         .iter()
         .map(|(_, _, meta)| meta.len())
@@ -390,7 +477,7 @@ pub fn tree_size(folder: &Path) -> Result<u64, String> {
 
 /// What changes when any file under `folder` changes, cheaply: paths, sizes and modification
 /// times (not contents) -- to know when `tree_digest` must be computed again.
-pub fn tree_fingerprint(folder: &Path) -> Result<String, String> {
+pub fn tree_fingerprint(folder: &Path) -> Result<String, TreeError> {
     let mut hasher = Sha256::new();
     for (path, file, meta) in tree_files(folder)? {
         let time = |t: std::io::Result<std::time::SystemTime>| {

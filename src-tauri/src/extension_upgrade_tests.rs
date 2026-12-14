@@ -483,6 +483,138 @@ fn ext21_damaged_inventories_and_their_backups() {
 /// applied -- and restoring it brings back grants, profiles, settings and records, verified as
 /// always; the inventory it replaces is kept; secrets were never touched. Keeping the current
 /// one instead is offered too. Nothing but such a file can be restored.
+/// EXT-2.2: a restore can be gone back on, copies and all.
+///
+/// Restoring kept the inventory it replaced as `replaced-<ms>.bak` and then never looked at the
+/// file again: it was not offered, so a restore was final. Worse, `recover`'s sweep removed the
+/// copies that inventory named, so even restoring the file by hand would have brought back an
+/// inventory pointing at folders that were no longer there.
+#[test]
+fn ext22_the_inventory_a_restore_replaced_is_offered_back_with_its_copies() {
+    let fx = fixture("ext22-back");
+    let backend = rich(&fx);
+    older_yavin_set_aside(&fx, "v3", true);
+
+    // Installed after the set-aside inventory was written, so that inventory does not name it:
+    // restoring loses it, and going back has to bring it with them.
+    let service = restart(&fx, &backend);
+    install(&fx, &service, "acme.later", "1.0.0");
+    let later = store_folders(&fx)
+        .into_iter()
+        .find(|folder| folder.starts_with("acme.later/"))
+        .expect("its copy is on disk");
+    let before = fs::read_to_string(fx.root.join(INVENTORY)).unwrap();
+
+    let offered = service.list(None).unwrap().set_aside.expect("offered");
+    let listing = service.restore_set_aside(&offered.file).unwrap();
+    assert!(
+        !listing
+            .extensions
+            .iter()
+            .any(|e| e.id.as_deref() == Some("acme.later")),
+        "the restored inventory does not know it"
+    );
+    let back = listing.set_aside.expect("the way back is offered").file;
+    assert!(back.contains("replaced-"), "{back}");
+    assert_eq!(
+        fs::read_to_string(fx.root.join(&back)).unwrap(),
+        before,
+        "and it is the inventory that was in use, byte for byte"
+    );
+    assert!(
+        store_folders(&fx).contains(&later),
+        "its copy is spared, because an inventory still offered names it"
+    );
+
+    // Back again: the inventory that was in use is in use again, and the extension only it
+    // named runs. `acme.hello` does not, and that is the restore being faithful rather than
+    // generous -- the inventory gone back to is the rebuilt one, in which it was never checked,
+    // so bringing it back running would be bringing back something that was not there.
+    let listing = service.restore_set_aside(&back).unwrap();
+    assert!(
+        listing
+            .extensions
+            .iter()
+            .any(|e| e.id.as_deref() == Some("acme.later")),
+        "it is installed again"
+    );
+    service.host_copy("acme.later").unwrap();
+    assert!(
+        service.host_copy("acme.hello").is_err(),
+        "and what was unchecked in that inventory is unchecked again"
+    );
+
+    // And the note says where it came from without claiming an older Yavin left it. That
+    // sentence was true of every restorable backup until this flow and is wrong for the ones
+    // this Yavin keeps itself; the first restore above, from an older Yavin's file, still says
+    // so, which is why this is asserted after the second restore rather than the first.
+    assert!(
+        recovered(
+            &fx,
+            "which this Yavin kept when the inventory was last restored"
+        ),
+        "the note says whose backup it was"
+    );
+}
+
+/// EXT-2.2: what a restore kept stops being kept, and the copies only it named go with it.
+///
+/// Sparing every copy that any restorable backup names is what makes a restore reversible, and
+/// without an age limit it is a store that keeps every version of every extension ever
+/// installed. So the bound is tested, not assumed.
+#[test]
+fn ext22_a_restore_older_than_it_is_offered_for_is_swept_with_its_copies() {
+    let fx = fixture("ext22-swept");
+    let backend = rich(&fx);
+    older_yavin_set_aside(&fx, "v3", true);
+
+    let service = restart(&fx, &backend);
+    install(&fx, &service, "acme.later", "1.0.0");
+    let later = store_folders(&fx)
+        .into_iter()
+        .find(|folder| folder.starts_with("acme.later/"))
+        .expect("its copy is on disk");
+    let offered = service.list(None).unwrap().set_aside.expect("offered");
+    let back = service
+        .restore_set_aside(&offered.file)
+        .unwrap()
+        .set_aside
+        .expect("the way back")
+        .file;
+
+    // A fresh one is kept, copies and all.
+    drop(service);
+    let service = restart(&fx, &backend);
+    assert_eq!(
+        service.list(None).unwrap().set_aside.map(|s| s.file),
+        Some(back.clone()),
+        "a fresh one is still offered"
+    );
+    assert!(
+        store_folders(&fx).contains(&later),
+        "and its copy is still there"
+    );
+
+    // Older than it is offered for: it goes, and so does the copy only it named. The name
+    // carries the time, so an old one is made by renaming rather than by waiting a month.
+    let old = format!("{INVENTORY}.replaced-1000000000000.bak");
+    fs::rename(fx.root.join(&back), fx.root.join(&old)).unwrap();
+    drop(service);
+    let service = restart(&fx, &backend);
+
+    assert!(
+        service.list(None).unwrap().set_aside.is_none(),
+        "nothing is offered any more"
+    );
+    assert!(!fx.root.join(&old).exists(), "the file is gone");
+    assert!(
+        !store_folders(&fx).contains(&later),
+        "and the copy only it named went with it"
+    );
+    // What the inventory in use names is untouched by any of that.
+    service.host_copy("acme.hello").unwrap();
+}
+
 /// EXT-2.1: a restore that cannot be made durable removes nothing.
 ///
 /// `recover` sweeps copies the inventory does not name, and it used to run *before* the restored
@@ -589,7 +721,6 @@ fn ext21_what_an_older_yavin_set_aside_is_offered_and_restored() {
         }
 
         let listing = service.restore_set_aside(&offered.file).unwrap();
-        assert!(listing.set_aside.is_none(), "{label}: not offered again");
         assert_eq!(
             held(&inventory(&fx)),
             held(&good),
@@ -599,6 +730,18 @@ fn ext21_what_an_older_yavin_set_aside_is_offered_and_restored() {
         assert_eq!(
             fs::read_to_string(fx.root.join(&replaced[0])).unwrap(),
             rebuilt
+        );
+        // What is offered now is the way back: the inventory this restore replaced, not the one
+        // it restored from (EXT-2.2). Until that was restorable, a restore was final.
+        assert_eq!(
+            listing.set_aside.as_ref().map(|s| s.file.as_str()),
+            Some(replaced[0].as_str()),
+            "{label}: the one it replaced is the way back"
+        );
+        let refused = service.restore_set_aside(&offered.file).unwrap_err();
+        assert!(
+            refused.starts_with("SetAsideUnavailable"),
+            "{label}: and the one just restored is not offered again: {refused}"
         );
         assert!(fx
             .root
@@ -613,9 +756,15 @@ fn ext21_what_an_older_yavin_set_aside_is_offered_and_restored() {
         );
         drop(service);
         let service = restart(&fx, &backend);
-        assert!(
-            service.list(None).unwrap().set_aside.is_none(),
-            "{label}: after a restart"
+        assert_eq!(
+            service
+                .list(None)
+                .unwrap()
+                .set_aside
+                .as_ref()
+                .map(|s| s.file.as_str()),
+            Some(replaced[0].as_str()),
+            "{label}: and still the way back after a restart"
         );
         service.host_copy("acme.hello").unwrap();
     }

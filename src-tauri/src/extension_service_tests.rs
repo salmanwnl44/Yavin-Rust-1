@@ -5062,3 +5062,242 @@ fn a_window_that_has_not_read_the_inventory_is_told_nothing() {
     assert_eq!(listed(&fresh), vec!["acme.hello".to_string()]);
     assert!(!fresh.written_elsewhere(), "and it is current now");
 }
+
+// --- EXT-3.1: a read error is not a downgrade -------------------------------------------------
+
+/// A file of the copy in use, held so that nothing else can read it -- which is what a scanner,
+/// a backup agent or another Yavin writing the same file looks like from here.
+#[cfg(windows)]
+fn held_so_nothing_can_read_it(path: &std::path::Path) -> fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(path)
+        .expect("the file is there to hold")
+}
+
+#[cfg(windows)]
+fn active_folder(fx: &Fixture, id: &str) -> std::path::PathBuf {
+    join(&fx.root, &inventory(fx).extensions[id].active.folder)
+}
+
+/// EXT-3.1: a copy that cannot be read for a passing reason is tried again, and the version in
+/// use is still the version in use.
+///
+/// Reading a copy's files to check them against what was installed used to have two outcomes:
+/// the digest, or "its files changed". A sharing violation -- a scanner holding one file for a
+/// moment, which on Windows is ordinary -- came back as the second, so Yavin downgraded the
+/// extension to its previous version, wrote that in the inventory, and left the newer copy for
+/// the sweep to delete. Nothing about the copy had changed.
+#[cfg(windows)]
+#[test]
+fn a_copy_that_cannot_be_read_for_a_moment_is_tried_again() {
+    let fx = fixture("ext31-retry");
+    let service = fx.service();
+    install(&fx, &service, "acme.hello", "1.0.0");
+    install(&fx, &service, "acme.hello", "2.0.0");
+    let folder = active_folder(&fx, "acme.hello");
+    assert!(
+        inventory(&fx).extensions["acme.hello"]
+            .active
+            .files_sha256
+            .is_some(),
+        "the digest is what the read is for"
+    );
+
+    // Held for long enough to fail the first read and let a later one through.
+    let held = held_so_nothing_can_read_it(&folder.join("extension.js"));
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        drop(held);
+    });
+
+    let listing = service.list(None).unwrap();
+    let entry = listing
+        .extensions
+        .iter()
+        .find(|e| e.id.as_deref() == Some("acme.hello"))
+        .expect("listed");
+    assert_eq!(entry.error, None, "{:?}", entry.error);
+    assert_eq!(
+        inventory(&fx).extensions["acme.hello"].active.version,
+        "2.0.0",
+        "still the version that was installed"
+    );
+    assert!(
+        inventory(&fx).extensions["acme.hello"].replaced.is_none(),
+        "and nothing was recorded as replaced"
+    );
+    service.host_copy("acme.hello").unwrap();
+}
+
+/// EXT-3.1: a copy that cannot be read at all leaves the record alone and says so.
+///
+/// The second half of the same rule: when the retries do not help either, Yavin still knows
+/// nothing about whether the copy changed -- so it writes nothing, keeps the copy, and tells the
+/// window it could not be read rather than that it was tampered with.
+#[cfg(windows)]
+#[test]
+fn a_copy_that_cannot_be_read_at_all_is_said_to_be_unavailable_and_nothing_is_written() {
+    let fx = fixture("ext31-unavailable");
+    let service = fx.service();
+    install(&fx, &service, "acme.hello", "1.0.0");
+    install(&fx, &service, "acme.hello", "2.0.0");
+    let folder = active_folder(&fx, "acme.hello");
+    let before = fs::read_to_string(fx.root.join(INVENTORY)).unwrap();
+
+    let held = held_so_nothing_can_read_it(&folder.join("extension.js"));
+
+    let listing = service.list(None).unwrap();
+    let entry = listing
+        .extensions
+        .iter()
+        .find(|e| e.id.as_deref() == Some("acme.hello"))
+        .expect("listed");
+    let said = entry.error.clone().unwrap_or_default();
+    assert!(
+        said.contains("could not be read just now"),
+        "it says what happened: {said}"
+    );
+    assert!(
+        !said.contains("files changed"),
+        "and does not call it a change: {said}"
+    );
+    assert_eq!(
+        fs::read_to_string(fx.root.join(INVENTORY)).unwrap(),
+        before,
+        "the inventory on disk is untouched"
+    );
+    assert_eq!(
+        inventory(&fx).extensions["acme.hello"].active.version,
+        "2.0.0",
+        "the record still names the copy that was installed"
+    );
+    assert!(
+        folder.join("extension.js").exists(),
+        "and its copy is there"
+    );
+
+    // Released: the next look is ordinary, with nothing to undo.
+    drop(held);
+    let listing = service.list(None).unwrap();
+    let entry = listing
+        .extensions
+        .iter()
+        .find(|e| e.id.as_deref() == Some("acme.hello"))
+        .expect("listed");
+    assert_eq!(entry.error, None, "{:?}", entry.error);
+    service.host_copy("acme.hello").unwrap();
+}
+
+// --- EXT-3.2: reconcile at the moments that change something ----------------------------------
+
+fn walks(service: &ExtensionService) -> u64 {
+    service
+        .reconciles
+        .load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// EXT-3.2: reading does not walk every copy's files again for every read.
+///
+/// `reconcile` reads and hashes the files of every installed copy, and every read path called it
+/// afresh. Starting a workspace's extensions is one `host_copy` per extension, so twenty
+/// extensions meant twenty walks of twenty trees -- and `resource_of` and `declared_settings`
+/// did the same again, several times over, while nothing had changed.
+#[test]
+fn reading_many_times_does_not_walk_the_copies_many_times() {
+    let fx = fixture("ext32-walks");
+    let service = fx.service();
+    for id in ["acme.hello", "acme.other", "acme.third"] {
+        install(&fx, &service, id, "1.0.0");
+    }
+    // Installing writes, so the count so far is about the installs and not about reading.
+    let before = walks(&service);
+
+    for _ in 0..3 {
+        for id in ["acme.hello", "acme.other", "acme.third"] {
+            service.host_copy(id).unwrap();
+        }
+    }
+    assert_eq!(
+        walks(&service) - before,
+        1,
+        "nine reads of three copies: worked out once"
+    );
+}
+
+/// EXT-3.2: a change is noticed, whatever read comes next.
+///
+/// The cache is keyed on the inventory's generation, which every write moves, and it is dropped
+/// wherever the cached inventory is replaced -- one function does both, so there is no dirty flag
+/// to forget to set and no new path that can quietly go stale. A write from another window
+/// arrives the same way: `lock` brings its inventory and its generation in together.
+#[test]
+fn a_write_makes_the_next_read_work_it_out_again() {
+    let fx = fixture("ext32-stale");
+    let service = fx.service();
+    install(&fx, &service, "acme.hello", "1.0.0");
+    service.host_copy("acme.hello").unwrap();
+    let after_first = walks(&service);
+    service.host_copy("acme.hello").unwrap();
+    assert_eq!(
+        walks(&service),
+        after_first,
+        "nothing changed, nothing redone"
+    );
+
+    // A write of any kind, through any public method.
+    service.set_enabled("acme.hello", false).unwrap();
+    assert!(
+        service.host_copy("acme.hello").is_err(),
+        "disabled, which the next read must see"
+    );
+    service.set_enabled("acme.hello", true).unwrap();
+    service.host_copy("acme.hello").unwrap();
+    assert!(
+        walks(&service) > after_first,
+        "and the copies were looked at again"
+    );
+}
+
+/// EXT-3.2: the copy about to run is checked even when the listing came from the cache.
+///
+/// The one thing a cached answer may not decide. `list` reads afresh because it reports what is
+/// installed to the person; `host_copy` reads the cache and then checks the single copy it is
+/// about to hand over, which is one tree rather than every tree -- and nothing at all when the
+/// files have not been touched, because the digest is memoised against a fingerprint of them.
+#[test]
+fn the_copy_about_to_run_is_checked_even_from_a_cached_listing() {
+    let fx = fixture("ext32-bound");
+    let service = fx.service();
+    install(&fx, &service, "acme.hello", "1.0.0");
+    install(&fx, &service, "acme.hello", "2.0.0");
+    assert!(service
+        .host_copy("acme.hello")
+        .unwrap()
+        .folder
+        .contains("2.0.0"));
+
+    // Tampered with behind Yavin's back, with nothing written and nothing to say so.
+    let active = inventory(&fx).extensions["acme.hello"]
+        .active
+        .folder
+        .clone();
+    fs::write(
+        fx.root.join(&active).join("extension.js"),
+        "module.exports = 'changed';",
+    )
+    .unwrap();
+
+    let copy = service.host_copy("acme.hello").unwrap();
+    assert!(
+        copy.folder.contains("1.0.0"),
+        "the previous copy is used instead: {}",
+        copy.folder
+    );
+    assert!(
+        inventory(&fx).extensions["acme.hello"].replaced.is_some(),
+        "and it is recorded, not merely refused for this call"
+    );
+}

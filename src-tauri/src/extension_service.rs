@@ -77,6 +77,19 @@ use tauri::{AppHandle, Manager, State};
 
 pub const INVENTORY: &str = "inventory.json";
 pub const STORE: &str = ".store";
+
+/// How many times a passing read failure is tried again inside one reconcile, and how long it
+/// waits between tries (EXT-3.1). Short on purpose: the inventory lock is held while it waits.
+const DIGEST_RETRIES: u32 = 2;
+const DIGEST_RETRY_WAIT: std::time::Duration = std::time::Duration::from_millis(40);
+
+/// Why a copy cannot be used right now (EXT-3.1).
+enum Unusable {
+    /// It is not the copy that was recorded, and the inventory should say so.
+    Changed(String),
+    /// It could not be read at this moment, and nothing about the record is to be concluded.
+    Unavailable(String),
+}
 pub const STAGING: &str = ".staging";
 
 /// The file an operation's owner holds open, inside its staging folder, for as long as the
@@ -640,6 +653,15 @@ struct Inner {
     /// (EXT-1.2). Another window's recovery asks the OS for these, and leaves alone what it
     /// cannot have. Dropping a handle here is what makes an operation reclaimable.
     owned: HashMap<String, File>,
+    /// What `reconcile` last produced, and the inventory generation it was computed from
+    /// (EXT-3.2). Every read used to walk every copy's files again -- so opening a workspace
+    /// with twenty extensions hashed twenty trees for each of `host_copy`, `resource_of`,
+    /// `list` and `declared_settings`, several times over during start-up.
+    ///
+    /// Keyed on the generation rather than on a dirty flag, so it is as correct when another
+    /// window writes the inventory as when this one does: `lock` replaces the cached inventory
+    /// and its generation together, and a key that no longer matches is simply not used.
+    reconciled: Option<(u64, (Vec<Listed>, usize))>,
 }
 
 /// Whether some window still holds `op`: its lock file is there, and cannot be taken.
@@ -694,6 +716,10 @@ pub struct ExtensionService {
     /// Test only: the step at which to stop as if Yavin crashed there.
     #[cfg(test)]
     pub crash_at: Mutex<Option<&'static str>>,
+    /// Test only: how many times `reconcile` has walked the copies (EXT-3.2), so a test can
+    /// show that reading twice does not read the files twice.
+    #[cfg(test)]
+    pub reconciles: std::sync::atomic::AtomicU64,
     /// Test only: instead of `ABANDONED_AFTER`.
     #[cfg(test)]
     pub abandoned_after: Mutex<Option<Duration>>,
@@ -1067,8 +1093,8 @@ impl ExtensionService {
             if restored || inventory != before {
                 self.save_sealed(paths, &mut inventory)?;
             }
-            inner.inventory = Some(inventory);
-            inner.generation = inventory_lock(paths).generation();
+            let generation = inventory_lock(paths).generation();
+            Self::hold(&mut inner, inventory, generation);
         } else if let Some(generation) = inventory_lock(paths).generation() {
             // Another window has written since this one last looked (EXT-1.1): the cached copy
             // is replaced before it is handed out, so a window that has been open all along
@@ -1083,8 +1109,7 @@ impl ExtensionService {
                 // still a whole inventory that was true, and is better than refusing to list
                 // anything. Every write re-reads under the lock regardless.
                 if let Ok(inventory) = self.on_disk(paths) {
-                    inner.inventory = Some(inventory);
-                    inner.generation = Some(generation);
+                    Self::hold(&mut inner, inventory, Some(generation));
                 }
             }
         }
@@ -1233,8 +1258,9 @@ impl ExtensionService {
                         &mut inventory,
                         None,
                         format!(
-                            "The extension inventory {what}, and so was its last good copy; it was restored from {}, which an older Yavin had set aside{}.",
+                            "The extension inventory {what}, and so was its last good copy; it was restored from {}, {}{}.",
                             found.file,
+                            whose(&found.file),
                             when(found.at)
                         ),
                     );
@@ -1441,9 +1467,32 @@ impl ExtensionService {
                 };
             }
         }
+        // What a restore kept, once it is older than it is offered for, goes -- and the copies
+        // only it named go with it, because the sweep below no longer sees them referenced
+        // (EXT-2.2). Done before `referenced` is built, so both happen in one pass.
+        let now = ide_workspace::durable::now_millis();
+        if let Ok(entries) = fs::read_dir(root) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !is_replaced(&name) {
+                    continue;
+                }
+                // A clock that has gone backwards leaves the file alone rather than removing
+                // something a person may still want: the next sweep settles it.
+                if set_aside_at(&name).is_some_and(|at| {
+                    now.saturating_sub(u128::from(at)) > u128::from(RESTORABLE_FOR_MS)
+                }) {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
         // Store copies nothing references. The operations left in the inventory at this point
         // are the ones a live owner holds, and the copy such an operation may still roll back
         // to is referenced by it -- so it is not unreferenced, whatever the extensions say.
+        //
+        // And every copy an inventory still offered for restoring names: a restore that cannot
+        // be gone back on is not a restore, and going back to an inventory whose copies were
+        // swept would leave it naming folders that are no longer there.
         let referenced: HashSet<String> = inventory
             .extensions
             .values()
@@ -1453,6 +1502,13 @@ impl ExtensionService {
                     .operations
                     .values()
                     .flat_map(|operation| folders_of(operation.before.as_ref())),
+            )
+            .chain(
+                set_aside(root)
+                    .iter()
+                    .flat_map(|(_, kept)| kept.extensions.values())
+                    .flat_map(|record| folders_of(Some(record)))
+                    .collect::<Vec<_>>(),
             )
             .collect();
         if let Ok(ids) = fs::read_dir(root.join(STORE)) {
@@ -1553,8 +1609,7 @@ impl ExtensionService {
             Ok((result, next, generation))
         });
         let (result, next, generation) = held.map_err(busy_or_failed)?;
-        inner.inventory = Some(next);
-        inner.generation = Some(generation);
+        Self::hold(inner, next, Some(generation));
         Ok(result)
     }
 
@@ -2375,7 +2430,7 @@ impl ExtensionService {
     ) -> Result<BTreeMap<String, profiles::SettingKind>, String> {
         let id = canonical_id(requested)
             .ok_or_else(|| format!("InvalidRequest: \"{requested}\" is not an extension id."))?;
-        let (listed, _) = self.reconcile(inner, paths)?;
+        let (listed, _) = self.reconciled(inner, paths)?;
         let manifest = listed
             .iter()
             .find(|one| one.id.as_deref() == Some(id.as_str()) && one.error.is_none())
@@ -2396,7 +2451,7 @@ impl ExtensionService {
 
     /// The files digest of the copy in `folder` (`tree_digest`), computed again only when a
     /// file of it changed (`tree_fingerprint`).
-    fn files_digest(&self, folder: &Path) -> Result<String, String> {
+    fn files_digest(&self, folder: &Path) -> Result<String, crate::extension_package::TreeError> {
         let fingerprint = crate::extension_package::tree_fingerprint(folder)?;
         if let Some((seen, digest)) = self
             .digests
@@ -2846,7 +2901,7 @@ impl ExtensionService {
             let (found, mut inventory) = set_aside(&paths.root)
                 .into_iter()
                 .find(|(found, _)| found.file == file)
-                .ok_or_else(|| format!("SetAsideUnavailable: {file} is not an inventory set aside by an older Yavin that this Yavin can read; nothing was changed."))?;
+                .ok_or_else(|| format!("SetAsideUnavailable: {file} is not an inventory this Yavin has set aside and can read; nothing was changed."))?;
             let replaced = paths.root.join(format!(
                 "{INVENTORY}.replaced-{}.bak",
                 ide_workspace::durable::now_millis()
@@ -2862,8 +2917,9 @@ impl ExtensionService {
                 &mut inventory,
                 None,
                 format!(
-                    "The extension inventory was restored from {}, which an older Yavin had set aside{}; the one it replaced was kept as {}.",
+                    "The extension inventory was restored from {}, {}{}; the one it replaced was kept as {}.",
                     found.file,
+                    whose(&found.file),
                     when(found.at),
                     display(&replaced)
                 ),
@@ -2883,7 +2939,7 @@ impl ExtensionService {
                 // idempotent, so a crash between the two saves is settled at the next start.
                 self.save_sealed(paths, &mut inventory)?;
             }
-            inner.inventory = Some(inventory);
+            Self::hold(&mut inner, inventory, None);
             mark_set_aside(&paths.root, &found.file, "restored");
         }
         self.grants_revision.fetch_add(1, Ordering::SeqCst);
@@ -2945,7 +3001,7 @@ impl ExtensionService {
             )?;
             self.recover(paths, &mut inventory);
             self.save_sealed(paths, &mut inventory)?;
-            inner.inventory = Some(inventory);
+            Self::hold(&mut inner, inventory, None);
         }
         self.grants_revision.fetch_add(1, Ordering::SeqCst);
         self.list(None)
@@ -2957,7 +3013,7 @@ impl ExtensionService {
         let id = canonical_id(requested)
             .ok_or_else(|| format!("UnknownExtension: \"{requested}\" is not an extension id."))?;
         let (mut inner, paths) = self.lock()?;
-        let (listed, _) = self.reconcile(&mut inner, paths)?;
+        let (listed, _) = self.reconciled(&mut inner, paths)?;
         drop(inner);
         let chosen = listed
             .into_iter()
@@ -3051,7 +3107,19 @@ impl ExtensionService {
             ));
         }
         let (mut inner, paths) = self.lock()?;
-        let (listed, _) = self.reconcile(&mut inner, paths)?;
+        let (listed, _) = self.reconciled(&mut inner, paths)?;
+        // The one place a cached answer is not trusted on its own (EXT-3.2). Everywhere else it
+        // is a listing; here it decides which bytes are about to run, so the copy this call is
+        // about is checked again -- one tree, not every tree, and the fingerprint memo makes it
+        // nothing at all when the files have not been touched. If it no longer matches, the
+        // cache is dropped and the whole thing is worked out properly, which is what produces
+        // the fallback to the previous version and the record of it.
+        let listed = if self.files_bound(&listed, &id, paths, &inner) {
+            listed
+        } else {
+            inner.reconciled = None;
+            self.reconcile(&mut inner, paths)?.0
+        };
         let disabled = inner
             .inventory
             .as_ref()
@@ -3153,7 +3221,85 @@ impl ExtensionService {
     /// The disk and the inventory, made to agree; what to list. Root folders the inventory
     /// does not know are adopted; other copies of a recorded id are shadowed; an unusable
     /// active copy falls back to the previous one, or the install is reported broken.
+    /// `reconcile`, or what it said last time if nothing has been written since (EXT-3.2).
+    ///
+    /// For the paths that only read. What this gives up is stated plainly: a copy whose files
+    /// are tampered with between two reads is caught at the next write rather than on every
+    /// read. That is the trade, and it is a small one -- `authorize` checks the loaded copy's
+    /// identity on every single request the extension makes, which is where it matters.
+    fn reconciled(&self, inner: &mut Inner, paths: &Paths) -> Result<(Vec<Listed>, usize), String> {
+        if let (Some(generation), Some((at, cached))) =
+            (inner.generation, inner.reconciled.as_ref())
+        {
+            if *at == generation {
+                return Ok(cached.clone());
+            }
+        }
+        let fresh = self.reconcile(inner, paths)?;
+        // `reconcile` writes in its fallback paths, so the generation to key on is the one
+        // after it, not before; a generation that is not known yet is not cached under.
+        if let Some(generation) = inner.generation {
+            inner.reconciled = Some((generation, fresh.clone()));
+        }
+        Ok(fresh)
+    }
+
+    /// Whether the copy `listed` holds for `id` still has the files its record was made for.
+    ///
+    /// True when there is nothing to check -- no entry, no copy, no recorded digest -- because
+    /// the question is whether a cached answer has gone stale, and an answer that never rested
+    /// on a digest cannot have. A read that fails for a passing reason also answers true: the
+    /// cache is no more wrong than it was a moment ago, and working the whole thing out again
+    /// would only reach the same unreadable file.
+    ///
+    /// The inventory comes from the guard the caller is holding. Taking the lock again here
+    /// would wait on the caller for ever.
+    fn files_bound(&self, listed: &[Listed], id: &str, paths: &Paths, inner: &Inner) -> bool {
+        let Some(entry) = listed
+            .iter()
+            .find(|one| one.id.as_deref() == Some(id) && one.error.is_none())
+        else {
+            return true;
+        };
+        let Some(folder) = entry.copy.as_ref().and_then(|copy| copy.stored.as_ref()) else {
+            return true;
+        };
+        let Some(expected) = inner
+            .inventory
+            .as_ref()
+            .and_then(|inv| inv.extensions.get(id))
+            .and_then(|record| record.active.files_sha256.clone())
+        else {
+            return true;
+        };
+        match self.files_digest(&join(&paths.root, folder)) {
+            Ok(actual) => actual.eq_ignore_ascii_case(&expected),
+            Err(error) => error.is_transient(),
+        }
+    }
+
+    /// Takes a different inventory as the cached one, with what is known about its generation.
+    ///
+    /// The only way `Inner`'s inventory is replaced, so that what `reconcile` worked out about
+    /// the one before it cannot outlive it (EXT-3.2). `restore_set_aside` and `start_over` put a
+    /// different inventory in place without the on-disk counter moving under them, so a cache
+    /// keyed on the generation alone would have been served for the wrong inventory -- and the
+    /// next person to add such a path would have had to notice. Here there is nothing to notice.
+    fn hold(inner: &mut Inner, inventory: Inventory, generation: Option<u64>) {
+        inner.inventory = Some(inventory);
+        inner.generation = generation;
+        // Belt and braces, and said so rather than implied: no test can show this line matters,
+        // because `reconciled` serves nothing when the generation is unknown and every path
+        // that moves the inventory either moves the generation with it or leaves it unknown. It
+        // stays because the cheap way to get this wrong is a future path that puts a new
+        // inventory in place under a generation it has seen before.
+        inner.reconciled = None;
+    }
+
     fn reconcile(&self, inner: &mut Inner, paths: &Paths) -> Result<(Vec<Listed>, usize), String> {
+        #[cfg(test)]
+        self.reconciles
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let root = &paths.root;
         // The trust key (EXT-19): each copy's record is checked under it. None to be had: no
         // record verifies, and no extension code runs.
@@ -3266,19 +3412,41 @@ impl ExtensionService {
             .map(|inv| inv.extensions.clone().into_iter().collect())
             .unwrap_or_default();
         for (id, record) in records {
-            let usable = |copy: &Copy| {
+            // Three answers, not two (EXT-3.1). "Its files changed" rewrites the inventory and
+            // tells the person their copy is not the package that was verified; "it could not be
+            // read just now" must do neither, because it says nothing about whether the copy
+            // changed. A file held open for a moment by a scanner used to be reported as the
+            // first, which downgraded the extension and left the newer copy to be swept.
+            let usable = |copy: &Copy| -> Result<String, Unusable> {
                 if !folder_ok(&copy.folder) {
-                    return Err(
+                    return Err(Unusable::Changed(
                         "its recorded folder is not inside Yavin's extensions folder".to_string(),
-                    );
+                    ));
                 }
-                let text = read_copy(&join(root, &copy.folder), &id, Some(&copy.version))?;
+                let text = read_copy(&join(root, &copy.folder), &id, Some(&copy.version))
+                    .map_err(Unusable::Changed)?;
                 // Its files are still the ones put in place (EXT-15): else it is not the copy
                 // that was verified -- not used, not listed as signed, its grants not applied.
                 if let Some(expected) = &copy.files_sha256 {
-                    let actual = self.files_digest(&join(root, &copy.folder))?;
+                    // A read that failed for a passing reason is tried again, twice, within this
+                    // call. Longer than that belongs to the next reconcile and not to a held
+                    // lock: nothing else can make progress while this one waits.
+                    let mut attempt = 0;
+                    let actual = loop {
+                        match self.files_digest(&join(root, &copy.folder)) {
+                            Ok(digest) => break digest,
+                            Err(error) if error.is_transient() && attempt < DIGEST_RETRIES => {
+                                attempt += 1;
+                                std::thread::sleep(DIGEST_RETRY_WAIT);
+                            }
+                            Err(error) if error.is_transient() => {
+                                return Err(Unusable::Unavailable(error.why().to_string()));
+                            }
+                            Err(error) => return Err(Unusable::Changed(error.why().to_string())),
+                        }
+                    };
                     if !actual.eq_ignore_ascii_case(expected) {
-                        return Err("its files changed since it was installed (they are not the package that was verified)".to_string());
+                        return Err(Unusable::Changed("its files changed since it was installed (they are not the package that was verified)".to_string()));
                     }
                 }
                 Ok(text)
@@ -3328,7 +3496,22 @@ impl ExtensionService {
                         })?;
                     }
                 }
-                Err(why) => {
+                // Not this copy's fault and not this moment's business: the record stays
+                // exactly as it is, nothing is written, and the window is told it cannot be
+                // read right now rather than that it changed (EXT-3.1).
+                Err(Unusable::Unavailable(why)) => {
+                    self.diagnostics().record(
+                        Event::new("CopyUnavailable", "reconcile")
+                            .extension(&id)
+                            .version(&record.active.version)
+                            .detail(&why),
+                    );
+                    entry.error = Some(format!(
+                        "{id} {} could not be read just now ({why}); nothing was changed. It is tried again when the extensions are next looked at.",
+                        record.active.version
+                    ));
+                }
+                Err(Unusable::Changed(why)) => {
                     let fallback = record.previous.as_ref().and_then(|previous| {
                         usable(previous).ok().map(|text| (previous.clone(), text))
                     });
@@ -3721,8 +3904,46 @@ fn set_aside_at(name: &str) -> Option<u64> {
             .strip_prefix(&format!("{base}."))?
             .strip_suffix(".bak")?;
         let (label, at) = rest.rsplit_once('-')?;
-        let ours = label == "corrupt" || label.strip_prefix('v').is_some_and(digits);
+        // `replaced` is this Yavin's own: what a restore kept of the inventory it replaced
+        // (EXT-2.2). Offering it back is what makes a restore something you can go back on --
+        // before this, the file was written and then never looked at again, so restoring the
+        // wrong inventory was final. `migrated`, `restored` and `dismissed` stay refused: each
+        // marks a file that has already been dealt with, and offering one again would be
+        // offering the same decision twice.
+        let ours = label == "corrupt"
+            || label == "replaced"
+            || label.strip_prefix('v').is_some_and(digits);
         (ours && digits(at)).then(|| at.parse().ok()).flatten()
+    })
+}
+
+/// How long a `replaced-*.bak` is offered, and the copies only it names kept with it.
+///
+/// A bound is not optional here: sparing every copy any restorable backup names is what makes a
+/// restore reversible, and without an age the store keeps every version of every extension that
+/// was ever installed. Thirty days is long enough to notice that a restore was the wrong one.
+const RESTORABLE_FOR_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+
+/// Who set a kept inventory aside, for the sentence that says where a restore came from.
+///
+/// Calling this Yavin's own `replaced-*.bak` "set aside by an older Yavin" was wrong the moment
+/// EXT-2.2 made those restorable, and a message that says the wrong thing about where a person's
+/// extensions just came from is worse than no message.
+fn whose(file: &str) -> &'static str {
+    if is_replaced(file) {
+        "which this Yavin kept when the inventory was last restored"
+    } else {
+        "which an older Yavin had set aside"
+    }
+}
+
+/// Whether `name` is one of this Yavin's own `replaced-*.bak` files.
+fn is_replaced(name: &str) -> bool {
+    [INVENTORY, LAST_GOOD].iter().any(|base| {
+        name.strip_prefix(&format!("{base}."))
+            .and_then(|rest| rest.strip_suffix(".bak"))
+            .and_then(|rest| rest.rsplit_once('-'))
+            .is_some_and(|(label, _)| label == "replaced")
     })
 }
 
