@@ -1053,6 +1053,106 @@ test("A → B while A's activation is pending: it never completes, and leaves no
   assert.equal(t.registry.commandOwner("acme.hello.greet"), "acme.hello");
 });
 
+test("FEXT-2.1 work asked for during a restart lands in the host the restart made", async () => {
+  const t = setup();
+  t.add({}, GREETER);
+  const m = t.manager();
+  await m.executeCommand("acme.hello.greet");
+  const first = m.getSnapshot().generation;
+
+  // Asked for without waiting for the restart: these used to reach `current()` while the
+  // restart was between hosts, so each made a host of its own and the restart then ended one of
+  // them. What the snapshot followed afterwards was whichever happened to be last.
+  const restarting = m.restart();
+  const ran = m.executeCommand("acme.hello.greet", "during");
+  const shown = m.showView("acme.hello.view");
+  await Promise.all([restarting, ran.catch(() => undefined), shown.catch(() => undefined)]);
+  await settle();
+
+  const after = m.getSnapshot();
+  assert.equal(after.generation, first + 1, "one new host, not two");
+  assert.equal(await ran, "hello during", "the command ran in it");
+  assert.equal(
+    after.statuses["acme.hello"]!.state,
+    "active",
+    "and the snapshot the window reads is that host's own, with the extension running in it",
+  );
+});
+
+test("FEXT-2.1 asking twice for the same thing asks once, and busy says which", async () => {
+  const t = setup();
+  t.add({}, GREETER);
+  const m = t.manager();
+  await m.executeCommand("acme.hello.greet");
+  assert.equal(m.getSnapshot().busy, null, "nothing is going on to begin with");
+
+  const both = Promise.all([m.reload(), m.reload()]);
+  // The first has started, so `busy` names it; the second is the same promise, not a second
+  // discovery over a registry the first is still filling.
+  assert.equal(m.getSnapshot().busy, "reload");
+  await both;
+
+  assert.equal(t.rediscovered(), 1, "discovery ran once for the two asks");
+  assert.equal(m.getSnapshot().busy, null, "and nothing is going on afterwards");
+  assert.equal(
+    t.registry.getSnapshot().extensions.filter((one) => one.id === "acme.hello").length,
+    1,
+    "registered once",
+  );
+});
+
+test("FEXT-2.1 a revocation behind a grant still wins, and holds from the instant it is asked", async () => {
+  const t = setup();
+  t.add({}, GREETER);
+  const m = t.manager();
+  await m.executeCommand("acme.hello.greet");
+  assert.equal(m.getSnapshot().statuses["acme.hello"]!.state, "active");
+
+  // Two trust changes in one tick, the grant first. Coalescing them by kind alone would run the
+  // grant and drop the revocation -- leaving extension code running in a folder the person had
+  // just stopped trusting, which is the one direction this must never fail in.
+  const granting = m.setTrusted(true);
+  const revoking = m.setTrusted(false);
+  // Held from the moment it is asked, not when the queue reaches it: nothing new may start in
+  // an untrusted folder while the host it has is still being ended.
+  assert.equal(m.getSnapshot().heldBy, "trust", "held at once");
+  await Promise.all([granting, revoking]);
+
+  assert.equal(m.getSnapshot().heldBy, "trust", "and still held after both");
+  assert.match(m.getSnapshot().held ?? "", /no longer trusted/);
+  await assert.rejects(
+    () => m.executeCommand("acme.hello.greet"),
+    /TrustRequired|no longer trusted/,
+    "and its code does not run",
+  );
+
+  // Trusting it again afterwards does work, so the hold is a hold and not a wedge.
+  await m.setTrusted(true);
+  assert.equal(m.getSnapshot().heldBy, null);
+  assert.equal(await m.executeCommand("acme.hello.greet", "again"), "hello again");
+});
+
+test("FEXT-2.1 a reload during a restart waits for it rather than ending its host", async () => {
+  const t = setup();
+  t.add({}, GREETER);
+  const m = t.manager();
+  await m.executeCommand("acme.hello.greet");
+  const first = m.getSnapshot().generation;
+
+  const restarting = m.restart();
+  const reloading = m.reload();
+  assert.equal(m.getSnapshot().busy, "restart", "the restart is the one running");
+  await Promise.all([restarting, reloading]);
+  await settle();
+
+  // Both ran, in order, and neither made a host: a restart and a reload end the host and leave
+  // the next one to whatever needs it, which is the command below.
+  assert.equal(t.rediscovered(), 1, "the reload discovered, once");
+  assert.equal(m.getSnapshot().busy, null);
+  assert.equal(await m.executeCommand("acme.hello.greet", "after"), "hello after");
+  assert.equal(m.getSnapshot().generation, first + 1, "one host after the two operations");
+});
+
 test("reload ends the host, re-discovers, starts lazily again; nothing is duplicated", async () => {
   const t = setup();
   t.add({}, GREETER);
