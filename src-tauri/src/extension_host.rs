@@ -246,20 +246,43 @@ const PENDING_FOR: std::time::Duration = std::time::Duration::from_secs(10 * 60)
 const BUDGET_BURST: f64 = 5_000.0;
 const BUDGET_RATE: f64 = 2_000.0;
 
-/// A token bucket over a host's messages.
+/// And what one of its extensions may send on its own (EXT-4.2): a quarter of the host's.
+///
+/// Smaller than the host's, which is the whole point -- equal allowances would let one noisy
+/// extension spend the host's last token and have every other extension's next frame dropped,
+/// which is the behaviour this flow exists to end. A quarter means four at once can still reach
+/// the host's ceiling, and the ceiling is what bounds the host.
+const EXTENSION_BURST: f64 = BUDGET_BURST / 4.0;
+const EXTENSION_RATE: f64 = BUDGET_RATE / 4.0;
+
+/// A token bucket over a host's messages, or over one extension's.
 struct Budget {
     tokens: f64,
     at: std::time::Instant,
     /// Dropping since the last message that fit: told once.
     dropping: bool,
+    burst: f64,
+    rate: f64,
 }
 
 impl Budget {
+    /// The host's own: every frame it sends, whoever sent it.
     fn new() -> Budget {
+        Budget::of(BUDGET_BURST, BUDGET_RATE)
+    }
+
+    /// One extension's share of it.
+    fn for_one_extension() -> Budget {
+        Budget::of(EXTENSION_BURST, EXTENSION_RATE)
+    }
+
+    fn of(burst: f64, rate: f64) -> Budget {
         Budget {
-            tokens: BUDGET_BURST,
+            tokens: burst,
             at: std::time::Instant::now(),
             dropping: false,
+            burst,
+            rate,
         }
     }
 
@@ -268,7 +291,7 @@ impl Budget {
     fn take(&mut self, now: std::time::Instant) -> Result<(), bool> {
         let elapsed = now.saturating_duration_since(self.at).as_secs_f64();
         self.at = now;
-        self.tokens = (self.tokens + elapsed * BUDGET_RATE).min(BUDGET_BURST);
+        self.tokens = (self.tokens + elapsed * self.rate).min(self.burst);
         if self.tokens >= 1.0 {
             self.tokens -= 1.0;
             self.dropping = false;
@@ -409,8 +432,12 @@ struct Shared {
     /// Answers owed for entries the sweep let go, for the session to send (EXT-4.1). `screen`
     /// cannot send them itself: the channel to the host belongs to the session, not here.
     timed_out: Mutex<Vec<String>>,
-    /// Its messages' budget.
+    /// Its messages' budget, host-wide: the ceiling over all of its extensions together.
     budget: Mutex<Budget>,
+    /// And one each (EXT-4.2), so a noisy extension spends its own allowance and not the one
+    /// every other extension in the host shares with it. A frame that names no extension --
+    /// the host's own `ready`, a frame too broken to say -- is charged to the host alone.
+    budgets: Mutex<HashMap<String, Budget>>,
     /// Its window and session, for what it records (EXT-14).
     owner: Mutex<Option<(String, u32)>>,
 }
@@ -436,6 +463,7 @@ impl Shared {
             pending: Mutex::new(HashMap::new()),
             timed_out: Mutex::new(Vec::new()),
             budget: Mutex::new(Budget::new()),
+            budgets: Mutex::new(HashMap::new()),
             owner: Mutex::new(None),
             authority,
             retired: std::sync::atomic::AtomicBool::new(false),
@@ -609,14 +637,27 @@ impl Shared {
         );
     }
 
+    /// Test seam: the frames the tests drive this with are text, and the session parses before
+    /// it decides anything (EXT-4.2), so nothing in the product calls this any more.
+    #[cfg(test)]
     fn screen(&self, text: &str) -> Screened {
-        if self.retired() {
-            return Screened::Drop;
-        }
         // The host's own output is JSON, always: anything else is not passed on.
         let Ok(value) = serde_json::from_str::<Value>(text) else {
             return Screened::Drop;
         };
+        self.screen_value(&value)
+    }
+
+    /// `screen` of a frame already parsed (EXT-4.2).
+    ///
+    /// The session parses each frame once, to know whether the budget applies to it at all, and
+    /// hands the result here. `screen` stays for the tests that drive this with text, and is
+    /// the only thing that parses.
+    fn screen_value(&self, value: &Value) -> Screened {
+        if self.retired() {
+            return Screened::Drop;
+        }
+        let value = value.clone();
         if !self.stamped_here(&value) {
             return Screened::Drop;
         }
@@ -1053,18 +1094,51 @@ impl ServerEvents for Session {
         if self.shared.retired() {
             return;
         }
-        // Within its budget, or dropped -- a request answered, so its caller does not wait.
-        if let Err(first) = held(&self.shared.budget).take(std::time::Instant::now()) {
-            if first {
-                self.shared.note("MessageBudget", "request", None, None);
-                self.events.log(
-                    self.session,
-                    "(the extension host sends more than Yavin takes; its messages are being dropped)"
-                        .into(),
-                );
-            }
-            if let Ok(value) = serde_json::from_str::<Value>(&message) {
-                if value.get("type").and_then(Value::as_str) == Some("request") {
+        // Parsed once, before anything is decided about it: what kind of frame it is settles
+        // whether the budget applies at all (EXT-4.2).
+        let Ok(value) = serde_json::from_str::<Value>(&message) else {
+            return;
+        };
+        let kind = value
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let whose = value
+            .get("extensionId")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        // A frame that answers something this side set in motion, or that says what became of a
+        // load, is never dropped. Their number is bounded by the loads and requests the native
+        // side passed on itself, so there is nothing here for an extension to flood with -- and
+        // dropping one of them is how a `loaded` went missing and an extension never appeared
+        // while its host was busy.
+        let correlated = matches!(kind, "loaded" | "unloaded" | "error" | "response" | "ready");
+        if !correlated {
+            // The extension's own allowance first, then the host's: one extension being noisy
+            // is that extension's affair, and the host-wide bound is what keeps the sum of them
+            // from costing more than the host may.
+            let now = std::time::Instant::now();
+            let mine = match &whose {
+                Some(id) => held(&self.shared.budgets)
+                    .entry(id.clone())
+                    .or_insert_with(Budget::for_one_extension)
+                    .take(now),
+                None => Ok(()),
+            };
+            let host = held(&self.shared.budget).take(now);
+            if let Err(first) = mine.and(host) {
+                if first {
+                    self.shared
+                        .note("MessageBudget", "request", whose.as_deref(), None);
+                    self.events.log(
+                        self.session,
+                        match &whose {
+                            Some(id) => format!("({id} sends more than Yavin takes; its messages are being dropped)"),
+                            None => "(the extension host sends more than Yavin takes; its messages are being dropped)".to_string(),
+                        },
+                    );
+                }
+                if kind == "request" {
                     let answer = json!({
                         "type": "response",
                         "extensionId": value.get("extensionId"),
@@ -1076,10 +1150,10 @@ impl ServerEvents for Session {
                     });
                     let _ = self.answers.try_send(answer.to_string());
                 }
+                return;
             }
-            return;
         }
-        let screened = self.shared.screen(&message);
+        let screened = self.shared.screen_value(&value);
         // What the sweep inside `screen` owes (EXT-4.1): `screen` cannot send these itself,
         // because the channel to the host is the session's. Sent before this message's own
         // answer, so an extension hears that its old request was given up on before it hears
@@ -2497,6 +2571,128 @@ mod tests {
         assert_eq!(answer["error"]["code"], "RequestTimedOut");
         assert_eq!(answer["workspaceId"], "w", "stamped as this session's");
         assert_eq!(answer["hostGeneration"], 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// EXT-4.2: one extension's flood is its own, and nothing that answers something is lost.
+    ///
+    /// The budget was spent before a frame was looked at, so when it ran out *every* frame went:
+    /// another extension's `loaded`, an answer to a request this side had passed on, the `error`
+    /// that says a load failed. An extension that logged in a loop could stop a different
+    /// extension appearing at all, and the diagnostic that recorded the flood named nobody.
+    #[test]
+    fn a_floods_budget_is_its_own_and_what_answers_something_is_never_dropped() {
+        struct Heard(Mutex<Vec<String>>);
+        impl HostEvents for Heard {
+            fn message(&self, _: u32, message: String) {
+                held(&self.0).push(message);
+            }
+            fn exit(&self, _: u32, _: Option<i32>, _: Option<String>) {}
+        }
+        let (dir, authority) = scratch_authority("budget-each", PROBE_MANIFEST);
+        let service = authority.service.clone();
+        let shared = Arc::new(Shared::new(authority));
+        *held(&shared.owner) = Some(("window-a".into(), 9));
+        let heard = Arc::new(Heard(Mutex::new(Vec::new())));
+        let session = Session {
+            session: 9,
+            live: Live::default(),
+            events: heard.clone(),
+            logged: AtomicU32::new(0),
+            recent: Mutex::new(std::collections::VecDeque::new()),
+            shared: shared.clone(),
+            answers: std::sync::mpsc::sync_channel(64).0,
+            crashes: Crashes::default(),
+            window: "window-a".into(),
+        };
+        // A second extension beside the fixture's one, so there is someone else to be silenced.
+        let other = dir.join("samples").join("acme.other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(
+            other.join("yavin-extension.json"),
+            r#"{"publisher":"acme","name":"other","version":"1.0.0","engines":{"yavin":"^2.0.0"},"main":"extension.js"}"#,
+        )
+        .unwrap();
+        std::fs::write(other.join("extension.js"), "module.exports = {};").unwrap();
+
+        // Both are being loaded, so each one's `loaded` has somewhere to belong. Unwrapped: a
+        // load that quietly failed here would make the assertions below pass for the wrong
+        // reason, which is how the first draft of this test fooled itself.
+        for id in ["acme.probe", "acme.other"] {
+            let load =
+                json!({"type": "load", "extensionId": id, "workspaceId": "w", "hostGeneration": 1})
+                    .to_string();
+            prepare(&shared, &load).unwrap_or_else(|e| panic!("{id} starts loading: {e}"));
+        }
+
+        // One of them logs in a loop, well past its own allowance.
+        for n in 0..(EXTENSION_BURST as usize + 500) {
+            session.message(
+                json!({"type": "log", "extensionId": "acme.probe", "level": "info", "text": n})
+                    .to_string(),
+            );
+        }
+        // Bounded by its own allowance and not by the host's -- within a margin, because the
+        // bucket refills at its rate while the loop is running and the loop takes real time.
+        let logs = held(&heard.0).len();
+        assert!(
+            logs < (EXTENSION_BURST * 1.5) as usize,
+            "its own allowance bounded it, not the host's: {logs} of {}",
+            EXTENSION_BURST as usize + 500
+        );
+        assert!(
+            logs >= EXTENSION_BURST as usize,
+            "and it was allowed all of its own: {logs}"
+        );
+
+        // The other extension is unaffected, and not only in the frames that are exempt: an
+        // ordinary log of its own still arrives, because the flood spent its own allowance and
+        // left the host's mostly unspent. This is what the share buys -- the `loaded` below
+        // would arrive even without it, being exempt.
+        let heard_before = held(&heard.0).len();
+        session.message(
+            json!({"type": "log", "extensionId": "acme.other", "level": "info", "text": "still here"})
+                .to_string(),
+        );
+        assert_eq!(
+            held(&heard.0).len(),
+            heard_before + 1,
+            "the quiet extension's own log was not dropped for the noisy one's doing"
+        );
+
+        session.message(
+            json!({"type": "loaded", "extensionId": "acme.other", "workspaceId": "w", "hostGeneration": 1})
+                .to_string(),
+        );
+        assert!(
+            shared.loaded("acme.other").is_some(),
+            "the other extension loaded while the first was flooding"
+        );
+
+        // And the flooder's own correlation frames are not dropped either: a `loaded` is how it
+        // becomes an extension at all, whatever it has been saying.
+        session.message(
+            json!({"type": "loaded", "extensionId": "acme.probe", "workspaceId": "w", "hostGeneration": 1})
+                .to_string(),
+        );
+        assert!(
+            shared.loaded("acme.probe").is_some(),
+            "the flooder loaded too: a loaded is never dropped"
+        );
+
+        // Recorded once, naming the extension that was noisy rather than nobody.
+        let floods: Vec<_> = service
+            .diagnostics()
+            .visible("window-a", None)
+            .into_iter()
+            .filter(|d| d.code == "MessageBudget")
+            .collect();
+        assert_eq!(floods.len(), 1, "once per burst");
+        assert_eq!(
+            floods[0].extension.as_deref(),
+            Some("acme.probe"),
+            "and it says who"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
