@@ -50,8 +50,23 @@ type Item =
   | { kind: "exit"; code: number | null; error: string | null }
   | { kind: "log"; line: string }
   | { kind: "denied"; denied: HostDenial };
-const early = new Map<number, Item[]>();
+/**
+ * Events that arrived for a session this page has not started yet.
+ *
+ * It happens: the native side sends a host's events to the window that owns it, and a host an
+ * earlier page left running can speak before `start()` has been told which session it is. Kept
+ * with the time they arrived so that events for a session nothing ever starts do not stay for
+ * the life of the page (FEXT-1.2).
+ */
+const early = new Map<number, { at: number; items: Item[] }>();
+/** The highest session this page has started: anything at or below it has been and gone. */
+let started = 0;
+/** How long an event waits for a session that has not been started. */
+const EARLY_GRACE_MS = 30_000;
 let listening: Promise<void> | null = null;
+
+/** Test seam: the clock `early`'s grace window is measured against. */
+export const transportClock = { now: () => Date.now() };
 
 function deliver(session: number, item: Item) {
   if (item.kind === "denied") {
@@ -67,9 +82,15 @@ function deliver(session: number, item: Item) {
     const route = routes.exits.get(session);
     if (route) return route({ session, code: item.code, error: item.error });
   }
-  const held = early.get(session) ?? [];
-  if (held.length < 1000) held.push(item);
-  early.set(session, held);
+  // No route, so the session is either not started yet or already over. A session at or below
+  // the highest one started has been started: its routes were taken down when it ended, and
+  // keeping its events would be keeping them for a start that is never coming (FEXT-1.2).
+  if (session <= started) return;
+  const now = transportClock.now();
+  for (const [other, waiting] of early) if (now - waiting.at > EARLY_GRACE_MS) early.delete(other);
+  const waiting = early.get(session) ?? { at: now, items: [] };
+  if (waiting.items.length < 1000) waiting.items.push(item);
+  early.set(session, waiting);
 }
 
 /**
@@ -109,64 +130,137 @@ const stopLeftovers = () =>
     () => undefined,
   ));
 
+/**
+ * The channel for a session that has been started: its routes, and the listeners they fan out to.
+ *
+ * Separate from `start()` because the two have nothing to do with each other -- one talks to the
+ * native side, this one routes events -- and because the holding below is the part worth testing
+ * on its own, without a Tauri window to start a real host in.
+ *
+ * **Events are held until someone is listening for them (FEXT-1.2).** A route used to fan out to
+ * its listener set the moment it was installed, and `start()` installs the routes before it
+ * returns the channel -- so every event that arrived before the caller had attached its handlers
+ * went to an empty set and was gone. The exit route was worse: it deleted all four routes as it
+ * fired, so a host that died during `start()` reached no `onExit` listener and none could ever be
+ * reached afterwards. Yavin was left holding a channel to a process that had already gone, and
+ * nothing told the manager to make another.
+ */
+export function openChannel(
+  session: number,
+  io: { send(message: string): Promise<void>; stop(): Promise<void> },
+): HostChannel {
+  started = Math.max(started, session);
+  let stopping = false;
+  let ended = false;
+  const messageListeners = new Set<(text: string) => void>();
+  const exitListeners = new Set<(end: { reason: string; crashed: boolean }) => void>();
+  const logListeners = new Set<(line: string) => void>();
+  const deniedListeners = new Set<(denied: HostDenial) => void>();
+  /** Events that arrived before anything was listening for their kind. */
+  const held: Item[] = [];
+
+  /** The routes come down once the exit has been handed to somebody, and not before. */
+  const forget = () => {
+    routes.messages.delete(session);
+    routes.exits.delete(session);
+    routes.logs.delete(session);
+    routes.denials.delete(session);
+    early.delete(session);
+  };
+
+  const handle = (item: Item) => {
+    if (item.kind === "exit") ended = true;
+    const listeners =
+      item.kind === "log"
+        ? logListeners
+        : item.kind === "denied"
+          ? deniedListeners
+          : item.kind === "message"
+            ? messageListeners
+            : exitListeners;
+    if (listeners.size === 0) {
+      held.push(item);
+      return;
+    }
+    if (item.kind === "log") for (const listener of logListeners) listener(item.line);
+    else if (item.kind === "denied") for (const listener of deniedListeners) listener(item.denied);
+    else if (item.kind === "message")
+      for (const listener of messageListeners) listener(item.message);
+    else {
+      const reason =
+        item.error ??
+        (item.code === 0
+          ? "The extension host ended."
+          : `The extension host exited with code ${item.code}.`);
+      forget();
+      for (const listener of exitListeners) listener({ reason, crashed: !stopping });
+    }
+  };
+
+  /** What was held of one kind, in the order it arrived, now that someone is listening. */
+  const flush = (kind: Item["kind"]) => {
+    const mine: Item[] = [];
+    for (let at = held.length - 1; at >= 0; at--)
+      if (held[at]!.kind === kind) mine.unshift(...held.splice(at, 1));
+    for (const item of mine) handle(item);
+  };
+
+  routes.logs.set(session, (line) => handle({ kind: "log", line }));
+  routes.denials.set(session, (denied) => handle({ kind: "denied", denied }));
+  routes.messages.set(session, (payload) => handle({ kind: "message", message: payload.message }));
+  routes.exits.set(session, (payload) =>
+    handle({ kind: "exit", code: payload.code, error: payload.error }),
+  );
+  // Anything that arrived for this session before it was known to be ours.
+  for (const item of early.get(session)?.items.splice(0) ?? []) handle(item);
+  early.delete(session);
+
+  return {
+    send: (message) => io.send(message),
+    onMessage(listener) {
+      messageListeners.add(listener);
+      flush("message");
+      return () => messageListeners.delete(listener);
+    },
+    onExit(listener) {
+      exitListeners.add(listener);
+      flush("exit");
+      return () => exitListeners.delete(listener);
+    },
+    onLog(listener) {
+      logListeners.add(listener);
+      flush("log");
+      return () => logListeners.delete(listener);
+    },
+    onDenied(listener) {
+      deniedListeners.add(listener);
+      flush("denied");
+      return () => deniedListeners.delete(listener);
+    },
+    async stop() {
+      stopping = true;
+      if (!ended) await io.stop();
+    },
+  };
+}
+
+/** Test seam: an event as the native side would send it, routed as `ensureListening` routes it. */
+export const deliverForTests = deliver;
+
 /** `resources`: what each host is started with (the user's settings, EXT-10). */
 export function createNativeHostTransport(resources?: () => NativeHostResources): HostTransport {
   return {
     async start() {
       await Promise.all([ensureListening(), stopLeftovers()]);
       const session = await native("ext_host_start", { resources: resources?.() });
-      let stopping = false;
-      let ended = false;
-      const messageListeners = new Set<(text: string) => void>();
-      const exitListeners = new Set<(end: { reason: string; crashed: boolean }) => void>();
-      const logListeners = new Set<(line: string) => void>();
-      const deniedListeners = new Set<(denied: HostDenial) => void>();
-      routes.logs.set(session, (line) => {
-        for (const listener of logListeners) listener(line);
-      });
-      routes.denials.set(session, (denied) => {
-        for (const listener of deniedListeners) listener(denied);
-      });
-      routes.messages.set(session, (payload) => {
-        for (const listener of messageListeners) listener(payload.message);
-      });
-      routes.exits.set(session, (payload) => {
-        ended = true;
-        routes.messages.delete(session);
-        routes.exits.delete(session);
-        routes.logs.delete(session);
-        routes.denials.delete(session);
-        const reason =
-          payload.error ??
-          (payload.code === 0
-            ? "The extension host ended."
-            : `The extension host exited with code ${payload.code}.`);
-        for (const listener of exitListeners) listener({ reason, crashed: !stopping });
-      });
-      for (const item of early.get(session)?.splice(0) ?? []) deliver(session, item);
-      return {
+      return openChannel(session, {
         send: (message) => native("ext_host_send", { session, message }),
-        onMessage(listener) {
-          messageListeners.add(listener);
-          return () => messageListeners.delete(listener);
-        },
-        onExit(listener) {
-          exitListeners.add(listener);
-          return () => exitListeners.delete(listener);
-        },
-        onLog(listener) {
-          logListeners.add(listener);
-          return () => logListeners.delete(listener);
-        },
-        onDenied(listener) {
-          deniedListeners.add(listener);
-          return () => deniedListeners.delete(listener);
-        },
-        async stop() {
-          stopping = true;
-          if (!ended) await native("ext_host_stop", { session }).catch(() => undefined);
-        },
-      };
+        stop: () =>
+          native("ext_host_stop", { session }).then(
+            () => undefined,
+            () => undefined,
+          ),
+      });
     },
   };
 }
