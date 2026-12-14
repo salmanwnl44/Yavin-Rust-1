@@ -73,7 +73,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -420,7 +420,16 @@ struct Shared {
     /// What each loaded extension's code is: recorded when the host says it loaded it.
     loaded: Mutex<HashMap<String, HostCopy>>,
     /// Loads sent and not yet answered: the host keeps what it had until a load succeeds.
-    loading: Mutex<HashMap<String, HostCopy>>,
+    loading: Mutex<HashMap<(String, String), HostCopy>>,
+    /// Loads a later `load` for the same extension took the place of (EXT-4.3), newest last.
+    ///
+    /// Needed to tell a *stale* answer from an answer to a load this session never made. Both
+    /// miss `loading`, and the right thing differs: the stale one means that extension's old
+    /// code is running in the host and must be unloaded, while a `loaded` for something never
+    /// asked for is a frame to ignore -- acting on it would let a host have Yavin send unloads
+    /// for extensions of its choosing. Bounded, oldest first: it is a memory of what was asked,
+    /// not a record to keep.
+    superseded: Mutex<std::collections::VecDeque<(String, String)>>,
     /// Refusals the window was told of, and the last one with the grants' revision then
     /// (repeats are not told again -- unless a grant changed since: EXT-16).
     told: Mutex<(usize, Option<(Denied, u64)>)>,
@@ -471,6 +480,7 @@ impl Shared {
             unloading: Mutex::new(std::collections::HashSet::new()),
             loaded: Mutex::new(HashMap::new()),
             loading: Mutex::new(HashMap::new()),
+            superseded: Mutex::new(std::collections::VecDeque::new()),
             told: Mutex::new((0, None)),
         }
     }
@@ -665,12 +675,30 @@ impl Shared {
         let id = value.get("extensionId").and_then(Value::as_str);
         let holds = |id: &str| held(&self.loaded).contains_key(id);
         match (kind, id) {
-            // A load's answer: only a load the host made is what that extension now is.
+            // A load's answer: only a load the host made, and only the one it answers (EXT-4.3).
             ("loaded", Some(id)) => {
-                return match held(&self.loading).remove(id) {
+                return match self.take_loading(id, &value) {
                     Some(copy) => {
                         held(&self.loaded).insert(id.to_string(), copy);
                         Screened::Pass
+                    }
+                    // An answer to a load that is no longer the one in hand: a second `load` for
+                    // this id has been sent since. Registering this copy would leave Yavin
+                    // thinking the old code is what runs, so it is dropped -- and the runtime is
+                    // told to unload, because the old code is running over there and nothing
+                    // else would ever stop it.
+                    // Nothing in hand for it. If this answers a load that a later one took the
+                    // place of, that extension's code is running over there and nothing else
+                    // would ever stop it; if it answers no load of ours at all, it is a frame to
+                    // ignore and not a reason to send anything.
+                    None if self.was_superseded(id, &value) => {
+                        self.note(
+                            "StaleLoad",
+                            "load",
+                            Some(id),
+                            Some("a load answered after it was superseded".to_string()),
+                        );
+                        Screened::Unload(id.to_string())
                     }
                     None => Screened::Drop,
                 };
@@ -691,13 +719,15 @@ impl Shared {
                 // find at the arm above, so it was dropped and the extension never loaded --
                 // an oversized log line at module scope was enough to do it.
                 if ends_a_load(&value) {
-                    held(&self.loading).remove(id);
+                    // Its own load only (EXT-4.3): a first load's failure used to erase a second
+                    // load's entry, and then the second's `loaded` had nothing to belong to.
+                    self.take_loading(id, &value);
                 }
                 return Screened::Pass;
             }
             // What only a loaded extension's code says: from one this session holds, or nothing.
             ("response" | "log", Some(id)) => {
-                return if holds(id) || held(&self.loading).contains_key(id) {
+                return if holds(id) || held(&self.loading).keys().any(|(of, _)| of == id) {
                     Screened::Pass
                 } else {
                     Screened::Drop
@@ -941,6 +971,74 @@ fn request_key(value: &Value) -> String {
         .unwrap_or_default()
 }
 
+impl Shared {
+    /// Takes the load that `answer` answers out of `loading`, if it is one this host made.
+    ///
+    /// A frame with no `loadToken` matches by id alone, which is what an older host sends: it is
+    /// accepted for a version so a mismatched pair during development does not leave every
+    /// extension unable to load. A frame with a token must match it exactly -- a wrong one is a
+    /// stale answer, and failing closed there is the whole point.
+    /// Notes that a load of `id` in flight is being replaced by a newer one.
+    fn supersede(&self, id: &str) {
+        let mut loading = held(&self.loading);
+        let outstanding: Vec<(String, String)> =
+            loading.keys().filter(|(of, _)| of == id).cloned().collect();
+        if outstanding.is_empty() {
+            return;
+        }
+        let mut superseded = held(&self.superseded);
+        for key in outstanding {
+            // Out of `loading`, because the copy it named is no longer the one Yavin is waiting
+            // for -- and into the memory of what was asked, so that its answer, if it comes, is
+            // known for what it is.
+            loading.remove(&key);
+            superseded.push_back(key);
+        }
+        while superseded.len() > MAX_SUPERSEDED {
+            superseded.pop_front();
+        }
+    }
+
+    /// Whether `answer` answers a load of `id` that a later one took the place of.
+    fn was_superseded(&self, id: &str, answer: &Value) -> bool {
+        let mut superseded = held(&self.superseded);
+        let at = match answer.get("loadToken").and_then(Value::as_str) {
+            Some(token) => superseded.iter().position(|(of, t)| of == id && t == token),
+            // An older host echoes nothing: any superseded load of this id will do, which is as
+            // much as can be known and errs towards stopping code that may be running.
+            None => superseded.iter().position(|(of, _)| of == id),
+        };
+        match at {
+            Some(at) => {
+                superseded.remove(at);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn take_loading(&self, id: &str, answer: &Value) -> Option<HostCopy> {
+        let mut loading = held(&self.loading);
+        match answer.get("loadToken").and_then(Value::as_str) {
+            Some(token) => loading.remove(&(id.to_string(), token.to_string())),
+            None => {
+                let key = loading.keys().find(|(of, _)| of == id).cloned()?;
+                loading.remove(&key)
+            }
+        }
+    }
+}
+
+/// How many superseded loads one session remembers (EXT-4.3). Each is two short strings, and
+/// more than a handful outstanding at once means something else has gone wrong already.
+const MAX_SUPERSEDED: usize = 64;
+
+/// A name for one `load`, never the same twice in this process (EXT-4.3).
+fn next_load_token() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    format!("l{}", NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
 /// Whether an `error` frame from the host says that a load did not happen (HOST-2.2).
 ///
 /// The host has two codes for that -- `LoadFailed` for an extension whose own code would not
@@ -966,6 +1064,10 @@ enum Screened {
     Drop,
     /// A refused request: the answer to the extension, and what the window is told, if anything.
     Refuse(String, Option<Denied>),
+    /// An answer to a load that has been superseded (EXT-4.3): the frame is dropped, and the
+    /// runtime is told to unload that extension, because its code is running over there and
+    /// nothing else is going to stop it.
+    Unload(String),
 }
 
 #[cfg(test)]
@@ -1169,6 +1271,18 @@ impl ServerEvents for Session {
                 if let Some(denied) = denied {
                     self.events.denied(self.session, denied);
                 }
+            }
+            // The answer is not passed on, and the runtime is asked to let the superseded code
+            // go (EXT-4.3). Sent down the same channel the refusals use, which is the one thing
+            // this side can write to the host without the session's writer.
+            Screened::Unload(id) => {
+                let unload = json!({
+                    "type": "unload",
+                    "extensionId": id,
+                    "workspaceId": value.get("workspaceId"),
+                    "hostGeneration": value.get("hostGeneration"),
+                });
+                let _ = self.answers.try_send(unload.to_string());
             }
         }
     }
@@ -1682,15 +1796,25 @@ fn prepare(shared: &Shared, message: &str) -> Result<String, String> {
                 object.insert("vscode".into(), runtime.clone());
             }
             object.insert("extensionPath".into(), Value::String(copy.folder.clone()));
+            // A name for this load, carried out and echoed back (EXT-4.3). Without one, every
+            // answer was matched by extension id alone -- so a reload racing an update had the
+            // first load's `loaded` register the second load's copy, or the first's failure
+            // erase the second's entry and the extension never appear at all.
+            let token = next_load_token();
+            let object = value.as_object_mut().ok_or("MalformedMessage")?;
+            object.insert("loadToken".into(), Value::String(token.clone()));
+            // A load already in flight for this extension is superseded by this one, and its
+            // answer -- if it ever comes -- is an answer about code that is still running.
+            shared.supersede(&id);
             // What it is once the host says it loaded it (`Shared::screen`): a load that fails
             // leaves the host, and this, as they were.
-            held(&shared.loading).insert(id, copy);
+            held(&shared.loading).insert((id, token), copy);
             Ok(value.to_string())
         }
         ("load", None) => Err("MalformedMessage: a load names its extension".into()),
         ("unload", Some(id)) => {
             held(&shared.loaded).remove(&id);
-            held(&shared.loading).remove(&id);
+            held(&shared.loading).retain(|(of, _), _| of != &id);
             held(&shared.unloading).insert(id);
             Ok(message.to_string())
         }
@@ -2571,6 +2695,105 @@ mod tests {
         assert_eq!(answer["error"]["code"], "RequestTimedOut");
         assert_eq!(answer["workspaceId"], "w", "stamped as this session's");
         assert_eq!(answer["hostGeneration"], 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// EXT-4.3: an answer to a load names the load it answers.
+    ///
+    /// Every answer was matched by extension id alone. A reload racing an update therefore had
+    /// the first load's `loaded` register whatever copy the *second* load had named -- Yavin
+    /// then believing the new version was running while the old code was -- and the first load's
+    /// failure erased the second's entry, so the second's `loaded` had nothing to belong to and
+    /// the extension never appeared at all.
+    #[test]
+    fn a_load_answer_belongs_to_the_load_it_answers() {
+        let (dir, authority) = scratch_authority("tokens", PROBE_MANIFEST);
+        let shared = Shared::new(authority);
+        let load = json!({"type": "load", "extensionId": "acme.probe", "workspaceId": "w", "hostGeneration": 1}).to_string();
+
+        // Two loads in flight for one extension, each carrying its own name.
+        let first: Value = serde_json::from_str(&prepare(&shared, &load).unwrap()).unwrap();
+        let second: Value = serde_json::from_str(&prepare(&shared, &load).unwrap()).unwrap();
+        let token = |sent: &Value| sent["loadToken"].as_str().unwrap().to_string();
+        assert_ne!(token(&first), token(&second), "each load has its own name");
+
+        let answer = |kind: &str, token: &str| {
+            json!({"type": kind, "extensionId": "acme.probe", "workspaceId": "w", "hostGeneration": 1, "loadToken": token, "error": {"code": "LoadFailed", "message": "x"}})
+                .to_string()
+        };
+
+        // The first load fails. The second is still in flight and keeps its entry.
+        assert!(shared.screen(&answer("error", &token(&first))).is_pass());
+        assert!(
+            shared.loaded("acme.probe").is_none(),
+            "nothing is loaded by a failure"
+        );
+        assert_eq!(
+            held(&shared.loading).len(),
+            1,
+            "the second load is still waiting for its answer"
+        );
+
+        // And the second succeeds, which is what this extension now is.
+        assert!(shared.screen(&answer("loaded", &token(&second))).is_pass());
+        assert_eq!(shared.loaded("acme.probe").unwrap().version, "1.0.0");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// EXT-4.3: an answer to a load that was superseded unloads the code it left running, and an
+    /// answer to no load of ours is ignored.
+    ///
+    /// The two differ, and the difference matters: the first means that extension's old code is
+    /// running in the host with nothing to stop it, while the second is a frame about an
+    /// extension this session never asked for. Acting on the second would let a host have Yavin
+    /// send unloads for extensions of its choosing.
+    #[test]
+    fn a_superseded_load_is_unloaded_and_an_unknown_one_is_ignored() {
+        let (dir, authority) = scratch_authority("stale", PROBE_MANIFEST);
+        let shared = Shared::new(authority);
+        let load = json!({"type": "load", "extensionId": "acme.probe", "workspaceId": "w", "hostGeneration": 1}).to_string();
+        let first: Value = serde_json::from_str(&prepare(&shared, &load).unwrap()).unwrap();
+        let _second = prepare(&shared, &load).unwrap();
+        let stale = json!({"type": "loaded", "extensionId": "acme.probe", "workspaceId": "w", "hostGeneration": 1, "loadToken": first["loadToken"]})
+            .to_string();
+
+        assert_eq!(
+            shared.screen(&stale),
+            Screened::Unload("acme.probe".to_string()),
+            "the code the superseded load started is told to go"
+        );
+        assert!(
+            shared.loaded("acme.probe").is_none(),
+            "and the stale copy is not what Yavin thinks is running"
+        );
+        // Said once: a second copy of the same stale answer is nothing new.
+        assert_eq!(shared.screen(&stale), Screened::Drop, "not twice");
+
+        // And a load answer for something never asked for is simply ignored.
+        let ghost = json!({"type": "loaded", "extensionId": "acme.ghost", "workspaceId": "w", "hostGeneration": 1, "loadToken": "l999"})
+            .to_string();
+        assert_eq!(shared.screen(&ghost), Screened::Drop);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// EXT-4.3: an answer with no token at all is still matched, for one version.
+    ///
+    /// A host built before this flow echoes nothing. Failing those closed would mean every
+    /// extension failing to load against a host from the other side of this change, which is a
+    /// worse day than the race this fixes.
+    #[test]
+    fn a_load_answer_without_a_token_is_still_matched() {
+        let (dir, authority) = scratch_authority("untokened", PROBE_MANIFEST);
+        let shared = Shared::new(authority);
+        let load = json!({"type": "load", "extensionId": "acme.probe", "workspaceId": "w", "hostGeneration": 1}).to_string();
+        prepare(&shared, &load).unwrap();
+        assert!(shared
+            .screen(
+                &json!({"type": "loaded", "extensionId": "acme.probe", "workspaceId": "w", "hostGeneration": 1})
+                    .to_string()
+            )
+            .is_pass());
+        assert_eq!(shared.loaded("acme.probe").unwrap().version, "1.0.0");
         let _ = std::fs::remove_dir_all(dir);
     }
 

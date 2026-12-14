@@ -717,3 +717,47 @@ fn an_oversized_frame_during_load_does_not_lose_the_loaded() {
         json!(1)
     );
 }
+
+/// EXT-4.3: the host echoes the name Yavin gave a load, on whichever answer it sends.
+///
+/// Yavin keys its record of loads in flight on that name, so an answer that does not carry it
+/// can only be matched by extension id -- which is what let a reload racing an update register
+/// the wrong copy. The host does not read the token and does not mind its absence: carrying it
+/// is all that is asked.
+#[test]
+fn a_load_answer_echoes_the_token_the_load_carried() {
+    let mut host = Host::start();
+
+    host.to(
+        "acme.greeter",
+        json!({"type": "load", "code": GREETER, "extensionPath": "C:/ext", "loadToken": "l7"}),
+    );
+    let loaded = host.until(|m| m["type"] == "loaded" || m["type"] == "error");
+    assert_eq!(loaded["type"], "loaded", "{loaded}");
+    assert_eq!(
+        loaded["loadToken"], "l7",
+        "the answer names its load: {loaded}"
+    );
+
+    // And a load that fails says which load failed, which is the case the race turned on.
+    host.to(
+        "acme.broken",
+        json!({"type": "load", "code": "throw new Error('nope');", "extensionPath": "C:/ext", "loadToken": "l8"}),
+    );
+    let failed = host.until(|m| m["type"] == "loaded" || m["type"] == "error");
+    assert_eq!(failed["type"], "error", "{failed}");
+    assert_eq!(failed["loadToken"], "l8", "{failed}");
+
+    // A load with no token is answered as it always was.
+    host.to(
+        "acme.plainload",
+        json!({"type": "load", "code": GREETER, "extensionPath": "C:/ext"}),
+    );
+    let loaded = host.until(|m| m["type"] == "loaded" || m["type"] == "error");
+    assert_eq!(loaded["type"], "loaded", "{loaded}");
+    assert_eq!(
+        loaded["loadToken"],
+        json!(null),
+        "nothing invented: {loaded}"
+    );
+}
