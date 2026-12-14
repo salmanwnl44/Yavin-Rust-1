@@ -39,7 +39,15 @@ export interface ManagerSnapshot extends HostSnapshot {
    * text can include an extension's own output (a crash's last line).
    */
   heldBy: HoldKind | null;
+  /**
+   * The lifecycle operation running now, if one is (FEXT-2.1). The Extensions view disables its
+   * controls while there is one, rather than letting a second Reload be asked for.
+   */
+  busy: LifecycleKind | null;
 }
+
+/** What one lifecycle operation is: the queue runs them one at a time, in the order asked. */
+export type LifecycleKind = "restart" | "reload" | "trust" | "dispose";
 
 /** Workspace Trust (cleared by trusting the folder), or crashes (cleared by Restart/Reload). */
 export type HoldKind = "trust" | "crashes";
@@ -56,8 +64,16 @@ export function createExtensionHostManager(options: ManagerOptions) {
   const now = options.now ?? (() => Date.now());
   const listeners = new Set<() => void>();
   let count = 0;
-  let host: ExtensionHost | null = null;
-  let stopHost: (() => void) | null = null;
+  /**
+   * The host and the subscription to it, together (FEXT-2.1).
+   *
+   * Two fields let `end()` await one host's `dispose()` and then call whatever `stopHost` held
+   * by the time the await returned -- which, if a host had been made meanwhile, was the new
+   * host's subscription. Ending one host unsubscribed from another.
+   */
+  let live_: { host: ExtensionHost; stop: () => void } | null = null;
+  /** The host this manager holds now, if it holds one. */
+  const running = (): ExtensionHost | null => live_?.host ?? null;
   let crashes: number[] = [];
   let held: string | null = null;
   let heldBy: HoldKind | null = null;
@@ -66,6 +82,66 @@ export function createExtensionHostManager(options: ManagerOptions) {
     held = kind ? why : null;
   };
   let disposed = false;
+  /**
+   * One queue for every operation that replaces the host (FEXT-2.1).
+   *
+   * They all change the same single host slot, so they cannot run together: a Reload during a
+   * Restart ended the host the Restart had just made, and the second of two Reloads re-discovered
+   * the extensions while the first was still registering them. One queue rather than a lock each,
+   * because finer grain buys nothing here and costs the ability to reason about it.
+   */
+  let chain: Promise<void> = Promise.resolve();
+  let inFlight: LifecycleKind | null = null;
+  /** Kinds asked for and not started yet, in order: what `busy` reports before one begins. */
+  const waiting: LifecycleKind[] = [];
+  /** A request of a kind already waiting its turn: the same promise, not a second operation. */
+  const queued = new Map<LifecycleKind, Promise<void>>();
+  /**
+   * What the window is told is going on. The kind running, or -- before the queue has had its
+   * turn, which is a microtask away -- the first one asked for. A view that disables its
+   * controls needs that from the moment the person clicks, not a tick later (FEXT-2.4).
+   */
+  const busy = (): LifecycleKind | null => inFlight ?? waiting[0] ?? null;
+
+  const serialize = (kind: LifecycleKind, run: () => Promise<void>): Promise<void> => {
+    const already = queued.get(kind);
+    // Asking twice for the same thing is asking once. The one already waiting has not started,
+    // so it will do what this caller wants when it does.
+    if (already) return already;
+    waiting.push(kind);
+    publish();
+    const mine = chain.then(async () => {
+      queued.delete(kind);
+      const at = waiting.indexOf(kind);
+      if (at >= 0) waiting.splice(at, 1);
+      inFlight = kind;
+      publish();
+      try {
+        await run();
+      } finally {
+        inFlight = null;
+        publish();
+      }
+    });
+    queued.set(kind, mine);
+    // The chain goes on whatever happened, or one failure would stop every operation after it.
+    chain = mine.then(
+      () => undefined,
+      () => undefined,
+    );
+    return mine;
+  };
+
+  /**
+   * The live host, once nothing is replacing it (FEXT-2.1).
+   *
+   * What the asynchronous entry points use. `current()` stays synchronous for the internals that
+   * run *inside* the queue -- `resume` among them -- which would deadlock waiting on it.
+   */
+  const live = async (asking?: string): Promise<ExtensionHost> => {
+    await chain;
+    return current(asking);
+  };
   let lastHost: HostSnapshot | null = null;
   const events: ActivationEvent[] = [];
   /** Extensions' views on screen: a new host fills them. */
@@ -81,10 +157,16 @@ export function createExtensionHostManager(options: ManagerOptions) {
     denied: {},
     unsupported: {},
   });
-  let snapshot: ManagerSnapshot = { ...empty(), crashes: 0, held: null, heldBy: null };
+  let snapshot: ManagerSnapshot = {
+    ...empty(),
+    crashes: 0,
+    held: null,
+    heldBy: null,
+    busy: null,
+  };
   const publish = () => {
-    const base = host?.getSnapshot() ?? lastHost ?? empty();
-    snapshot = { ...base, crashes: crashes.length, held, heldBy };
+    const base = running()?.getSnapshot() ?? lastHost ?? empty();
+    snapshot = { ...base, crashes: crashes.length, held, heldBy, busy: busy() };
     for (const listener of [...listeners]) {
       try {
         listener();
@@ -103,7 +185,8 @@ export function createExtensionHostManager(options: ManagerOptions) {
         null,
         held,
       );
-    if (host && !host.finished) return host;
+    const already = running();
+    if (already && !already.finished) return already;
     count++;
     const made = createExtensionHost({
       ...options,
@@ -121,9 +204,8 @@ export function createExtensionHostManager(options: ManagerOptions) {
         publish();
       },
     });
-    stopHost?.();
-    stopHost = made.subscribe(publish);
-    host = made;
+    live_?.stop();
+    live_ = { host: made, stop: made.subscribe(publish) };
     publish();
     // The window's one-shot events reach a new host too, so its extensions can activate on them.
     for (const event of events) void made.fire(event);
@@ -132,7 +214,13 @@ export function createExtensionHostManager(options: ManagerOptions) {
   };
 
   /** An event reaches a host only if an extension waits for it, or one is already running. */
-  const fireEvent = async (event: ActivationEvent): Promise<void> => {
+  /**
+   * `queue`: whether to take the lifecycle queue's turn first (FEXT-2.1).
+   *
+   * False for the replay `resume` does, which runs *inside* the queue: waiting there would be
+   * waiting on the operation that is running, which is this one.
+   */
+  const fireEvent = async (event: ActivationEvent, queue = true): Promise<void> => {
     if (disposed || held) return;
     const waiting = options.registry
       .getSnapshot()
@@ -142,8 +230,8 @@ export function createExtensionHostManager(options: ManagerOptions) {
           entry.manifest.main &&
           entry.manifest.activationEvents.some((wanted) => wanted.kind === event.kind),
       );
-    if (!waiting && !host) return;
-    await current().fire(event);
+    if (!waiting && !running()) return;
+    await (queue ? await live() : current()).fire(event);
   };
   /**
    * EXT-27: an extension installed or enabled after the window's one-shot events (startup, the
@@ -169,9 +257,12 @@ export function createExtensionHostManager(options: ManagerOptions) {
       started.add(entry);
       if (!entry.manifest.main || !waitsForFired(entry)) continue;
       void (async () => {
-        const live = current();
-        await live.reconcile(); // a replaced version is retired first
-        await live.activate(entry.id);
+        // The queue's turn, because this runs from a registry change and not from inside an
+        // operation: an extension installed during a Reload activates in the host that Reload
+        // makes, not in the one it is about to end.
+        const host = await live();
+        await host.reconcile(); // a replaced version is retired first
+        await host.activate(entry.id);
       })().catch(() => undefined);
     }
   };
@@ -182,18 +273,19 @@ export function createExtensionHostManager(options: ManagerOptions) {
     if (disposed || held) return;
     markStarted();
     if (shown.size) current();
-    for (const event of events) void fireEvent(event).catch(() => undefined);
+    for (const event of events) void fireEvent(event, false).catch(() => undefined);
   };
 
   const end = async (reason: string) => {
-    const ending = host;
-    host = null;
+    // Taken into a local before anything is awaited: what is stopped afterwards is this host's
+    // own subscription, not whatever the field holds by then (FEXT-2.1).
+    const ending = live_;
+    live_ = null;
     if (ending) {
-      await ending.dispose();
-      lastHost = { ...ending.getSnapshot(), hostReason: reason };
+      await ending.host.dispose();
+      lastHost = { ...ending.host.getSnapshot(), hostReason: reason };
+      ending.stop();
     }
-    stopHost?.();
-    stopHost = null;
     publish();
   };
 
@@ -206,10 +298,11 @@ export function createExtensionHostManager(options: ManagerOptions) {
       };
     },
     // Async throughout: a held or closed manager rejects; it never throws at the caller.
-    activate: async (id: string) => current().activate(id),
+    activate: async (id: string) => (await live()).activate(id),
     /** Makes the live host agree with the registry now (EXT-05); nothing to do without one. */
     reconcile: async () => {
-      if (host && !host.finished) await host.reconcile();
+      const one = running();
+      if (one && !one.finished) await one.reconcile();
     },
     /**
      * An activation event. Startup and the workspace opening are remembered: a host made later
@@ -225,66 +318,75 @@ export function createExtensionHostManager(options: ManagerOptions) {
       await fireEvent(event);
     },
     executeCommand: async (command: string, ...args: unknown[]) =>
-      current().executeCommand(command, ...args),
+      (await live()).executeCommand(command, ...args),
     /** A status bar item was clicked (EXT-25): only a running host has any. */
     activateStatusItem: async (id: string) =>
-      host && !host.finished ? host.activateStatusItem(id) : undefined,
+      running() && !running()!.finished ? running()!.activateStatusItem(id) : undefined,
     /**
      * Before a save (EXT-29): the edits of the extensions following will-save, within their
      * budget; none without a running host (no extension can be following then).
      */
     willSave: async (document: DocumentInfo, reason: "manual" | "afterDelay" | "focusOut") =>
-      host && !host.finished && !held ? host.willSave(document, reason) : [],
+      running() && !running()!.finished && !held ? running()!.willSave(document, reason) : [],
     showView: async (view: string) => {
-      // Remembered even while held: trust granted or a restart fills it.
+      // Remembered even while held: trust granted or a restart fills it. Added before the
+      // queue is waited on, so a host made meanwhile fills this view as it starts.
       shown.add(view);
-      return current(view).showView(view);
+      return (await live(view)).showView(view);
     },
     hideView: (view: string) => {
       shown.delete(view);
-      host?.hideView(view);
+      running()?.hideView(view);
     },
     /** Ends the host; extensions activate again, lazily, in a new one. Clears a crash hold. */
-    async restart(): Promise<void> {
-      crashes = [];
-      if (heldBy === "crashes") hold(null, null);
-      await end("Restarted.");
-      resume();
+    restart(): Promise<void> {
+      return serialize("restart", async () => {
+        crashes = [];
+        if (heldBy === "crashes") hold(null, null);
+        await end("Restarted.");
+        resume();
+      });
     },
     /** Ends the host, re-discovers the installed extensions, and starts lazily again. */
-    async reload(): Promise<void> {
-      await end("Reloaded.");
-      await options.rediscover?.();
-      crashes = [];
-      if (heldBy === "crashes") hold(null, null);
-      publish();
-      resume();
-    },
-    /** Workspace Trust changed. Revoked: the host ends now. Granted: extensions may activate. */
-    async setTrusted(trusted: boolean): Promise<void> {
-      if (!trusted) {
-        // Revocation is said as such only when there was something to stop.
-        hold(
-          "trust",
-          host && !host.finished
-            ? "This folder is no longer trusted: its extensions were stopped. Trust it again to run them."
-            : "This folder is not trusted, so its extensions' code does not run. Trust it from File › Manage Workspace Trust.",
-        );
-        await end("Trust was revoked.");
-        return;
-      }
-      if (heldBy === "trust") {
-        hold(null, null);
+    reload(): Promise<void> {
+      return serialize("reload", async () => {
+        await end("Reloaded.");
+        await options.rediscover?.();
+        crashes = [];
+        if (heldBy === "crashes") hold(null, null);
         publish();
         resume();
-      }
+      });
     },
-    async dispose(): Promise<void> {
-      if (disposed) return;
-      disposed = true;
-      stopFollowing();
-      await end("The workspace was closed.");
-      listeners.clear();
+    /** Workspace Trust changed. Revoked: the host ends now. Granted: extensions may activate. */
+    setTrusted(trusted: boolean): Promise<void> {
+      return serialize("trust", async () => {
+        if (!trusted) {
+          // Revocation is said as such only when there was something to stop.
+          hold(
+            "trust",
+            running() && !running()!.finished
+              ? "This folder is no longer trusted: its extensions were stopped. Trust it again to run them."
+              : "This folder is not trusted, so its extensions' code does not run. Trust it from File › Manage Workspace Trust.",
+          );
+          await end("Trust was revoked.");
+          return;
+        }
+        if (heldBy === "trust") {
+          hold(null, null);
+          publish();
+          resume();
+        }
+      });
+    },
+    dispose(): Promise<void> {
+      return serialize("dispose", async () => {
+        if (disposed) return;
+        disposed = true;
+        stopFollowing();
+        await end("The workspace was closed.");
+        listeners.clear();
+      });
     },
   };
 }
