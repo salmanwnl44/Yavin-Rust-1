@@ -1101,6 +1101,37 @@ test("FEXT-2.1 asking twice for the same thing asks once, and busy says which", 
   );
 });
 
+test("FEXT-2.1 a revocation behind a grant still wins, and holds from the instant it is asked", async () => {
+  const t = setup();
+  t.add({}, GREETER);
+  const m = t.manager();
+  await m.executeCommand("acme.hello.greet");
+  assert.equal(m.getSnapshot().statuses["acme.hello"]!.state, "active");
+
+  // Two trust changes in one tick, the grant first. Coalescing them by kind alone would run the
+  // grant and drop the revocation -- leaving extension code running in a folder the person had
+  // just stopped trusting, which is the one direction this must never fail in.
+  const granting = m.setTrusted(true);
+  const revoking = m.setTrusted(false);
+  // Held from the moment it is asked, not when the queue reaches it: nothing new may start in
+  // an untrusted folder while the host it has is still being ended.
+  assert.equal(m.getSnapshot().heldBy, "trust", "held at once");
+  await Promise.all([granting, revoking]);
+
+  assert.equal(m.getSnapshot().heldBy, "trust", "and still held after both");
+  assert.match(m.getSnapshot().held ?? "", /no longer trusted/);
+  await assert.rejects(
+    () => m.executeCommand("acme.hello.greet"),
+    /TrustRequired|no longer trusted/,
+    "and its code does not run",
+  );
+
+  // Trusting it again afterwards does work, so the hold is a hold and not a wedge.
+  await m.setTrusted(true);
+  assert.equal(m.getSnapshot().heldBy, null);
+  assert.equal(await m.executeCommand("acme.hello.greet", "again"), "hello again");
+});
+
 test("FEXT-2.1 a reload during a restart waits for it rather than ending its host", async () => {
   const t = setup();
   t.add({}, GREETER);

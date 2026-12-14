@@ -94,6 +94,16 @@ export function createExtensionHostManager(options: ManagerOptions) {
   let inFlight: LifecycleKind | null = null;
   /** Kinds asked for and not started yet, in order: what `busy` reports before one begins. */
   const waiting: LifecycleKind[] = [];
+  /**
+   * What the window last asked the folder's trust to be.
+   *
+   * Read by the queued trust operation instead of the value its own caller passed, because two
+   * requests of the same kind are coalesced into one run: without this, a grant queued just
+   * before a revocation would run as a grant and the revocation would be dropped -- extensions
+   * left running in a folder the person had just stopped trusting. The last word wins, and the
+   * hold itself is applied before any of this (see `setTrusted`).
+   */
+  let trustWanted: boolean | null = null;
   /** A request of a kind already waiting its turn: the same promise, not a second operation. */
   const queued = new Map<LifecycleKind, Promise<void>>();
   /**
@@ -359,10 +369,32 @@ export function createExtensionHostManager(options: ManagerOptions) {
       });
     },
     /** Workspace Trust changed. Revoked: the host ends now. Granted: extensions may activate. */
+    /**
+     * Workspace Trust changed. Revoked: the host ends now. Granted: extensions may activate.
+     *
+     * The hold goes on **before** the queue, and the queued part reads the latest request rather
+     * than this call's own. Trust is a boundary, so it fails closed on the instant: from the
+     * moment the folder stops being trusted, `current()` refuses, so nothing new starts while
+     * the host it already has is being ended. Waiting its turn to do that would have left
+     * extensions allowed to act in a folder that was no longer trusted.
+     */
     setTrusted(trusted: boolean): Promise<void> {
+      trustWanted = trusted;
+      if (!trusted)
+        // Revocation is said as such only when there was something to stop.
+        hold(
+          "trust",
+          running() && !running()!.finished
+            ? "This folder is no longer trusted: its extensions were stopped. Trust it again to run them."
+            : "This folder is not trusted, so its extensions' code does not run. Trust it from File › Manage Workspace Trust.",
+        );
+      publish();
       return serialize("trust", async () => {
-        if (!trusted) {
-          // Revocation is said as such only when there was something to stop.
+        // The latest word, not the one this run was queued with: a later revocation must win
+        // over a grant it was coalesced with, never the other way round.
+        const wanted = trustWanted ?? trusted;
+        trustWanted = null;
+        if (!wanted) {
           hold(
             "trust",
             running() && !running()!.finished
