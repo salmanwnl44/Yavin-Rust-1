@@ -149,7 +149,8 @@ fn snapshots_and_status_leave_a_real_git_repository_exactly_as_it_was() {
     git(&f.project, &["config", "user.email", "t@yavin"]).unwrap();
     git(&f.project, &["config", "user.name", "T"]).unwrap();
     git(&f.project, &["config", "core.autocrlf", "false"]).unwrap();
-    // Git ignores these; Local Git must not.
+    // What `.gitignore` names, Local Git leaves out too; what Git ignores through its own
+    // files and configuration, Local Git records (LH-6.2).
     write(&f.project.join(".gitignore"), "ignored-by-git.txt\nlogs/\n");
     write(
         &f.project.join(".git/info/exclude"),
@@ -194,16 +195,17 @@ fn snapshots_and_status_leave_a_real_git_repository_exactly_as_it_was() {
     assert_ne!(overlaid.effective_root, overlaid.disk_root);
     assert!(repo.lock().unwrap().verify(true).is_empty());
 
-    // Everything Git ignores is in Local Git's snapshot; nothing of .git is.
+    // What `.gitignore` names is left out of Local Git's snapshot too (LH-6.2): a project
+    // already says what its build output is, and saying it twice is work the user should not
+    // have to do. What Git ignores by its *own* files -- `.git/info/exclude`,
+    // `core.excludesFile`, any configuration -- is still recorded, because none of those is
+    // read: what Local Git keeps does not depend on how a checkout is configured.
     let listed = disk_listing(&repo, &first);
-    for path in [
-        ".gitignore",
-        "tracked.txt",
-        "ignored-by-git.txt",
-        "excluded-by-git.txt",
-        "logs/today.log",
-    ] {
+    for path in [".gitignore", "tracked.txt", "excluded-by-git.txt"] {
         assert!(listed.contains_key(path), "{path} missing from {listed:?}");
+    }
+    for path in ["ignored-by-git.txt", "logs/today.log"] {
+        assert!(!listed.contains_key(path), "{path} is in {listed:?}");
     }
     assert!(listed.keys().all(|path| !path.starts_with(".git/")));
     assert_eq!(status.entries.len(), 1);
