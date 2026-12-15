@@ -122,6 +122,13 @@ export interface ExtensionMarketplaceProvider {
   readonly label: string;
   /** Where it serves from (its registry's address), to compare with an installed copy's origin. */
   readonly location?: string;
+  /**
+   * What this marketplace has at all (FEXT-6.2). A marketplace that does not publish categories
+   * or recommendations is not one with none of them: the view hides those parts rather than
+   * showing a filter with one entry and a Recommended section that says "nothing right now"
+   * every time it is opened. Required, so a new provider has to say.
+   */
+  readonly offers: { categories: boolean; recommendations: boolean };
   search(request: SearchRequest, signal?: AbortSignal): Promise<SearchResult>;
   getExtension(id: string, signal?: AbortSignal): Promise<MarketplaceExtension>;
   getVersions(id: string): Promise<MarketplaceVersion[]>;

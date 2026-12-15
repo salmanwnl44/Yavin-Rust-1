@@ -195,6 +195,7 @@ function updateProvider(
   return {
     id,
     label: id,
+    offers: { categories: true, recommendations: true },
     search: unused,
     getExtension: unused,
     getVersions: unused,
@@ -231,6 +232,31 @@ test("an update check still running when the marketplace changes publishes nothi
     "the old marketplace's answers are not shown",
   );
   assert.equal(service.getSnapshot().checkedAt, null);
+});
+
+test("FEXT-6.2 a marketplace says what it publishes at all, and changing it changes the answer", async () => {
+  const { native } = fakeOpenVsx(() => new Error("NotFound: no such extension."));
+  const openVsx = createOpenVsxProvider(OPEN_VSX, { native });
+  // Open VSX has no category list endpoint and no recommendations at all. Answering with an
+  // empty list said "none today"; the view then offered a filter with one entry and a section
+  // that always read "nothing to recommend right now".
+  assert.deepEqual(openVsx.offers, { categories: false, recommendations: false });
+  assert.deepEqual(await openVsx.getCategories(), []);
+  assert.deepEqual(await openVsx.getRecommendations({ installed: [] }), []);
+
+  const registry = updateProvider("registry", async () => []);
+  const service = createMarketplaceService(registry);
+  assert.deepEqual(service.getSnapshot().providerOffers, {
+    categories: true,
+    recommendations: true,
+  });
+  service.setProvider(openVsx);
+  assert.deepEqual(
+    service.getSnapshot().providerOffers,
+    { categories: false, recommendations: false },
+    "the view learns of it with the rest of the change, in one snapshot",
+  );
+  assert.equal(service.getSnapshot().providerLabel, openVsx.label);
 });
 
 test("an older update check that resolves last does not replace the newer one's answers", async () => {
