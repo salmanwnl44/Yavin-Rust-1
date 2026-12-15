@@ -369,7 +369,20 @@ export function createExtensionRegistry(options: {
       unavailable: dependencyProblems(),
     };
   };
+  /**
+   * While a batch is running, one publish stands for all of it (FEXT-2.2).
+   *
+   * Re-discovery changes several entries at once, and every one of them used to publish: each
+   * listener saw the registry part-way through, and the Extensions view rendered an extension
+   * as gone a frame before it came back.
+   */
+  let suspended = 0;
+  let missed = false;
   const publish = () => {
+    if (suspended > 0) {
+      missed = true;
+      return;
+    }
     snapshot = build();
     for (const listener of [...listeners]) {
       try {
@@ -441,6 +454,25 @@ export function createExtensionRegistry(options: {
   };
 
   return {
+    /**
+     * Runs `change` as one change: the listeners hear about it once, at the end, however it ends
+     * (FEXT-2.2). Nested batches are one batch.
+     */
+    async batch<T>(change: () => Promise<T>): Promise<T> {
+      suspended++;
+      try {
+        // Awaited, not merely called: a batch that ended when the function *returned* would end
+        // the moment it hit its first await, and every change after that would publish on its
+        // own -- which is the thing a batch is for.
+        return await change();
+      } finally {
+        suspended--;
+        if (suspended === 0 && missed) {
+          missed = false;
+          publish();
+        }
+      }
+    },
     /**
      * Validates a manifest and registers it. A rejected one -- invalid, or an id already
      * registered -- is kept with its reasons (for the Extensions view) and never half-applied.

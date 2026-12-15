@@ -1287,6 +1287,131 @@ test("discovery: installed manifests registered, unreadable reported, reload wit
   assert.equal(t.registry.getSnapshot().rejected.length, 2);
 });
 
+test("FEXT-2.2 a listing that fails changes nothing", async () => {
+  const { discoverExtensions, rediscoverExtensions } = await import("./discovery.ts");
+  const t = setup();
+  const listing = {
+    root: "C:/data/extensions",
+    skipped: 0,
+    extensions: [
+      {
+        id: "acme.hello",
+        folder: "C:/data/extensions/.store/acme.hello/1.2.3-abababab",
+        manifest: JSON.stringify(manifest({ main: undefined })),
+        error: null,
+        integrity: { state: "verified" as const, reason: null, runs: true },
+        provenance: null,
+      },
+    ],
+  };
+  await discoverExtensions(t.registry, async () => listing);
+  const before = t.registry.getSnapshot().extensions;
+  assert.equal(before.length, 1);
+
+  // The native side could not answer. Before, the extensions had already been forgotten by the
+  // time this arrived, so the window was left showing none at all.
+  await assert.rejects(
+    () =>
+      rediscoverExtensions(t.registry, async () => {
+        throw new Error("InventoryUnavailable: busy");
+      }),
+    /InventoryUnavailable/,
+  );
+  assert.deepEqual(
+    t.registry.getSnapshot().extensions.map((one) => one.id),
+    before.map((one) => one.id),
+    "the registry is what it was",
+  );
+  assert.equal(t.registry.getSnapshot().extensions[0], before[0], "the same entry, not a copy");
+});
+
+test("FEXT-2.2 rediscovery keeps the entries that did not change, and publishes once", async () => {
+  const { discoverExtensions, rediscoverExtensions } = await import("./discovery.ts");
+  const t = setup();
+  const one = (id: string, version: string) => ({
+    id,
+    folder: `C:/data/extensions/.store/${id}/${version}-abababab`,
+    manifest: JSON.stringify(
+      manifest({
+        publisher: "acme",
+        name: id.split(".")[1],
+        version,
+        main: undefined,
+        activationEvents: [],
+        contributes: {},
+      }),
+    ),
+    error: null,
+    integrity: { state: "verified" as const, reason: null, runs: true },
+    provenance: null,
+  });
+  const listing = (extensions: ReturnType<typeof one>[]) => ({
+    root: "C:/data/extensions",
+    skipped: 0,
+    extensions,
+  });
+  await discoverExtensions(t.registry, async () =>
+    listing([one("acme.hello", "1.0.0"), one("acme.other", "1.0.0")]),
+  );
+  const kept = t.registry.get("acme.hello")!;
+
+  let published = 0;
+  const stop = t.registry.subscribe(() => published++);
+  // One version changed, one gone, one unchanged.
+  const report = await rediscoverExtensions(t.registry, async () =>
+    listing([one("acme.hello", "1.0.0"), one("acme.third", "2.0.0")]),
+  );
+  stop();
+
+  assert.equal(
+    t.registry.get("acme.hello"),
+    kept,
+    "the unchanged one keeps the entry it had, so the host leaves it running",
+  );
+  assert.equal(t.registry.get("acme.other"), undefined, "the one that went is gone");
+  assert.equal(t.registry.get("acme.third")!.manifest.version, "2.0.0", "the new one is there");
+  assert.equal(report.registered, 2, "two in the window, one of them untouched");
+  assert.equal(published, 1, "and the window heard about it once");
+});
+
+test("FEXT-2.2 a version change replaces that id and no other", async () => {
+  const { discoverExtensions, rediscoverExtensions } = await import("./discovery.ts");
+  const t = setup();
+  const one = (id: string, version: string) => ({
+    id,
+    folder: `C:/data/extensions/.store/${id}/${version}-abababab`,
+    manifest: JSON.stringify(
+      manifest({
+        publisher: "acme",
+        name: id.split(".")[1],
+        version,
+        main: undefined,
+        activationEvents: [],
+        contributes: {},
+      }),
+    ),
+    error: null,
+    integrity: { state: "verified" as const, reason: null, runs: true },
+    provenance: null,
+  });
+  const listing = (extensions: ReturnType<typeof one>[]) => ({
+    root: "C:/data/extensions",
+    skipped: 0,
+    extensions,
+  });
+  await discoverExtensions(t.registry, async () =>
+    listing([one("acme.hello", "1.0.0"), one("acme.other", "1.0.0")]),
+  );
+  const untouched = t.registry.get("acme.other")!;
+
+  await rediscoverExtensions(t.registry, async () =>
+    listing([one("acme.hello", "2.0.0"), one("acme.other", "1.0.0")]),
+  );
+
+  assert.equal(t.registry.get("acme.hello")!.manifest.version, "2.0.0", "the upgraded one moved");
+  assert.equal(t.registry.get("acme.other"), untouched, "and the other did not");
+});
+
 test("a declarative extension needs no host; a disabled one does not activate", async () => {
   const t = setup();
   t.add(

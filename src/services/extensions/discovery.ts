@@ -13,7 +13,12 @@ import {
   type NativeReplaced,
   type NativeSignature,
 } from "../native.ts";
-import { DISABLED_KEY, readStoredDisabled, type ExtensionRegistry } from "./registry.ts";
+import {
+  DISABLED_KEY,
+  readStoredDisabled,
+  type ExtensionRegistry,
+  type RegisteredExtension,
+} from "./registry.ts";
 import { profileStore, type ProfilesView } from "./profiles.ts";
 
 export interface DiscoveryReport {
@@ -61,15 +66,82 @@ let first: Promise<DiscoveryReport> | null = null;
 export const discoverInstalledOnce = (registry: ExtensionRegistry) =>
   (first ??= discoverExtensions(registry));
 
-/** Discovery again (Reload): the installed extensions found before are forgotten first. */
+/**
+ * What makes one listed copy the same copy as the one already registered (FEXT-2.2).
+ *
+ * Its id, its version, where it was found, and which bytes those are -- the package's digest and
+ * the verdict on its files. A copy whose digest is the same is the copy that is already running:
+ * re-registering it would make the host see a new entry and stop the extension, which is why a
+ * Reload used to restart everything installed rather than what had changed.
+ */
+const sameCopy = (one: Listing["extensions"][number], already: RegisteredExtension | undefined) =>
+  already !== undefined &&
+  already.source.kind === "folder" &&
+  already.source.path === one.folder &&
+  already.manifest.version === versionOf(one.manifest) &&
+  already.integrity?.state === (one.integrity?.state ?? undefined) &&
+  (already.provenance?.sha256 ?? null) === (one.provenance?.sha256 ?? null);
+
+/** A listed manifest's version without registering it; `null` when it cannot be read. */
+const versionOf = (manifest: string | null): string | null => {
+  if (manifest === null) return null;
+  try {
+    const value: unknown = JSON.parse(manifest);
+    const version = (value as { version?: unknown }).version;
+    return typeof version === "string" ? version : null;
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * Discovery again (Reload): what changed changes, and nothing else (FEXT-2.2).
+ *
+ * It used to forget every installed extension and then re-discover. Two things came of that.
+ * A listing that failed -- the native side busy, an inventory that could not be read -- left the
+ * window with no extensions at all, because they had already been removed by the time the
+ * failure arrived. And on success, every extension was a new registry entry, so the host stopped
+ * and started all of them: a Reload to pick up one new extension restarted the other twenty.
+ *
+ * The listing is read first now, and only then is anything changed.
+ */
 export async function rediscoverExtensions(
   registry: ExtensionRegistry,
-  list?: Parameters<typeof discoverExtensions>[1],
+  list: Parameters<typeof discoverExtensions>[1] = nativeList,
 ): Promise<DiscoveryReport> {
-  for (const one of registry.getSnapshot().extensions)
-    if (one.source.kind === "folder") registry.remove(one.id);
-  registry.clearRejected();
-  return discoverExtensions(registry, list);
+  // Read first: a listing that fails changes nothing at all.
+  const found = await list();
+  const before = registry.getSnapshot().extensions.filter((one) => one.source.kind === "folder");
+  const listed = new Set(found.extensions.map((one) => one.id).filter((id): id is string => !!id));
+  // What is unchanged keeps the entry it has, so the host sees no change and leaves it running.
+  const unchanged = new Set(
+    found.extensions
+      .filter(
+        (one) =>
+          one.id &&
+          sameCopy(
+            one,
+            before.find((had) => had.id === one.id),
+          ),
+      )
+      .map((one) => one.id as string),
+  );
+  return registry.batch(async () => {
+    for (const one of before)
+      // Gone from the listing, or there but not the same copy: the entry it has is not the one
+      // the listing describes, so it goes and the listing's is registered below. A new entry is
+      // what tells the host to stop the old version, which is right when the version changed.
+      if (!listed.has(one.id) || !unchanged.has(one.id)) registry.remove(one.id);
+    registry.clearRejected();
+    return discoverExtensions(
+      registry,
+      async () => ({
+        ...found,
+        extensions: found.extensions.filter((one) => !one.id || !unchanged.has(one.id)),
+      }),
+      unchanged.size,
+    );
+  });
 }
 
 /**
@@ -142,13 +214,15 @@ export async function refreshGrants(
 export async function discoverExtensions(
   registry: ExtensionRegistry,
   list: () => Promise<Listing> = nativeList,
+  /** Already registered and unchanged (FEXT-2.2): counted as registered, not registered again. */
+  kept = 0,
 ): Promise<DiscoveryReport> {
   const started = performance.now();
   const found = await list();
   userRoot = found.root;
   if (found.disabled) registry.setDisabled(found.disabled);
   if (found.profiles) profileStore.set(found.profiles);
-  let registered = 0;
+  let registered = kept;
   let rejected = 0;
   for (const one of found.extensions) {
     let parsed: unknown = undefined;
