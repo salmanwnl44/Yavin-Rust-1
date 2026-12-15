@@ -396,13 +396,18 @@ fn a_file_that_cannot_be_read_is_carried_forward_and_reported() {
 }
 
 #[test]
-fn dot_git_and_the_built_ins_are_left_out_and_git_ignore_files_mean_nothing() {
+fn dot_git_the_built_ins_and_a_projects_gitignore_are_left_out_but_gits_own_files_are_not() {
     let (f, repo, engine) = setup("snap-exclude");
     let p = &f.project;
     write(&p.join(".git/HEAD"), "ref: refs/heads/main\n");
     write(&p.join(".git/info/exclude"), "src/\n*.txt\n");
     write(&p.join("sub/.git"), "gitdir: ../.git/worktrees/sub\n");
     write(&p.join(".gitignore"), "src/\n*.txt\nkept.log\n");
+    // The project markers, so the built-ins whose names are too generic to mean build output
+    // on their own apply here: a `Cargo.toml` for `target`, a `package.json` for `.next`,
+    // `.nuxt` and `.turbo` (LH-6.2; the unanchored case is in `tests/exclude.rs`).
+    write(&p.join("Cargo.toml"), "[package]");
+    write(&p.join("package.json"), "{}");
     write(&p.join("src/main.rs"), "fn main() {}");
     write(&p.join("notes.txt"), "notes");
     write(&p.join("kept.log"), "log");
@@ -431,20 +436,24 @@ fn dot_git_and_the_built_ins_are_left_out_and_git_ignore_files_mean_nothing() {
         vec![
             ".envrc",
             ".gitignore",
+            "Cargo.toml",
             "app",
             "build",
-            "build/out.txt",
             "config",
             "dist",
             "dist/bundle.js",
-            "kept.log",
-            "notes.txt",
+            "package.json",
             "pics",
-            "src",
-            "src/main.rs",
             "sub",
-        ]
+        ],
+        "what the project's own .gitignore names is left out (src/, *.txt, kept.log), and \
+         `dist/` -- which nothing names -- is kept; the directories emptied by an exclusion \
+         are still recorded as directories"
     );
+    // `.git/info/exclude` says `src/` and `*.txt` too, and is never read: the one file it
+    // alone names would have been left out if it were. It is not in this tree to prove that,
+    // because `.gitignore` already excludes those paths -- `tests/real_git.rs` is where a file
+    // ignored only by Git's own files is asserted to be recorded.
 }
 
 #[test]

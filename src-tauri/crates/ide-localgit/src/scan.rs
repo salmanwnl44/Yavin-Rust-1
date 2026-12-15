@@ -27,7 +27,7 @@
 //! for when an incremental scan is allowed at all.
 
 use crate::error::{LgError, Result};
-use crate::exclude::{is_git, IgnoreFile, Rules, YAVINIGNORE};
+use crate::exclude::{is_git, IgnoreFile, Rules, GITIGNORE, YAVINIGNORE};
 use crate::fault::read_hook;
 use crate::id::{hash_blob_stream, hash_object, ObjectId, ObjectKind};
 use crate::locking::lock;
@@ -384,32 +384,51 @@ impl<'r> Walk<'_, 'r> {
         rel: &str,
         rules: &Rules,
         has_file: Option<bool>,
-    ) -> std::result::Result<Rules, String> {
+    ) -> std::result::Result<Rules, (&'static str, String)> {
         if has_file == Some(false) {
             return Ok(rules.clone());
         }
-        let path = abs.join(YAVINIGNORE);
-        match fs::symlink_metadata(&path) {
+        // `.yavinignore` first, so it ends up the inner layer: it is the file that may
+        // re-include what a project's own `.gitignore` leaves out (LH-6.2).
+        let mut rules = rules.clone();
+        for name in [YAVINIGNORE, GITIGNORE] {
+            let Some(text) = self
+                .ignore_text(&abs.join(name))
+                .map_err(|detail| (name, detail))?
+            else {
+                continue;
+            };
+            let (file, bad) = IgnoreFile::parse(abs, &text);
+            for bad in bad {
+                self.problem(Problem::InvalidIgnorePattern {
+                    folder_id: self.folder_id.into(),
+                    path: join(rel, name),
+                    line: bad.line,
+                    detail: bad.detail,
+                });
+            }
+            rules = if name == YAVINIGNORE {
+                rules.with(file)
+            } else {
+                rules.with_gitignore(file)
+            };
+        }
+        Ok(rules)
+    }
+
+    /// One ignore file's text, or `None` when there is no such file (or it is not a file).
+    fn ignore_text(&self, path: &Path) -> std::result::Result<Option<String>, String> {
+        match fs::symlink_metadata(path) {
             Ok(meta) if meta.is_file() => {}
-            Ok(_) => return Ok(rules.clone()),
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(rules.clone()),
+            Ok(_) => return Ok(None),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.to_string()),
         }
-        let text = match fs::read(&path) {
-            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(rules.clone()),
-            Err(error) => return Err(error.to_string()),
-        };
-        let (file, bad) = IgnoreFile::parse(abs, &text);
-        for bad in bad {
-            self.problem(Problem::InvalidIgnorePattern {
-                folder_id: self.folder_id.into(),
-                path: join(rel, YAVINIGNORE),
-                line: bad.line,
-                detail: bad.detail,
-            });
+        match fs::read(path) {
+            Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.to_string()),
         }
-        Ok(rules.with(file))
     }
 
     fn scan_dir(
@@ -578,15 +597,16 @@ impl<'r> Walk<'_, 'r> {
             };
             found.push(item);
         }
-        let has_ignore_file = found
-            .iter()
-            .any(|item| item.file_name() == std::ffi::OsStr::new(YAVINIGNORE));
+        let has_ignore_file = found.iter().any(|item| {
+            let name = item.file_name();
+            name == std::ffi::OsStr::new(YAVINIGNORE) || name == std::ffi::OsStr::new(GITIGNORE)
+        });
         let inner = match self.rules_in(abs, rel, rules, Some(has_ignore_file)) {
             Ok(inner) => inner,
-            Err(detail) => {
+            Err((name, detail)) => {
                 self.problem(Problem::Unreadable {
                     folder_id: self.folder_id.into(),
-                    path: join(rel, YAVINIGNORE),
+                    path: join(rel, name),
                     detail,
                     carried_forward: base.is_some() && !rel.is_empty(),
                 });

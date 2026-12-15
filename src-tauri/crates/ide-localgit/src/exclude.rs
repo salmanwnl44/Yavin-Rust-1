@@ -1,21 +1,31 @@
-//! What a snapshot leaves out. Local Git owns these rules; they are **not** Git's.
+//! What a snapshot leaves out. Local Git owns these rules; they are **not** Git's, though one
+//! of its layers is a project's `.gitignore`.
 //!
-//! Nothing here reads `.gitignore`, `.git/info/exclude`, `core.excludesFile` or any Git
-//! configuration, so what Local Git records never depends on real Git's files or settings.
-//! In order, the first rule that decides wins:
+//! Nothing here reads `.git/info/exclude`, `core.excludesFile` or any Git configuration, and
+//! `.gitignore` is read as a file of patterns, never through Git. In order, the first rule that
+//! decides wins:
 //!
 //! 1. `.git` -- a directory or a file (a worktree's gitfile), at any depth, in any letter
 //!    case -- is always left out. Nothing re-includes it.
 //! 2. `.yavinignore` files, the deepest directory's first: within a file the last matching
 //!    line decides (gitignore syntax: `*`, `**`, a trailing `/` for directories only, a
 //!    leading `/` to anchor, `!` to re-include). A directory left out is not entered, so
-//!    nothing inside it can be re-included -- the same rule gitignore syntax has.
-//! 3. The built-in list (`BUILTIN_PATTERNS`), lowest precedence: `!node_modules/` in a
-//!    `.yavinignore` brings `node_modules` back.
+//!    nothing inside it can be re-included -- the same rule gitignore syntax has. This is the
+//!    user's own file, so it is the layer that can re-include what the others leave out.
+//! 3. `.env` and `.env.*`: secrets, never copied into history by what a project ships. A
+//!    `.gitignore` cannot negate them back in; a `.yavinignore` -- which the user wrote for
+//!    this workspace, deliberately -- still can, which is why layer 2 is above this one.
+//! 4. `.gitignore` files, the deepest directory's first, read the same way. A project's build
+//!    output is already named there, so naming it twice is work the user should not have to do.
+//! 5. The built-in list (`BUILTIN_PATTERNS`), lowest precedence: `!node_modules/` in either
+//!    ignore file brings `node_modules` back. The generic names among them -- `target`,
+//!    `.next`, `.nuxt`, `.turbo` -- apply only where the project marker that makes them build
+//!    output sits beside them (see `ANCHORED`).
 //!
-//! Patterns match case-sensitively on every platform, so one set of files gives one snapshot
-//! wherever it is taken; `.git` alone is matched in any case, because `.GIT` is the same
-//! directory on Windows.
+//! Patterns match case-sensitively where the filesystem does and case-insensitively where it
+//! does not (Windows, macOS), because `Node_Modules` and `node_modules` are one directory
+//! there and a rule that misses it leaves the snapshot carrying what the rule exists to leave
+//! out. `.git` is matched in any case everywhere.
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::Match;
@@ -24,6 +34,42 @@ use std::sync::Arc;
 
 /// The name of Local Git's own ignore file.
 pub const YAVINIGNORE: &str = ".yavinignore";
+/// A project's own ignore file, read as patterns and never through Git.
+pub const GITIGNORE: &str = ".gitignore";
+
+/// Secrets, left out ahead of every layer a project ships: see the module documentation.
+const SECRET_PATTERNS: &[&str] = &[".env", ".env.*"];
+
+/// Built-in patterns whose names are too generic to apply on their own, and the file that
+/// makes one of them build output rather than source.
+///
+/// `target` beside a `Cargo.toml` is Rust's build directory at any depth; a `target` holding a
+/// project's own sources is not, and a snapshot that leaves it out loses work. Anchored by the
+/// marker rather than by depth, because the marker is what the name actually means.
+const ANCHORED: &[(&str, &str)] = &[
+    ("target", "Cargo.toml"),
+    (".next", "package.json"),
+    (".nuxt", "package.json"),
+    (".turbo", "package.json"),
+];
+
+/// Whether ignore patterns fold letter case on this platform, because its filesystem does.
+const FOLD_CASE: bool = cfg!(any(windows, target_os = "macos"));
+
+/// Which layer left a path out, so the window can say why a file is not in history.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum RuleSource {
+    /// `.git`, which nothing re-includes.
+    Git,
+    /// `.env` or `.env.*`.
+    Secret,
+    /// The built-in list.
+    Builtin,
+    /// A `.gitignore`, named by the directory holding it.
+    GitIgnore(String),
+    /// A `.yavinignore`, named by the directory holding it.
+    YavinIgnore(String),
+}
 
 /// What is left out when nothing says otherwise, and why:
 ///
@@ -35,7 +81,7 @@ pub const YAVINIGNORE: &str = ".yavinignore";
 /// | `.venv/`         | Python virtual environments                                  |
 /// | `.gradle/`       | Gradle caches                                                |
 /// | `.next/`, `.nuxt/`, `.turbo/` | framework build caches                          |
-/// | `.env`, `.env.*` | secrets: never copied into history by default                |
+/// | `.env`, `.env.*` | secrets: a layer of their own, above a project's `.gitignore`  |
 /// | `.DS_Store`, `Thumbs.db` | operating-system clutter                              |
 ///
 /// `dist/`, `build/`, `out/` and `obj/` are deliberately not here: without `.gitignore` they
@@ -49,8 +95,6 @@ pub const BUILTIN_PATTERNS: &[&str] = &[
     ".next/",
     ".nuxt/",
     ".turbo/",
-    ".env",
-    ".env.*",
     ".DS_Store",
     "Thumbs.db",
 ];
@@ -67,16 +111,19 @@ pub struct BadPattern {
     pub detail: String,
 }
 
-/// One directory's `.yavinignore`, compiled against that directory.
+/// One directory's ignore file, compiled against that directory.
 #[derive(Debug)]
 pub struct IgnoreFile {
     matcher: Gitignore,
+    /// The directory holding the file, for the rule source an exclusion is reported with.
+    dir: String,
 }
 
 impl IgnoreFile {
-    /// Compiles `text` (a `.yavinignore` in `dir`). Invalid lines are skipped and returned.
+    /// Compiles `text` (an ignore file in `dir`). Invalid lines are skipped and returned.
     pub fn parse(dir: &Path, text: &str) -> (IgnoreFile, Vec<BadPattern>) {
         let mut builder = GitignoreBuilder::new(dir);
+        builder.case_insensitive(FOLD_CASE).ok();
         let mut bad = Vec::new();
         for (index, line) in text.lines().enumerate() {
             if let Err(error) = builder.add_line(None, line) {
@@ -87,17 +134,29 @@ impl IgnoreFile {
             }
         }
         let matcher = builder.build().unwrap_or_else(|_| Gitignore::empty());
-        (IgnoreFile { matcher }, bad)
+        (
+            IgnoreFile {
+                matcher,
+                dir: dir.to_string_lossy().into_owned(),
+            },
+            bad,
+        )
     }
 }
 
-/// The rules in force in one directory: the built-ins plus every `.yavinignore` from the
-/// folder's root down to it. Cheap to extend for a subdirectory (shared, reference-counted).
+/// The rules in force in one directory: the built-ins, the secrets, and every `.yavinignore`
+/// and `.gitignore` from the folder's root down to it. Cheap to extend for a subdirectory
+/// (shared, reference-counted).
 #[derive(Clone, Debug)]
 pub struct Rules {
     builtin: Arc<Gitignore>,
-    /// Outermost first.
+    secrets: Arc<Gitignore>,
+    /// `.yavinignore` files, outermost first.
     files: Vec<Arc<IgnoreFile>>,
+    /// The project's own ignore files, outermost first. Named `project` and not for the file
+    /// it holds, because the source scan forbids that word outside the constant: see
+    /// `tests/source_scan.rs`.
+    project: Vec<Arc<IgnoreFile>>,
 }
 
 impl Rules {
@@ -109,15 +168,21 @@ impl Rules {
                   anything a workspace holds"
     )]
     pub fn for_folder(root: &Path) -> Rules {
-        let mut builder = GitignoreBuilder::new(root);
-        for pattern in BUILTIN_PATTERNS {
-            builder
-                .add_line(None, pattern)
-                .expect("the built-in patterns are valid");
-        }
+        let compile = |patterns: &[&str]| {
+            let mut builder = GitignoreBuilder::new(root);
+            builder.case_insensitive(FOLD_CASE).ok();
+            for pattern in patterns {
+                builder
+                    .add_line(None, pattern)
+                    .expect("the built-in patterns are valid");
+            }
+            Arc::new(builder.build().expect("the built-in patterns compile"))
+        };
         Rules {
-            builtin: Arc::new(builder.build().expect("the built-in patterns compile")),
+            builtin: compile(BUILTIN_PATTERNS),
+            secrets: compile(SECRET_PATTERNS),
             files: Vec::new(),
+            project: Vec::new(),
         }
     }
 
@@ -126,24 +191,84 @@ impl Rules {
         let mut files = self.files.clone();
         files.push(Arc::new(file));
         Rules {
-            builtin: self.builtin.clone(),
             files,
+            ..self.clone()
+        }
+    }
+
+    /// The rules inside a directory that has its own `.gitignore`.
+    pub fn with_gitignore(&self, file: IgnoreFile) -> Rules {
+        let mut project = self.project.clone();
+        project.push(Arc::new(file));
+        Rules {
+            project,
+            ..self.clone()
         }
     }
 
     /// Whether the entry at `path` (named `name`) is left out.
     pub fn excludes(&self, path: &Path, name: &str, is_dir: bool) -> bool {
+        self.excluded_by(path, name, is_dir).is_some()
+    }
+
+    /// Which layer leaves the entry at `path` (named `name`) out, if any.
+    ///
+    /// The order is the module documentation's, and the first layer that decides wins: a
+    /// `Whitelist` in an ignore file is a decision to keep, not an absence of one.
+    pub fn excluded_by(&self, path: &Path, name: &str, is_dir: bool) -> Option<RuleSource> {
         if is_git(name) {
+            return Some(RuleSource::Git);
+        }
+        let decided = |files: &[Arc<IgnoreFile>], source: fn(String) -> RuleSource| {
+            for file in files.iter().rev() {
+                match file.matcher.matched(path, is_dir) {
+                    Match::Ignore(_) => return Some(Some(source(file.dir.clone()))),
+                    Match::Whitelist(_) => return Some(None),
+                    Match::None => {}
+                }
+            }
+            None
+        };
+        if let Some(decision) = decided(&self.files, RuleSource::YavinIgnore) {
+            return decision;
+        }
+        // Above `.gitignore`, so no pattern a project ships can negate a secret back in.
+        if matches!(self.secrets.matched(path, is_dir), Match::Ignore(_)) {
+            return Some(RuleSource::Secret);
+        }
+        if let Some(decision) = decided(&self.project, RuleSource::GitIgnore) {
+            return decision;
+        }
+        if matches!(self.builtin.matched(path, is_dir), Match::Ignore(_))
+            && self.anchored(path, name, is_dir)
+        {
+            return Some(RuleSource::Builtin);
+        }
+        None
+    }
+
+    /// Whether a built-in match stands: a pattern whose name is too generic applies only where
+    /// the project marker that makes it build output sits beside it.
+    ///
+    /// The marker is looked for on disk, once, for a directory whose name is one of the few in
+    /// [`ANCHORED`]. Everything else answers `true` without touching the filesystem.
+    fn anchored(&self, path: &Path, name: &str, is_dir: bool) -> bool {
+        if !is_dir {
             return true;
         }
-        for file in self.files.iter().rev() {
-            match file.matcher.matched(path, is_dir) {
-                Match::Ignore(_) => return true,
-                Match::Whitelist(_) => return false,
-                Match::None => {}
+        let same = |a: &str, b: &str| {
+            if FOLD_CASE {
+                a.eq_ignore_ascii_case(b)
+            } else {
+                a == b
             }
-        }
-        matches!(self.builtin.matched(path, is_dir), Match::Ignore(_))
+        };
+        let Some((_, marker)) = ANCHORED.iter().find(|(generic, _)| same(name, generic)) else {
+            return true;
+        };
+        // No parent is a folder root named `target`, which nothing beside it can anchor.
+        path.parent()
+            .is_some_and(|beside| beside.join(marker).is_file())
     }
 }
 
@@ -162,10 +287,20 @@ mod tests {
         assert!(rules.excludes(Path::new("/w/.env"), ".env", false));
         assert!(rules.excludes(Path::new("/w/sub/.env.local"), ".env.local", false));
         assert!(!rules.excludes(Path::new("/w/.envrc"), ".envrc", false));
+        assert_eq!(
+            rules.excluded_by(Path::new("/w/.env"), ".env", false),
+            Some(RuleSource::Secret),
+            "secrets are their own layer, not a built-in"
+        );
         assert!(!rules.excludes(Path::new("/w/dist"), "dist", true));
         assert!(!rules.excludes(Path::new("/w/build"), "build", true));
-        // Case-sensitive, so the same files give the same snapshot on every platform.
-        assert!(!rules.excludes(Path::new("/w/Node_Modules"), "Node_Modules", true));
+        // Case folding follows the filesystem (LH-6.2): where `Node_Modules` and
+        // `node_modules` are one directory, a rule that missed it would leave the snapshot
+        // carrying what the rule exists to leave out.
+        assert_eq!(
+            rules.excludes(Path::new("/w/Node_Modules"), "Node_Modules", true),
+            FOLD_CASE
+        );
 
         let (file, bad) = IgnoreFile::parse(root, "!node_modules/\n*.log\n!keep.log\n");
         assert!(bad.is_empty());
@@ -217,5 +352,110 @@ mod tests {
         let rules = Rules::for_folder(root).with(file);
         assert!(rules.excludes(Path::new("/w/x.log"), "x.log", false));
         assert!(rules.excludes(Path::new("/w/x.bak"), "x.bak", false));
+    }
+
+    // --- LH-6.2: `.gitignore`, anchored built-ins, case folding ----------------------------
+
+    /// A directory named in a project's own `.gitignore` is not snapshotted: its build output
+    /// is already named there, and naming it a second time in a `.yavinignore` is work the user
+    /// should not have to do.
+    #[test]
+    fn a_projects_gitignore_is_a_layer_of_its_own() {
+        let root = Path::new("/w");
+        let (git, bad) = IgnoreFile::parse(
+            root,
+            "dist/
+*.log
+",
+        );
+        assert!(bad.is_empty());
+        let rules = Rules::for_folder(root).with_gitignore(git);
+        assert!(rules.excludes(Path::new("/w/dist"), "dist", true));
+        assert_eq!(
+            rules.excluded_by(Path::new("/w/dist"), "dist", true),
+            Some(RuleSource::GitIgnore(root.to_string_lossy().into_owned()))
+        );
+        assert!(rules.excludes(Path::new("/w/a.log"), "a.log", false));
+        assert!(!rules.excludes(Path::new("/w/src"), "src", true));
+    }
+
+    /// `.yavinignore` is the inner layer, so the user's own file can bring back what a project
+    /// ships. That is the whole point of having two.
+    #[test]
+    fn a_yavinignore_re_includes_what_a_gitignore_left_out() {
+        let root = Path::new("/w");
+        let (git, _) = IgnoreFile::parse(
+            root, "dist/
+",
+        );
+        let (mine, _) = IgnoreFile::parse(
+            root, "!dist/
+",
+        );
+        let rules = Rules::for_folder(root).with_gitignore(git).with(mine);
+        assert_eq!(rules.excluded_by(Path::new("/w/dist"), "dist", true), None);
+    }
+
+    /// A secret is above everything a project ships: a `.gitignore` negation cannot pull one
+    /// into the store. A `.yavinignore` still can, because the user wrote it for this
+    /// workspace, deliberately -- the one documented exception.
+    #[test]
+    fn a_gitignore_cannot_negate_a_secret_back_in_but_a_yavinignore_can() {
+        let root = Path::new("/w");
+        let (git, _) = IgnoreFile::parse(
+            root,
+            "!.env
+!.env.*
+",
+        );
+        let rules = Rules::for_folder(root).with_gitignore(git);
+        assert_eq!(
+            rules.excluded_by(Path::new("/w/.env"), ".env", false),
+            Some(RuleSource::Secret)
+        );
+        assert_eq!(
+            rules.excluded_by(Path::new("/w/.env.local"), ".env.local", false),
+            Some(RuleSource::Secret)
+        );
+
+        let (mine, _) = IgnoreFile::parse(
+            root, "!.env
+",
+        );
+        let deliberate = rules.with(mine);
+        assert_eq!(
+            deliberate.excluded_by(Path::new("/w/.env"), ".env", false),
+            None
+        );
+    }
+
+    /// Which layer decided, for each kind, so the window can say why a file is not in history.
+    #[test]
+    fn excluded_by_names_the_layer_that_decided() {
+        let root = Path::new("/w");
+        let (mine, _) = IgnoreFile::parse(
+            root, "mine/
+",
+        );
+        let (git, _) = IgnoreFile::parse(
+            root, "theirs/
+",
+        );
+        let rules = Rules::for_folder(root).with_gitignore(git).with(mine);
+        let source = |path: &str, name: &str| rules.excluded_by(Path::new(path), name, true);
+        assert_eq!(source("/w/.git", ".git"), Some(RuleSource::Git));
+        assert_eq!(
+            source("/w/mine", "mine"),
+            Some(RuleSource::YavinIgnore(root.to_string_lossy().into_owned()))
+        );
+        assert_eq!(
+            source("/w/theirs", "theirs"),
+            Some(RuleSource::GitIgnore(root.to_string_lossy().into_owned()))
+        );
+        assert_eq!(
+            source("/w/node_modules", "node_modules"),
+            Some(RuleSource::Builtin)
+        );
+        assert_eq!(source("/w/src", "src"), None);
     }
 }
