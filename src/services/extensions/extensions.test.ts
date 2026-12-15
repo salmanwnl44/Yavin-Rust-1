@@ -179,11 +179,17 @@ function setup(
     profileSettings?: () => Record<string, Record<string, unknown>>;
     onProfileSettings?: (listener: () => void) => () => void;
     report?: (code: string, id: string) => void;
+    /** Where enabled state is kept (FEXT-3.1): the native inventory, played by the test. */
+    persistEnabled?: (id: string, enabled: boolean) => Promise<void>;
   } = {},
 ) {
   const storage = memoryStorage();
   const settings = createSettingsRegistry([], storage);
-  const registry = createExtensionRegistry({ settings, storage });
+  const registry = createExtensionRegistry({
+    settings,
+    storage,
+    persistEnabled: options.persistEnabled,
+  });
   const extensionStorage = createExtensionStorage(storage);
   const decorations = createDecorationStore();
   const providers = createProviderRegistry();
@@ -1526,7 +1532,7 @@ test("EXT-02 discovery: one entry per id with its shadowed copies; the inventory
   assert.match(t.registry.getSnapshot().rejected[0].problems[0], /cannot be used/);
 });
 
-test("EXT-02 uninstall forgets the disabled state: a reinstall starts enabled", () => {
+test("EXT-02 uninstall forgets the disabled state: a reinstall starts enabled", async () => {
   const storage = memoryStorage();
   const settings = createSettingsRegistry([], storage);
   const raw = manifest({ main: undefined });
@@ -1546,12 +1552,157 @@ test("EXT-02 uninstall forgets the disabled state: a reinstall starts enabled", 
   const native = createExtensionRegistry({
     settings: createSettingsRegistry([], memoryStorage()),
     storage: memoryStorage({ [DISABLED_KEY]: JSON.stringify({ version: 1, ids: ["acme.hello"] }) }),
-    persistEnabled: (id, enabled) => void saved.push([id, enabled]),
+    persistEnabled: async (id, enabled) => void saved.push([id, enabled]),
   });
   const added = native.add(raw, source, "C:/x");
   assert.equal("enabled" in added && added.enabled, true, "the window's old list is not read");
-  native.setEnabled("acme.hello", false);
+  await native.setEnabled("acme.hello", false);
   assert.deepEqual(saved, [["acme.hello", false]]);
+});
+
+// --- FEXT-3.1: enabled-state writes --------------------------------------------------------
+
+/** Lets the queue hand the next write to `persistEnabled` (it starts on a microtask). */
+const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+/** A `persistEnabled` the test settles itself, recording what it was asked and in which order. */
+function deferredWrites() {
+  const asked: [string, boolean][] = [];
+  const waiting: { id: string; enabled: boolean; settle: (error?: Error) => void }[] = [];
+  const persistEnabled = (id: string, enabled: boolean) => {
+    asked.push([id, enabled]);
+    return new Promise<void>((resolve, reject) => {
+      waiting.push({
+        id,
+        enabled,
+        settle: (error) => (error ? reject(error) : resolve()),
+      });
+    });
+  };
+  return {
+    persistEnabled,
+    asked,
+    /** Answers the oldest write still waiting. */
+    answer(error?: Error) {
+      const next = waiting.shift();
+      if (!next) throw new Error("no write is waiting");
+      next.settle(error);
+    },
+    pendingCount: () => waiting.length,
+  };
+}
+
+test("FEXT-3.1 an extension is not loaded until the inventory accepts that it is enabled", async () => {
+  const writes = deferredWrites();
+  const t = setup({ persistEnabled: writes.persistEnabled, codes: { "acme.hello": GREETER } });
+  t.add({ activationEvents: ["onStartupFinished"] }, GREETER);
+  const m = t.manager();
+  const disabling = t.registry.setEnabled("acme.hello", false);
+  await tick();
+  writes.answer();
+  await disabling;
+  await settle();
+
+  // The window's one-shot event fires while it is disabled: nothing waits for it, so no host.
+  await m.fire({ kind: "startup" });
+  await settle();
+  assert.equal(m.getSnapshot().host, "idle", "nothing to run: no host was started");
+
+  // Enabled again, and the window shows it at once -- but nothing is loaded for it while the
+  // inventory has not taken the change: a host that ran it now would be running an extension the
+  // native side still has on its disabled list.
+  const enabling = t.registry.setEnabled("acme.hello", true);
+  assert.equal(t.registry.get("acme.hello")!.enabled, true, "shown as the user asked at once");
+  await tick();
+  assert.equal(t.registry.get("acme.hello")!.pending, "enabling");
+  await settle();
+  // EXT-27 activates an extension enabled after the one-shot events on them -- but not one the
+  // inventory has not accepted, and not by starting a host for it either.
+  assert.equal(m.getSnapshot().host, "idle", "no host while the write is in flight");
+  assert.equal(m.getSnapshot().statuses["acme.hello"], undefined, "and nothing loaded");
+  // Nor does an event fired now reach it, nor make a host for it: nothing waits for the event
+  // that is allowed to run.
+  const generation = m.getSnapshot().generation;
+  await m.fire({ kind: "startup" });
+  await settle();
+  assert.equal(m.getSnapshot().statuses["acme.hello"], undefined, "no load for a pending enable");
+  assert.equal(m.getSnapshot().host, "idle");
+  assert.equal(m.getSnapshot().generation, generation, "and no host was made for it");
+
+  writes.answer();
+  await enabling;
+  await settle();
+  assert.equal(t.registry.get("acme.hello")!.pending, null, "accepted");
+  // And now the one-shot event reaches it, as it does any extension enabled after it fired.
+  await settle();
+  assert.equal(m.getSnapshot().statuses["acme.hello"]?.state, "active");
+});
+
+test("FEXT-3.1 a refused change goes back, with the reason on the entry", async () => {
+  const writes = deferredWrites();
+  const t = setup({ persistEnabled: writes.persistEnabled });
+  t.add({}, GREETER);
+  const settings = () => t.settings.definitions.map((one) => one.id);
+  const before = settings();
+  assert.ok(before.length, "its settings are registered while it is enabled");
+
+  const disabling = t.registry.setEnabled("acme.hello", false);
+  assert.deepEqual(settings(), [], "its settings go at once, with the state shown");
+  await tick();
+  writes.answer(new Error("InventoryUnavailable: the inventory could not be written"));
+  await disabling;
+
+  const entry = t.registry.get("acme.hello")!;
+  assert.equal(entry.enabled, true, "put back");
+  assert.equal(entry.pending, null);
+  assert.match(entry.enabledProblem!, /not disabled: the inventory could not be written/);
+  assert.deepEqual(settings(), before, "and its settings with it");
+  // The next attempt clears the reason rather than leaving a stale one beside the new state.
+  const again = t.registry.setEnabled("acme.hello", false);
+  assert.equal(t.registry.get("acme.hello")!.enabledProblem, null);
+  await tick();
+  writes.answer();
+  await again;
+  assert.equal(t.registry.get("acme.hello")!.enabled, false);
+});
+
+test("FEXT-3.1 toggles reach the inventory in the order they were asked, and the last one holds", async () => {
+  const writes = deferredWrites();
+  const t = setup({ persistEnabled: writes.persistEnabled });
+  t.add({}, GREETER);
+
+  const all = Promise.all([
+    t.registry.setEnabled("acme.hello", false),
+    t.registry.setEnabled("acme.hello", true),
+    t.registry.setEnabled("acme.hello", false),
+  ]);
+  // One at a time: the second is not sent until the first is answered. Sent and forgotten, these
+  // three raced, and whichever answered last decided the state the inventory settled on.
+  await tick();
+  assert.deepEqual(writes.asked, [["acme.hello", false]]);
+  writes.answer();
+  await tick();
+  assert.deepEqual(writes.asked, [
+    ["acme.hello", false],
+    ["acme.hello", true],
+  ]);
+  // The third asks for the state the first did: a write that compared values rather than its
+  // place in the order would settle the entry here, with two toggles still to go.
+  assert.equal(t.registry.get("acme.hello")!.pending, "disabling", "still pending");
+  writes.answer();
+  await tick();
+  writes.answer();
+  await all;
+
+  assert.deepEqual(writes.asked, [
+    ["acme.hello", false],
+    ["acme.hello", true],
+    ["acme.hello", false],
+  ]);
+  const entry = t.registry.get("acme.hello")!;
+  assert.equal(entry.enabled, false, "the state the last call asked for");
+  assert.equal(entry.pending, null, "and nothing is left pending");
+  assert.equal(entry.enabledProblem, null);
 });
 
 // --- EXT-05: lifecycle reconciliation ----------------------------------------------------------

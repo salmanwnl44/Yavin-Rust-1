@@ -87,6 +87,15 @@ export interface RegisteredExtension {
   replaced: NativeReplaced | null;
   /** Where the copy in use came from and its package's SHA-256 (EXT-22): null until said. */
   provenance: NativeProvenance | null;
+  /**
+   * An enabled-state change asked for and not yet accepted by whoever keeps it (FEXT-3.1).
+   * `enabled` already shows what was asked -- the view must feel immediate -- so this is what
+   * tells "shown" from "allowed to run": nothing is loaded for an extension whose change is
+   * still pending, and a change that is refused goes back.
+   */
+  pending: "enabling" | "disabling" | null;
+  /** Why its last enabled-state change was refused, if one was; cleared by the next attempt. */
+  enabledProblem: string | null;
 }
 
 export interface RejectedExtension {
@@ -207,7 +216,7 @@ export function createExtensionRegistry(options: {
    * Where enabled state is kept (EXT-02: the native inventory). Without it, this window's
    * storage keeps it (the browser preview, tests).
    */
-  persistEnabled?: (id: string, enabled: boolean) => void;
+  persistEnabled?: (id: string, enabled: boolean) => Promise<void>;
   /**
    * Where grants are decided and kept (EXT-07: the native inventory, which returns the state
    * it then holds). Without it (the browser preview, tests), this window keeps them.
@@ -224,11 +233,52 @@ export function createExtensionRegistry(options: {
   })();
   const disabled = new Set<string>(options.persistEnabled ? [] : readStoredDisabled(storage));
   const saveDisabled = (id: string, enabled: boolean) => {
-    if (options.persistEnabled) return options.persistEnabled(id, enabled);
+    if (options.persistEnabled) return void options.persistEnabled(id, enabled);
     try {
       storage?.setItem(DISABLED_KEY, JSON.stringify({ version: 1, ids: [...disabled].sort() }));
     } catch {
       /* Blocked or full: it holds for the window. */
+    }
+  };
+
+  // FEXT-3.1: enabled-state writes, one id at a time and in the order they were asked for. Two
+  // toggles of one extension used to race -- each was sent and forgotten -- so the state the
+  // native side settled on was whichever answered last, not what the user asked for last. The
+  // queue is per id, so one slow extension does not hold up another's toggle.
+  /** The write in flight for an id, as a promise that settles either way. */
+  const writes = new Map<string, Promise<void>>();
+  const enqueue = <T>(id: string, work: () => Promise<T>): Promise<T> => {
+    const mine = (writes.get(id) ?? Promise.resolve()).then(work, work);
+    const settled = mine.then(
+      () => undefined,
+      () => undefined,
+    );
+    writes.set(id, settled);
+    void settled.then(() => {
+      // Only the tail: a later write has already taken its place.
+      if (writes.get(id) === settled) writes.delete(id);
+    });
+    return mine;
+  };
+  /** What whoever keeps the state last accepted: what a refused change goes back to. */
+  const accepted = new Map<string, boolean>();
+  /**
+   * The latest change asked for per id: its number, and what it asked for. A write settles the
+   * entry only when it is still the latest -- compared by number, not by value, because the
+   * third of three toggles asks for the same state as the first.
+   */
+  const asked = new Map<string, { seq: number; enabled: boolean }>();
+  let asks = 0;
+  /** Shows the state, with its settings: what the user sees at once. */
+  const showEnabled = (entry: RegisteredExtension, enabled: boolean) => {
+    if (entry.enabled === enabled) return;
+    entry.enabled = enabled;
+    if (enabled) {
+      disabled.delete(entry.id);
+      applySettings(entry);
+    } else {
+      disabled.add(entry.id);
+      removeSettings(entry);
     }
   };
 
@@ -520,6 +570,8 @@ export function createExtensionRegistry(options: {
         integrity: integrityStates.get(manifest.id)?.integrity ?? null,
         replaced: integrityStates.get(manifest.id)?.replaced ?? null,
         provenance: integrityStates.get(manifest.id)?.provenance ?? null,
+        pending: null,
+        enabledProblem: null,
       };
       extensions.set(manifest.id, entry);
       if (entry.enabled) applySettings(entry);
@@ -568,6 +620,8 @@ export function createExtensionRegistry(options: {
         integrity: null,
         replaced: null,
         provenance: null,
+        pending: null,
+        enabledProblem: null,
       };
       signatureStates.delete(id);
       integrityStates.delete(id);
@@ -627,21 +681,57 @@ export function createExtensionRegistry(options: {
       disabled.clear();
       for (const id of ids) disabled.add(id);
     },
-    setEnabled(id: string, enabled: boolean) {
+    /**
+     * Enables or disables an extension (FEXT-3.1). The state the user asked for is shown at once
+     * and the write is awaited: until whoever keeps it accepts, the entry is `pending` and
+     * nothing is loaded for it. A refusal puts the entry back and records why on it -- the
+     * promise still resolves, because every caller is a click that does not wait, and the reason
+     * reaches the view through the snapshot rather than an unhandled rejection.
+     */
+    async setEnabled(id: string, enabled: boolean): Promise<void> {
       const entry = extensions.get(id);
       if (!entry)
         throw new ExtensionError("UnknownExtension", id, `There is no extension "${id}".`);
-      if (entry.enabled === enabled) return;
-      entry.enabled = enabled;
-      if (enabled) {
-        disabled.delete(id);
-        applySettings(entry);
-      } else {
-        disabled.add(id);
-        removeSettings(entry);
+      const persist = options.persistEnabled;
+      if (!persist) {
+        // This window's storage keeps it: the write cannot be refused or be slow, so there is
+        // nothing to show as pending and nothing to put back.
+        if (entry.enabled === enabled) return;
+        showEnabled(entry, enabled);
+        saveDisabled(id, enabled);
+        publish();
+        return;
       }
-      saveDisabled(id, enabled);
+      // Nothing new is being asked: the state asked for last is already this one.
+      if ((asked.get(id)?.enabled ?? entry.enabled) === enabled) return;
+      if (!accepted.has(id)) accepted.set(id, entry.enabled);
+      const seq = ++asks;
+      asked.set(id, { seq, enabled });
+      showEnabled(entry, enabled);
+      entry.pending = enabled ? "enabling" : "disabling";
+      entry.enabledProblem = null;
       publish();
+      await enqueue(id, async () => {
+        const mine = () => asked.get(id)?.seq === seq;
+        try {
+          await persist(id, enabled);
+          accepted.set(id, enabled);
+          // A newer ask is already waiting and owns the marker: it will settle it.
+          if (!mine()) return;
+          asked.delete(id);
+          entry.pending = null;
+          publish();
+        } catch (error) {
+          if (!mine()) return;
+          asked.delete(id);
+          showEnabled(entry, accepted.get(id) ?? !enabled);
+          entry.pending = null;
+          entry.enabledProblem = `It was not ${enabled ? "enabled" : "disabled"}: ${String(
+            (error as Error)?.message ?? error,
+          ).replace(/^[A-Za-z]+: /, "")}`;
+          publish();
+        }
+      });
     },
     get: (id: string) => extensions.get(id),
     getSnapshot: () => snapshot,
