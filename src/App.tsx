@@ -473,9 +473,9 @@ export default function App() {
     extensionWebviews.getSnapshot,
   );
   const tabs: EditorTab[] = openTabs.map((tab) => {
-    const panelId = panelOfTab(tab.id);
-    if (panelId) {
-      const panel = webviewPanels.find((one) => one.id === panelId);
+    const panelKey = panelOfTab(tab.id);
+    if (panelKey) {
+      const panel = webviewPanels.find((one) => one.key === panelKey);
       return { ...tab, name: panel?.title || tab.name, dirty: false };
     }
     const doc = tab.id === "welcome" ? undefined : documents.get(tab.path);
@@ -1417,8 +1417,8 @@ export default function App() {
     }
     setTabs((prev) => prev.filter((tab) => !closing.has(tab.id)));
     for (const id of ids) {
-      const panelId = panelOfTab(id);
-      if (panelId) extensionWebviews.closeFromWindow(panelId);
+      const panelKey = panelOfTab(id);
+      if (panelKey) extensionWebviews.closeFromWindow(panelKey);
     }
     if (closing.has(activeTabId)) {
       // The tab beside it comes forward, as in a browser: the nearest one to the right that
@@ -1763,26 +1763,26 @@ export default function App() {
   // one that goes leaves the tabs.
   const revealedPanels = useRef(new Map<string, number>());
   useEffect(() => {
-    const live = new Set(webviewPanels.map((panel) => webviewTabId(panel.id)));
+    const live = new Set(webviewPanels.map((panel) => webviewTabId(panel.key)));
     let front: string | null = null;
     for (const panel of webviewPanels) {
-      const seen = revealedPanels.current.get(panel.id);
+      const seen = revealedPanels.current.get(panel.key);
       if (seen === panel.revealed) continue;
-      revealedPanels.current.set(panel.id, panel.revealed);
+      revealedPanels.current.set(panel.key, panel.revealed);
       // Shown means in front, in Yavin's one editor area; `preserveFocus` only keeps the keyboard
       // where it was, and Yavin never moves the keyboard into a panel.
-      front = webviewTabId(panel.id);
+      front = webviewTabId(panel.key);
     }
-    for (const id of [...revealedPanels.current.keys()])
-      if (!live.has(webviewTabId(id))) revealedPanels.current.delete(id);
+    for (const key of [...revealedPanels.current.keys()])
+      if (!live.has(webviewTabId(key))) revealedPanels.current.delete(key);
     setTabs((previous) => {
       const kept = previous.filter((tab) => !panelOfTab(tab.id) || live.has(tab.id));
       const added = webviewPanels
-        .filter((panel) => !kept.some((tab) => tab.id === webviewTabId(panel.id)))
+        .filter((panel) => !kept.some((tab) => tab.id === webviewTabId(panel.key)))
         .map((panel) => ({
-          id: webviewTabId(panel.id),
+          id: webviewTabId(panel.key),
           name: panel.title,
-          path: webviewTabId(panel.id),
+          path: webviewTabId(panel.key),
         }));
       return added.length || kept.length !== previous.length ? [...kept, ...added] : previous;
     });

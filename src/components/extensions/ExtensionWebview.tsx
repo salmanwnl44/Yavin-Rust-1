@@ -27,18 +27,18 @@ export function ExtensionWebview({
     // The frame's window object outlives its page loads: known from the first, so the page's
     // "ready" -- sent before the frame's load event -- is taken.
     const own = frame.current?.contentWindow ?? null;
-    store.attachFrame(panel.id, own);
+    store.attachFrame(panel.key, own);
     const onMessage = (event: MessageEvent) => {
       if (!own || event.source !== own) return;
-      store.frameMessage(panel.id, event.data);
+      store.frameMessage(panel.key, event.data);
     };
     window.addEventListener("message", onMessage);
     return () => {
       window.removeEventListener("message", onMessage);
-      store.attachFrame(panel.id, null);
+      store.attachFrame(panel.key, null);
     };
     // A new address loads the page again: it is not ready until it says so.
-  }, [panel.id, store, src]);
+  }, [panel.key, store, src]);
   return (
     <iframe
       ref={frame}
@@ -49,8 +49,8 @@ export function ExtensionWebview({
       allow=""
       hidden={hidden}
       // Loaded without our page saying it is ready: something else is in the frame.
-      onLoad={() => store.frameLoaded(panel.id)}
-      data-webview={panel.id}
+      onLoad={() => store.frameLoaded(panel.key)}
+      data-webview={panel.key}
       className="h-full w-full flex-1 border-0"
     />
   );

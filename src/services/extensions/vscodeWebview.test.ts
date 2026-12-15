@@ -8,7 +8,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ID, vscodeWorld } from "./testing/vscodeHarness.ts";
-import { MAX_MESSAGE, MAX_PANELS_PER_EXTENSION } from "./webviews.ts";
+import { createWebviewStore, MAX_MESSAGE, MAX_PANELS_PER_EXTENSION } from "./webviews.ts";
 
 const OTHER = "acme.other";
 
@@ -77,9 +77,9 @@ test("messages pass both ways, JSON only and bounded; before the page is ready t
   const w = await ready();
   t.after(() => w.manager.dispose());
   const shown = await panel(w);
-  w.webviews.setShown(shown.id);
+  w.webviews.setShown(shown.key);
   // Not ready yet: the message waits for the page, and is delivered when it says it is ready.
-  const frame = w.frame(shown.id, false);
+  const frame = w.frame(shown.key, false);
   assert.equal(await w.step(`return await T.p.webview.postMessage({ hello: [1, 2] });`), true);
   assert.deepEqual(frame.received, []);
   // Nor is the frame heard before our page says it is ready (whatever it holds is not yet ours).
@@ -113,8 +113,8 @@ test("messages pass both ways, JSON only and bounded; before the page is ready t
   assert.equal((await w.step("return T.got.length;")) as number, 1, "dropped");
   assert.match(w.webviewWarnings.join("\n"), /not JSON or was over 1024 KiB/);
   // Something not of the bootstrap's shape is ignored.
-  w.webviews.frameMessage(shown.id, { kind: "message", payload: "no marker" });
-  w.webviews.frameMessage(shown.id, "plain string");
+  w.webviews.frameMessage(shown.key, { kind: "message", payload: "no marker" });
+  w.webviews.frameMessage(shown.key, "plain string");
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.equal((await w.step("return T.got.length;")) as number, 1);
 });
@@ -123,8 +123,8 @@ test("a page that floods the window is cut off at 500 messages a second, and sai
   const w = await ready();
   t.after(() => w.manager.dispose());
   const shown = await panel(w);
-  w.webviews.setShown(shown.id);
-  const frame = w.frame(shown.id);
+  w.webviews.setShown(shown.key);
+  const frame = w.frame(shown.key);
   // On the store's own clock, which the test holds still: each of these is dispatched into the
   // real host, and five hundred of those can take longer than a second on a loaded machine. Wall
   // time would make this a measurement of the machine -- and a window the clock empties mid-burst
@@ -141,8 +141,8 @@ test("a flood that crosses a second is still cut off: the window is the traffic'
   const w = await ready();
   t.after(() => w.manager.dispose());
   const shown = await panel(w);
-  w.webviews.setShown(shown.id);
-  const frame = w.frame(shown.id);
+  w.webviews.setShown(shown.key);
+  const frame = w.frame(shown.key);
 
   // Up to 200ms before a clock second, so that the 400ms below crosses it.
   w.webviewClock.advance(800);
@@ -164,8 +164,8 @@ test("a page under the cap is not cut off for sending either side of a second", 
   const w = await ready();
   t.after(() => w.manager.dispose());
   const shown = await panel(w);
-  w.webviews.setShown(shown.id);
-  const frame = w.frame(shown.id);
+  w.webviews.setShown(shown.key);
+  const frame = w.frame(shown.key);
 
   // Four hundred a second, twice: a rate under the cap, and the window moves on with it.
   for (let i = 0; i < 400; i++) frame.post("message", i);
@@ -185,16 +185,16 @@ test("setState is kept for the page's next load, bounded and JSON", async (t) =>
   const w = await ready();
   t.after(() => w.manager.dispose());
   const shown = await panel(w);
-  w.webviews.setShown(shown.id);
-  const frame = w.frame(shown.id);
+  w.webviews.setShown(shown.key);
+  const frame = w.frame(shown.key);
   frame.post("state", { scroll: 42 });
-  assert.equal(w.webviews.stateOf(shown.id), '{"scroll":42}');
+  assert.equal(w.webviews.stateOf(shown.key), '{"scroll":42}');
   await waitFor(
     () => w.webviewNative.updates.some((u) => u.setState && u.state === '{"scroll":42}'),
     "kept natively",
   );
   frame.post("state", { big: "x".repeat(300 * 1024) });
-  assert.equal(w.webviews.stateOf(shown.id), '{"scroll":42}', "too large: not kept");
+  assert.equal(w.webviews.stateOf(shown.key), '{"scroll":42}', "too large: not kept");
   assert.match(w.webviewWarnings.join("\n"), /state that was not JSON or was over 256 KiB/);
 });
 
@@ -202,7 +202,7 @@ test("view state follows the tab in front; closing the tab disposes the panel an
   const w = await ready();
   t.after(() => w.manager.dispose());
   const shown = await panel(w);
-  w.webviews.setShown(shown.id);
+  w.webviews.setShown(shown.key);
   await new Promise((resolve) => setTimeout(resolve, 20));
   w.webviews.setShown(null);
   await new Promise((resolve) => setTimeout(resolve, 20));
@@ -212,13 +212,13 @@ test("view state follows the tab in front; closing the tab disposes the panel an
     false,
     false,
   ]);
-  w.webviews.setShown(shown.id);
+  w.webviews.setShown(shown.key);
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.deepEqual(await w.step("return T.states.at(-1);"), [true, true]);
   w.webviews.setShown(null);
   // Hidden and not kept alive: a message is not delivered (as VS Code).
   assert.equal(await w.step(`return await T.p.webview.postMessage("lost");`), false);
-  w.webviews.closeFromWindow(shown.id);
+  w.webviews.closeFromWindow(shown.key);
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.equal(await w.step("return T.disposed;"), 1);
   assert.equal(w.webviews.getSnapshot().length, 0);
@@ -255,8 +255,8 @@ test("one extension's panel is not another's: messages reach only the owner, and
   const theirs = await panel(w, "{ enableScripts: true }", OTHER);
   await w.step(`T.theirGot = T.got; T.theirP = T.p;`, OTHER);
   const mine = await panel(w);
-  w.webviews.setShown(mine.id);
-  const frame = w.frame(mine.id);
+  w.webviews.setShown(mine.key);
+  const frame = w.frame(mine.key);
   frame.post("message", "to the probe");
   await new Promise((resolve) => setTimeout(resolve, 30));
   assert.deepEqual(await w.step("return [T.got, T.theirGot];"), [["to the probe"], []]);
@@ -271,22 +271,22 @@ test("one extension's panel is not another's: messages reach only the owner, and
   );
   // The store refuses another owner outright (the permission checks refuse the id before it).
   for (const act of [
-    () => w.webviews.postMessage(theirs.id, ID, "x"),
-    () => w.webviews.reveal(theirs.id, ID, false),
+    () => w.webviews.postMessage(theirs.id, ID, theirs.generation, "x"),
+    () => w.webviews.reveal(theirs.id, ID, theirs.generation, false),
   ])
     assert.throws(act, /No such webview panel of this extension/);
   await assert.rejects(
-    w.webviews.update(theirs.id, ID, { html: "<p>mine now</p>" }),
+    w.webviews.update(theirs.id, ID, theirs.generation, { html: "<p>mine now</p>" }),
     /No such webview panel of this extension/,
   );
   assert.ok(!w.webviewNative.updates.some((u) => u.html === "<p>mine now</p>"));
-  w.webviews.dispose(theirs.id, ID);
+  w.webviews.dispose(theirs.id, ID, theirs.generation);
   assert.ok(
     w.webviews.getSnapshot().some((one) => one.id === theirs.id),
     "not disposed by another",
   );
   // A frame of one panel cannot speak for another: its messages are its own panel's.
-  w.webviews.frameMessage(theirs.id, { yavinWebview: 1, kind: "message", payload: "forged" });
+  w.webviews.frameMessage(theirs.key, { yavinWebview: 1, kind: "message", payload: "forged" });
   await new Promise((resolve) => setTimeout(resolve, 30));
   assert.deepEqual(
     await w.step("return T.theirGot;"),
@@ -366,10 +366,10 @@ test("telling the store which tab is in front, again and again, is news only whe
   const shown = await panel(w);
   let heard = 0;
   w.webviews.subscribe(() => heard++);
-  w.webviews.setShown(shown.id);
+  w.webviews.setShown(shown.key);
   const first = w.webviews.getSnapshot();
-  w.webviews.setShown(shown.id);
-  w.webviews.setShown(shown.id);
+  w.webviews.setShown(shown.key);
+  w.webviews.setShown(shown.key);
   assert.equal(heard, 1, "one change, one notice");
   assert.equal(w.webviews.getSnapshot(), first, "the same snapshot while nothing changes");
 });
@@ -378,11 +378,11 @@ test("a frame that loads without our page is served the panel's page again, at m
   const w = await ready();
   t.after(() => w.manager.dispose());
   const shown = await panel(w);
-  w.webviews.setShown(shown.id);
+  w.webviews.setShown(shown.key);
   const grace = () => new Promise((resolve) => setTimeout(resolve, 40));
   // Our page: it answers the window's ping after its load -- nothing to do.
-  const ours = w.frame(shown.id);
-  w.webviews.frameLoaded(shown.id);
+  const ours = w.frame(shown.key);
+  w.webviews.frameLoaded(shown.key);
   const ping = ours.received.at(-1) as { yavinPing: number };
   assert.equal(typeof ping.yavinPing, "number", "the window asks");
   ours.post("pong", ping.yavinPing);
@@ -391,16 +391,16 @@ test("a frame that loads without our page is served the panel's page again, at m
   // A wrong answer is no answer.
   // Something else loaded (WebView2's page for a cancelled navigation): served again.
   for (let i = 1; i <= 3; i++) {
-    w.frame(shown.id, false);
-    w.webviews.frameLoaded(shown.id);
+    w.frame(shown.key, false);
+    w.webviews.frameLoaded(shown.key);
     await grace();
     assert.equal(w.webviews.getSnapshot()[0].revision, i, `restore ${i}`);
   }
   // A page that keeps leaving is left as it is, and said once.
-  w.frame(shown.id, false);
-  w.webviews.frameLoaded(shown.id);
+  w.frame(shown.key, false);
+  w.webviews.frameLoaded(shown.key);
   await grace();
-  w.webviews.frameLoaded(shown.id);
+  w.webviews.frameLoaded(shown.key);
   await grace();
   assert.equal(w.webviews.getSnapshot()[0].revision, 3);
   assert.equal(w.webviewWarnings.filter((x) => /keeps leaving its page/.test(x)).length, 1);
@@ -411,12 +411,12 @@ test("a frame that loads something else is served its page again; a load of our 
   const w = await ready();
   t.after(() => w.manager.dispose());
   const shown = await panel(w);
-  w.webviews.setShown(shown.id);
+  w.webviews.setShown(shown.key);
   const grace = () => new Promise((resolve) => setTimeout(resolve, 40));
-  const frame = w.frame(shown.id);
+  const frame = w.frame(shown.key);
   // The page goes, and WebView2's own page loads in its place: it answers nothing.
   frame.post("leaving", null);
-  w.webviews.frameLoaded(shown.id);
+  w.webviews.frameLoaded(shown.key);
   await grace();
   assert.equal(w.webviews.getSnapshot()[0].revision, 1, "served again");
   assert.match(w.webviewWarnings.join("\n"), /tried to leave its page/);
@@ -428,8 +428,8 @@ test("a frame that loads something else is served its page again; a load of our 
   );
   assert.ok(!frame.received.includes("to nobody"));
   // Yavin's own reload: the new page answers the ping -- nothing more happens.
-  const again = w.frame(shown.id);
-  w.webviews.frameLoaded(shown.id);
+  const again = w.frame(shown.key);
+  w.webviews.frameLoaded(shown.key);
   const ping = again.received.find((m) => (m as { yavinPing?: number })?.yavinPing) as {
     yavinPing: number;
   };
@@ -437,8 +437,8 @@ test("a frame that loads something else is served its page again; a load of our 
   await grace();
   assert.equal(w.webviews.getSnapshot()[0].revision, 1);
   // An answer to an older ping is no answer.
-  const stale = w.frame(shown.id);
-  w.webviews.frameLoaded(shown.id);
+  const stale = w.frame(shown.key);
+  w.webviews.frameLoaded(shown.key);
   stale.post("pong", ping.yavinPing);
   await grace();
   assert.equal(w.webviews.getSnapshot()[0].revision, 2);
@@ -448,17 +448,17 @@ test("a frame that keeps an earlier page after an update (its navigation dropped
   const w = await ready();
   t.after(() => w.manager.dispose());
   const shown = await panel(w);
-  w.webviews.setShown(shown.id);
+  w.webviews.setShown(shown.key);
   const revision = () => w.webviews.getSnapshot()[0].revision;
   const watch = () => new Promise((resolve) => setTimeout(resolve, 60));
-  const first = w.frame(shown.id);
+  const first = w.frame(shown.key);
   // The extension sets new HTML: the frame is given the next page (as the component does on a
   // new address), but WebView2 keeps the earlier one, which says ready for its own revision.
   await w.step(`T.p.webview.html = "<p>next</p>"; return 1;`);
   await new Promise((resolve) => setTimeout(resolve, 20));
   const given = revision();
   assert.ok(given > shown.revision, "the update is a new page");
-  w.webviews.attachFrame(shown.id, first.window);
+  w.webviews.attachFrame(shown.key, first.window);
   first.post("ready", given - 1);
   assert.equal(await w.step(`return await T.p.webview.postMessage("for the new page");`), true);
   assert.ok(!first.received.includes("for the new page"), "nothing sent to the earlier page");
@@ -466,7 +466,7 @@ test("a frame that keeps an earlier page after an update (its navigation dropped
   assert.equal(revision(), given + 1, "its page is given again");
   assert.match(w.webviewWarnings.join("\n"), /did not show its page; its page was shown again/);
   // The page it was given this time says ready: it is ours, and nothing more happens.
-  const second = w.frame(shown.id);
+  const second = w.frame(shown.key);
   assert.ok(second.received.includes("for the new page"), "the waiting message is delivered");
   await watch();
   assert.equal(revision(), given + 1);
@@ -476,12 +476,132 @@ test("a page without scripts has no bootstrap to say it is ready: it is not serv
   const w = await ready();
   t.after(() => w.manager.dispose());
   const shown = await panel(w, "{ enableScripts: false }");
-  w.webviews.setShown(shown.id);
-  w.frame(shown.id, false);
+  w.webviews.setShown(shown.key);
+  w.frame(shown.key, false);
   await new Promise((resolve) => setTimeout(resolve, 60));
   assert.equal(w.webviews.getSnapshot()[0].revision, shown.revision);
   assert.deepEqual(
     w.webviewWarnings.filter((x) => /did not show its page/.test(x)),
     [],
   );
+});
+
+// --- Generations (FEXT-2.3) -------------------------------------------------------------------
+// A host process numbers its panels from one, so the generation that replaces another names its
+// first panel exactly as the first did. These drive the store itself, because the overlap is of
+// two host generations and the harness has one: a generation that is going and one that has
+// started, at the same time, is what a crash or a late teardown leaves.
+
+/** A store over a native side that records what it is asked, as the harness's does. */
+function store() {
+  const opened: string[] = [];
+  const closed: string[] = [];
+  const warnings: string[] = [];
+  const webviews = createWebviewStore(
+    {
+      open: async (request) => {
+        opened.push(request.token);
+        return `https://yavin-webview.invalid/${request.token}/index.html`;
+      },
+      update: async () => {},
+      close: async (token) => void closed.push(token),
+    },
+    (text) => warnings.push(text),
+  );
+  let tokens = 0;
+  const heard: string[] = [];
+  /** Panel number `n` of `generation`, as a host of that generation would name it. */
+  const open = (generation: number, n = 1, extensionId = ID) =>
+    webviews.create(
+      {
+        id: `${extensionId}#webview#${n}`,
+        generation,
+        extensionId,
+        extensionName: "Probe probe",
+        token: `${++tokens}`.padStart(32, "0"),
+        viewType: "probe.view",
+        title: `Panel ${n} of ${generation}`,
+        scripts: true,
+        retain: false,
+        roots: [],
+        preserveFocus: false,
+      },
+      {
+        message: () => {},
+        viewState: () => {},
+        disposed: () => heard.push(`${generation}:${n}`),
+      },
+    );
+  return { webviews, open, opened, closed, warnings, heard };
+}
+
+test("two host generations each open their first panel for the same extension, and both exist", async () => {
+  const s = store();
+  await s.open(1);
+  // The generation that replaced it names its first panel exactly as the first did. Keyed by the
+  // id alone this was refused ("That webview panel already exists"), so the extension's first
+  // panel after a restart never opened while the old generation's was still in the window.
+  await s.open(2);
+  const panels = s.webviews.getSnapshot();
+  assert.equal(panels.length, 2);
+  assert.deepEqual(
+    panels.map((one) => one.id),
+    [`${ID}#webview#1`, `${ID}#webview#1`],
+    "the same id, as two hosts each name their first panel",
+  );
+  assert.deepEqual(
+    panels.map((one) => one.key),
+    [`1:${ID}#webview#1`, `2:${ID}#webview#1`],
+    "two panels in the window",
+  );
+  assert.equal(s.opened.length, 2, "each registered natively under its own token");
+});
+
+test("a generation ending takes its own panels only: the one that replaced it keeps its panel", async () => {
+  const s = store();
+  await s.open(1);
+  await s.open(2);
+  const [old, fresh] = s.webviews.getSnapshot();
+  // The old generation stops (or crashed, or the extension was disabled there).
+  s.webviews.disposeExtension(ID, 1);
+  const left = s.webviews.getSnapshot();
+  assert.deepEqual(
+    left.map((one) => one.key),
+    [fresh.key],
+    "only the old generation's panel went",
+  );
+  assert.deepEqual(s.closed, [old.url.split("/")[3]], "its page closed natively, and only its");
+  assert.deepEqual(s.heard, [], "an extension is not told its panels went with its host");
+  // The window still holds the live panel, and its extension can still use it.
+  s.webviews.setShown(fresh.key);
+  assert.equal(s.webviews.postMessage(fresh.id, ID, 2, "still here"), true);
+});
+
+test("a generation cannot dispose, reveal or speak to the panel of the one that replaced it", async () => {
+  const s = store();
+  await s.open(1);
+  await s.open(2);
+  const [, fresh] = s.webviews.getSnapshot();
+  const id = `${ID}#webview#1`;
+  // Each of these carries the generation that asked. The old one asking for "panel 1" must not
+  // reach the new one's, which bears the same id.
+  s.webviews.dispose(id, ID, 1);
+  assert.deepEqual(
+    s.webviews.getSnapshot().map((one) => one.key),
+    [fresh.key],
+    "its own went; the live one stayed",
+  );
+  for (const act of [
+    () => s.webviews.postMessage(id, ID, 1, "x"),
+    () => s.webviews.reveal(id, ID, 1, false),
+  ])
+    assert.throws(act, /No such webview panel of this extension/);
+  await assert.rejects(
+    s.webviews.update(id, ID, 1, { title: "theirs now" }),
+    /No such webview panel of this extension/,
+  );
+  assert.equal(s.webviews.getSnapshot()[0].title, fresh.title, "untouched");
+  // The generation that owns it still can.
+  s.webviews.reveal(id, ID, 2, false);
+  assert.equal(s.webviews.getSnapshot()[0].revealed, fresh.revealed + 1);
 });

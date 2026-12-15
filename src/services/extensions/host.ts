@@ -734,7 +734,7 @@ export function createExtensionHost(options: ExtensionHostOptions) {
   /** What an extension contributed at run time, removed (handlers, rows, providers, decorations). */
   const clearContributions = (extensionId: string) => {
     // EXT-31: its webview panels close with it (natively too); it hears nothing more.
-    options.webviews?.disposeExtension(extensionId);
+    options.webviews?.disposeExtension(extensionId, options.generation);
     for (const [command, owner] of handlers) if (owner === extensionId) handlers.delete(command);
     for (const [view, owner] of viewProviders)
       if (owner === extensionId) {
@@ -1339,6 +1339,7 @@ export function createExtensionHost(options: ExtensionHostOptions) {
       await store.create(
         {
           id,
+          generation: options.generation,
           extensionId: owner,
           extensionName: one.entry.manifest.displayName ?? owner,
           token,
@@ -1378,7 +1379,7 @@ export function createExtensionHost(options: ExtensionHostOptions) {
           "InvalidRequest",
           `At most ${WEBVIEW_ROOTS_LIMIT} resource roots, each a folder inside the extension.`,
         );
-      await store.update(id, one.entry.id, {
+      await store.update(id, one.entry.id, options.generation, {
         ...(typeof params.html === "string" ? { html: params.html } : {}),
         ...(params.title !== undefined ? { title: webviewTitle(params.title) } : {}),
         ...(typeof params.scripts === "boolean" ? { scripts: params.scripts } : {}),
@@ -1391,15 +1392,20 @@ export function createExtensionHost(options: ExtensionHostOptions) {
       const id = webviewId(one, params);
       if (JSON.stringify(params.message ?? null).length > MAX_WEBVIEW_MESSAGE)
         fail("TooLarge", `A webview message is at most ${MAX_WEBVIEW_MESSAGE / 1024} KiB of JSON.`);
-      return store.postMessage(id, one.entry.id, params.message ?? null);
+      return store.postMessage(id, one.entry.id, options.generation, params.message ?? null);
     },
     "webview.reveal"(one, params) {
       const store = options.webviews ?? fail("Unavailable", "This window shows no webviews.");
-      store.reveal(webviewId(one, params), one.entry.id, params.preserveFocus === true);
+      store.reveal(
+        webviewId(one, params),
+        one.entry.id,
+        options.generation,
+        params.preserveFocus === true,
+      );
       return null;
     },
     "webview.dispose"(one, params) {
-      options.webviews?.dispose(webviewId(one, params), one.entry.id);
+      options.webviews?.dispose(webviewId(one, params), one.entry.id, options.generation);
       return null;
     },
     // EXT-25: its own status bar items, in Yavin's own style.

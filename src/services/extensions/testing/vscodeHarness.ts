@@ -364,20 +364,21 @@ export function vscodeWorld() {
     finds,
     found,
     /**
-     * EXT-31: a panel's frame, as the window would hold it: attached (its tab in front), its
-     * page ready; what it receives, and a way to post as its page would. `ready()` says ready
-     * as the bootstrap does, for the page the frame was last given (the panel's revision).
+     * EXT-31: a panel's frame, as the window would hold it, by the panel's window key:
+     * attached (its tab in front), its page ready; what it receives, and a way to post as its
+     * page would. `ready()` says ready as the bootstrap does, for the page the frame was last
+     * given (the panel's revision).
      */
-    frame(panelId: string, ready = true) {
+    frame(panelKey: string, ready = true) {
       const received: unknown[] = [];
       const window = {
         postMessage: (value: unknown) => void received.push(value),
       } as unknown as Window;
-      webviews.attachFrame(panelId, window);
+      webviews.attachFrame(panelKey, window);
       const post = (kind: string, payload: unknown) =>
-        webviews.frameMessage(panelId, { yavinWebview: 1, kind, payload });
+        webviews.frameMessage(panelKey, { yavinWebview: 1, kind, payload });
       const sayReady = () =>
-        post("ready", webviews.getSnapshot().find((panel) => panel.id === panelId)?.revision);
+        post("ready", webviews.getSnapshot().find((panel) => panel.key === panelKey)?.revision);
       if (ready) sayReady();
       return { received, post, window, ready: sayReady };
     },

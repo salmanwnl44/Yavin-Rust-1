@@ -9,6 +9,11 @@
  * - **Owned.** A panel belongs to the extension that created it (its id `<id>#webview#n`, its
  *   native token bound once); every change, message, reveal and disposal is checked against
  *   that owner, and messages reach only it (`host.ts`).
+ * - **Of one host generation.** A host process numbers its panels from one, so two generations
+ *   name their first panel alike. The window keys a panel by `<generation>:<id>` (its `key`,
+ *   which the window's side passes back) and the extension's side carries the generation with
+ *   the id, so a generation that is going cannot dispose, reveal or speak to the panel of the
+ *   one that replaced it -- as providers, decorations and the status bar are already scoped.
  * - **Bounded.** At most 16 panels per extension and 32 in the window; messages at most 1 MiB of
  *   JSON each way, 500 a second from a frame (the rest dropped, said once), 64 waiting for a
  *   frame that is not ready; saved state at most 256 KiB of JSON; at most 8 hidden panels kept
@@ -66,7 +71,12 @@ export interface WebviewHandlers {
 }
 
 export interface WebviewPanel {
+  /** The extension's own id for it (`<extensionId>#webview#n`), which it alone names. */
   id: string;
+  /** The window's id for it, `<generation>:<id>`: what the window's side of the store takes. */
+  key: string;
+  /** The host generation that created it. */
+  generation: number;
   extensionId: string;
   extensionName: string;
   viewType: string;
@@ -86,6 +96,7 @@ export interface WebviewPanel {
 
 export interface CreateRequest {
   id: string;
+  generation: number;
   extensionId: string;
   extensionName: string;
   token: string;
@@ -123,6 +134,13 @@ interface Live {
   watch: ReturnType<typeof setTimeout> | null;
 }
 
+/**
+ * The window's id for a panel: the host generation that opened it, and the extension's own id.
+ * Two generations of a host each number their panels from one, so the id alone is not unique
+ * in a window that is replacing its host.
+ */
+export const panelKey = (generation: number, id: string) => `${generation}:${id}`;
+
 /** `value` as JSON text within `max`, or null (not JSON, or too large). */
 export function jsonWithin(value: unknown, max: number): string | null {
   try {
@@ -159,8 +177,8 @@ export function createWebviewStore(
     one.panel = { ...one.panel, ...patch };
     publish();
   };
-  const owned = (id: string, extensionId: string): Live => {
-    const one = live.get(id);
+  const owned = (id: string, extensionId: string, generation: number): Live => {
+    const one = live.get(panelKey(generation, id));
     if (!one || one.panel.extensionId !== extensionId)
       throw Object.assign(new Error("No such webview panel of this extension."), {
         code: "UnknownWebview",
@@ -169,14 +187,14 @@ export function createWebviewStore(
   };
   /** Takes a panel away: natively, from the tabs; `notify`: the extension hears it. */
   const remove = (one: Live, notify: boolean) => {
-    if (!live.delete(one.panel.id)) return;
+    if (!live.delete(one.panel.key)) return;
     if (one.stateTimer) clearTimeout(one.stateTimer);
     if (one.watch) clearTimeout(one.watch);
     one.watch = null;
     one.queue = [];
     one.frame = null;
     void native.close(one.token).catch(() => undefined);
-    if (shown === one.panel.id) shown = null;
+    if (shown === one.panel.key) shown = null;
     publish();
     if (notify)
       try {
@@ -189,7 +207,7 @@ export function createWebviewStore(
   const viewStates = () => {
     let changed = false;
     for (const one of live.values()) {
-      const visible = one.panel.id === shown;
+      const visible = one.panel.key === shown;
       if (visible === one.panel.visible && visible === one.panel.active) continue;
       changed = true;
       one.panel = { ...one.panel, visible, active: visible };
@@ -224,7 +242,8 @@ export function createWebviewStore(
   return {
     /** A panel an extension opens: registered natively, then a tab. */
     async create(request: CreateRequest, handlers: WebviewHandlers): Promise<void> {
-      if (live.has(request.id))
+      const key = panelKey(request.generation, request.id);
+      if (live.has(key))
         throw Object.assign(new Error("That webview panel already exists."), {
           code: "InvalidRequest",
         });
@@ -248,9 +267,11 @@ export function createWebviewStore(
         scripts: request.scripts,
         roots: request.roots,
       });
-      live.set(request.id, {
+      live.set(key, {
         panel: {
           id: request.id,
+          key,
+          generation: request.generation,
           extensionId: request.extensionId,
           extensionName: request.extensionName,
           viewType: request.viewType,
@@ -282,9 +303,10 @@ export function createWebviewStore(
     async update(
       id: string,
       extensionId: string,
+      generation: number,
       patch: { html?: string; title?: string; scripts?: boolean; roots?: string[] },
     ): Promise<void> {
-      const one = owned(id, extensionId);
+      const one = owned(id, extensionId, generation);
       const reload =
         patch.html !== undefined || patch.scripts !== undefined || patch.roots !== undefined;
       if (reload)
@@ -294,7 +316,8 @@ export function createWebviewStore(
           scripts: patch.scripts,
           roots: patch.roots,
         });
-      if (!live.has(id)) return;
+      // Gone while the native side answered -- or replaced, which `has` alone would not see.
+      if (live.get(one.panel.key) !== one) return;
       change(one, {
         ...(patch.title !== undefined ? { title: patch.title } : {}),
         ...(patch.scripts !== undefined ? { scripts: patch.scripts } : {}),
@@ -307,8 +330,8 @@ export function createWebviewStore(
       }
     },
     /** A message from the extension to its panel: true when sent, or waiting for the page. */
-    postMessage(id: string, extensionId: string, message: unknown): boolean {
-      const one = owned(id, extensionId);
+    postMessage(id: string, extensionId: string, generation: number, message: unknown): boolean {
+      const one = owned(id, extensionId, generation);
       const text = jsonWithin(message, MAX_MESSAGE);
       if (text === null)
         throw Object.assign(
@@ -326,19 +349,23 @@ export function createWebviewStore(
       one.queue.push(value);
       return true;
     },
-    reveal(id: string, extensionId: string, preserveFocus: boolean) {
-      const one = owned(id, extensionId);
+    reveal(id: string, extensionId: string, generation: number, preserveFocus: boolean) {
+      const one = owned(id, extensionId, generation);
       change(one, { revealed: one.panel.revealed + 1, focus: !preserveFocus });
     },
     /** The extension disposed its panel: it already knows. */
-    dispose(id: string, extensionId: string) {
-      const one = live.get(id);
+    dispose(id: string, extensionId: string, generation: number) {
+      const one = live.get(panelKey(generation, id));
       if (one && one.panel.extensionId === extensionId) remove(one, false);
     },
-    /** An extension stopped (or crashed, or was disabled): its panels go, silently. */
-    disposeExtension(extensionId: string) {
+    /**
+     * An extension stopped (or crashed, or was disabled): the panels it opened in that host
+     * generation go, silently. A generation ending leaves the one that replaced it alone.
+     */
+    disposeExtension(extensionId: string, generation: number) {
       for (const one of [...live.values()])
-        if (one.panel.extensionId === extensionId) remove(one, false);
+        if (one.panel.extensionId === extensionId && one.panel.generation === generation)
+          remove(one, false);
     },
     /** Everything goes (the window's extensions stop, or it closes). */
     disposeAll() {
@@ -351,24 +378,24 @@ export function createWebviewStore(
       listeners.add(listener);
       return () => void listeners.delete(listener);
     },
-    /** The tab in front: a panel's id, or null for anything else. */
-    setShown(id: string | null) {
-      shown = id && live.has(id) ? id : null;
+    /** The tab in front: a panel's key, or null for anything else. */
+    setShown(key: string | null) {
+      shown = key && live.has(key) ? key : null;
       viewStates();
     },
     /** Kept mounted while hidden (`retainContextWhenHidden`, within the bound). */
-    keepsAlive(id: string): boolean {
-      const one = live.get(id);
+    keepsAlive(key: string): boolean {
+      const one = live.get(key);
       return !!one && retained(one);
     },
     /** The user closed its tab: the panel is disposed, and the extension hears it. */
-    closeFromWindow(id: string) {
-      const one = live.get(id);
+    closeFromWindow(key: string) {
+      const one = live.get(key);
       if (one) remove(one, true);
     },
     /** The panel's frame (its window), or null when it goes. */
-    attachFrame(id: string, frame: Window | null) {
-      const one = live.get(id);
+    attachFrame(key: string, frame: Window | null) {
+      const one = live.get(key);
       if (!one) return;
       one.frame = frame;
       one.ready = false;
@@ -383,10 +410,10 @@ export function createWebviewStore(
         const revision = one.panel.revision;
         one.watch = setTimeout(() => {
           one.watch = null;
-          if (live.get(id) !== one || one.frame !== frame || one.ready) return;
+          if (live.get(key) !== one || one.frame !== frame || one.ready) return;
           if (one.panel.revision !== revision) return;
           // What the extension sent meanwhile waits for it: no page of this revision ever had it.
-          serveAgain(id, one, "did not show its page", true);
+          serveAgain(key, one, "did not show its page", true);
         }, graceMs * 3);
       }
     },
@@ -394,8 +421,8 @@ export function createWebviewStore(
      * A message from a panel's frame -- already known to come from that frame (the component
      * checks `event.source`). Anything not of the bootstrap's shape is ignored.
      */
-    frameMessage(id: string, data: unknown) {
-      const one = live.get(id);
+    frameMessage(key: string, data: unknown) {
+      const one = live.get(key);
       if (!one || !one.frame || !data || typeof data !== "object") return;
       const { yavinWebview, kind, payload } = data as Record<string, unknown>;
       if (yavinWebview !== 1 || typeof kind !== "string") return;
@@ -464,7 +491,7 @@ export function createWebviewStore(
         if (one.stateTimer) clearTimeout(one.stateTimer);
         one.stateTimer = setTimeout(() => {
           one.stateTimer = null;
-          if (live.get(id) === one)
+          if (live.get(key) === one)
             void native
               .update({ token: one.token, state: one.state, setState: true })
               .catch(() => undefined);
@@ -478,28 +505,28 @@ export function createWebviewStore(
      * (WebView2's page for a navigation Yavin cancelled), and the panel's page is served again --
      * bounded, so a page that keeps leaving is left, and said.
      */
-    frameLoaded(id: string) {
-      const one = live.get(id);
+    frameLoaded(key: string) {
+      const one = live.get(key);
       if (!one || !one.frame || !one.panel.scripts) return;
       const load = ++one.loads;
       // Only our bootstrap answers this, and no extension script sees it.
       one.frame.postMessage({ yavinPing: load }, "*");
-      setTimeout(() => judgeLoad(id, one, load), graceMs);
+      setTimeout(() => judgeLoad(key, one, load), graceMs);
     },
     /** For tests: the state a panel saved, as JSON. */
-    stateOf: (id: string) => live.get(id)?.state ?? null,
+    stateOf: (key: string) => live.get(key)?.state ?? null,
   };
 
-  function judgeLoad(id: string, one: Live, load: number) {
-    if (live.get(id) !== one || one.loads !== load || !one.frame || one.answered === load) return;
-    serveAgain(id, one, "tried to leave its page (stopped)");
+  function judgeLoad(key: string, one: Live, load: number) {
+    if (live.get(key) !== one || one.loads !== load || !one.frame || one.answered === load) return;
+    serveAgain(key, one, "tried to leave its page (stopped)");
   }
 
   /**
    * Serves a panel's page to its frame again, with its saved state; at most 3 times a minute.
    * `keepQueue`: the messages waiting are still the page's (it never loaded, rather than left).
    */
-  function serveAgain(id: string, one: Live, why: string, keepQueue = false) {
+  function serveAgain(key: string, one: Live, why: string, keepQueue = false) {
     // Not our page: nothing more is sent to it.
     one.ready = false;
     const since = now();
@@ -519,7 +546,7 @@ export function createWebviewStore(
     );
     if (!keepQueue) one.queue = [];
     const reload = () => {
-      if (live.get(id) === one) change(one, { revision: one.panel.revision + 1 });
+      if (live.get(key) === one) change(one, { revision: one.panel.revision + 1 });
     };
     // The page comes back with the state it saved last -- kept natively first, if it waits.
     if (!one.stateTimer) return reload();
@@ -534,7 +561,7 @@ export function createWebviewStore(
 
 export type WebviewStore = ReturnType<typeof createWebviewStore>;
 
-/** A tab id for a panel, and the panel id of such a tab. */
-export const webviewTabId = (panelId: string) => `webview:${panelId}`;
+/** A tab id for a panel (by its window key), and the panel key of such a tab. */
+export const webviewTabId = (panelKey: string) => `webview:${panelKey}`;
 export const panelOfTab = (tabId: string): string | null =>
   tabId.startsWith("webview:") ? tabId.slice("webview:".length) : null;
