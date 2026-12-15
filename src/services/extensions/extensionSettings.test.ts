@@ -109,7 +109,10 @@ test("EXT-18 values are checked with the native rules", () => {
   assert.match(problemOf(SIZE, "5") ?? "", /number/);
   assert.equal(problemOf(LABEL, "é".repeat(1000)), null);
   assert.ok(problemOf(LABEL, "😀".repeat(501)), "UTF-16 units, as natively");
-  assert.ok(problemOf(LABEL, "   "));
+  // FEXT-7.3: empty is a value, not an absence. It is how a string setting is cleared, and a
+  // profile refusing it made clearing one there impossible while the user level took it.
+  assert.equal(problemOf(LABEL, ""), null);
+  assert.equal(problemOf(LABEL, "   "), null);
   assert.ok(problemOf(LABEL, "two\nlines"));
   assert.ok(problemOf(LABEL, "tab\there"));
   assert.match(problemOf(MODE, "medium") ?? "", /one of: fast, slow/);
