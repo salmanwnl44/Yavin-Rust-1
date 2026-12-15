@@ -20,6 +20,12 @@ import {
   useContributedLanguage,
 } from "./monacoHost";
 import TextMateWorker from "./textmate.worker?worker";
+import {
+  createGrammarWorker,
+  TIMEOUT_STRIKES,
+  TOKENIZE_TIMEOUT_MS,
+  type GrammarWorkerPort,
+} from "../services/extensions/grammarWorker.ts";
 import { SCOPE_TOKENS } from "../services/extensions/declarative";
 import { monacoThemeName } from "./themes";
 import type { EditorModelBridge } from "../services/editorModelBridge";
@@ -117,83 +123,6 @@ export function attachDeclarativeSnippets(
 
 // --- Languages and grammars (EXT-25) ------------------------------------------------------------
 
-/** How long a document's tokens may take before the grammar worker is ended. */
-const TOKENIZE_TIMEOUT_MS = 4000;
-
-/**
- * The grammar worker: one for the window, given every enabled grammar; ended (and started
- * afresh) when a document takes longer than `TOKENIZE_TIMEOUT_MS` -- the grammar that did it is
- * then not used again until its extension changes.
- */
-function grammarWorker(onProblems: (problems: readonly string[]) => void) {
-  let worker: Worker | null = null;
-  let grammars: readonly GrammarDefinition[] = [];
-  let next = 1;
-  const waiting = new Map<
-    number,
-    { resolve(value: { lines: number[][] } | null): void; timer: ReturnType<typeof setTimeout> }
-  >();
-  const start = () => {
-    worker = new TextMateWorker();
-    worker.onmessage = (event: MessageEvent) => {
-      const message = event.data as {
-        type: string;
-        id?: number;
-        lines?: number[][];
-        error?: string;
-        problems?: string[];
-      };
-      if (message.type === "problems") return onProblems(message.problems ?? []);
-      const one = waiting.get(message.id ?? -1);
-      if (!one) return;
-      waiting.delete(message.id!);
-      clearTimeout(one.timer);
-      one.resolve(message.error || !message.lines ? null : { lines: message.lines });
-    };
-    worker.postMessage({
-      type: "grammars",
-      grammars: grammars.map(({ scopeName, path, text }) => ({ scopeName, path, text })),
-    });
-  };
-  const stop = () => {
-    worker?.terminate();
-    worker = null;
-    for (const one of waiting.values()) {
-      clearTimeout(one.timer);
-      one.resolve(null);
-    }
-    waiting.clear();
-  };
-  return {
-    setGrammars(list: readonly GrammarDefinition[]) {
-      grammars = list;
-      stop();
-      if (list.length) start();
-    },
-    tokenize(
-      scopeName: string,
-      text: string,
-      onTimeout: () => void,
-    ): Promise<{ lines: number[][] } | null> {
-      if (!worker) return Promise.resolve(null);
-      const id = next++;
-      return new Promise((resolve) => {
-        const timer = setTimeout(() => {
-          waiting.delete(id);
-          resolve(null);
-          // A runaway pattern: the worker is ended, never left running.
-          stop();
-          onTimeout();
-          start();
-        }, TOKENIZE_TIMEOUT_MS);
-        waiting.set(id, { resolve, timer });
-        worker!.postMessage({ type: "tokenize", id, scopeName, text });
-      });
-    },
-    dispose: stop,
-  };
-}
-
 /**
  * Extensions' languages in the editor (EXT-25): each contributed language Yavin has no
  * tokenizer of its own for becomes a Monaco language with its configuration, and -- when it has
@@ -207,9 +136,23 @@ export function attachDeclarativeLanguages(
     console.warn(`${id}: ${problem}`),
 ): () => void {
   const registrations: monaco.IDisposable[] = [];
-  const disabled = new Set<string>();
-  const worker = grammarWorker((problems) => {
-    for (const problem of problems) console.warn(`Grammar: ${problem}`);
+  /** Which extension contributed each grammar, so a strike-out is reported against its owner. */
+  const owners = new Map<string, string>();
+  const worker = createGrammarWorker({
+    // Vite's `?worker` default export is a `Worker` constructor; the service wants a maker, so
+    // that a test can give it something that is not a worker at all (FEXT-5.1).
+    spawn: () => new TextMateWorker() as unknown as GrammarWorkerPort,
+    onProblems: (problems) => {
+      for (const problem of problems) console.warn(`Grammar: ${problem}`);
+    },
+    onUnresponsive: () => console.warn("Grammar: the tokenizing worker did not answer; restarted."),
+    // FEXT-5.1: said once, when the grammar has run out of chances -- and said of the grammar
+    // that was running, with the size of the document that did it.
+    onStruckOut: (scopeName, length) =>
+      report(
+        owners.get(scopeName) ?? scopeName,
+        `The grammar ${scopeName} took longer than ${TOKENIZE_TIMEOUT_MS / 1000} s on ${TIMEOUT_STRIKES} documents (the last of ${length} characters) and is not used again.`,
+      ),
   });
   let applied = "";
   const legend = { tokenTypes: [...SCOPE_TOKENS], tokenModifiers: [] as string[] };
@@ -223,6 +166,8 @@ export function attachDeclarativeLanguages(
     applied = key;
     for (const one of registrations.splice(0)) one.dispose();
     const known = new Set(monaco.languages.getLanguages().map((one) => one.id));
+    owners.clear();
+    for (const grammar of grammars) owners.set(grammar.scopeName, grammar.extensionId);
     const grammarOf = new Map<string, GrammarDefinition>();
     for (const grammar of grammars)
       if (grammar.language && !grammarOf.has(grammar.language))
@@ -254,15 +199,18 @@ export function attachDeclarativeLanguages(
         registrations.push(
           monaco.languages.registerDocumentSemanticTokensProvider(language.id, {
             getLegend: () => legend,
-            async provideDocumentSemanticTokens(model) {
-              if (disabled.has(grammar.scopeName)) return null;
-              const result = await worker.tokenize(grammar.scopeName, model.getValue(), () => {
-                disabled.add(grammar.scopeName);
-                report(
-                  grammar.extensionId,
-                  `The grammar ${grammar.scopeName} took longer than ${TOKENIZE_TIMEOUT_MS / 1000} s and is not used.`,
-                );
-              });
+            async provideDocumentSemanticTokens(
+              model: monaco.editor.ITextModel,
+              _lastResultId: string | null,
+              token: monaco.CancellationToken,
+            ) {
+              void _lastResultId;
+              const result = await worker.tokenize(
+                grammar.scopeName,
+                model.uri.toString(),
+                model.getValue(),
+                token,
+              );
               if (!result) return null;
               const data: number[] = [];
               let previousLine = 0;
@@ -288,7 +236,7 @@ export function attachDeclarativeLanguages(
         );
     }
     for (const language of languages) useContributedLanguage(language.id, used.has(language.id));
-    worker.setGrammars(grammars.filter((g) => !disabled.has(g.scopeName)));
+    worker.setGrammars(grammars.filter((g) => !worker.isDropped(g.scopeName)));
     // Documents already open in a language now contributed show it.
     for (const model of monaco.editor.getModels()) {
       const bridged = editorModelOf(model);

@@ -31,7 +31,7 @@ import {
   type RegistryTrust,
 } from "./registryTrust.ts";
 import { createMarketplaceService } from "./service.ts";
-import { MARKETPLACE_SOURCE } from "./setup.ts";
+import { MARKETPLACE_AUTO_CHECK, MARKETPLACE_REGISTRY, MARKETPLACE_SOURCE } from "./setup.ts";
 import { MarketplaceError } from "./types.ts";
 import type { ExtensionMarketplaceProvider, ExtensionUpdate, MarketplaceVersion } from "./types.ts";
 import { compareVersions, latestCompatible } from "./versions.ts";
@@ -365,6 +365,22 @@ test("versions are ordered by pre-release precedence, so rc.10 is newer than rc.
 test("the Marketplace setting says what Yavin does with an Open VSX extension today", () => {
   assert.doesNotMatch(MARKETPLACE_SOURCE.description, /cannot install/);
   assert.match(MARKETPLACE_SOURCE.description, /install/i);
+});
+
+test("FEXT-6.1 the marketplace settings describe what they actually decide", () => {
+  // The registry address stopped being "the registry to use" when the Marketplace setting
+  // arrived: it decides nothing while Open VSX is the marketplace being browsed.
+  assert.match(MARKETPLACE_REGISTRY.description, /Yavin Extensions/);
+  assert.match(
+    MARKETPLACE_SOURCE.description,
+    /Extensions view browses/,
+    "and the setting it defers to is the one that says what is browsed",
+  );
+  // An update check asks the marketplace a copy came from (EXT-22), so "check the marketplace
+  // for updates of installed extensions" promised more than it does: a copy from the other
+  // marketplace is not checked at all while this one is selected.
+  assert.match(MARKETPLACE_AUTO_CHECK.description, /came from it/);
+  assert.match(MARKETPLACE_AUTO_CHECK.description, /never installed without you/);
 });
 
 // --- Two installs that each need a permission review (EXT-07) -----------------------------------

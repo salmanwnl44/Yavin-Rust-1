@@ -313,6 +313,8 @@ export function createExtensionHostManager(options: ManagerOptions) {
     },
     // Async throughout: a held or closed manager rejects; it never throws at the caller.
     activate: async (id: string) => (await live()).activate(id),
+    /** Tries an extension that failed to activate once more, now (FEXT-4.1). */
+    retryActivation: async (id: string) => (await live()).retryActivation(id),
     /** Makes the live host agree with the registry now (EXT-05); nothing to do without one. */
     reconcile: async () => {
       const one = running();

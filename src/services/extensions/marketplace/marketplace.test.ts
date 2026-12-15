@@ -928,6 +928,24 @@ test("statuses: one actionable status per extension, never runtime internals", a
       detail: "It was not disabled: the inventory is read-only.",
     },
   );
+  // FEXT-4.1: a failure Yavin will try again is said as a failure, with the attempts -- not as
+  // "Enabled", which is what the user saw while it waited.
+  assert.deepEqual(
+    displayStatus({
+      ...base,
+      runtime: {
+        state: "registered",
+        reason: "Activation failed: the extension host did not answer in time",
+        activationMs: null,
+        attempts: 2,
+      },
+    }),
+    {
+      label: "Failed",
+      tone: "warning",
+      detail: "the extension host did not answer in time (attempt 2 of 3; it will try again)",
+    },
+  );
   assert.equal(
     displayStatus({ ...base, operation: { kind: "update", phase: "verifying", version: "1.3.0" } })
       .detail,

@@ -4,8 +4,13 @@
  * window ends this worker when a document takes too long (`declarativeMonaco.ts`).
  *
  * In: `{type: "grammars", grammars}` (every enabled grammar), then `{type: "tokenize", id,
- * scopeName, text}`. Out: `{type: "tokens", id, lines, partial}` or `{type: "tokens", id, error}`,
- * and `{type: "problems", problems}` after grammars are given.
+ * scopeName, text}`. Out: `{type: "started", id}` before any work on a job, then
+ * `{type: "tokens", id, lines, partial}` or `{type: "tokens", id, error}`, and
+ * `{type: "problems", problems}` after grammars are given.
+ *
+ * The `started` acknowledgement is what lets the window time execution rather than the wait
+ * (FEXT-5.1): a job sits in this worker's event loop behind whatever is running, and from
+ * outside there is no telling the two apart.
  */
 import { createTokenizer, type GrammarSource } from "../services/extensions/textmate";
 
@@ -20,6 +25,8 @@ self.onmessage = (event: MessageEvent) => {
     self.postMessage({ type: "problems", problems: tokenizer.problems });
     return;
   }
+  // Before any work, and before anything that could throw: the window is timing from here.
+  self.postMessage({ type: "started", id: message.id });
   try {
     if (!tokenizer) throw new Error("No grammars were given.");
     const result = tokenizer.tokenize(message.scopeName, message.text);
