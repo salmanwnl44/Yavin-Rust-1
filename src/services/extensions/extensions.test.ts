@@ -862,13 +862,106 @@ test("trust: untrusted starts no host; trusted activates; revoked ends the host;
   assert.equal(await m.executeCommand("acme.hello.greet", "x"), "hello x");
   await m.setTrusted(false);
   assert.equal(m.getSnapshot().host, "stopped");
-  assert.match(m.getSnapshot().held!, /no longer trusted/);
+  // FEXT-4.3: limited mode, not a hold. `held` is for crashes now; with nothing that declares
+  // `untrustedWorkspaces` the effect on this extension is the same, and said the same way.
+  assert.equal(m.getSnapshot().limited, true);
+  assert.equal(m.getSnapshot().held, null);
+  assert.equal(m.getSnapshot().heldBy, null);
   await assert.rejects(
     m.executeCommand("acme.hello.greet"),
-    (e: ExtensionError) => e.code === "TrustRequired",
+    (e: ExtensionError) => e.code === "TrustRequired" && /no longer trusted/.test(e.message),
   );
   await m.setTrusted(true);
   assert.equal(await m.executeCommand("acme.hello.greet", "y"), "hello y");
+  assert.equal(t.host.started(), 2);
+});
+
+test("FEXT-4.3 limited mode: an extension that declares untrusted folders runs in one, and nothing else does", async () => {
+  const t = setup({ trusted: false });
+  // One declaring the capability, one not. Nothing else about them differs.
+  t.add(
+    { capabilities: { untrustedWorkspaces: true } },
+    `
+    module.exports.activate = function (context, yavin) {
+      context.subscriptions.push(yavin.commands.registerCommand("acme.hello.greet", function () { return "limited"; }));
+    };`,
+  );
+  t.add(
+    {
+      publisher: "other",
+      name: "pack",
+      contributes: { commands: [{ command: "other.pack.run", title: "Run" }] },
+      activationEvents: ["onCommand:other.pack.run"],
+    },
+    `
+    module.exports.activate = function (context, yavin) {
+      context.subscriptions.push(yavin.commands.registerCommand("other.pack.run", function () { return "should not run"; }));
+    };`,
+  );
+  const m = t.manager();
+  // As the window does on mount (`App.tsx`), once it knows the folder's trust. Until then the
+  // host's own gate and the native authority refuse anyway; this is what the *view* goes by.
+  await m.setTrusted(false);
+
+  // The declaring one activates, in a host that is made as usual: limited mode is not a hold.
+  assert.equal(await m.executeCommand("acme.hello.greet"), "limited");
+  assert.equal(t.host.started(), 1, "a host was made");
+  assert.equal(m.getSnapshot().limited, true);
+  assert.equal(m.getSnapshot().held, null, "and nothing is held");
+  assert.equal(m.getSnapshot().heldBy, null);
+  await until(() => m.getSnapshot().statuses["acme.hello"]?.state === "active", "active");
+
+  // The other is refused -- by the host's own gate, the second of the two (the native authority
+  // is the first). Its code never ran.
+  await assert.rejects(m.activate("other.pack"), (e: ExtensionError) => e.code === "TrustRequired");
+  assert.notEqual(m.getSnapshot().statuses["other.pack"]?.state, "active");
+
+  // Trusting the folder ends limited mode, and then both run.
+  t.setTrusted(true);
+  await m.setTrusted(true);
+  assert.equal(m.getSnapshot().limited, false);
+  await m.activate("other.pack");
+  assert.equal(await m.executeCommand("other.pack.run"), "should not run");
+});
+
+test("FEXT-4.3 revoking trust stops a non-declaring extension and leaves a declaring one able to run", async () => {
+  const t = setup();
+  t.add(
+    { capabilities: { untrustedWorkspaces: true } },
+    `
+    module.exports.activate = function (context, yavin) {
+      context.subscriptions.push(yavin.commands.registerCommand("acme.hello.greet", function () { return "limited"; }));
+    };`,
+  );
+  t.add(
+    {
+      publisher: "other",
+      name: "pack",
+      contributes: { commands: [{ command: "other.pack.run", title: "Run" }] },
+      activationEvents: ["onCommand:other.pack.run"],
+    },
+    `
+    module.exports.activate = function (context, yavin) {
+      context.subscriptions.push(yavin.commands.registerCommand("other.pack.run", function () { return "trusted only"; }));
+    };`,
+  );
+  const m = t.manager();
+  assert.equal(await m.executeCommand("other.pack.run"), "trusted only");
+  await until(() => m.getSnapshot().statuses["other.pack"]?.state === "active", "active");
+
+  // Revoked: the host ends, so code loaded under a trust that has been withdrawn stops --
+  // including the declaring extension's, which was loaded on the same terms.
+  t.setTrusted(false);
+  await m.setTrusted(false);
+  assert.equal(m.getSnapshot().host, "stopped");
+  assert.equal(m.getSnapshot().limited, true);
+  await assert.rejects(
+    m.executeCommand("other.pack.run"),
+    (e: ExtensionError) => e.code === "TrustRequired",
+  );
+
+  // And the declaring one activates again in the next host -- which limited mode makes.
+  assert.equal(await m.executeCommand("acme.hello.greet"), "limited");
   assert.equal(t.host.started(), 2);
 });
 
@@ -877,8 +970,12 @@ test("an untrusted folder is said to be untrusted, not revoked; a view on screen
   t.add({}, GREETER);
   const m = t.manager();
   await m.setTrusted(false);
-  assert.match(m.getSnapshot().held!, /is not trusted/);
-  await assert.rejects(m.showView("acme.hello.people"));
+  assert.equal(m.getSnapshot().limited, true);
+  await assert.rejects(
+    m.showView("acme.hello.people"),
+    (e: ExtensionError) => e.code === "TrustRequired" && /is not trusted/.test(e.message),
+    "never trusted reads differently from revoked",
+  );
   t.setTrusted(true);
   await m.setTrusted(true);
   await until(() => m.getSnapshot().statuses["acme.hello"]?.state === "active", "filled on trust");
@@ -1045,24 +1142,30 @@ test("EXT-06 a crash hold is a crash hold whatever the host printed; trust is de
   );
   const { displayStatus } = await import("./marketplace/status.ts");
   const entry = t.registry.get("acme.hello")!;
-  const shown = (s: ReturnType<typeof m.getSnapshot>) =>
-    displayStatus({ entry, trusted: true, held: s.held, heldBy: s.heldBy }).label;
+  const shown = (s: ReturnType<typeof m.getSnapshot>, trusted = true) =>
+    displayStatus({ entry, trusted, held: s.held, heldBy: s.heldBy }).label;
   assert.equal(shown(m.getSnapshot()), "Host Unavailable");
-  // Granting trust again does not lift a crash hold; Restart does.
+  // Granting trust again does not lift a crash hold; Restart does. Nor does leaving limited
+  // mode: the two are separate, which is why they are separate fields (FEXT-4.3).
+  await m.setTrusted(false);
+  assert.equal(m.getSnapshot().heldBy, "crashes", "limited mode does not replace a crash hold");
   await m.setTrusted(true);
+  assert.equal(m.getSnapshot().limited, false);
   assert.equal(m.getSnapshot().heldBy, "crashes");
   await m.restart();
   assert.equal(m.getSnapshot().held, null);
   assert.equal(m.getSnapshot().heldBy, null);
   assert.equal(await m.executeCommand("acme.hello.greet", "z"), "hello z");
 
-  // A real trust hold: Restart and Reload keep it; only trust lifts it.
+  // Limited mode: Restart and Reload keep it; only trust lifts it (FEXT-4.3). This extension
+  // does not declare `untrustedWorkspaces`, so what it sees is what it always saw.
   await m.setTrusted(false);
-  assert.equal(m.getSnapshot().heldBy, "trust");
-  assert.equal(shown(m.getSnapshot()), "Untrusted");
+  assert.equal(m.getSnapshot().limited, true);
+  assert.equal(m.getSnapshot().heldBy, null, "limited mode is not a hold");
+  assert.equal(shown(m.getSnapshot(), false), "Untrusted");
   await m.restart();
   await m.reload();
-  assert.equal(m.getSnapshot().heldBy, "trust");
+  assert.equal(m.getSnapshot().limited, true);
   await assert.rejects(
     m.executeCommand("acme.hello.greet"),
     (e: ExtensionError) => e.code === "TrustRequired",
@@ -1206,11 +1309,11 @@ test("FEXT-2.1 a revocation behind a grant still wins, and holds from the instan
   const revoking = m.setTrusted(false);
   // Held from the moment it is asked, not when the queue reaches it: nothing new may start in
   // an untrusted folder while the host it has is still being ended.
-  assert.equal(m.getSnapshot().heldBy, "trust", "held at once");
+  assert.equal(m.getSnapshot().limited, true, "limited at once");
   await Promise.all([granting, revoking]);
 
-  assert.equal(m.getSnapshot().heldBy, "trust", "and still held after both");
-  assert.match(m.getSnapshot().held ?? "", /no longer trusted/);
+  assert.equal(m.getSnapshot().limited, true, "and still limited after both");
+  assert.equal(m.getSnapshot().held, null, "limited mode is not a hold (FEXT-4.3)");
   await assert.rejects(
     () => m.executeCommand("acme.hello.greet"),
     /TrustRequired|no longer trusted/,

@@ -269,6 +269,7 @@ mod tests {
             requires: Vec::new(),
             runtime: None,
             files_sha256: None,
+            untrusted_workspaces: false,
         }
     }
 

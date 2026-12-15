@@ -833,6 +833,14 @@ fn permissions(request: &[&str]) -> Value {
     json!({"permissions": {"version": 1, "request": request}})
 }
 
+/// As `permissions`, and declaring `capabilities.untrustedWorkspaces` (FEXT-4.3).
+fn permissions_declaring(request: &[&str]) -> Value {
+    json!({
+        "permissions": {"version": 1, "request": request},
+        "capabilities": {"untrustedWorkspaces": true},
+    })
+}
+
 impl Yavin {
     /// Like `ask`, also collecting what the native layer refused meanwhile.
     fn ask_seeing(
@@ -1028,6 +1036,155 @@ module.exports.activate = function (c, yavin) {"#,
     assert_eq!(activated["ok"], true);
     let (out, ..) = yavin.probe(session, 21_001, "acme.trusted");
     assert_eq!(out["text"], "ok", "{out}");
+}
+
+/// FEXT-4.3: in an untrusted folder, only an extension whose **installed** manifest declares
+/// `capabilities.untrustedWorkspaces` loads and acts -- limited mode. The declaration is read
+/// natively from the inventory's own copy, so a window that claims it for another extension
+/// changes nothing.
+#[test]
+fn limited_mode_runs_only_what_declares_it() {
+    let yavin = Yavin::with(
+        "limited",
+        &[
+            // Asking for secrets too, and granted them below: so what refuses the request at
+            // the end of this test is the folder's trust and nothing else.
+            (
+                "acme.probe",
+                permissions_declaring(&[
+                    "workspace.fs.read",
+                    "documents.read",
+                    "editor.control",
+                    "commands.execute:acme.other",
+                    "secrets",
+                ]),
+                PROBE,
+            ),
+            // Not declaring, and its own id is not one `ALL` names, so it may request all of it.
+            ("acme.third", permissions(&ALL), PROBE),
+        ],
+    );
+    let session = yavin.start();
+    yavin.handshake(session, 23_001, 2000);
+    yavin.grant(
+        "acme.probe",
+        &[
+            "workspace.fs.read",
+            "documents.read",
+            "editor.control",
+            "commands.execute:acme.other",
+            "secrets",
+        ],
+    );
+    yavin.grant("acme.third", &ALL);
+    yavin
+        .authority
+        .trusted
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+
+    // The declaring one loads in an untrusted folder, and its granted requests pass.
+    assert_eq!(
+        yavin.load(session, 23_001, "acme.probe")["type"],
+        "loaded",
+        "a declared extension loads in an untrusted folder"
+    );
+    let activated = yavin
+        .ask(session, 23_001, "acme.probe", "a", "activate", json!({}))
+        .0;
+    assert_eq!(activated["ok"], true, "{activated}");
+    let (out, ..) = yavin.probe(session, 23_001, "acme.probe");
+    assert_eq!(out["text"], "ok", "{out}");
+
+    // The one that does not declare it is refused the load itself -- by the native authority,
+    // which read its manifest, not by anything the window said.
+    let refused = yavin
+        .send(session, json!({"type": "load", "extensionId": "acme.third", "workspaceId": WS, "hostGeneration": 23_001, "capabilities": ALL, "granted": ALL, "trusted": true}))
+        .unwrap_err();
+    assert!(refused.starts_with("TrustRequired"), "{refused}");
+
+    // What limited mode does *not* open -- a secret, a program, a contained server -- is
+    // asserted directly against the authority in
+    // `the_authority_gates_a_load_and_a_request_per_copy_but_never_a_secret`, which can ask it
+    // without going through the guest runtime's own API surface.
+
+    // Trusting the folder lets the other one in.
+    yavin
+        .authority
+        .trusted
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(yavin.load(session, 23_001, "acme.third")["type"], "loaded");
+}
+
+/// FEXT-4.3, at the authority itself: a load and an ordinary request are decided per copy, and
+/// a secret is refused for every copy -- a declaration is its author's word that reading this
+/// folder is safe, which is not the user's credentials being handed over in it.
+#[test]
+fn the_authority_gates_a_load_and_a_request_per_copy_but_never_a_secret() {
+    let yavin = Yavin::with(
+        "authority-limited",
+        &[
+            ("acme.probe", permissions_declaring(&["secrets"]), PROBE),
+            ("acme.third", permissions(&["secrets"]), PROBE),
+        ],
+    );
+    yavin.grant("acme.probe", &["secrets"]);
+    yavin.grant("acme.third", &["secrets"]);
+    let declaring = yavin.authority.copy_of("acme.probe").unwrap();
+    let plain = yavin.authority.copy_of("acme.third").unwrap();
+    assert!(declaring.untrusted_workspaces);
+    assert!(!plain.untrusted_workspaces);
+
+    yavin
+        .authority
+        .trusted
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+
+    // The load: refused for the one that does not declare it, allowed for the one that does.
+    assert!(
+        yavin
+            .authority
+            .copy_of("acme.third")
+            .unwrap_err()
+            .starts_with("TrustRequired"),
+        "a copy that does not declare it may not load in an untrusted folder"
+    );
+    assert!(yavin.authority.copy_of("acme.probe").is_ok());
+
+    // An ordinary request, likewise -- and the grant still decides what it may do.
+    assert_eq!(
+        yavin
+            .authority
+            .allow(&plain, Some("secrets"))
+            .unwrap_err()
+            .code,
+        "TrustRequired"
+    );
+    assert!(yavin.authority.allow(&declaring, Some("secrets")).is_ok());
+
+    // A secret: refused for both, however the manifest reads.
+    for copy in [&declaring, &plain] {
+        assert_eq!(
+            yavin
+                .authority
+                .secret(copy, "secrets.get", &json!({"key": "token"}))
+                .unwrap_err()
+                .code,
+            "TrustRequired",
+            "{}",
+            copy.id
+        );
+    }
+
+    // Trusted again, everything is as it was.
+    yavin
+        .authority
+        .trusted
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(yavin.authority.copy_of("acme.third").is_ok());
+    assert!(yavin
+        .authority
+        .secret(&plain, "secrets.get", &json!({"key": "token"}))
+        .is_ok());
 }
 
 /// What the window sends cannot grant anything either: an event an extension may not have is

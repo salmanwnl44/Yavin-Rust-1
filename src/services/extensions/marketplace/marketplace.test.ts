@@ -880,6 +880,35 @@ test("statuses: one actionable status per extension, never runtime internals", a
     "Activating",
   );
   assert.equal(displayStatus({ ...base, trusted: false }).label, "Untrusted");
+  // FEXT-4.3: one that declares it supports untrusted folders runs there, so "Untrusted" would
+  // be wrong -- it shows its ordinary status, with limited mode said beside it.
+  const declaring = {
+    ...entry,
+    manifest: { ...entry.manifest, untrustedWorkspaces: true },
+  };
+  const limited = displayStatus({ entry: declaring, trusted: false });
+  assert.equal(limited.label, "Enabled");
+  assert.deepEqual(
+    limited.notices?.map((one) => one.label),
+    ["Limited Mode"],
+  );
+  assert.match(limited.notices![0]!.detail, /secrets, programs and contained servers/);
+  assert.equal(
+    displayStatus({
+      entry: declaring,
+      trusted: false,
+      runtime: { state: "active", reason: null, activationMs: 3 },
+    }).label,
+    "Active",
+    "it is running: that is what the view says",
+  );
+  // Trusted, there is nothing to note.
+  assert.equal(displayStatus({ entry: declaring, trusted: true }).notices, undefined);
+  // And a declaration does not survive the extension being disabled.
+  assert.equal(
+    displayStatus({ entry: { ...declaring, enabled: false }, trusted: false }).label,
+    "Disabled",
+  );
   assert.equal(
     displayStatus({
       ...base,

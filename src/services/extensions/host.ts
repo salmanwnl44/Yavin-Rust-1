@@ -1936,6 +1936,12 @@ export function createExtensionHost(options: ExtensionHostOptions) {
         publish();
         throw new ExtensionError("DependencyFailed", id, unavailable);
       }
+      // FEXT-4.3: in an untrusted folder only an extension whose manifest declares
+      // `capabilities.untrustedWorkspaces` runs -- limited mode. This is the *second* gate, not
+      // the only one: the native authority reads the same declaration from the inventory's own
+      // copy of the manifest and refuses the load and every request for anything else
+      // (`extension_host.rs`'s `may_act`), because the window's word on what a manifest says is
+      // worth nothing. This one exists so the refusal is immediate and says which extension.
       if (
         !one.entry.manifest.untrustedWorkspaces &&
         !(await options.trusted().catch(() => false))

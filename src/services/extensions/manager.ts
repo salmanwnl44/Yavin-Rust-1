@@ -26,6 +26,12 @@ import {
 import type { RegisteredExtension } from "./registry.ts";
 import type { DocumentInfo } from "./window.ts";
 
+/** What a caller is told when limited mode has nothing it may run (FEXT-4.3). */
+const NOT_TRUSTED =
+  "This folder is not trusted, so its extensions' code does not run. Trust it from File › Manage Workspace Trust.";
+const TRUST_REVOKED =
+  "This folder is no longer trusted: its extensions were stopped. Trust it again to run them.";
+
 export const CRASH_LIMIT = 3;
 export const CRASH_WINDOW_MS = 60_000;
 /**
@@ -45,6 +51,14 @@ export interface ManagerSnapshot extends HostSnapshot {
    * text can include an extension's own output (a crash's last line).
    */
   heldBy: HoldKind | null;
+  /**
+   * Limited mode (FEXT-4.3): the folder is not trusted, so only extensions whose manifest
+   * declares `capabilities.untrustedWorkspaces` run. Extensions are **not** held off -- a host
+   * is made as usual and those extensions activate in it -- which is why this is a field of its
+   * own and not `heldBy: "trust"`. The two clear differently, and `held` saying "extensions are
+   * off" while code was running would be a lie the view has no way to see through.
+   */
+  limited: boolean;
   /**
    * The lifecycle operation running now, if one is (FEXT-2.1). The Extensions view disables its
    * controls while there is one, rather than letting a second Reload be asked for.
@@ -113,6 +127,20 @@ export function createExtensionHostManager(options: ManagerOptions) {
   const backoff = options.crashBackoffMs ?? CRASH_BACKOFF_MS;
   let held: string | null = null;
   let heldBy: HoldKind | null = null;
+  /** Limited mode (FEXT-4.3): cleared only by the folder being trusted. */
+  let limited = false;
+  /** What to say when limited mode leaves nothing to run: revoked reads differently. */
+  let limitedReason = NOT_TRUSTED;
+  /** Whether this entry's code may run here: always when trusted, else only if it declares. */
+  const mayRun = (entry: RegisteredExtension) => !limited || entry.manifest.untrustedWorkspaces;
+  /** Whether anything at all may run here: false in limited mode with nothing that declares. */
+  const anythingMayRun = () =>
+    !limited ||
+    options.registry
+      .getSnapshot()
+      .extensions.some(
+        (entry) => entry.enabled && !entry.pending && entry.manifest.main && mayRun(entry),
+      );
   const hold = (kind: HoldKind | null, why: string | null) => {
     heldBy = kind;
     held = kind ? why : null;
@@ -208,6 +236,7 @@ export function createExtensionHostManager(options: ManagerOptions) {
     crashes: 0,
     held: null,
     heldBy: null,
+    limited: false,
     busy: null,
     notice: null,
   };
@@ -215,7 +244,15 @@ export function createExtensionHostManager(options: ManagerOptions) {
     const base = running()?.getSnapshot() ?? lastHost ?? empty();
     // "It is coming back" has served its purpose once it is back.
     if (notice?.kind === "restarting" && base.host === "running") notice = null;
-    snapshot = { ...base, crashes: crashes.length, held, heldBy, busy: busy(), notice };
+    snapshot = {
+      ...base,
+      crashes: crashes.length,
+      held,
+      heldBy,
+      limited,
+      busy: busy(),
+      notice,
+    };
     for (const listener of [...listeners]) {
       try {
         listener();
@@ -234,6 +271,10 @@ export function createExtensionHostManager(options: ManagerOptions) {
         null,
         held,
       );
+    // FEXT-4.3: limited mode makes a host as usual -- but not for nothing. With no enabled
+    // extension declaring `untrustedWorkspaces` there is nothing it could load, so a process is
+    // not started and the caller is refused, exactly as an untrusted folder used to refuse.
+    if (!anythingMayRun()) throw new ExtensionError("TrustRequired", null, limitedReason);
     const already = running();
     if (already && !already.finished) return already;
     count++;
@@ -318,6 +359,8 @@ export function createExtensionHostManager(options: ManagerOptions) {
         // extension whose enabled state the native inventory has not taken yet.
         !entry.pending &&
         entry.manifest.main &&
+        // FEXT-4.3: in limited mode an event nothing may act on is not worth a host.
+        mayRun(entry) &&
         entry.manifest.activationEvents.some((wanted) => wanted.kind === event.kind),
     );
     if (!waiting && !running()) return;
@@ -349,6 +392,9 @@ export function createExtensionHostManager(options: ManagerOptions) {
       if (started.has(entry)) continue;
       started.add(entry);
       if (!entry.manifest.main || !waitsForFired(entry)) continue;
+      // FEXT-4.3: in limited mode only an extension that declares it activates. Marked started
+      // all the same -- trusting the folder resumes, which starts it then.
+      if (!mayRun(entry)) continue;
       void (async () => {
         // The queue's turn, because this runs from a registry change and not from inside an
         // operation: an extension installed during a Reload activates in the host that Reload
@@ -462,26 +508,29 @@ export function createExtensionHostManager(options: ManagerOptions) {
         resume();
       });
     },
-    /** Workspace Trust changed. Revoked: the host ends now. Granted: extensions may activate. */
     /**
-     * Workspace Trust changed. Revoked: the host ends now. Granted: extensions may activate.
+     * Workspace Trust changed. Revoked: the host ends now, and the window enters limited mode.
+     * Granted: limited mode ends and extensions may activate.
      *
-     * The hold goes on **before** the queue, and the queued part reads the latest request rather
-     * than this call's own. Trust is a boundary, so it fails closed on the instant: from the
-     * moment the folder stops being trusted, `current()` refuses, so nothing new starts while
-     * the host it already has is being ended. Waiting its turn to do that would have left
-     * extensions allowed to act in a folder that was no longer trusted.
+     * `limited` goes on **before** the queue, and the queued part reads the latest request
+     * rather than this call's own. Trust is a boundary, so it fails closed on the instant: from
+     * the moment the folder stops being trusted, every extension that does not declare
+     * `untrustedWorkspaces` is refused, so nothing of theirs starts while the host they were in
+     * is being ended. Waiting its turn to do that would have left extensions allowed to act in
+     * a folder that was no longer trusted.
+     *
+     * The host itself is ended rather than kept (FEXT-4.3): code that was running in a folder
+     * the user has just stopped vouching for must stop, including the code of an extension that
+     * declares it -- it was loaded under a trust that has been withdrawn. What declares the
+     * capability activates again in the next host, lazily.
      */
     setTrusted(trusted: boolean): Promise<void> {
       trustWanted = trusted;
-      if (!trusted)
-        // Revocation is said as such only when there was something to stop.
-        hold(
-          "trust",
-          running() && !running()!.finished
-            ? "This folder is no longer trusted: its extensions were stopped. Trust it again to run them."
-            : "This folder is not trusted, so its extensions' code does not run. Trust it from File › Manage Workspace Trust.",
-        );
+      if (!trusted) {
+        limitedReason =
+          running() && !running()!.finished ? TRUST_REVOKED : limited ? limitedReason : NOT_TRUSTED;
+        limited = true;
+      }
       publish();
       return serialize("trust", async () => {
         // The latest word, not the one this run was queued with: a later revocation must win
@@ -489,20 +538,17 @@ export function createExtensionHostManager(options: ManagerOptions) {
         const wanted = trustWanted ?? trusted;
         trustWanted = null;
         if (!wanted) {
-          hold(
-            "trust",
-            running() && !running()!.finished
-              ? "This folder is no longer trusted: its extensions were stopped. Trust it again to run them."
-              : "This folder is not trusted, so its extensions' code does not run. Trust it from File › Manage Workspace Trust.",
-          );
+          limited = true;
+          // A trust hold from an older Yavin's state, or a crash hold, is left exactly as it
+          // was: limited mode is not a way out of either.
           await end("Trust was revoked.");
           return;
         }
-        if (heldBy === "trust") {
-          hold(null, null);
-          publish();
-          resume();
-        }
+        if (!limited && heldBy !== "trust") return;
+        limited = false;
+        if (heldBy === "trust") hold(null, null);
+        publish();
+        resume();
       });
     },
     dispose(): Promise<void> {
