@@ -292,7 +292,15 @@ export function nativeStateBackend(
     scope: scope.kind,
     workspace: scope.kind === "workspace" ? scope.workspace : null,
   });
-  const valuesOf = (record: { values?: Record<string, unknown> }) => record.values ?? {};
+  // What comes back is checked, not trusted: a command that answered with something else -- an
+  // older native side, a bridge that does not know this command -- must not be read as "the
+  // record is empty", which the window would then hold and write over what is really there.
+  const valuesOf = (record: unknown): Record<string, unknown> => {
+    const values = (record as { values?: unknown } | null)?.values;
+    if (!values || typeof values !== "object" || Array.isArray(values))
+      throw new Error("Its stored state came back in a shape this Yavin does not understand.");
+    return values as Record<string, unknown>;
+  };
   return {
     async read(scope, extensionId) {
       return valuesOf(await call("extension_state_read", { ...where(scope), id: extensionId }));
