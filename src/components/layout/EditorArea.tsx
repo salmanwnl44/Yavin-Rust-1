@@ -447,12 +447,12 @@ export function EditorArea({
       >
         {/* EXT-31: webview panels -- the one in front, and those kept alive while hidden. */}
         {webviews?.panels.map((panel) =>
-          panel.id === shownPanel || webviews.store.keepsAlive(panel.id) ? (
+          panel.key === shownPanel || webviews.store.keepsAlive(panel.key) ? (
             <ExtensionWebview
-              key={panel.id}
+              key={panel.key}
               panel={panel}
               store={webviews.store}
-              hidden={panel.id !== shownPanel}
+              hidden={panel.key !== shownPanel}
               light={webviews.light}
             />
           ) : null,
