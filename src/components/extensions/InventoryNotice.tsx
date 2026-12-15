@@ -36,10 +36,16 @@ export function InventoryNotice({
   onChanged,
   store = inventoryState,
   recovery = nativeRecovery,
+  held,
 }: {
   onChanged: () => Promise<unknown> | void;
   store?: typeof inventoryState;
   recovery?: InventoryRecovery;
+  /**
+   * Why its actions are held, while the manager runs a lifecycle operation (FEXT-2.4): each of
+   * them discovers the extensions again, which is one.
+   */
+  held?: string;
 }) {
   const state = useSyncExternalStore(store.subscribe, store.getSnapshot);
   const [confirming, setConfirming] = useState(false);
@@ -105,7 +111,8 @@ export function InventoryNotice({
           <CardButton
             primary
             label="Restore set-aside extensions"
-            disabled={busy}
+            disabled={busy || !!held}
+            title={held}
             onClick={() =>
               void run(
                 () => recovery.restore(file),
@@ -119,7 +126,8 @@ export function InventoryNotice({
         {said.actions.includes("keep") && file && (
           <CardButton
             label="Keep current extensions"
-            disabled={busy}
+            disabled={busy || !!held}
+            title={held}
             onClick={() =>
               void run(() => recovery.keep(file), "Kept the extension inventory in use.")
             }
@@ -130,7 +138,8 @@ export function InventoryNotice({
         {said.actions.includes("retry") && (
           <CardButton
             label="Retry loading extensions"
-            disabled={busy}
+            disabled={busy || !!held}
+            title={held}
             onClick={() => void run(async () => undefined, "")}
           >
             Retry
@@ -141,7 +150,8 @@ export function InventoryNotice({
             <>
               <CardButton
                 label="Set aside and start over"
-                disabled={busy}
+                disabled={busy || !!held}
+                title={held}
                 onClick={() =>
                   void run(
                     () => recovery.startOver(),
@@ -162,7 +172,8 @@ export function InventoryNotice({
           ) : (
             <CardButton
               label="Start over with this Yavin"
-              disabled={busy}
+              disabled={busy || !!held}
+              title={held}
               onClick={() => setConfirming(true)}
             >
               Start over…

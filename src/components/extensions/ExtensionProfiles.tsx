@@ -10,10 +10,13 @@ import type { ProfileStore } from "../../services/extensions/profiles";
 export function ExtensionProfiles({
   store,
   onSwitched,
+  held,
 }: {
   store: ProfileStore;
   /** After a switch: extensions are reloaded. */
   onSwitched: () => Promise<unknown>;
+  /** Why switching is held, while the manager runs a lifecycle operation (FEXT-2.4). */
+  held?: string;
 }) {
   const view = useSyncExternalStore(store.subscribe, store.getSnapshot);
   const [name, setName] = useState("");
@@ -74,7 +77,8 @@ export function ExtensionProfiles({
             )}
             {profile.id !== view.active && (
               <button
-                disabled={busy}
+                disabled={busy || !!held}
+                title={held}
                 className="hover:text-zinc-200 disabled:opacity-50"
                 aria-label={`Switch to ${profile.name}`}
                 onClick={() =>
@@ -163,11 +167,14 @@ export function ProfileSwitcher({
   onSwitched,
   managing,
   onManage,
+  held,
 }: {
   store: ProfileStore;
   onSwitched: () => Promise<unknown>;
   managing: boolean;
   onManage: () => void;
+  /** Why switching is held, while the manager runs a lifecycle operation (FEXT-2.4). */
+  held?: string;
 }) {
   const view = useSyncExternalStore(store.subscribe, store.getSnapshot);
   const [busy, setBusy] = useState(false);
@@ -180,8 +187,10 @@ export function ProfileSwitcher({
           <span className="shrink-0">Profile</span>
           <select
             aria-label="Active extension profile"
+            data-testid="profile-switcher"
             value={view.active}
-            disabled={busy}
+            title={held}
+            disabled={busy || !!held}
             onChange={(event) => {
               const id = event.target.value;
               setBusy(true);

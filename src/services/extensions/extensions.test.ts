@@ -12,6 +12,7 @@ import { CRASH_LIMIT, createExtensionHostManager } from "./manager.ts";
 import { EXTENSION_API, readManifest, satisfies } from "./manifest.ts";
 import { MAX_MESSAGE, readHostMessage, writeHostMessage } from "./protocol.ts";
 import { createExtensionRegistry, DISABLED_KEY } from "./registry.ts";
+import { lifecycleReason } from "./lifecycle.ts";
 import {
   createExtensionStorage,
   globalStorageKey,
@@ -1157,6 +1158,43 @@ test("FEXT-2.1 a reload during a restart waits for it rather than ending its hos
   assert.equal(m.getSnapshot().busy, null);
   assert.equal(await m.executeCommand("acme.hello.greet", "after"), "hello after");
   assert.equal(m.getSnapshot().generation, first + 1, "one host after the two operations");
+});
+
+test("FEXT-2.4 the view's lifecycle controls are held by whichever operation is running", async () => {
+  const t = setup();
+  t.add({}, GREETER);
+  const m = t.manager();
+  await m.executeCommand("acme.hello.greet");
+  // What the Extensions view shows on a held control is decided from the manager's snapshot, so
+  // every control -- the menu's Reload and Restart, the runtime diagnostics, the profile picker,
+  // safe mode, the inventory notice -- is held by an operation started anywhere, not only by one
+  // it started itself.
+  assert.equal(lifecycleReason(m.getSnapshot().busy), undefined, "nothing held while idle");
+
+  const restarting = m.restart();
+  assert.equal(
+    lifecycleReason(m.getSnapshot().busy),
+    "The extension host is restarting.",
+    "the running operation is named, not just that something is going on",
+  );
+  // A reload asked for now waits behind it, and the controls stay held throughout -- the view
+  // never offers a second Reload between the two.
+  const reloading = m.reload();
+  assert.ok(lifecycleReason(m.getSnapshot().busy), "still held while the queue runs");
+  await Promise.all([restarting, reloading]);
+  await settle();
+  assert.equal(lifecycleReason(m.getSnapshot().busy), undefined, "released when the queue empties");
+
+  // A reload of its own is named as itself, not as whatever ran first.
+  const second = m.reload();
+  assert.equal(lifecycleReason(m.getSnapshot().busy), "Extensions are reloading.");
+  await second;
+  await settle();
+  assert.equal(lifecycleReason(m.getSnapshot().busy), undefined);
+
+  // Every kind the queue can run says what it is: a control is never held with nothing to show.
+  for (const kind of ["restart", "reload", "trust", "dispose"] as const)
+    assert.match(String(lifecycleReason(kind)), /\S/, kind);
 });
 
 test("reload ends the host, re-discovers, starts lazily again; nothing is duplicated", async () => {
