@@ -2183,7 +2183,12 @@ export function createExtensionHost(options: ExtensionHostOptions) {
       fired.add(key);
       const waiting = options.registry
         .getSnapshot()
-        .extensions.filter((entry) => entry.enabled && entry.manifest.main && matches(entry, event))
+        // FEXT-3.1: `pending` -- an enabled state the native inventory has not accepted yet --
+        // is not loaded for.
+        .extensions.filter(
+          (entry) =>
+            entry.enabled && !entry.pending && entry.manifest.main && matches(entry, event),
+        )
         .sort((a, b) => a.id.localeCompare(b.id));
       await Promise.all(waiting.map((entry) => activate(entry.id).catch(() => undefined)));
     },
