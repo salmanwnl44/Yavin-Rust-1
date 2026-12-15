@@ -10,7 +10,7 @@ use crate::error::{LgError, Result};
 use crate::fault::{self, FaultPoint};
 use serde_json::{json, Value};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 
 pub const REFLOG_VERSION: u64 = 1;
@@ -100,23 +100,90 @@ impl ReflogRecord {
     }
 }
 
-/// Appends records durably: one write, then `sync_data`.
-pub fn append(path: &Path, records: &[ReflogRecord]) -> Result<()> {
+/// Appends records durably and returns the length the file had **before** the append.
+///
+/// One `write_all`, then `sync_data`. The single write is the point: a batch is one record of
+/// one decision, and two writes could leave a reader a complete first line and no second one,
+/// which reads as a successful partial update rather than as a torn write.
+///
+/// If the write or the sync fails -- an error, not a crash -- the file is truncated back to the
+/// length returned here. Nothing durable claimed the update happened, so "as before" is the
+/// cheapest correct state and needs no abort record (that is for an append that *succeeded*
+/// while `refs.json` did not). If the truncation itself fails there is a fragment nobody can
+/// undo, and that is [`LgError::ReflogDamaged`], carrying the length to cut back to.
+///
+/// The caller gets the pre-append length so it can undo the batch itself when a later step --
+/// the `refs.json` write -- fails.
+pub fn append(path: &Path, records: &[ReflogRecord]) -> Result<u64> {
     if records.is_empty() {
-        return Ok(());
+        return Ok(length_of(path)?);
     }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let bytes: String = records.iter().map(ReflogRecord::to_line).collect();
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    let half = bytes.len() / 2;
-    file.write_all(&bytes.as_bytes()[..half])?;
-    fault::hit(FaultPoint::ReflogPartlyAppended);
-    file.write_all(&bytes.as_bytes()[half..])?;
-    file.sync_data()?;
+    // Write access and an explicit seek rather than append mode: on Windows an append-only
+    // handle is opened without `FILE_WRITE_DATA`, and `set_len` on one fails with access
+    // denied -- so the undo below could not run on the handle that did the writing. There is
+    // one writer at a time (it holds the store's lock), so seeking to the end is as safe here
+    // as append mode was.
+    // `truncate(false)` spelled out: the log is append-only, and clippy asks for the intent to
+    // be explicit beside `create`.
+    let mut file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(path)?;
+    // The length the write goes on from, and what the undo cuts back to.
+    let before = file.seek(SeekFrom::End(0))?;
+    if let Err(error) = write_once(&mut file, bytes.as_bytes()) {
+        return Err(undo(&mut file, before, error));
+    }
     fault::hit(FaultPoint::ReflogAppended);
-    Ok(())
+    Ok(before)
+}
+
+/// The whole batch in one `write_all`, then synced.
+///
+/// Under `fault-injection` (and `cfg(test)`) only, the write is split in two around
+/// [`FaultPoint::ReflogPartlyAppended`] so the crash tests can leave half a line on disk. The
+/// production path has exactly one write: this is the one place where being testable and being
+/// correct disagree, and the feature flag is how they are kept apart.
+fn write_once(file: &mut fs::File, bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(any(test, feature = "fault-injection"))]
+    {
+        let half = bytes.len() / 2;
+        file.write_all(&bytes[..half])?;
+        fault::hit(FaultPoint::ReflogPartlyAppended);
+        fault::failed(FaultPoint::ReflogWrite)?;
+        file.write_all(&bytes[half..])?;
+    }
+    #[cfg(not(any(test, feature = "fault-injection")))]
+    file.write_all(bytes)?;
+    fault::failed(FaultPoint::ReflogSync)?;
+    file.sync_data()
+}
+
+/// Cuts the file back to `before` after a failed append, and says what is left.
+fn undo(file: &mut fs::File, before: u64, cause: std::io::Error) -> LgError {
+    let cut = fault::failed(FaultPoint::ReflogUndo)
+        .and_then(|()| file.set_len(before))
+        .and_then(|()| file.sync_data());
+    match cut {
+        Ok(()) => LgError::Io(format!("the history log could not be written: {cause}")),
+        Err(also) => LgError::ReflogDamaged {
+            complete_len: before,
+            detail: format!("{cause}; and it could not be cut back: {also}"),
+        },
+    }
+}
+
+fn length_of(path: &Path) -> std::io::Result<u64> {
+    match fs::metadata(path) {
+        Ok(meta) => Ok(meta.len()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(error),
+    }
 }
 
 pub struct ReflogRead {

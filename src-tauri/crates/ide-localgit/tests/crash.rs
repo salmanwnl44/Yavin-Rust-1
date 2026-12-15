@@ -7,6 +7,7 @@ mod common;
 
 use common::*;
 use ide_localgit::fault::{self, FaultPoint};
+use ide_localgit::reflog::{self, ReflogRecord};
 use ide_localgit::*;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
@@ -34,6 +35,203 @@ fn crashed_commit(point: FaultPoint) -> (Fixture, ObjectId) {
     // The process is gone: its handle and lock with it.
     drop(repo);
     (f, first)
+}
+
+/// Tries to move main to a new commit, without unwrapping: LH-2.1's tests are about the error.
+fn try_advance(repo: &mut Repository, new: ObjectId) -> Result<u64> {
+    let revision = repo.refs().revision;
+    let current = repo.refs().refs.get(&main_ref()).copied();
+    repo.update_refs(
+        revision,
+        &[RefUpdate {
+            name: main_ref(),
+            expected: current,
+            new: Some(new),
+        }],
+        None,
+        "test",
+        "advance main",
+    )
+}
+
+fn reflog_len(f: &Fixture) -> u64 {
+    std::fs::metadata(f.store().join("logs").join("refs.log"))
+        .map(|meta| meta.len())
+        .unwrap_or(0)
+}
+
+/// LH-2.1: an append that fails is undone, not left half-done.
+///
+/// A failed write is not a dead process. A process that dies leaves a fragment the recovery
+/// tooling can see and cut; a write that *returns* has a handle in its hand and must leave the
+/// file exactly as it found it -- otherwise the next append puts a complete line after a
+/// fragment, and the two together parse as a record of something nobody did.
+///
+/// Both points are covered: the write itself, and a sync after a write that claimed success --
+/// where the bytes are in the page cache and are not durable, so it is the same failure.
+#[test]
+fn an_error_on_the_reflog_write_leaves_the_log_exactly_as_it_was() {
+    for point in [FaultPoint::ReflogWrite, FaultPoint::ReflogSync] {
+        let f = Fixture::new(&format!("reflog-error-{point:?}"));
+        let mut repo = f.open().unwrap();
+        let first = write_commit(&mut repo, "first", None);
+        advance(&mut repo, first);
+        let before = reflog_len(&f);
+        let revision_before = repo.refs().revision;
+
+        let second = write_commit(&mut repo, "second", Some(first));
+        fault::arm_error(point);
+        let failed = try_advance(&mut repo, second);
+        fault::disarm();
+        assert!(failed.is_err(), "{point:?}: {failed:?}");
+        assert_eq!(reflog_len(&f), before, "{point:?}: cut back to its length");
+        assert_eq!(
+            only_main(&repo),
+            first,
+            "{point:?}: and the ref never moved"
+        );
+        assert_eq!(repo.refs().revision, revision_before, "{point:?}");
+
+        // The session carries on: the very next attempt succeeds.
+        let revision = try_advance(&mut repo, second).expect("the next one works");
+        assert_eq!(only_main(&repo), second, "{point:?}");
+        assert!(reflog_len(&f) > before, "{point:?}: and it was logged");
+
+        // And the store reopens, with the log parsing and the failed update nowhere in it.
+        drop(repo);
+        let repo = f.open().unwrap();
+        assert_eq!(only_main(&repo), second, "{point:?}");
+        let log = reflog::read(&f.store().join("logs").join("refs.log")).unwrap();
+        assert!(!log.torn, "{point:?}");
+        assert_eq!(
+            log.records
+                .iter()
+                .filter(|record| record.revision() == revision)
+                .count(),
+            1,
+            "{point:?}: logged once, by the attempt that worked",
+        );
+        assert!(
+            repo.findings().is_empty(),
+            "{point:?}: nothing to recover: {:?}",
+            repo.findings(),
+        );
+    }
+}
+
+/// An append is one write of one batch, so a reader never sees a batch half-applied. Under
+/// the fault-injection feature it is deliberately split, which is what makes the crash tests
+/// above able to tear a line -- so this asserts the production shape another way: the batch
+/// that is written is the batch that is read, all of it or none.
+#[test]
+fn a_batch_reaches_the_log_whole_or_not_at_all() {
+    let f = Fixture::new("reflog-batch-whole");
+    let mut repo = f.open().unwrap();
+    let first = write_commit(&mut repo, "first", None);
+    // One update_refs moving two refs: two records, one batch.
+    let other = RefName::new("refs/heads/other").unwrap();
+    let revision = repo
+        .update_refs(
+            repo.refs().revision,
+            &[
+                RefUpdate {
+                    name: main_ref(),
+                    expected: None,
+                    new: Some(first),
+                },
+                RefUpdate {
+                    name: other.clone(),
+                    expected: None,
+                    new: Some(first),
+                },
+            ],
+            None,
+            "test",
+            "two at once",
+        )
+        .unwrap();
+
+    let log = reflog::read(&f.store().join("logs").join("refs.log")).unwrap();
+    let batch: Vec<&ReflogRecord> = log
+        .records
+        .iter()
+        .filter(|record| record.revision() == revision)
+        .collect();
+    assert_eq!(batch.len(), 2, "both, under one revision: {batch:?}");
+    assert!(!log.torn);
+}
+
+/// `append` hands back the length the log had before it wrote, which is what #472 will cut the
+/// batch back to when the `refs.json` write that follows it fails. Asserted here, against the
+/// function, so the contract is tested from the moment it exists rather than from its first
+/// caller.
+#[test]
+fn append_reports_the_length_it_wrote_from() {
+    let f = Fixture::new("reflog-returns-length");
+    let repo = f.open().unwrap();
+    let log = f.store().join("logs").join("refs.log");
+    drop(repo);
+
+    let record = |revision| ReflogRecord::Update {
+        revision,
+        name: "refs/heads/main".into(),
+        old: None,
+        new: Some("0".repeat(64)),
+        ms: 1,
+        op: "test".into(),
+        reason: "a record".into(),
+    };
+
+    // Nothing there yet: the log starts at nothing.
+    assert_eq!(reflog::append(&log, &[record(1)]).unwrap(), 0);
+    let after_one = std::fs::metadata(&log).unwrap().len();
+    assert!(after_one > 0);
+
+    // The second batch goes on from exactly where the first ended.
+    assert_eq!(reflog::append(&log, &[record(2)]).unwrap(), after_one);
+
+    // An empty batch writes nothing and still answers truthfully.
+    let after_two = std::fs::metadata(&log).unwrap().len();
+    assert_eq!(reflog::append(&log, &[]).unwrap(), after_two);
+    assert_eq!(std::fs::metadata(&log).unwrap().len(), after_two);
+}
+
+/// The worst case: the append failed *and* the cut-back failed, so a fragment is on disk that
+/// nobody undid. Yavin says which it is -- the length to cut back to is part of the error --
+/// and then refuses every later append, because a second append would put a complete line
+/// after the fragment and the two together would parse as a record of something nobody did.
+#[test]
+fn a_log_left_unfinished_says_so_and_refuses_every_later_append() {
+    let f = Fixture::new("reflog-damaged");
+    let mut repo = f.open().unwrap();
+    let first = write_commit(&mut repo, "first", None);
+    advance(&mut repo, first);
+    let before = reflog_len(&f);
+
+    let second = write_commit(&mut repo, "second", Some(first));
+    fault::arm_error(FaultPoint::ReflogWrite);
+    fault::arm_error(FaultPoint::ReflogUndo);
+    let damaged = try_advance(&mut repo, second);
+    fault::disarm();
+    match damaged {
+        Err(LgError::ReflogDamaged { complete_len, .. }) => assert_eq!(
+            complete_len, before,
+            "the length recovery has to cut back to",
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert!(reflog_len(&f) > before, "the fragment is still there");
+    assert_eq!(only_main(&repo), first, "and nothing moved");
+
+    // Every later append in this session refuses, rather than writing after the fragment.
+    let fragment = reflog_len(&f);
+    let refused = try_advance(&mut repo, second);
+    assert!(
+        matches!(refused, Err(LgError::RecoveryRequired(_))),
+        "{refused:?}",
+    );
+    assert_eq!(reflog_len(&f), fragment, "nothing more was written");
+    assert_eq!(only_main(&repo), first);
 }
 
 fn only_main(repo: &Repository) -> ObjectId {
