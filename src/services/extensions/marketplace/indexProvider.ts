@@ -397,6 +397,8 @@ export function createIndexProvider(
       };
     },
     getExtension: async (id, signal) => (await entry(id, signal)).extension,
+    // A registry index carries both, so both are offered.
+    offers: { categories: true, recommendations: true },
     getVersions: async (id) => (await entry(id)).extension.versions,
     getCategories: async (signal) => (await index(signal)).categories,
     async getRecommendations(context, signal) {

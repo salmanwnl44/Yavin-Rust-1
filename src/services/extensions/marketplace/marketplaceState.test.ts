@@ -31,7 +31,7 @@ import {
   type RegistryTrust,
 } from "./registryTrust.ts";
 import { createMarketplaceService } from "./service.ts";
-import { MARKETPLACE_SOURCE } from "./setup.ts";
+import { MARKETPLACE_AUTO_CHECK, MARKETPLACE_REGISTRY, MARKETPLACE_SOURCE } from "./setup.ts";
 import type { ExtensionMarketplaceProvider, ExtensionUpdate, MarketplaceVersion } from "./types.ts";
 import { compareVersions, latestCompatible } from "./versions.ts";
 
@@ -195,6 +195,7 @@ function updateProvider(
   return {
     id,
     label: id,
+    offers: { categories: true, recommendations: true },
     search: unused,
     getExtension: unused,
     getVersions: unused,
@@ -231,6 +232,31 @@ test("an update check still running when the marketplace changes publishes nothi
     "the old marketplace's answers are not shown",
   );
   assert.equal(service.getSnapshot().checkedAt, null);
+});
+
+test("FEXT-6.2 a marketplace says what it publishes at all, and changing it changes the answer", async () => {
+  const { native } = fakeOpenVsx(() => new Error("NotFound: no such extension."));
+  const openVsx = createOpenVsxProvider(OPEN_VSX, { native });
+  // Open VSX has no category list endpoint and no recommendations at all. Answering with an
+  // empty list said "none today"; the view then offered a filter with one entry and a section
+  // that always read "nothing to recommend right now".
+  assert.deepEqual(openVsx.offers, { categories: false, recommendations: false });
+  assert.deepEqual(await openVsx.getCategories(), []);
+  assert.deepEqual(await openVsx.getRecommendations({ installed: [] }), []);
+
+  const registry = updateProvider("registry", async () => []);
+  const service = createMarketplaceService(registry);
+  assert.deepEqual(service.getSnapshot().providerOffers, {
+    categories: true,
+    recommendations: true,
+  });
+  service.setProvider(openVsx);
+  assert.deepEqual(
+    service.getSnapshot().providerOffers,
+    { categories: false, recommendations: false },
+    "the view learns of it with the rest of the change, in one snapshot",
+  );
+  assert.equal(service.getSnapshot().providerLabel, openVsx.label);
 });
 
 test("an older update check that resolves last does not replace the newer one's answers", async () => {
@@ -364,6 +390,22 @@ test("versions are ordered by pre-release precedence, so rc.10 is newer than rc.
 test("the Marketplace setting says what Yavin does with an Open VSX extension today", () => {
   assert.doesNotMatch(MARKETPLACE_SOURCE.description, /cannot install/);
   assert.match(MARKETPLACE_SOURCE.description, /install/i);
+});
+
+test("FEXT-6.1 the marketplace settings describe what they actually decide", () => {
+  // The registry address stopped being "the registry to use" when the Marketplace setting
+  // arrived: it decides nothing while Open VSX is the marketplace being browsed.
+  assert.match(MARKETPLACE_REGISTRY.description, /Yavin Extensions/);
+  assert.match(
+    MARKETPLACE_SOURCE.description,
+    /Extensions view browses/,
+    "and the setting it defers to is the one that says what is browsed",
+  );
+  // An update check asks the marketplace a copy came from (EXT-22), so "check the marketplace
+  // for updates of installed extensions" promised more than it does: a copy from the other
+  // marketplace is not checked at all while this one is selected.
+  assert.match(MARKETPLACE_AUTO_CHECK.description, /came from it/);
+  assert.match(MARKETPLACE_AUTO_CHECK.description, /never installed without you/);
 });
 
 // --- Two installs that each need a permission review (EXT-07) -----------------------------------

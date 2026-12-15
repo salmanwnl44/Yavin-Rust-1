@@ -21,7 +21,7 @@ export const MARKETPLACE_REGISTRY = stringSetting({
   id: "extensions.marketplace.registryUrl",
   title: "Marketplace registry",
   description:
-    "The address (https://…/) of the extension registry to use. Empty: Yavin's own registry. Set it only to a registry you trust.",
+    "The address (https://…/) of the extension registry to use when Marketplace is Yavin Extensions. Empty: Yavin's own registry. Set it only to a registry you trust.",
   section: SECTION,
   default: "",
   maxLength: 500,
@@ -58,7 +58,7 @@ export const MARKETPLACE_AUTO_CHECK = booleanSetting({
   id: "extensions.autoCheckUpdates",
   title: "Check for extension updates",
   description:
-    "Check the marketplace for updates of installed extensions when Yavin starts. Updates are never installed without you.",
+    "Check for updates of installed extensions when Yavin starts. Only the marketplace selected above is asked, and only about the copies that came from it \u2014 an extension installed from another marketplace is offered its update when that one is selected. Updates are never installed without you.",
   section: SECTION,
   default: true,
   scopes: USER_ONLY,
@@ -87,7 +87,7 @@ export const MARKETPLACE_SETTING_LIST = [
  */
 export function lazyProvider(
   resolve: () => Promise<ExtensionMarketplaceProvider>,
-  identity: { id: string; label: string },
+  identity: Pick<ExtensionMarketplaceProvider, "id" | "label" | "offers">,
 ): ExtensionMarketplaceProvider {
   let pending: Promise<ExtensionMarketplaceProvider> | null = null;
   const get = () =>
@@ -141,6 +141,11 @@ export function configuredProvider(settings: SettingsRegistry): ExtensionMarketp
       const url = named || (await native("marketplace_default_registry", {}));
       return createYavinRegistryProvider(url, { cache: browserStorage() });
     },
-    { id: YAVIN_REGISTRY_PROVIDER, label: named ? "Custom registry" : "Yavin Extensions" },
+    {
+      id: YAVIN_REGISTRY_PROVIDER,
+      label: named ? "Custom registry" : "Yavin Extensions",
+      // A registry index carries both, whichever registry it is.
+      offers: { categories: true, recommendations: true },
+    },
   );
 }
