@@ -1,8 +1,16 @@
 /**
- * Extension storage (IDE-07): one record per extension and scope, never shared.
+ * Extension storage (IDE-07): one record per extension and scope.
  *
  *   global     yavin.extensions.global:<extensionId>                       {version: 1, values}
  *   workspace  yavin.extensions.workspace:<WorkspaceId>:<extensionId>      same shape
+ *
+ * **Where the record is.** In Yavin it is native (FEXT-7.1): `extension_state.rs` keeps one
+ * locked, shared document per extension and scope, and a change is a merge against what is on
+ * disk at the moment of the write. Every Yavin window is its own process sharing one WebView2
+ * profile, so `localStorage` was shared between them with no lock: a window read the record,
+ * changed one key and wrote the whole thing back, and two windows with the same extension
+ * active overwrote each other -- whichever wrote last won, silently. `localStorage` remains the
+ * backend in a browser (the dev server and the tests), where there is only one window.
  *
  * The rules are IDE-03's, for its settings records: an unreadable record is copied to
  * `<key>.corrupt` before anything is written over it and starts empty; a record from a newer
@@ -17,6 +25,26 @@ import { ExtensionError } from "./errors.ts";
 export const STORAGE_VERSION = 1;
 /** The most one extension may keep in one scope, as JSON. */
 export const STORAGE_LIMIT = 64 * 1024;
+
+/** Which record: the installation's, or one workspace's. */
+export type StorageScope = { kind: "global" } | { kind: "workspace"; workspace: WorkspaceId };
+
+/**
+ * Where the records are kept, when it is not this window's `localStorage`.
+ *
+ * `update` is given only the keys that changed -- `undefined` removes one -- and answers the
+ * record as it stands afterwards, so the window caches what was written rather than what it
+ * meant to write. `readOnly` is a record a newer Yavin wrote.
+ */
+export interface ExtensionStateBackend {
+  read(scope: StorageScope, extensionId: string): Promise<Record<string, unknown>>;
+  update(
+    scope: StorageScope,
+    extensionId: string,
+    changes: Record<string, unknown>,
+  ): Promise<Record<string, unknown>>;
+  removeAll(extensionId: string): Promise<number>;
+}
 
 export const globalStorageKey = (extensionId: string) => `yavin.extensions.global:${extensionId}`;
 export const workspaceStorageKey = (workspace: WorkspaceId, extensionId: string) =>
@@ -40,11 +68,22 @@ function asJson(value: unknown): unknown {
   }
 }
 
+/** A memento plus the one thing the window needs of it: reading the record again. */
+export interface StoredMemento extends ExtensionMemento {
+  /**
+   * Reads the record from where it is kept. Awaited before the state is handed to the host, so
+   * what an extension is activated with is what is stored now -- including what another window
+   * stored while this one was open.
+   */
+  refresh(): Promise<void>;
+}
+
 export function createExtensionStorage(
   storage: Storage | null = defaultStorage(),
   report: (extensionId: string, message: string) => void = () => {},
+  backend: ExtensionStateBackend | null = null,
 ) {
-  const open = (extensionId: string, key: string): ExtensionMemento => {
+  const open = (extensionId: string, key: string, scope: StorageScope): StoredMemento => {
     let values = new Map<string, unknown>();
     let frozen = false;
     /** The record's text as this window last read or wrote it, to notice another window's write. */
@@ -113,17 +152,35 @@ export function createExtensionStorage(
       known = text;
       return null;
     };
+    /** Takes a record the backend answered with as this window's copy. */
+    const take = (record: Record<string, unknown>) => {
+      values = new Map(Object.entries(record));
+      frozen = false;
+    };
     return {
+      async refresh() {
+        if (!backend) {
+          sync();
+          return;
+        }
+        try {
+          take(await backend.read(scope, extensionId));
+        } catch (error) {
+          // Its state could not be read now. The window keeps what it last read rather than
+          // telling the extension its state is empty, which it would then write over.
+          report(extensionId, `Its stored state could not be read: ${(error as Error).message}`);
+        }
+      },
       get: <T>(name: string) => {
-        sync();
+        if (!backend) sync();
         return values.get(name) as T | undefined;
       },
       keys: () => {
-        sync();
+        if (!backend) sync();
         return [...values.keys()];
       },
       async update(name, value) {
-        sync();
+        if (!backend) sync();
         if (frozen)
           throw new ExtensionError(
             "StorageReadOnly",
@@ -136,14 +193,27 @@ export function createExtensionStorage(
             extensionId,
             "A key is a string of 1-200 characters.",
           );
+        const json = value === undefined ? undefined : asJson(value);
+        if (value !== undefined && json === undefined)
+          throw new ExtensionError("StorageLimit", extensionId, `"${name}" is not a JSON value.`);
+        if (backend) {
+          // One key, merged under the lock against what is on disk: a key another window
+          // stored meanwhile is still there afterwards, and this window's copy becomes the
+          // record as written rather than the record as it hoped.
+          try {
+            take(await backend.update(scope, extensionId, { [name]: json }));
+          } catch (error) {
+            throw new ExtensionError(
+              "StorageLimit",
+              extensionId,
+              (error as Error).message || `"${name}" could not be stored.`,
+            );
+          }
+          return;
+        }
         const previous = values.has(name) ? { value: values.get(name) } : null;
         if (value === undefined) values.delete(name);
-        else {
-          const json = asJson(value);
-          if (json === undefined)
-            throw new ExtensionError("StorageLimit", extensionId, `"${name}" is not a JSON value.`);
-          values.set(name, json);
-        }
+        else values.set(name, json);
         const refused = write();
         if (refused) {
           if (previous) values.set(name, previous.value);
@@ -160,22 +230,27 @@ export function createExtensionStorage(
     };
   };
 
-  const opened = new Map<string, ExtensionMemento>();
-  const memento = (extensionId: string, key: string) => {
+  const opened = new Map<string, StoredMemento>();
+  const memento = (extensionId: string, key: string, scope: StorageScope) => {
     let found = opened.get(key);
-    if (!found) opened.set(key, (found = open(extensionId, key)));
+    if (!found) opened.set(key, (found = open(extensionId, key, scope)));
     return found;
   };
   return {
-    global: (extensionId: string) => memento(extensionId, globalStorageKey(extensionId)),
+    global: (extensionId: string) =>
+      memento(extensionId, globalStorageKey(extensionId), { kind: "global" }),
     workspace: (workspace: WorkspaceId, extensionId: string) =>
-      memento(extensionId, workspaceStorageKey(workspace, extensionId)),
+      memento(extensionId, workspaceStorageKey(workspace, extensionId), {
+        kind: "workspace",
+        workspace,
+      }),
     /**
      * Removes everything an extension stored -- its global state and its state in every
      * workspace (and any `.corrupt` copies). Only on uninstall, and only when the user asks
      * (IDE-09). Returns how many records went.
      */
-    removeAll(extensionId: string): number {
+    async removeAll(extensionId: string): Promise<number> {
+      if (backend) return backend.removeAll(extensionId);
       if (!storage) return 0;
       const global = globalStorageKey(extensionId);
       const workspacePrefix = "yavin.extensions.workspace:";
@@ -204,3 +279,46 @@ export function createExtensionStorage(
 }
 
 export type ExtensionStorage = ReturnType<typeof createExtensionStorage>;
+
+/**
+ * The native store (FEXT-7.1): one locked document per extension and scope, shared by every
+ * Yavin window on the machine. `changes` carries `null` for a key to remove, because `undefined`
+ * does not survive JSON and a key missing from the object means "leave it alone".
+ */
+export function nativeStateBackend(
+  call: typeof import("../native.ts").native,
+): ExtensionStateBackend {
+  const where = (scope: StorageScope) => ({
+    scope: scope.kind,
+    workspace: scope.kind === "workspace" ? scope.workspace : null,
+  });
+  // What comes back is checked, not trusted: a command that answered with something else -- an
+  // older native side, a bridge that does not know this command -- must not be read as "the
+  // record is empty", which the window would then hold and write over what is really there.
+  const valuesOf = (record: unknown): Record<string, unknown> => {
+    const values = (record as { values?: unknown } | null)?.values;
+    if (!values || typeof values !== "object" || Array.isArray(values))
+      throw new Error("Its stored state came back in a shape this Yavin does not understand.");
+    return values as Record<string, unknown>;
+  };
+  return {
+    async read(scope, extensionId) {
+      return valuesOf(await call("extension_state_read", { ...where(scope), id: extensionId }));
+    },
+    async update(scope, extensionId, changes) {
+      return valuesOf(
+        await call("extension_state_update", {
+          ...where(scope),
+          id: extensionId,
+          changes: Object.fromEntries(
+            Object.entries(changes).map(([key, value]) => [
+              key,
+              value === undefined ? null : value,
+            ]),
+          ),
+        }),
+      );
+    },
+    removeAll: (extensionId) => call("extension_state_remove_all", { id: extensionId }),
+  };
+}

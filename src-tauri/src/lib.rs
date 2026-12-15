@@ -62,6 +62,7 @@ mod extension_permissions;
 mod extension_profiles;
 mod extension_secrets;
 mod extension_service;
+mod extension_state;
 mod extension_trust;
 mod extension_webviews;
 mod extensions;
@@ -1161,6 +1162,14 @@ pub fn run() {
                 .as_ref()
                 .map(|dir| dir.join("c2-acl-journal.json"))
                 .unwrap_or_else(|| std::path::PathBuf::from("c2-acl-journal.json"));
+            // FEXT-7.1: extensions' own stored state, one record per extension and scope,
+            // shared by every window on the machine through the WS-6 locked store rather than
+            // through `localStorage`, where two windows overwrote each other's keys.
+            let state_root = config
+                .as_ref()
+                .map(|dir| dir.join("extension-state"))
+                .unwrap_or_else(|| std::path::PathBuf::from("extension-state"));
+            app.manage(extension_state::ExtensionStateStore::new(state_root));
             let c2 = ide_workspace::c2::C2Authority::new(c2_grants, c2_journal);
             if let Err(e) = c2.reconcile() {
                 // Fail closed: a workspace ACE could not be reconciled, so record it; launches are
@@ -1320,6 +1329,9 @@ pub fn run() {
             extensions_dismiss_set_aside,
             extensions_start_over,
             extensions_set_enabled,
+            extension_state::extension_state_read,
+            extension_state::extension_state_update,
+            extension_state::extension_state_remove_all,
             extensions_profiles,
             extensions_diagnostics,
             extensions_diagnostics_report,

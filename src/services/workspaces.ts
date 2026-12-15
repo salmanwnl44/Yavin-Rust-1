@@ -33,7 +33,7 @@ import { createNativeAdapterTransport } from "./debug/nativeTransport.ts";
 import { createDebugService, type DebugService } from "./debug/service.ts";
 import { createExtensionRegistry } from "./extensions/registry.ts";
 import { createDeclarativeContributions } from "./extensions/declarative.ts";
-import { createExtensionStorage } from "./extensions/storage.ts";
+import { createExtensionStorage, nativeStateBackend } from "./extensions/storage.ts";
 import { createExtensionHostManager, type ExtensionHostManager } from "./extensions/manager.ts";
 import { createNativeHostTransport } from "./extensions/transport.ts";
 import { HOST_RESOURCE_SETTING_LIST, hostResources } from "./extensions/hostResources.ts";
@@ -188,9 +188,17 @@ export const extensionRegistry = createExtensionRegistry({
       }
     : undefined,
 });
-/** Extensions' own state, per extension and scope (`extensions/storage.ts`). */
-export const extensionStorage = createExtensionStorage(undefined, (id, message) =>
-  console.warn(`${id}: ${message}`),
+/**
+ * Extensions' own state, per extension and scope (`extensions/storage.ts`).
+ *
+ * Native in Yavin, so every window of the same user shares one locked record and a change is
+ * merged rather than written over (FEXT-7.1); `localStorage` in a browser, where the dev server
+ * and the tests run and there is only one window.
+ */
+export const extensionStorage = createExtensionStorage(
+  undefined,
+  (id, message) => console.warn(`${id}: ${message}`),
+  isTauri() ? nativeStateBackend(native) : null,
 );
 /**
  * The extension marketplace (IDE-09): the window's one service for it, on the provider Settings

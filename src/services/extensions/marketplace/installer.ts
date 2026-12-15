@@ -377,7 +377,7 @@ export function createExtensionInstaller(options: {
         }
         // Its disabled state goes with it: a reinstall starts enabled (EXT-02).
         options.registry.remove(id, { forget: true });
-        const removed = removeData ? options.storage.removeAll(id) : 0;
+        const removed = removeData ? await options.storage.removeAll(id) : 0;
         options.service.settled(id);
         end(id, null);
         return { removedRecords: removed };

@@ -150,6 +150,8 @@ async function desktop(
         { lifecycle: Channel; views: Record<string, Channel>; replay: unknown[] }
       > = {};
       let nextId = 1;
+      /** Extensions' own state, by scope, workspace and extension (FEXT-7.1). */
+      const extensionState: Record<string, Record<string, unknown>> = {};
 
       // --- The extension host (IDE-08), as the native side and the QuickJS host behave -----------
       type Identity = {
@@ -1247,6 +1249,28 @@ async function desktop(
               const live = Object.keys(hosts).filter((key) => !hosts[Number(key)].ended);
               for (const key of live) endHost(Number(key), 0);
               return live.length;
+            }
+            // FEXT-7.1: extensions' own state, kept natively so every window shares it. The
+            // bridge keeps it in memory and merges key by key, as the native store does, so
+            // the window's half of that contract is exercised here and not stubbed away.
+            if (command.startsWith("extension_state_")) {
+              const where = `${String(args.scope)}:${String(args.workspace ?? "")}:${String(args.id)}`;
+              if (command === "extension_state_remove_all") {
+                const doomed = Object.keys(extensionState).filter((key) =>
+                  key.endsWith(`:${String(args.id)}`),
+                );
+                for (const key of doomed) delete extensionState[key];
+                return doomed.length;
+              }
+              const record = (extensionState[where] ??= {});
+              if (command === "extension_state_update")
+                for (const [key, value] of Object.entries(
+                  (args.changes ?? {}) as Record<string, unknown>,
+                )) {
+                  if (value === null) delete record[key];
+                  else record[key] = value;
+                }
+              return { version: 1, values: { ...record } };
             }
             if (command === "git_open_repo") return { repoId: "/work", root: "/work" };
             if (command === "git_repo_state") return "";
