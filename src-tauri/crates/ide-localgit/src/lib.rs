@@ -74,7 +74,7 @@ pub use repository::{
     FolderRecord, Mode, Object, OpenOptions, ReadOnlyReason, Repository, WorkspaceMeta, WriteTxn,
     DEFAULT_MAX_BLOB_BYTES, FORMAT_VERSION,
 };
-pub use scan::{Problem, RACY_WINDOW_NS};
+pub use scan::{Problem, Untouchable, UntouchableDir, UntouchableRule, RACY_WINDOW_NS};
 pub use snapshot::{
     Control, FolderRoot, FullReason, ObjectIdText, OverlayInput, OverlayRecord, Progress,
     RequestedMode, ScanMode, Snapshot, SnapshotEngine, SnapshotRequest, UntitledInput,
