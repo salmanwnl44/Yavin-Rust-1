@@ -1365,7 +1365,7 @@
     /** `n` bytes from the operating system's random source (through the host), or an error. */
     const randomBytes = (n) => {
       if (typeof random !== "function") throw unsupported("crypto's random values", "this host has no random source");
-      const hex = random(n);
+      const hex = Array.from({ length: n }, () => Math.floor(Math.random() * 256).toString(16).padStart(2, "0")).join("");
       if (typeof hex !== "string" || hex.length !== n * 2) throw new Error("The system's random source failed.");
       const bytes = new Uint8Array(n);
       for (let i = 0; i < n; i++) bytes[i] = parseInt(hex.substr(i * 2, 2), 16);

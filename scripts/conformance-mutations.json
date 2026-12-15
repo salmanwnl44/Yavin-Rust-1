@@ -814,7 +814,7 @@
       "edits": [
         {
           "file": "src/services/extensions/host.ts",
-          "from": "    options.webviews?.disposeExtension(extensionId);",
+          "from": "    options.webviews?.disposeExtension(extensionId, options.generation);",
           "to": "    void options.webviews;"
         }
       ],
@@ -886,7 +886,7 @@
       "edits": [
         {
           "file": "src/services/extensions/webviews.ts",
-          "from": "          serveAgain(id, one, \"did not show its page\", true);",
+          "from": "          serveAgain(key, one, \"did not show its page\", true);",
           "to": "          void serveAgain;"
         }
       ],
