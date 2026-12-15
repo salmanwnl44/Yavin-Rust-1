@@ -201,6 +201,11 @@ fn declared_settings_are_read_as_the_window_reads_them() {
         "UTF-16 units"
     );
     assert!(check_value(&SettingKind::String, &json!("tab\there")).is_err());
+    // FEXT-7.3: empty is a value -- how a setting is cleared -- and `None` is the absence.
+    // Refusing it made clearing a string setting in a profile impossible, while the same
+    // value went into the user level without complaint.
+    assert!(check_value(&SettingKind::String, &json!("")).is_ok());
+    assert!(check_value(&SettingKind::String, &json!("   ")).is_ok());
     assert!(check_value(&SettingKind::Number { min: 0.0, max: 1.0 }, &json!(0.5)).is_ok());
     assert!(check_value(&SettingKind::Boolean, &json!(null)).is_err());
 }

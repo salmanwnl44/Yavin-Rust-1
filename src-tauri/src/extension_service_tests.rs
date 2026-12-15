@@ -3901,6 +3901,10 @@ fn ext18_settings_are_checked_against_what_the_extension_declares() {
         ("acme.one.size", json!(10)),
         ("acme.one.size", json!(1.5)),
         ("acme.one.label", json!("a label")),
+        // FEXT-7.3: empty is a value -- how a string setting is cleared -- and `None` is the
+        // absence. Whitespace is text like any other.
+        ("acme.one.label", json!("")),
+        ("acme.one.label", json!("   ")),
         ("acme.one.mode", json!("slow")),
     ] {
         service
@@ -3913,7 +3917,6 @@ fn ext18_settings_are_checked_against_what_the_extension_declares() {
         ("acme.one.size", json!(11), "InvalidSetting"),
         ("acme.one.size", json!(0), "InvalidSetting"),
         ("acme.one.size", json!("5"), "InvalidSetting"),
-        ("acme.one.label", json!("   "), "InvalidSetting"),
         ("acme.one.label", json!("two\nlines"), "InvalidSetting"),
         ("acme.one.label", json!("x".repeat(1001)), "InvalidSetting"),
         ("acme.one.mode", json!("medium"), "InvalidSetting"),

@@ -54,12 +54,15 @@ export function problemOf(setting: SettingContribution, value: unknown): string 
           : "Must be a number.";
     }
     case "string":
+      // Empty is a value, not an absence (FEXT-7.3): it is how a setting is cleared, which
+      // `undefined` means at this level -- "remove the override" -- and so cannot also mean.
+      // Yavin's own string settings have always taken one; an extension's refused it, so
+      // clearing one in a profile was impossible while it worked at the user level.
       return typeof value === "string" &&
-        value.trim().length > 0 &&
         value.length <= MAX_STRING &&
         !/[\u0000-\u001f\u007f]/.test(value)
         ? null
-        : `Must be one line of text, not blank, of at most ${MAX_STRING} characters.`;
+        : `Must be one line of text of at most ${MAX_STRING} characters.`;
     case "enum":
       return typeof value === "string" && setting.values.includes(value)
         ? null
