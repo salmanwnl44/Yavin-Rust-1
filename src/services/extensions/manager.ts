@@ -28,6 +28,12 @@ import type { DocumentInfo } from "./window.ts";
 
 export const CRASH_LIMIT = 3;
 export const CRASH_WINDOW_MS = 60_000;
+/**
+ * How long after the nth crash within the window the host is made again (FEXT-4.2). The last
+ * entry stands for any crash beyond the list, so the table outliving a change to `CRASH_LIMIT`
+ * does not leave a crash with no wait.
+ */
+export const CRASH_BACKOFF_MS: readonly number[] = [1_000, 5_000, 20_000];
 
 export interface ManagerSnapshot extends HostSnapshot {
   /** Restarts made by crashes within the window; at the limit the host is not restarted. */
@@ -44,6 +50,25 @@ export interface ManagerSnapshot extends HostSnapshot {
    * controls while there is one, rather than letting a second Reload be asked for.
    */
   busy: LifecycleKind | null;
+  /**
+   * What the window should say about the host having crashed (FEXT-4.2): that it is coming back,
+   * or that it is not. A field of the snapshot rather than a notification raised at the moment
+   * of the crash, so a window that re-renders still shows it and there is one answer to "are
+   * extensions running".
+   */
+  notice: HostNotice | null;
+}
+
+/** What the window says about a host that crashed (FEXT-4.2). */
+export interface HostNotice {
+  /** `restarting`: a new host is coming. `crashed`: it crashed too often to keep trying. */
+  kind: "restarting" | "crashed";
+  /** The host's last words, as it went. */
+  reason: string;
+  /** Crashes counted inside the window. */
+  crashes: number;
+  /** Whether offering Restart is worth anything. */
+  restartable: boolean;
 }
 
 /** What one lifecycle operation is: the queue runs them one at a time, in the order asked. */
@@ -58,6 +83,12 @@ export type ManagerOptions = Omit<ExtensionHostOptions, "generation" | "onCrash"
   /** Re-discovers installed extensions (Reload). */
   rediscover?(): Promise<unknown>;
   now?(): number;
+  /**
+   * How long after a crash the host is made again (FEXT-4.2), by crash. Given by the tests,
+   * which have a real host and a real transport to drive and so cannot mock `setTimeout` out
+   * from under them.
+   */
+  crashBackoffMs?: readonly number[];
 };
 
 export function createExtensionHostManager(options: ManagerOptions) {
@@ -75,6 +106,11 @@ export function createExtensionHostManager(options: ManagerOptions) {
   /** The host this manager holds now, if it holds one. */
   const running = (): ExtensionHost | null => live_?.host ?? null;
   let crashes: number[] = [];
+  /** What the window says about a crash, until a new host is up or the user clears it. */
+  let notice: HostNotice | null = null;
+  /** The wait before the host is made again after a crash (FEXT-4.2). */
+  let comingBack: ReturnType<typeof setTimeout> | null = null;
+  const backoff = options.crashBackoffMs ?? CRASH_BACKOFF_MS;
   let held: string | null = null;
   let heldBy: HoldKind | null = null;
   const hold = (kind: HoldKind | null, why: string | null) => {
@@ -173,10 +209,13 @@ export function createExtensionHostManager(options: ManagerOptions) {
     held: null,
     heldBy: null,
     busy: null,
+    notice: null,
   };
   const publish = () => {
     const base = running()?.getSnapshot() ?? lastHost ?? empty();
-    snapshot = { ...base, crashes: crashes.length, held, heldBy, busy: busy() };
+    // "It is coming back" has served its purpose once it is back.
+    if (notice?.kind === "restarting" && base.host === "running") notice = null;
+    snapshot = { ...base, crashes: crashes.length, held, heldBy, busy: busy(), notice };
     for (const listener of [...listeners]) {
       try {
         listener();
@@ -204,14 +243,27 @@ export function createExtensionHostManager(options: ManagerOptions) {
       onCrash: (reason) => {
         const at = now();
         crashes = [...crashes.filter((when) => at - when < CRASH_WINDOW_MS), at];
+        const over = crashes.length >= CRASH_LIMIT;
         // A trust hold is not replaced by a crash hold: only trusting the folder ends it.
-        if (crashes.length >= CRASH_LIMIT && heldBy !== "trust")
+        if (over && heldBy !== "trust")
           hold(
             "crashes",
             `The extension host crashed ${crashes.length} times in a minute (last: ${reason}). Restart it from the Extensions view.`,
           );
+        // FEXT-4.2: until it has crashed too often, the host comes back by itself -- a crash
+        // used to leave the window with no extensions and nothing said, until the person found
+        // the crash reason in the runtime diagnostics and pressed Restart.
+        notice = {
+          kind: over ? "crashed" : "restarting",
+          reason,
+          crashes: crashes.length,
+          restartable: true,
+        };
         lastHost = made.getSnapshot();
         publish();
+        // Only `over` here: a hold set between now and the wait ending is caught when it ends,
+        // which is also where a hold set by anything else (trust) is caught.
+        if (!over) comeBack(reason, crashes.length - 1);
       },
     });
     live_?.stop();
@@ -221,6 +273,33 @@ export function createExtensionHostManager(options: ManagerOptions) {
     for (const event of events) void made.fire(event);
     for (const view of shown) if (view !== asking) void made.showView(view).catch(() => undefined);
     return made;
+  };
+
+  /**
+   * Makes the host again after a crash, once the wait for this crash is over (FEXT-4.2).
+   *
+   * Through the lifecycle queue, not straight into `current()`: a user-initiated Reload or
+   * Restart must not find the host replaced under it, and the operations that replace the host
+   * are exactly what that queue is for (FEXT-2.1).
+   */
+  const comeBack = (reason: string, crash: number) => {
+    if (comingBack) clearTimeout(comingBack);
+    comingBack = setTimeout(
+      () => {
+        comingBack = null;
+        // Belt to the `over` brace: a hold or a close that happened during the wait. Defensive
+        // rather than load-bearing -- a queued restart under a hold fails harmlessly -- but a
+        // failed operation in the log is worse than one not attempted.
+        if (disposed || held) return;
+        void serialize("restart", async () => {
+          await end(`Restarted after a crash: ${reason}`);
+          resume();
+        }).catch(() => undefined);
+      },
+      backoff[Math.min(crash, backoff.length - 1)] ?? 0,
+    );
+    // A window waiting for its host to come back is not a window holding itself open.
+    comingBack.unref?.();
   };
 
   /** An event reaches a host only if an extension waits for it, or one is already running. */
@@ -315,6 +394,12 @@ export function createExtensionHostManager(options: ManagerOptions) {
     activate: async (id: string) => (await live()).activate(id),
     /** Tries an extension that failed to activate once more, now (FEXT-4.1). */
     retryActivation: async (id: string) => (await live()).retryActivation(id),
+    /** The window put the crash notice away (FEXT-4.2); the hold, if any, stays. */
+    dismissNotice() {
+      if (!notice) return;
+      notice = null;
+      publish();
+    },
     /** Makes the live host agree with the registry now (EXT-05); nothing to do without one. */
     reconcile: async () => {
       const one = running();
@@ -358,6 +443,9 @@ export function createExtensionHostManager(options: ManagerOptions) {
     restart(): Promise<void> {
       return serialize("restart", async () => {
         crashes = [];
+        notice = null;
+        if (comingBack) clearTimeout(comingBack);
+        comingBack = null;
         if (heldBy === "crashes") hold(null, null);
         await end("Restarted.");
         resume();
@@ -421,6 +509,9 @@ export function createExtensionHostManager(options: ManagerOptions) {
       return serialize("dispose", async () => {
         if (disposed) return;
         disposed = true;
+        if (comingBack) clearTimeout(comingBack);
+        comingBack = null;
+        notice = null;
         stopFollowing();
         await end("The workspace was closed.");
         listeners.clear();

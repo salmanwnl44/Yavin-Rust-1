@@ -180,6 +180,8 @@ function setup(
     profileSettings?: () => Record<string, Record<string, unknown>>;
     onProfileSettings?: (listener: () => void) => () => void;
     report?: (code: string, id: string) => void;
+    /** How long after a crash the host comes back (FEXT-4.2); the tests want it quick. */
+    crashBackoffMs?: readonly number[];
     /** Where enabled state is kept (FEXT-3.1): the native inventory, played by the test. */
     persistEnabled?: (id: string, enabled: boolean) => Promise<void>;
   } = {},
@@ -233,6 +235,7 @@ function setup(
       onProfileSettings: options.onProfileSettings,
       report: options.report,
       rediscover: async () => void rediscovered++,
+      ...(options.crashBackoffMs ? { crashBackoffMs: options.crashBackoffMs } : {}),
       ...(now ? { now } : {}),
     });
   const add = (overrides: Record<string, unknown>, code: string | null) => {
@@ -943,6 +946,81 @@ test("a crash fails what runs, cleans every contribution, restarts on demand, an
   );
   await m.restart();
   assert.equal(await m.executeCommand("acme.hello.greet"), "up");
+});
+
+test("FEXT-4.2 a host that crashes comes back by itself, with the extensions that were running", async () => {
+  // Long enough that the notice can be read before the new host clears it, short enough that the
+  // test waits for a wait and not for a machine.
+  const t = setup({ crashBackoffMs: [200, 200, 200] });
+  t.add({ activationEvents: ["onStartupFinished"] }, GREETER);
+  const m = t.manager();
+  await m.fire({ kind: "startup" });
+  await until(() => m.getSnapshot().statuses["acme.hello"]?.state === "active", "active");
+  const first = m.getSnapshot().generation;
+
+  // A crash used to leave the window with no extensions and nothing said about it, until the
+  // person found the reason in the runtime diagnostics and pressed Restart themselves.
+  t.host.crash("The extension host exited with code 3.");
+  await settle();
+  const said = m.getSnapshot().notice!;
+  assert.equal(said.kind, "restarting", "the window is told it is coming back");
+  assert.match(said.reason, /exited with code 3/);
+  assert.equal(said.crashes, 1);
+
+  // It comes back, and the one-shot event it activated on is replayed into the new host.
+  await until(() => m.getSnapshot().generation > first, "a new host");
+  await until(() => m.getSnapshot().statuses["acme.hello"]?.state === "active", "active again");
+  assert.equal(await m.executeCommand("acme.hello.greet", "back"), "hello back");
+  assert.equal(m.getSnapshot().notice, null, "and the notice goes once it is back");
+});
+
+test("FEXT-4.2 a host that keeps crashing is left alone, and the window is told so", async () => {
+  const t = setup({ crashBackoffMs: [10, 10, 10] });
+  t.add({ activationEvents: ["onStartupFinished"] }, GREETER);
+  const m = t.manager();
+  await m.fire({ kind: "startup" });
+  await until(() => m.getSnapshot().statuses["acme.hello"]?.state === "active", "active");
+
+  for (let i = 1; i <= CRASH_LIMIT; i++) {
+    const before = m.getSnapshot().generation;
+    t.host.crash();
+    await settle();
+    if (i < CRASH_LIMIT) await until(() => m.getSnapshot().generation > before, `host ${i + 1}`);
+  }
+  const hosts = t.host.started();
+  const said = m.getSnapshot().notice!;
+  assert.equal(said.kind, "crashed", "it is not coming back by itself");
+  assert.equal(said.crashes, CRASH_LIMIT);
+  assert.equal(said.restartable, true, "but Restart is still worth offering");
+  assert.equal(m.getSnapshot().heldBy, "crashes");
+  // Nothing more is tried, however long it is left.
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(t.host.started(), hosts, "no host after the limit");
+  await assert.rejects(
+    m.executeCommand("acme.hello.greet"),
+    (e: ExtensionError) => e.code === "HostCrashedRepeatedly",
+  );
+
+  // And Restart is the way out: it clears the notice, the hold and the count.
+  await m.restart();
+  assert.equal(m.getSnapshot().notice, null);
+  assert.equal(m.getSnapshot().heldBy, null);
+  assert.equal(await m.executeCommand("acme.hello.greet", "again"), "hello again");
+});
+
+test("FEXT-4.2 the window can put the notice away without restarting anything", async () => {
+  const t = setup({ crashBackoffMs: [10_000] });
+  t.add({}, GREETER);
+  const m = t.manager();
+  await m.executeCommand("acme.hello.greet");
+  const hosts = t.host.started();
+  t.host.crash();
+  await settle();
+  assert.equal(m.getSnapshot().notice?.kind, "restarting");
+  m.dismissNotice();
+  assert.equal(m.getSnapshot().notice, null);
+  assert.equal(t.host.started(), hosts, "putting it away restarts nothing");
+  await m.dispose();
 });
 
 test("EXT-06 a crash hold is a crash hold whatever the host printed; trust is decided by trust", async () => {
