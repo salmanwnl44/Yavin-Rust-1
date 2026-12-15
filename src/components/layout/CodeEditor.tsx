@@ -309,7 +309,7 @@ export default function CodeEditor({
   // Extensions' languages: configuration and TextMate grammars (EXT-25).
   useEffect(() => {
     if (!declarativeStore) return;
-    return attachDeclarativeLanguages(bridge, declarativeStore);
+    return attachDeclarativeLanguages(bridge, declarativeStore).dispose;
   }, [bridge, declarativeStore]);
 
   // Extensions' colour themes (EXT-04), defined before the editor is made so one it is set to

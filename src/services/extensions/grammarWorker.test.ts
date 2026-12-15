@@ -5,6 +5,7 @@ import type { GrammarDefinition } from "./declarative.ts";
 import {
   createGrammarWorker,
   QUEUE_TIMEOUT_MS,
+  STRIKE_FORGIVEN_MS,
   TIMEOUT_STRIKES,
   TOKENIZE_TIMEOUT_MS,
   type GrammarWorkerPort,
@@ -324,4 +325,152 @@ test("FEXT-5.1 with no grammars there is no worker, and nothing is asked of one"
   assert.equal(fake.spawned.length, 2);
   worker.dispose();
   assert.equal(fake.spawned[1].terminated, true);
+});
+
+// --- FEXT-5.2: an update, a re-enable, a retry and the passage of time all give chances back ---
+
+/** Strikes a grammar out, the quickest way the fake worker allows. */
+async function strikeOut(
+  t: { mock: { timers: { tick: (ms: number) => void } } },
+  fake: ReturnType<typeof fakeWorker>,
+  worker: ReturnType<typeof createGrammarWorker>,
+  scopeName: string,
+) {
+  for (let strike = 1; strike <= TIMEOUT_STRIKES; strike++) {
+    const job = worker.tokenize(scopeName, `file:///${strike}`, "x".repeat(10));
+    await tick();
+    const id = fake.jobs().at(-1)!.id!;
+    fake.started(id);
+    t.mock.timers.tick(TOKENIZE_TIMEOUT_MS);
+    assert.equal(await job, null);
+  }
+}
+
+test("FEXT-5.2 an updated copy of a grammar gets its chances back, and the new text is sent", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const fake = fakeWorker();
+  const worker = createGrammarWorker({ spawn: fake.spawn });
+  const first = { ...grammar("source.slow"), copy: "acme.lang@1.0.0", text: "{ 1 }" };
+  worker.setGrammars([first as GrammarDefinition]);
+
+  await strikeOut(t, fake, worker, "source.slow");
+  assert.equal(worker.isDropped("source.slow"), true);
+
+  // The extension updates: same id, same scope name, same path -- a different installed copy.
+  const updated = { ...first, copy: "acme.lang@1.0.1", text: "{ 2 }" };
+  worker.setGrammars([updated as GrammarDefinition]);
+  assert.equal(worker.strikesOf("source.slow"), 0, "the strikes were against the old copy");
+  assert.equal(worker.isDropped("source.slow"), false);
+
+  // And the worker was given the new text, so documents are tokenized with the update.
+  const given = fake.sent.filter((one) => one.type === "grammars").at(-1) as unknown as {
+    grammars: { scopeName: string; text: string }[];
+  };
+  assert.deepEqual(given.grammars, [
+    { scopeName: "source.slow", path: "syntaxes/source.slow.json", text: "{ 2 }" },
+  ]);
+
+  // A job for it reaches the worker again.
+  const job = worker.tokenize("source.slow", "file:///a", "small");
+  await tick();
+  const id = fake.jobs().at(-1)!.id!;
+  fake.started(id);
+  fake.tokens(id);
+  assert.deepEqual(await job, { lines: [[0, 1, 0]] });
+  worker.dispose();
+});
+
+test("FEXT-5.2 a grammar absent from a snapshot starts clean when it comes back", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const fake = fakeWorker();
+  const worker = createGrammarWorker({ spawn: fake.spawn });
+  const one = { ...grammar("source.slow"), copy: "acme.lang@1.0.0" } as GrammarDefinition;
+  const other = { ...grammar("source.other"), copy: "acme.other@1.0.0" } as GrammarDefinition;
+  worker.setGrammars([one, other]);
+  await strikeOut(t, fake, worker, "source.slow");
+  assert.equal(worker.isDropped("source.slow"), true);
+
+  // Its extension is disabled: the grammar is not in the snapshot at all.
+  worker.setGrammars([other]);
+  assert.equal(worker.strikesOf("source.slow"), 0);
+  // Enabled again, same copy as before -- and it is not still serving the old sentence.
+  worker.setGrammars([one, other]);
+  assert.equal(worker.isDropped("source.slow"), false);
+
+  // An unchanged grammar keeps its strikes across a republish, which is the whole point of
+  // comparing copies rather than clearing everything.
+  await strikeOut(t, fake, worker, "source.other");
+  assert.equal(worker.isDropped("source.other"), true);
+  worker.setGrammars([one, other]);
+  assert.equal(worker.isDropped("source.other"), true, "same copy, same strikes");
+  worker.dispose();
+});
+
+test("FEXT-5.2 retry gives a struck-out grammar another go without waiting for an update", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const fake = fakeWorker();
+  const worker = createGrammarWorker({ spawn: fake.spawn });
+  worker.setGrammars([{ ...grammar("source.slow"), copy: "acme.lang@1" } as GrammarDefinition]);
+  await strikeOut(t, fake, worker, "source.slow");
+  assert.equal(worker.isDropped("source.slow"), true);
+
+  // Its only grammar being out, there is no worker at all: un-dropping alone would not be
+  // enough, because nothing would have been given the grammar.
+  const handedOver = () => fake.sent.filter((one) => one.type === "grammars").length;
+  const before = handedOver();
+
+  worker.retry("source.slow");
+  assert.equal(worker.strikesOf("source.slow"), 0);
+  assert.equal(handedOver(), before + 1, "a worker was started and given the grammar");
+  const afterRetry = fake.sent.filter((one) => one.type === "grammars").at(-1) as unknown as {
+    grammars: { scopeName: string }[];
+  };
+  assert.deepEqual(
+    afterRetry.grammars.map((g) => g.scopeName),
+    ["source.slow"],
+  );
+
+  const job = worker.tokenize("source.slow", "file:///a", "small");
+  await tick();
+  const id = fake.jobs().at(-1)!.id!;
+  fake.started(id);
+  fake.tokens(id);
+  assert.deepEqual(await job, { lines: [[0, 1, 0]] });
+  worker.dispose();
+});
+
+test("FEXT-5.2 a strike expires, so a bad morning does not cost a language its colours all day", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let clock = 1_000_000;
+  const fake = fakeWorker();
+  const worker = createGrammarWorker({ spawn: fake.spawn, now: () => clock });
+  worker.setGrammars([{ ...grammar("source.slow"), copy: "acme.lang@1" } as GrammarDefinition]);
+
+  await strikeOut(t, fake, worker, "source.slow");
+  assert.equal(worker.isDropped("source.slow"), true);
+  assert.equal(worker.strikesOf("source.slow"), TIMEOUT_STRIKES);
+
+  // Not a minute later: three strikes in ten minutes is still three strikes.
+  clock += 60_000;
+  assert.equal(worker.isDropped("source.slow"), true);
+
+  // Past the window: the strikes are forgotten and the grammar is usable again. Its only
+  // grammar having been out, the window had no worker at all; asking for tokens starts one,
+  // which is where the forgiveness becomes visible to the user.
+  clock += STRIKE_FORGIVEN_MS;
+  assert.equal(worker.strikesOf("source.slow"), 0);
+  assert.equal(worker.isDropped("source.slow"), false);
+  const again = worker.tokenize("source.slow", "file:///after", "small");
+  await tick();
+  const back = fake.jobs().at(-1)!;
+  assert.equal(back.scopeName, "source.slow");
+  fake.started(back.id!);
+  fake.tokens(back.id!);
+  assert.deepEqual(await again, { lines: [[0, 1, 0]] }, "coloured again");
+
+  // Only the expired ones go: two fresh strikes do not drop a grammar on their own.
+  await strikeOut(t, fake, worker, "source.slow");
+  clock += STRIKE_FORGIVEN_MS - 1_000;
+  assert.equal(worker.strikesOf("source.slow"), TIMEOUT_STRIKES, "still inside the window");
+  worker.dispose();
 });
