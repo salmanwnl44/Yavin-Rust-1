@@ -54,14 +54,16 @@
     true,
   );
   // VS Code's theme variables and body classes, which webviews style themselves with -- Yavin's
-  // dark or light colours, as the window says in the page's address (`?theme=`).
-  const light = new URLSearchParams(location.search).get("theme") === "light";
-  const colours = light
+  // dark or light colours. The page's address says which to start with (`?theme=`); a change
+  // afterwards arrives as a message, because reloading the page to recolour it threw away
+  // whatever the webview held (FEXT-7.2).
+  let light = new URLSearchParams(location.search).get("theme") === "light";
+  const palette = (isLight) => isLight
     ? { bg: "#ffffff", fg: "#1f2328", muted: "#57606a", accent: "#0969da", button: "#0969da", buttonFg: "#ffffff", input: "#f6f8fa", border: "#d0d7de" }
     : { bg: "#1e1e1e", fg: "#d4d4d4", muted: "#9d9d9d", accent: "#4fc1ff", button: "#0e639c", buttonFg: "#ffffff", input: "#3c3c3c", border: "#3c3c3c" };
   const style = document.createElement("style");
   style.id = "_defaultStyles";
-  style.textContent = `:root {
+  const sheet = (isLight) => { const colours = palette(isLight); return `:root {
     --vscode-font-family: "Segoe UI", system-ui, sans-serif; --vscode-font-size: 13px; --vscode-font-weight: normal;
     --vscode-editor-font-family: Consolas, "Courier New", monospace; --vscode-editor-font-size: 13px;
     --vscode-editor-background: ${colours.bg}; --vscode-editor-foreground: ${colours.fg};
@@ -70,14 +72,16 @@
     --vscode-button-background: ${colours.button}; --vscode-button-foreground: ${colours.buttonFg};
     --vscode-input-background: ${colours.input}; --vscode-input-foreground: ${colours.fg};
     --vscode-panel-border: ${colours.border}; --vscode-widget-border: ${colours.border};
-    color-scheme: ${light ? "light" : "dark"};
+    color-scheme: ${isLight ? "light" : "dark"};
   }
   body { background-color: var(--vscode-editor-background); color: var(--vscode-editor-foreground);
     font-family: var(--vscode-font-family); font-size: var(--vscode-font-size); margin: 0; padding: 0 20px; }
-  a { color: var(--vscode-textLink-foreground); }`;
+  a { color: var(--vscode-textLink-foreground); }`; };
+  style.textContent = sheet(light);
   (document.head || document.documentElement).appendChild(style);
   const theme = () => {
     if (!document.body) return;
+    document.body.classList.remove(light ? "vscode-dark" : "vscode-light");
     document.body.classList.add(light ? "vscode-light" : "vscode-dark");
     document.body.dataset.vscodeThemeKind = light ? "vscode-light" : "vscode-dark";
   };
@@ -99,7 +103,18 @@
   window.addEventListener(
     "message",
     (event) => {
-      if (event.source !== parent || !event.data || typeof event.data.yavinPing !== "number") return;
+      if (event.source !== parent || !event.data) return;
+      // The window says the editor's theme changed (FEXT-7.2): recoloured in place, so the page
+      // keeps its state. Not passed on to the page's own scripts, as the ping is not.
+      if (typeof event.data.yavinTheme === "boolean") {
+        event.stopImmediatePropagation();
+        if (event.data.yavinTheme === light) return;
+        light = event.data.yavinTheme;
+        style.textContent = sheet(light);
+        theme();
+        return;
+      }
+      if (typeof event.data.yavinPing !== "number") return;
       event.stopImmediatePropagation();
       send("pong", event.data.yavinPing);
     },
