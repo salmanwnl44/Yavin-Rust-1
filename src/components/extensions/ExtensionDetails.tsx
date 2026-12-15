@@ -1,6 +1,10 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { vscodeCompatibility } from "../../services/extensions/vscodeCompatibility";
 import type { DeclarativeContributions } from "../../services/extensions/declarative";
+import {
+  grammarStatus as windowGrammarStatus,
+  type GrammarStatus,
+} from "../../services/extensions/grammarStatus";
 import type { ExtensionHostManager } from "../../services/extensions/manager";
 import type { ExtensionRegistry } from "../../services/extensions/registry";
 import type { ExtensionInstaller } from "../../services/extensions/marketplace/installer";
@@ -98,6 +102,7 @@ export function ExtensionDetails({
   settingsRegistry,
   workspace = null,
   profiles = profileStore,
+  grammarStatus = windowGrammarStatus,
 }: {
   id: string;
   registry: ExtensionRegistry;
@@ -115,6 +120,8 @@ export function ExtensionDetails({
   workspace?: WorkspaceId | null;
   /** The extension profiles (EXT-13): the profile level. */
   profiles?: ProfileStore;
+  /** Which of its grammars have stopped colouring documents (FEXT-5.2), and the retry. */
+  grammarStatus?: GrammarStatus;
 }) {
   const state = useExtensionsState({ registry, manager, marketplace, installer });
   const applied = useSyncExternalStore(
@@ -122,6 +129,11 @@ export function ExtensionDetails({
     () => declarative?.getSnapshot() ?? null,
     () => declarative?.getSnapshot() ?? null,
   );
+  const struckOut = useSyncExternalStore(
+    grammarStatus.subscribe,
+    grammarStatus.getSnapshot,
+    grammarStatus.getSnapshot,
+  ).filter((one) => one.extensionId === id);
   const entry = state.registry.extensions.find((one) => one.id === id);
   const [listing, setListing] = useState<{
     status: "loading" | "loaded" | "error";
@@ -625,6 +637,26 @@ export function ExtensionDetails({
                     <ul className="list-disc pl-4">
                       {manifest.vsix.rejected.map((line) => (
                         <li key={line}>{line}</li>
+                      ))}
+                    </ul>
+                  </Row>
+                )}
+                {struckOut.length > 0 && (
+                  <Row label="Highlighting">
+                    <ul className="list-disc pl-4">
+                      {struckOut.map((one) => (
+                        <li key={one.scopeName}>
+                          {one.detail}
+                          {grammarStatus.canRetry() && (
+                            <button
+                              type="button"
+                              className="ml-2 rounded border border-[#2a2a2a] px-1.5 py-0.5 text-[11.5px] text-zinc-300 hover:bg-[#1d1d1d]"
+                              onClick={() => grammarStatus.retry(one.scopeName)}
+                            >
+                              Retry highlighting
+                            </button>
+                          )}
+                        </li>
                       ))}
                     </ul>
                   </Row>

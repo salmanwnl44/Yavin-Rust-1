@@ -26,7 +26,9 @@ import {
   TOKENIZE_TIMEOUT_MS,
   type GrammarWorkerPort,
 } from "../services/extensions/grammarWorker.ts";
-import { SCOPE_TOKENS } from "../services/extensions/declarative";
+import { appliedContributionKey, SCOPE_TOKENS } from "../services/extensions/declarative";
+import { grammarStatus as windowGrammarStatus } from "../services/extensions/grammarStatus.ts";
+import type { GrammarStatus } from "../services/extensions/grammarStatus.ts";
 import { monacoThemeName } from "./themes";
 import type { EditorModelBridge } from "../services/editorModelBridge";
 import type {
@@ -134,7 +136,9 @@ export function attachDeclarativeLanguages(
   store: DeclarativeContributions,
   report: (extensionId: string, problem: string) => void = (id, problem) =>
     console.warn(`${id}: ${problem}`),
-): () => void {
+  /** Where a struck-out grammar is reported for the Extensions view to show (FEXT-5.2). */
+  status: GrammarStatus = windowGrammarStatus,
+): { dispose: () => void; retryGrammar: (scopeName: string) => void } {
   const registrations: monaco.IDisposable[] = [];
   /** Which extension contributed each grammar, so a strike-out is reported against its owner. */
   const owners = new Map<string, string>();
@@ -148,21 +152,29 @@ export function attachDeclarativeLanguages(
     onUnresponsive: () => console.warn("Grammar: the tokenizing worker did not answer; restarted."),
     // FEXT-5.1: said once, when the grammar has run out of chances -- and said of the grammar
     // that was running, with the size of the document that did it.
-    onStruckOut: (scopeName, length) =>
-      report(
-        owners.get(scopeName) ?? scopeName,
-        `The grammar ${scopeName} took longer than ${TOKENIZE_TIMEOUT_MS / 1000} s on ${TIMEOUT_STRIKES} documents (the last of ${length} characters) and is not used again.`,
-      ),
+    onStruckOut: (scopeName, length) => {
+      const detail = `The grammar ${scopeName} took longer than ${TOKENIZE_TIMEOUT_MS / 1000} s on ${TIMEOUT_STRIKES} documents (the last of ${length} characters), so it is not colouring documents for now.`;
+      const extensionId = owners.get(scopeName) ?? scopeName;
+      report(extensionId, detail);
+      // FEXT-5.2: and said where the user can see it, beside a button that tries again.
+      status.record({ scopeName, extensionId, detail });
+    },
   });
   let applied = "";
   const legend = { tokenTypes: [...SCOPE_TOKENS], tokenModifiers: [] as string[] };
+  /**
+   * Fired when what a grammar would answer has changed -- an update, or a retry. Monaco caches
+   * a model's semantic tokens until a provider says otherwise, so without this an updated
+   * grammar reached only documents someone happened to edit afterwards (FEXT-5.2).
+   */
+  const grammarsChanged = new monaco.Emitter<void>();
   const apply = () => {
     const { languages, grammars } = store.getSnapshot();
-    const key = JSON.stringify([
-      languages.map((l) => [l.id, l.extensionId]),
-      grammars.map((g) => [g.scopeName, g.extensionId, g.path]),
-    ]);
+    // Includes each contribution's installed copy, so an update -- same ids, same paths, new
+    // content -- is a different key and is registered again (FEXT-5.2).
+    const key = appliedContributionKey({ languages, grammars });
     if (key === applied) return;
+    const changed = applied !== "";
     applied = key;
     for (const one of registrations.splice(0)) one.dispose();
     const known = new Set(monaco.languages.getLanguages().map((one) => one.id));
@@ -199,6 +211,7 @@ export function attachDeclarativeLanguages(
         registrations.push(
           monaco.languages.registerDocumentSemanticTokensProvider(language.id, {
             getLegend: () => legend,
+            onDidChange: grammarsChanged.event,
             async provideDocumentSemanticTokens(
               model: monaco.editor.ITextModel,
               _lastResultId: string | null,
@@ -236,7 +249,12 @@ export function attachDeclarativeLanguages(
         );
     }
     for (const language of languages) useContributedLanguage(language.id, used.has(language.id));
-    worker.setGrammars(grammars.filter((g) => !worker.isDropped(g.scopeName)));
+    // Every grammar, dropped ones included: `setGrammars` decides which still count against
+    // themselves, and it is where an updated copy's strikes are cleared (FEXT-5.2).
+    worker.setGrammars(grammars);
+    // A grammar that is no longer contributed has nothing left to report: its strikes were
+    // cleared by `setGrammars`, so a stale "not colouring documents" would be a lie.
+    status.keepOnly(grammars.map((one) => one.scopeName));
     // Documents already open in a language now contributed show it.
     for (const model of monaco.editor.getModels()) {
       const bridged = editorModelOf(model);
@@ -244,12 +262,33 @@ export function attachDeclarativeLanguages(
       if (languageId && used.has(languageId) && model.getLanguageId() !== languageId)
         monaco.editor.setModelLanguage(model, languageId);
     }
+    // Not on the first apply: nothing has been tokenized yet, so there is nothing to redo.
+    if (changed) grammarsChanged.fire();
   };
   apply();
   const unsubscribe = store.subscribe(apply);
-  return () => {
-    unsubscribe();
-    for (const one of registrations.splice(0)) one.dispose();
-    worker.dispose();
+  const unprovide = status.provide((scopeName) => {
+    worker.retry(scopeName);
+    grammarsChanged.fire();
+  });
+  return {
+    /**
+     * "Retry highlighting": gives a struck-out grammar its chances back and asks the editor for
+     * the documents it colours again, without waiting for an edit or an update.
+     */
+    retryGrammar(scopeName: string) {
+      worker.retry(scopeName);
+      grammarsChanged.fire();
+    },
+    dispose() {
+      unsubscribe();
+      unprovide();
+      for (const one of registrations.splice(0)) one.dispose();
+      grammarsChanged.dispose();
+      worker.dispose();
+    },
   };
 }
+
+/** Which languages the attachment is colouring, for a caller that wants to know. */
+export type DeclarativeLanguages = ReturnType<typeof attachDeclarativeLanguages>;

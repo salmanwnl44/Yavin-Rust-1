@@ -30,6 +30,13 @@ export const TOKENIZE_TIMEOUT_MS = 4_000;
 export const QUEUE_TIMEOUT_MS = 30_000;
 /** How many execution timeouts a grammar is given before it is dropped for the window. */
 export const TIMEOUT_STRIKES = 3;
+/**
+ * How long a strike counts against a grammar (FEXT-5.2). "For the rest of the window" was too
+ * long: a grammar that timed out on three enormous files at nine in the morning was still
+ * colourless at six, on files it would have tokenized in a millisecond. Strikes older than this
+ * are forgotten, so a grammar dropped by a bad afternoon gets its chances back.
+ */
+export const STRIKE_FORGIVEN_MS = 10 * 60_000;
 
 /** The tokens of one document: per line, triples of start, length and token type. */
 export interface GrammarTokens {
@@ -58,6 +65,8 @@ export interface GrammarWorkerOptions {
   onStruckOut?: (scopeName: string, documentLength: number) => void;
   /** A worker that never said it started was ended; no grammar is blamed for it. */
   onUnresponsive?: () => void;
+  /** The clock, for the strike window. Tests give their own. */
+  now?: () => number;
 }
 
 type Job = {
@@ -85,8 +94,31 @@ export function createGrammarWorker(options: GrammarWorkerOptions) {
   let clock: ReturnType<typeof setTimeout> | null = null;
   /** Whether `inFlight` has said it started (and so is being timed as execution). */
   let startedInFlight = false;
-  const strikes = new Map<string, number>();
-  const dropped = new Set<string>();
+  const now = options.now ?? (() => Date.now());
+  /**
+   * When each grammar timed out, newest last. Dropped is *derived* from this (a grammar with
+   * `TIMEOUT_STRIKES` strikes still inside the window), so forgiveness needs no separate
+   * bookkeeping that could disagree with the count (FEXT-5.2).
+   */
+  const strikes = new Map<string, number[]>();
+  /** Which installed copy of each grammar the strikes are against (FEXT-5.2). */
+  const copies = new Map<string, string>();
+
+  /** This grammar's strikes, those outside the window dropped. */
+  const strikesOf = (scopeName: string) => {
+    const times = strikes.get(scopeName);
+    if (!times) return 0;
+    const since = now() - STRIKE_FORGIVEN_MS;
+    const live = times.filter((at) => at > since);
+    if (live.length !== times.length) {
+      if (live.length) strikes.set(scopeName, live);
+      else strikes.delete(scopeName);
+    }
+    return live.length;
+  };
+  const isDropped = (scopeName: string) => strikesOf(scopeName) >= TIMEOUT_STRIKES;
+  /** The grammars the worker should be given: every one that has not struck out. */
+  const live = () => grammars.filter((one) => !isDropped(one.scopeName));
 
   const answer = (job: Job, value: GrammarTokens | null) => {
     job.off?.();
@@ -128,8 +160,16 @@ export function createGrammarWorker(options: GrammarWorkerOptions) {
     worker.onmessage = message;
     worker.postMessage({
       type: "grammars",
-      grammars: grammars.map(({ scopeName, path, text }) => ({ scopeName, path, text })),
+      grammars: live().map(({ scopeName, path, text }) => ({ scopeName, path, text })),
     });
+  };
+
+  /** Whether this has been disposed: nothing starts a worker again after that. */
+  let disposed = false;
+
+  /** Starts a worker if there is any grammar left to give one. */
+  const restart = () => {
+    if (!disposed && live().length) start();
   };
 
   const stop = () => {
@@ -146,18 +186,16 @@ export function createGrammarWorker(options: GrammarWorkerOptions) {
 
   /** A job the worker said it started and then did not answer: its grammar's own fault. */
   const timedOut = (one: Job) => {
-    const count = (strikes.get(one.scopeName) ?? 0) + 1;
-    strikes.set(one.scopeName, count);
-    const out = count >= TIMEOUT_STRIKES;
-    if (out) dropped.add(one.scopeName);
+    strikes.set(one.scopeName, [...(strikes.get(one.scopeName) ?? []), now()]);
+    const out = isDropped(one.scopeName);
     // The runaway pattern is still running: the worker is ended, never left to spin, and a fresh
     // one takes the jobs that were waiting behind it.
     const waiting = queue.splice(0);
     stop();
     if (out) options.onStruckOut?.(one.scopeName, one.text.length);
-    if (grammars.length) start();
+    restart();
     for (const job of waiting) {
-      if (dropped.has(job.scopeName)) answer(job, null);
+      if (isDropped(job.scopeName)) answer(job, null);
       else queue.push(job);
     }
     pump();
@@ -168,7 +206,7 @@ export function createGrammarWorker(options: GrammarWorkerOptions) {
     const waiting = queue.splice(0);
     stop();
     options.onUnresponsive?.();
-    if (grammars.length) start();
+    restart();
     queue.push(...waiting);
     pump();
   };
@@ -187,14 +225,40 @@ export function createGrammarWorker(options: GrammarWorkerOptions) {
   };
 
   return {
-    /** Replaces the grammars the worker holds; the worker is restarted with them. */
+    /**
+     * Replaces the grammars the worker holds; the worker is restarted with them.
+     *
+     * A grammar's strikes are against the installed copy that earned them (FEXT-5.2), so they
+     * are cleared when its copy changes -- an update, a reinstall, a rollback -- and when it is
+     * not in this list at all, which is how an extension being disabled and enabled again, or
+     * uninstalled and installed again, gives its grammar a clean start. There is no need to
+     * tell those cases apart: a grammar that is not here now has nothing to answer for.
+     */
     setGrammars(list: readonly GrammarDefinition[]) {
+      const given = new Map(list.map((one) => [one.scopeName, one.copy]));
+      for (const scopeName of [...copies.keys()])
+        if (given.get(scopeName) !== copies.get(scopeName)) {
+          strikes.delete(scopeName);
+          copies.delete(scopeName);
+        }
+      for (const [scopeName, copy] of given) copies.set(scopeName, copy);
       grammars = list;
       stop();
-      if (list.length) start();
+      restart();
     },
-    /** Whether this grammar has struck out and is not used again. */
-    isDropped: (scopeName: string) => dropped.has(scopeName),
+    /**
+     * Gives this grammar its chances back and sends it to a worker again: the "Retry
+     * highlighting" action (FEXT-5.2). Harmless on a grammar that has not struck out.
+     */
+    retry(scopeName: string) {
+      strikes.delete(scopeName);
+      // Restarted rather than merely un-dropped: a worker started while the grammar was out was
+      // never given it, so nothing would tokenize with it.
+      stop();
+      restart();
+    },
+    /** Whether this grammar has struck out and is not used again (for now). */
+    isDropped,
     /**
      * The tokens of one document, or null if there are none to be had -- no worker, a grammar
      * that struck out, a job superseded by a newer one for the same document, a cancelled
@@ -206,7 +270,12 @@ export function createGrammarWorker(options: GrammarWorkerOptions) {
       text: string,
       token?: GrammarCancellation,
     ): Promise<GrammarTokens | null> {
-      if (!worker || dropped.has(scopeName) || token?.isCancellationRequested)
+      // A strike expiring does not by itself start a worker -- nothing is listening for the
+      // clock -- so the moment a grammar is wanted again is where forgiveness takes effect
+      // (FEXT-5.2). Without this, a window whose only grammar struck out would stay colourless
+      // however long it waited, because the worker it needs was ended with the last grammar.
+      if (!worker) restart();
+      if (!worker || isDropped(scopeName) || token?.isCancellationRequested)
         return Promise.resolve(null);
       const id = next++;
       return new Promise<GrammarTokens | null>((resolve) => {
@@ -238,10 +307,13 @@ export function createGrammarWorker(options: GrammarWorkerOptions) {
       });
     },
     /** For the tests and the view: how many timeouts this grammar has to its name. */
-    strikesOf: (scopeName: string) => strikes.get(scopeName) ?? 0,
+    strikesOf,
     /** Whether a job is at the worker and being timed as execution rather than delivery. */
     running: () => (inFlight && startedInFlight ? inFlight.scopeName : null),
-    dispose: stop,
+    dispose() {
+      disposed = true;
+      stop();
+    },
   };
 }
 

@@ -66,6 +66,12 @@ export interface LanguageDefinition {
   extensions: readonly string[];
   filenames: readonly string[];
   config: LanguageConfig | null;
+  /**
+   * Which installed copy contributes it (EXT-08: `origin@version`). An update, a reinstall or a
+   * rollback is another copy, so this is how a consumer tells "the same contribution again"
+   * from "a new one in its place" without hashing the content a second time (FEXT-5.2).
+   */
+  copy: string;
 }
 
 /** A TextMate grammar an extension contributes (EXT-25), its file read (not yet parsed). */
@@ -75,6 +81,8 @@ export interface GrammarDefinition {
   language: string | null;
   path: string;
   text: string;
+  /** Which installed copy contributes it -- see [`LanguageDefinition.copy`]. */
+  copy: string;
 }
 
 export interface DeclarativeSnapshot {
@@ -401,6 +409,27 @@ export function snippetsFrom(
   return { snippets, problems };
 }
 
+/**
+ * What the editor has applied for languages and grammars: the identity of every contribution it
+ * registered. A different key means something an editor registration depends on has changed and
+ * the registrations must be made again (FEXT-5.2).
+ *
+ * `copy` is in it, so an **update** -- which keeps every id, scope name and path, and changes
+ * only the installed copy -- is a different key. Without it an updated grammar kept the one the
+ * window had already read, for the rest of the window's life.
+ *
+ * It lives here rather than in `declarativeMonaco.ts` because it is the one piece of that
+ * decision that can be tested without Monaco (#627).
+ */
+export const appliedContributionKey = (snapshot: {
+  languages: readonly LanguageDefinition[];
+  grammars: readonly GrammarDefinition[];
+}) =>
+  JSON.stringify([
+    snapshot.languages.map((one) => [one.id, one.extensionId, one.copy]),
+    snapshot.grammars.map((one) => [one.scopeName, one.extensionId, one.path, one.copy]),
+  ]);
+
 // --- The store ---------------------------------------------------------------------------------
 
 // What is applied: every theme and snippet file of every enabled copy (`copy`: EXT-08) -- an
@@ -547,6 +576,9 @@ export function createDeclarativeContributions(options: {
           extensions: [...known.extensions, ...entry.extensions],
           filenames: [...known.filenames, ...entry.filenames],
           config: known.config ?? config,
+          // Every copy that contributes to the language, so an update to any of them is a
+          // different identity for the merged definition (FEXT-5.2).
+          copy: `${known.copy} ${entry.copy}`,
         };
       else
         languages.push({
@@ -556,6 +588,7 @@ export function createDeclarativeContributions(options: {
           extensions: entry.extensions,
           filenames: entry.filenames,
           config,
+          copy: entry.copy,
         });
     }
     const grammars = (
@@ -568,6 +601,7 @@ export function createDeclarativeContributions(options: {
               language: entry.language,
               path: entry.path,
               text: await readerOf(entry.copy)(entry.extensionId, entry.path),
+              copy: entry.copy,
             };
           } catch (error) {
             problem(

@@ -4,6 +4,7 @@ import { createSettingsRegistry } from "../settings/settings.ts";
 import { EDITOR_SETTINGS, resolveEditorSettings } from "../../editor/editorSettings.ts";
 import { editorThemes } from "../../editor/themes.ts";
 import {
+  appliedContributionKey,
   createDeclarativeContributions,
   parseJsonc,
   snippetsFrom,
@@ -464,4 +465,113 @@ test("EXT-08 an update with the same theme and snippet paths is read again; roll
     ["other.pack"],
   );
   t.store.dispose();
+});
+
+// --- FEXT-5.2: the copy identity of a language and a grammar -----------------------------------
+
+test("FEXT-5.2 an updated copy of a grammar is a different identity, so the editor registers it again", async () => {
+  const files: Record<string, string> = {
+    "acme.pack:syntaxes/slow.json": JSON.stringify({ scopeName: "source.slow", patterns: [] }),
+  };
+  const t = setup(files);
+  const contributes = {
+    languages: [{ id: "slow", extensions: [".slow"] }],
+    grammars: [{ language: "slow", scopeName: "source.slow", path: "syntaxes/slow.json" }],
+  };
+  t.add("acme", contributes);
+  await settle();
+
+  const grammar = () => t.store.getSnapshot().grammars[0]!;
+  const language = () => t.store.getSnapshot().languages[0]!;
+  assert.equal(grammar().copy, "/x/acme@1.0.0");
+  assert.equal(language().copy, "/x/acme@1.0.0");
+  const before = appliedContributionKey(t.store.getSnapshot());
+
+  // An update: the same id, the same scope name, the same path -- only the content differs. This
+  // is exactly the case the editor's key used to miss, so an updated grammar never applied.
+  files["acme.pack:syntaxes/slow.json"] = JSON.stringify({
+    scopeName: "source.slow",
+    patterns: [{ match: "x", name: "keyword" }],
+  });
+  t.registry.replace(
+    "acme.pack",
+    {
+      publisher: "acme",
+      name: "pack",
+      version: "2.0.0",
+      engines: { yavin: "^2.0.0" },
+      contributes,
+    },
+    { kind: "folder", path: "/x/acme-2" },
+    "/x/acme-2",
+  );
+  await settle();
+
+  assert.equal(grammar().copy, "/x/acme-2@2.0.0", "a different copy");
+  assert.equal(grammar().scopeName, "source.slow", "and everything the old key looked at is same");
+  assert.equal(grammar().path, "syntaxes/slow.json");
+  assert.notEqual(appliedContributionKey(t.store.getSnapshot()), before);
+  assert.ok(grammar().text.includes("keyword"), "the new copy's text was read");
+});
+
+test("FEXT-5.2 the applied key ignores what the editor does not register on", () => {
+  const key = (over: Partial<Parameters<typeof appliedContributionKey>[0]>) =>
+    appliedContributionKey({
+      languages: [
+        {
+          id: "slow",
+          extensionId: "acme.pack",
+          aliases: [],
+          extensions: [".slow"],
+          filenames: [],
+          config: null,
+          copy: "a@1",
+        },
+      ],
+      grammars: [
+        {
+          extensionId: "acme.pack",
+          scopeName: "source.slow",
+          language: "slow",
+          path: "syntaxes/slow.json",
+          text: "{}",
+          copy: "a@1",
+        },
+      ],
+      ...over,
+    });
+  const base = key({});
+  // The grammar text is not in the key: `copy` already says whether it is the same installed
+  // copy, and hashing the text a second time would be a second definition of the same thing.
+  assert.equal(
+    key({
+      grammars: [
+        {
+          extensionId: "acme.pack",
+          scopeName: "source.slow",
+          language: "slow",
+          path: "syntaxes/slow.json",
+          text: "something else entirely",
+          copy: "a@1",
+        },
+      ],
+    }),
+    base,
+  );
+  // The copy is.
+  assert.notEqual(
+    key({
+      grammars: [
+        {
+          extensionId: "acme.pack",
+          scopeName: "source.slow",
+          language: "slow",
+          path: "syntaxes/slow.json",
+          text: "{}",
+          copy: "a@2",
+        },
+      ],
+    }),
+    base,
+  );
 });
