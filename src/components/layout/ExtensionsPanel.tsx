@@ -31,6 +31,7 @@ import { ExtensionDiagnostics } from "../extensions/ExtensionDiagnostics";
 import { nativeDiagnostics } from "../../services/extensions/diagnostics";
 import { profileStore } from "../../services/extensions/profiles";
 import { statusOf, useExtensionsState, useStore } from "../extensions/model";
+import { lifecycleReason } from "../../services/extensions/lifecycle";
 import { ContextMenu, type MenuItem } from "../ui/ContextMenu";
 import { CloseIcon, FilterIcon, MoreIcon, RefreshIcon, SearchIcon } from "../ui/Icons";
 import type { KeybindingConflict } from "../../services/extensions/contributions";
@@ -291,6 +292,10 @@ export function ExtensionsPanel({
   const inventoryNow = useSyncExternalStore(inventoryState.subscribe, inventoryState.getSnapshot);
   const inventoryBlocked = inventoryNow.kind === "unsupported" || inventoryNow.kind === "failed";
   const { registry: known, runtime: running, market, operations } = state;
+  // FEXT-2.4: one lifecycle operation runs at a time (the manager's queue), and the controls
+  // that ask for one are held while it does -- from the manager's snapshot, so an operation
+  // started anywhere holds them, not only one started here.
+  const held = lifecycleReason(running.busy);
   const search = useMemo(
     () => createSearchController((request, signal) => marketplace.search(request, signal)),
     [marketplace],
@@ -441,8 +446,18 @@ export function ExtensionsPanel({
   const moreMenu = (x: number, y: number) =>
     openMenu("More actions", x, y, [
       { label: "Check for Updates", onClick: () => (setView("updates"), checkUpdates()) },
-      { label: "Reload Extensions", onClick: () => run(manager.reload()) },
-      { label: "Restart Extension Host", onClick: () => run(manager.restart()) },
+      {
+        label: "Reload Extensions",
+        disabled: !!held,
+        reason: held,
+        onClick: () => run(manager.reload()),
+      },
+      {
+        label: "Restart Extension Host",
+        disabled: !!held,
+        reason: held,
+        onClick: () => run(manager.restart()),
+      },
       ...(onChooseMarketplace
         ? ([
             { divider: true },
@@ -745,6 +760,7 @@ export function ExtensionsPanel({
         onSwitched={() => manager.reload()}
         managing={profilesShown}
         onManage={() => setProfilesShown(!profilesShown)}
+        held={held}
       />
       <div className="shrink-0 px-3 pb-2">
         <div className="flex items-center gap-1 rounded border border-zinc-800 bg-[#0b0b0b] px-2 focus-within:border-indigo-500/70">
@@ -829,7 +845,7 @@ export function ExtensionsPanel({
         )}
       </div>
       {/* EXT-21: whether this Yavin can use its extension inventory, and what to do if not. */}
-      <InventoryNotice onChanged={() => manager.reload()} />
+      <InventoryNotice onChanged={() => manager.reload()} held={held} />
       {/* EXT-20: whether Yavin's registry index was authenticated. */}
       {market.providerId !== "openvsx" && (
         <RegistryTrustNotice
@@ -983,11 +999,12 @@ export function ExtensionsPanel({
             isEnabled={(id) => registry.get(id)?.enabled ?? false}
             onDisable={(id) => registry.setEnabled(id, false)}
             onSafeModeChanged={() => manager.reload()}
+            held={held}
           />
         )}
 
         {profilesShown && (
-          <ExtensionProfiles store={profileStore} onSwitched={() => manager.reload()} />
+          <ExtensionProfiles store={profileStore} onSwitched={() => manager.reload()} held={held} />
         )}
 
         {diagnostics && (
@@ -1007,16 +1024,27 @@ export function ExtensionsPanel({
                   ? ` — ${running.hostReason}`
                   : ""}
             </p>
+            {held && (
+              <p role="status" data-testid="extension-lifecycle" className="mt-1 text-zinc-400">
+                {held}
+              </p>
+            )}
             <div className="mt-1 flex gap-3">
               <button
+                data-testid="host-restart"
+                disabled={!!held}
+                title={held}
                 onClick={() => run(manager.restart())}
-                className="text-zinc-400 hover:text-zinc-200"
+                className="text-zinc-400 hover:text-zinc-200 disabled:opacity-50 disabled:hover:text-zinc-400"
               >
                 Restart
               </button>
               <button
+                data-testid="host-reload"
+                disabled={!!held}
+                title={held}
                 onClick={() => run(manager.reload())}
-                className="text-zinc-400 hover:text-zinc-200"
+                className="text-zinc-400 hover:text-zinc-200 disabled:opacity-50 disabled:hover:text-zinc-400"
               >
                 Reload
               </button>

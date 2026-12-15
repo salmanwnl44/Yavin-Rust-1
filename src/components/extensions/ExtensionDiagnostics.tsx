@@ -17,6 +17,7 @@ export function ExtensionDiagnostics({
   isEnabled,
   onDisable,
   onSafeModeChanged,
+  held,
 }: {
   io: DiagnosticsIo;
   /** Whether an extension is enabled now (the registry: the one source of its state). */
@@ -24,6 +25,8 @@ export function ExtensionDiagnostics({
   onDisable: (id: string) => void;
   /** After safe mode changes: extensions are reloaded. */
   onSafeModeChanged: () => Promise<unknown>;
+  /** Why safe mode is held, while the manager runs a lifecycle operation (FEXT-2.4). */
+  held?: string;
 }) {
   const [records, setRecords] = useState<ExtensionDiagnostic[] | null>(null);
   const [safe, setSafe] = useState(false);
@@ -82,10 +85,12 @@ export function ExtensionDiagnostics({
           Clear
         </button>
       </div>
-      <label className="mb-1.5 flex items-center gap-1.5">
+      <label className="mb-1.5 flex items-center gap-1.5" title={held}>
         <input
           type="checkbox"
+          data-testid="safe-mode"
           checked={safe}
+          disabled={!!held}
           onChange={(event) => {
             const on = event.target.checked;
             void act(async () => {

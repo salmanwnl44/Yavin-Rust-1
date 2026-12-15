@@ -815,6 +815,26 @@ test("statuses: one actionable status per extension, never runtime internals", a
     displayStatus({ ...base, unavailable: "It needs acme.base, which is not installed." }).label,
     "Unavailable",
   );
+  // FEXT-3.1: a change the inventory has not taken, and one it refused. The refusal comes before
+  // what the extension is doing, because it is what the user just tried -- a console warning was
+  // all it used to get.
+  assert.deepEqual(displayStatus({ ...base, entry: { ...entry, pending: "disabling" } }), {
+    label: "Enabled",
+    tone: "busy",
+    detail: "Disabling…",
+  });
+  assert.deepEqual(
+    displayStatus({
+      ...base,
+      entry: { ...entry, enabledProblem: "It was not disabled: the inventory is read-only." },
+      runtime: { state: "active", reason: null, activationMs: 3 },
+    }),
+    {
+      label: "Enabled",
+      tone: "warning",
+      detail: "It was not disabled: the inventory is read-only.",
+    },
+  );
   assert.equal(
     displayStatus({ ...base, operation: { kind: "update", phase: "verifying", version: "1.3.0" } })
       .detail,

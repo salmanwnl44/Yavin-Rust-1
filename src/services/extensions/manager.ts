@@ -311,14 +311,15 @@ export function createExtensionHostManager(options: ManagerOptions) {
    */
   const fireEvent = async (event: ActivationEvent, queue = true): Promise<void> => {
     if (disposed || held) return;
-    const waiting = options.registry
-      .getSnapshot()
-      .extensions.some(
-        (entry) =>
-          entry.enabled &&
-          entry.manifest.main &&
-          entry.manifest.activationEvents.some((wanted) => wanted.kind === event.kind),
-      );
+    const waiting = options.registry.getSnapshot().extensions.some(
+      (entry) =>
+        entry.enabled &&
+        // FEXT-3.1: shown as enabled is not the same as accepted -- nothing is loaded for an
+        // extension whose enabled state the native inventory has not taken yet.
+        !entry.pending &&
+        entry.manifest.main &&
+        entry.manifest.activationEvents.some((wanted) => wanted.kind === event.kind),
+    );
     if (!waiting && !running()) return;
     await (queue ? await live() : current()).fire(event);
   };
@@ -333,7 +334,7 @@ export function createExtensionHostManager(options: ManagerOptions) {
   /** What the one-shot events already reach (those fired now, or a new host's replay). */
   const markStarted = () => {
     for (const entry of options.registry.getSnapshot().extensions)
-      if (entry.enabled) started.add(entry);
+      if (entry.enabled && !entry.pending) started.add(entry);
   };
   const startLate = () => {
     if (disposed || held || !events.length) return;
@@ -342,6 +343,9 @@ export function createExtensionHostManager(options: ManagerOptions) {
         started.delete(entry);
         continue;
       }
+      // FEXT-3.1: enabled here, not yet accepted natively -- neither started nor forgotten. The
+      // registry publishes again when the write settles, and this runs then.
+      if (entry.pending) continue;
       if (started.has(entry)) continue;
       started.add(entry);
       if (!entry.manifest.main || !waitsForFired(entry)) continue;

@@ -39,6 +39,7 @@ export function ExtensionSettings({
   workspace,
   profiles,
   onSwitched,
+  held,
   onManageProfiles,
 }: {
   entry: RegisteredExtension;
@@ -48,6 +49,8 @@ export function ExtensionSettings({
   profiles: ProfileStore;
   /** After a profile switch: extensions are reloaded with its enabled set. */
   onSwitched: () => Promise<unknown>;
+  /** Why switching profiles is held, while the manager runs a lifecycle operation (FEXT-2.4). */
+  held?: string;
   /** Shows where profiles are created, renamed and deleted. */
   onManageProfiles?: () => void;
 }) {
@@ -172,8 +175,8 @@ export function ExtensionSettings({
           <select
             aria-label="Extension profile"
             value={view.active}
-            disabled={dirty || busy}
-            title={dirty ? "Save or cancel your changes first" : undefined}
+            disabled={dirty || busy || !!held}
+            title={dirty ? "Save or cancel your changes first" : held}
             onChange={(event) => {
               const id = event.target.value;
               setState({ kind: "saving" });

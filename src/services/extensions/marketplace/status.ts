@@ -144,6 +144,20 @@ function coreStatus(input: StatusInput): DisplayStatus {
     return input.incompatible
       ? { label: "Incompatible", tone: "warning", detail: input.incompatible }
       : { label: "Not installed", tone: "neutral", detail: null };
+  // FEXT-3.1: an enabled-state change asked for and not settled, and one that was refused. The
+  // refusal comes before anything the extension is doing, because it is what the user just tried.
+  if (entry.pending)
+    return {
+      label: entry.enabled ? "Enabled" : "Disabled",
+      tone: "busy",
+      detail: entry.pending === "enabling" ? "Enabling…" : "Disabling…",
+    };
+  if (entry.enabledProblem)
+    return {
+      label: entry.enabled ? "Enabled" : "Disabled",
+      tone: "warning",
+      detail: entry.enabledProblem,
+    };
   if (!entry.enabled) return { label: "Disabled", tone: "neutral", detail: null };
   if (input.unavailable)
     return { label: "Unavailable", tone: "warning", detail: input.unavailable };
