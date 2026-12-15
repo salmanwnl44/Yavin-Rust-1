@@ -44,8 +44,14 @@ const sameRegistry = (one: string, other: string) =>
  * offer it updates and list its versions. It takes two addresses to tell two sources apart: a
  * copy with no source on record -- an older inventory, a package installed from a file -- is
  * nobody's to contradict, and a marketplace that does not say where it is cannot be shown to be
- * somewhere else. Either way the answer is yes, because refusing would leave an extension with
- * no marketplace willing to offer it the update it has.
+ * somewhere else. Either way the answer here is yes, because refusing would leave an extension
+ * with no marketplace willing to offer it the update it has.
+ *
+ * That is this function's answer, not the whole rule: a caller may be stricter, and Open VSX is.
+ * It asks only about copies whose origin says `openvsx`, because it publishes a great many ids
+ * that Yavin's registry also publishes, so "nothing on record" there is as likely to mean
+ * another registry's extension as its own. Yavin's registry is the permissive one, and a copy
+ * with nothing on record ends up its to offer.
  */
 export function isOriginOf(
   location: string | null | undefined,
