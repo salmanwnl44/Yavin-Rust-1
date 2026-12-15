@@ -25,9 +25,11 @@
  *
  * Permissions (EXT-07, `permissions.ts`): the native side refuses a request whose capability
  * is not granted before it gets here (`ext-host-denied` says so). This host applies the same
- * rule to what reaches it -- the in-process host has no native side -- and to the events it
- * sends; a refusal of either kind is kept in `denied` (the extension's last one), for the
- * Extensions view, until what it needed is allowed.
+ * rule again to what reaches it, and to the events it sends -- not as a second safety boundary
+ * but because the native side is not always behind it: the in-process transport the tests run
+ * on (`inProcessHost.ts`) has none, so without the rule here the tests would prove a host that
+ * does not exist. A refusal of either kind is kept in `denied` (the extension's last one), for
+ * the Extensions view, until what it needed is allowed.
  */
 import { createOutputChannel, type OutputChannel } from "../panel/output.ts";
 import {

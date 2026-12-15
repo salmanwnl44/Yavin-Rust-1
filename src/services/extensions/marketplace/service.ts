@@ -23,6 +23,11 @@ export interface MarketplaceSnapshot {
   /** Where it serves from (its registry's address), or null; what an installed copy's origin is
    *  compared with (EXT-22). */
   providerLocation: string | null;
+  /**
+   * What this marketplace publishes at all (FEXT-6.2): the view hides the parts it has none of
+   * rather than showing them empty.
+   */
+  providerOffers: ExtensionMarketplaceProvider["offers"];
   /** Updates available, by extension id. */
   updates: Readonly<Record<string, ExtensionUpdate>>;
   /** When updates were last checked (ms), or null. */
@@ -44,6 +49,7 @@ export function createMarketplaceService(
     providerId: provider.id,
     providerLabel: provider.label,
     providerLocation: provider.location ?? null,
+    providerOffers: provider.offers,
     updates: {},
     checkedAt: null,
     updateError: null,
@@ -88,6 +94,7 @@ export function createMarketplaceService(
         providerId: next.id,
         providerLabel: next.label,
         providerLocation: next.location ?? null,
+        providerOffers: next.offers,
         updates: {},
         checkedAt: null,
         updateError: null,

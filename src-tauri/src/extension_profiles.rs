@@ -336,7 +336,8 @@ pub enum SettingKind {
         min: f64,
         max: f64,
     },
-    /// One line, not blank, at most `MAX_STRING` UTF-16 units.
+    /// One line, at most `MAX_STRING` UTF-16 units. Empty is a value (FEXT-7.3): it is how a
+    /// setting is cleared, which `None` already means here ("remove the override").
     String,
     /// One of these.
     Enum(Vec<String>),
@@ -419,14 +420,13 @@ pub fn check_value(kind: &SettingKind, value: &Value) -> Result<(), String> {
         },
         SettingKind::String => match value.as_str() {
             Some(text)
-                if !text.trim().is_empty()
-                    && text.encode_utf16().count() <= MAX_STRING
+                if text.encode_utf16().count() <= MAX_STRING
                     && !text.chars().any(|c| (c as u32) < 0x20 || c as u32 == 0x7f) =>
             {
                 Ok(())
             }
             _ => Err(format!(
-                "must be one line of text, not blank, of at most {MAX_STRING} characters"
+                "must be one line of text of at most {MAX_STRING} characters"
             )),
         },
         SettingKind::Enum(values) => match value.as_str() {

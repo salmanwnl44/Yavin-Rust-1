@@ -240,7 +240,13 @@ export function createOpenVsxProvider(
     },
     getExtension,
     getVersions: async (id) => (await getExtension(id)).versions,
-    // Open VSX's categories are VS Code's, served with no list endpoint; none are invented.
+    /**
+     * Open VSX publishes neither (FEXT-6.2): its categories are VS Code's, served with no list
+     * endpoint, and it has no recommendations at all. Said rather than answered with an empty
+     * list, which the view would show as "nothing to recommend right now" -- a marketplace
+     * having a quiet day rather than one that does not do this.
+     */
+    offers: { categories: false, recommendations: false },
     getCategories: async () => [],
     getRecommendations: async () => [],
     async download(id, version) {

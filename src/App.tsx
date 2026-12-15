@@ -1775,8 +1775,20 @@ export default function App() {
     }
     for (const key of [...revealedPanels.current.keys()])
       if (!live.has(webviewTabId(key))) revealedPanels.current.delete(key);
+    const titles = new Map(webviewPanels.map((panel) => [webviewTabId(panel.key), panel.title]));
     setTabs((previous) => {
-      const kept = previous.filter((tab) => !panelOfTab(tab.id) || live.has(tab.id));
+      let renamed = false;
+      const kept = previous
+        .filter((tab) => !panelOfTab(tab.id) || live.has(tab.id))
+        // FEXT-7.3: a panel that renames itself after it opened renames its tab. An extension
+        // that sets its title once its page has loaded used to be ignored, so a webview that
+        // names itself from what it loaded kept whatever placeholder it opened with.
+        .map((tab) => {
+          const title = titles.get(tab.id);
+          if (title === undefined || title === tab.name) return tab;
+          renamed = true;
+          return { ...tab, name: title };
+        });
       const added = webviewPanels
         .filter((panel) => !kept.some((tab) => tab.id === webviewTabId(panel.key)))
         .map((panel) => ({
@@ -1784,7 +1796,9 @@ export default function App() {
           name: panel.title,
           path: webviewTabId(panel.key),
         }));
-      return added.length || kept.length !== previous.length ? [...kept, ...added] : previous;
+      return added.length || renamed || kept.length !== previous.length
+        ? [...kept, ...added]
+        : previous;
     });
     if (front) setActiveTabId(front);
     else setActiveTabId((active) => (panelOfTab(active) && !live.has(active) ? "welcome" : active));
