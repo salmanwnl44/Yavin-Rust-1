@@ -392,6 +392,8 @@ export function createExtensionHostManager(options: ManagerOptions) {
     },
     // Async throughout: a held or closed manager rejects; it never throws at the caller.
     activate: async (id: string) => (await live()).activate(id),
+    /** Tries an extension that failed to activate once more, now (FEXT-4.1). */
+    retryActivation: async (id: string) => (await live()).retryActivation(id),
     /** The window put the crash notice away (FEXT-4.2); the hold, if any, stays. */
     dismissNotice() {
       if (!notice) return;

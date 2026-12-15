@@ -74,9 +74,12 @@ export type ExtensionState =
 
 const NEXT: Record<ExtensionState, readonly ExtensionState[]> = {
   registered: ["activating", "disposed"],
-  activating: ["active", "failed", "deactivating"],
+  // Back to `registered` when an activation failed for a reason a retry could change
+  // (FEXT-4.1): the next trigger, after the backoff, starts a fresh one.
+  activating: ["active", "failed", "deactivating", "registered"],
   active: ["deactivating", "failed"],
-  failed: ["disposed"],
+  // And out of `failed` only when the user asks for it again (`retryActivation`).
+  failed: ["disposed", "registered"],
   deactivating: ["disposed"],
   disposed: [],
 };
@@ -89,7 +92,41 @@ export interface ExtensionStatus {
   state: ExtensionState;
   reason: string | null;
   activationMs: number | null;
+  /** Activations tried and failed (FEXT-4.1); absent until one has. */
+  attempts?: number;
 }
+
+/** How many times an activation that failed for a passing reason is tried (FEXT-4.1). */
+export const ACTIVATION_ATTEMPTS = 3;
+/** How long after the nth failure the next trigger may try again. */
+const RETRY_AFTER_MS = [1_000, 4_000, 15_000];
+
+/**
+ * Whether an activation failure is one a retry could get past (FEXT-4.1).
+ *
+ * A host that was not there yet, a load or an activate that timed out, a host that ended under
+ * it: the next trigger may find a working host, and today every one of those left the extension
+ * `failed` for the life of the window -- a cold start that timed out once meant the extension
+ * never ran again until the user restarted the host.
+ *
+ * The extension's own `activate` throwing, a missing entry point, an untrusted folder, no
+ * sandbox, a refused permission, a dependency that failed: nothing a retry does changes those,
+ * and retrying would only run failing code again, three times over.
+ */
+const retryable = (error: unknown): boolean => {
+  switch ((error as ExtensionError)?.code) {
+    case "Timeout":
+    case "HostUnavailable":
+    case "HostDisposed":
+    case "HostCrashed":
+    // Only the enable/disable race: once loading waits for the settled enabled state
+    // (FEXT-3.1) this should stop happening, and the retry is harmless either way.
+    case "Disabled":
+      return true;
+    default:
+      return false;
+  }
+};
 
 /** One row of a contributed view (a tree, at most three levels deep). */
 export interface ViewRow {
@@ -184,6 +221,8 @@ export interface ExtensionHostOptions {
   webviews?: WebviewStore;
   channel?(extensionId: string, name: string): Pick<OutputChannel, "appendLine">;
   timeouts?: Partial<HostTimeouts>;
+  /** The clock the activation backoff is measured against (FEXT-4.1); a test gives its own. */
+  now?: () => number;
   /** The process crashed (not stopped by Yavin). */
   onCrash?(reason: string): void;
 }
@@ -244,6 +283,10 @@ interface Running {
   entry: RegisteredExtension;
   status: ExtensionStatus;
   activation: Promise<void> | null;
+  /** Activations tried and failed (FEXT-4.1). */
+  attempts: number;
+  /** When the last retryable failure was, which the backoff is measured from. */
+  failedAt: number | null;
   loaded: boolean;
   messages: number;
   logged: number;
@@ -260,6 +303,7 @@ interface Pending {
 
 export function createExtensionHost(options: ExtensionHostOptions) {
   const timeouts = { ...DEFAULT_TIMEOUTS, ...options.timeouts };
+  const nowMs = options.now ?? Date.now;
   const identity = { workspaceId: options.workspace ?? "none", hostGeneration: options.generation };
   const listeners = new Set<() => void>();
   const running = new Map<string, Running>();
@@ -358,6 +402,8 @@ export function createExtensionHost(options: ExtensionHostOptions) {
         entry,
         status: { state: "registered", reason: null, activationMs: null },
         activation: null,
+        attempts: 0,
+        failedAt: null,
         loaded: false,
         messages: 0,
         logged: 0,
@@ -1854,9 +1900,27 @@ export function createExtensionHost(options: ExtensionHostOptions) {
       return Promise.reject(
         new ExtensionError("Disabled", id, `${one.entry.manifest.displayName} is disabled.`),
       );
+    // FEXT-3.2: its files are going. Not a retryable failure -- there will be nothing to load.
+    if (one.entry.pending === "uninstalling")
+      return Promise.reject(
+        new ExtensionError(
+          "Uninstalling",
+          id,
+          `${one.entry.manifest.displayName} is being uninstalled.`,
+        ),
+      );
     if (one.status.state === "active") return Promise.resolve();
     if (one.activation) return one.activation;
+    // Failed for good: nothing a trigger does changes it, only `retryActivation`.
     if (one.status.state === "failed")
+      return Promise.reject(
+        new ExtensionError("ActivationFailed", id, one.status.reason ?? "It failed to activate."),
+      );
+    // FEXT-4.1: it failed for a passing reason and may try again -- but not at once. The wait is
+    // measured from the failure and checked on the next trigger rather than kept by a timer, so
+    // a window with nothing going on costs nothing, and a user who asks again straight away
+    // (`retryActivation`, or running one of its commands) is not made to sit it out.
+    if (one.failedAt !== null && nowMs() - one.failedAt < RETRY_AFTER_MS[one.attempts - 1]!)
       return Promise.reject(
         new ExtensionError("ActivationFailed", id, one.status.reason ?? "It failed to activate."),
       );
@@ -1917,8 +1981,15 @@ export function createExtensionHost(options: ExtensionHostOptions) {
           (error as ExtensionError)?.code === "Timeout" ? "ActivationTimeout" : "ActivationFailed",
           id,
         );
-        // Failed first: from now on nothing it asks is served (not a late registration).
-        if (one.status.state === "activating") move(one, "failed", reason);
+        // FEXT-4.1: a failure a retry could get past leaves it registered, with the reason and
+        // the attempts made on its status, and the next trigger after the backoff tries again.
+        // A permanent one -- or the last attempt -- fails it: from then on nothing it asks is
+        // served (not a late registration).
+        one.attempts += 1;
+        const again = retryable(error) && one.attempts < ACTIVATION_ATTEMPTS;
+        one.failedAt = again ? nowMs() : null;
+        if (one.status.state === "activating") move(one, again ? "registered" : "failed", reason);
+        one.status = { ...one.status, attempts: one.attempts };
         clearContributions(id);
         // Its code is unloaded too -- also after a load that timed out, which the host may yet
         // finish -- and the failure is reported only once the host let go of it (EXT-05,
@@ -1964,6 +2035,15 @@ export function createExtensionHost(options: ExtensionHostOptions) {
   };
 
   /** Dependencies first, in a deterministic order, then the extension itself. */
+  /** Clears what a past activation failure left, so the next one starts afresh (FEXT-4.1). */
+  const forgetFailure = (one: Running | undefined) => {
+    if (!one || (one.attempts === 0 && one.failedAt === null)) return;
+    one.attempts = 0;
+    one.failedAt = null;
+    if (one.status.state === "failed") move(one, "registered", null);
+    one.status = { ...one.status, attempts: undefined };
+    publish();
+  };
   const activate = async (id: string): Promise<void> => {
     // A missing, disabled or circular dependency is the registry's finding: said as such, before
     // anything of the chain runs.
@@ -2047,7 +2127,16 @@ export function createExtensionHost(options: ExtensionHostOptions) {
     const unavailable = options.registry.getSnapshot().unavailable;
     for (const [id, one] of [...running]) {
       const entry = options.registry.get(id);
-      if (entry && entry.enabled && entry === one.entry && !unavailable[id]) continue;
+      // FEXT-3.2: an entry marked `uninstalling` is still here and still enabled, but its files
+      // are about to go -- so it is retired now, while there is still code to unload.
+      if (
+        entry &&
+        entry.enabled &&
+        entry.pending !== "uninstalling" &&
+        entry === one.entry &&
+        !unavailable[id]
+      )
+        continue;
       if (retirements.has(id)) continue;
       const retirement = (async () => {
         try {
@@ -2058,11 +2147,13 @@ export function createExtensionHost(options: ExtensionHostOptions) {
               "info",
               !entry
                 ? "Uninstalled: stopped."
-                : !entry.enabled
-                  ? "Disabled: stopped."
-                  : entry !== one.entry
-                    ? "Replaced: it will start again from its new version."
-                    : `Stopped: ${unavailable[id]}`,
+                : entry.pending === "uninstalling"
+                  ? "Being uninstalled: stopped."
+                  : !entry.enabled
+                    ? "Disabled: stopped."
+                    : entry !== one.entry
+                      ? "Replaced: it will start again from its new version."
+                      : `Stopped: ${unavailable[id]}`,
             );
           } else {
             if (one.loaded && channel && !finished)
@@ -2095,6 +2186,16 @@ export function createExtensionHost(options: ExtensionHostOptions) {
       };
     },
     activate,
+    /**
+     * Tries an extension that failed to activate once more, now (FEXT-4.1): the attempts made,
+     * the wait and a `failed` state are cleared first, so this works whether the failure was one
+     * a retry could get past or not. A permanent failure will fail again, with its own reason --
+     * which is the user's to see, not Yavin's to decide they may not ask.
+     */
+    async retryActivation(id: string): Promise<void> {
+      forgetFailure(running.get(id));
+      await activate(id);
+    },
     async fire(event: ActivationEvent): Promise<void> {
       if (finished) return;
       const key = JSON.stringify(event);
@@ -2175,6 +2276,9 @@ export function createExtensionHost(options: ExtensionHostOptions) {
           null,
           `There is no extension command "${command}".`,
         );
+      // Asking for one of its commands is asking for it: whatever it failed at before, it is
+      // tried again now rather than after the backoff (FEXT-4.1).
+      forgetFailure(running.get(owner));
       await activate(owner);
       if (handlers.get(command) !== owner)
         throw new ExtensionError(

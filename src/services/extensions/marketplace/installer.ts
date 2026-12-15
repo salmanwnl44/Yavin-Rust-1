@@ -110,8 +110,22 @@ export function createExtensionInstaller(options: {
   storage: ExtensionStorage;
   /** Yavin's own extensions folder (what discovery reported), or null before discovery. */
   root: () => string | null;
-  /** Re-reads the installed extensions from disk (a rollback's last resort). */
+  /**
+   * Re-reads the installed extensions from disk (a rollback's last resort).
+   *
+   * Since FEXT-2.2 this is a delta against what is already registered, not a clear-and-rebuild,
+   * so it is safe on the install rollback path below -- it does not take the running
+   * extensions' entries out from under the host. Keep it that way.
+   */
   rediscover: () => Promise<unknown>;
+  /**
+   * Makes the live host agree with the registry (FEXT-3.2): `manager.reconcile`.
+   *
+   * Called before an extension's files are removed, so the host retires the running instance
+   * and `clearContributions` closes its webviews, providers and views while the code is still
+   * there to be unloaded. Absent in windows with no host (the installer runs without one).
+   */
+  reconcile?: () => Promise<unknown>;
   native?: InstallerNative;
   /**
    * Asks the user what of a package's requested capabilities to allow (EXT-07): the ones to
@@ -337,10 +351,23 @@ export function createExtensionInstaller(options: {
         );
       begin(id, { kind: "uninstall", phase: "removing", version: entry.manifest.version });
       try {
+        // FEXT-3.2: the running instance is retired before its files go, not after. Removing
+        // them under a live extension left its webviews serving from a folder that was no
+        // longer there, its providers answering, and an activation event arriving mid-removal
+        // able to ask the host to load a file already deleted.
+        options.registry.setUninstalling(id, true);
+        try {
+          await options.reconcile?.();
+        } catch (error) {
+          options.registry.setUninstalling(id, false);
+          throw marketplaceErrorOf(error, "UninstallFailed", name);
+        }
         try {
           await io.uninstall(id);
         } catch (error) {
-          await options.rediscover().catch(() => undefined);
+          // The files are still there and the entry is untouched: put the marker back and say
+          // so. Not `rediscover()`, which would re-read every extension to learn nothing.
+          options.registry.setUninstalling(id, false);
           throw marketplaceErrorOf(error, "UninstallFailed", name);
         }
         // Its disabled state goes with it: a reinstall starts enabled (EXT-02).
