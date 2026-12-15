@@ -5,7 +5,7 @@ import { createSettingsRegistry } from "../../settings/settings.ts";
 import type { WorkspaceId } from "../../terminalProtocol.ts";
 import { ExtensionError } from "../errors.ts";
 import { createInProcessTransport } from "../inProcessHost.ts";
-import { createExtensionHostManager } from "../manager.ts";
+import { createExtensionHostManager, type ExtensionHostManager } from "../manager.ts";
 import { createExtensionRegistry } from "../registry.ts";
 import { createExtensionStorage, globalStorageKey, workspaceStorageKey } from "../storage.ts";
 import { createDecorationStore, createProviderRegistry, type ExtensionWindow } from "../window.ts";
@@ -152,33 +152,42 @@ function setup(options: { trusted?: boolean; failMarketplace?: () => string | nu
     for (const [id, one] of disk)
       registry.add(one.manifest, { kind: "folder", path: `${ROOT}/${id}` }, `${ROOT}/${id}`);
   };
+  /** Every host this harness made, as `workspaces.ts` keeps them (FEXT-3.2). */
+  const reconcilers = new Set<() => Promise<unknown>>();
   const installer = createExtensionInstaller({
     service,
     registry,
     storage: extensionStorage,
     root: () => ROOT,
     rediscover,
+    reconcile: () => Promise.allSettled([...reconcilers].map((one) => one())),
     native: io,
   });
   const notes: string[] = [];
   let trusted = options.trusted ?? true;
   const manager = (workspace: WorkspaceId = A, generation = 1) =>
-    createExtensionHostManager({
-      registry,
-      settings,
-      storage: extensionStorage,
-      workspace,
-      folder: workspace === A ? "C:/work" : "C:/other",
-      workspaceGeneration: generation,
-      transport: host.transport,
-      trusted: async () => trusted,
-      window,
-      decorations: createDecorationStore(),
-      providers,
-      notify: (_level, _id, message) => notes.push(message),
-      channel: () => ({ appendLine: () => {} }),
-      timeouts: { command: 2000, activate: 2000 },
-    });
+    keepReconcile(
+      createExtensionHostManager({
+        registry,
+        settings,
+        storage: extensionStorage,
+        workspace,
+        folder: workspace === A ? "C:/work" : "C:/other",
+        workspaceGeneration: generation,
+        transport: host.transport,
+        trusted: async () => trusted,
+        window,
+        decorations: createDecorationStore(),
+        providers,
+        notify: (_level, _id, message) => notes.push(message),
+        channel: () => ({ appendLine: () => {} }),
+        timeouts: { command: 2000, activate: 2000 },
+      }),
+    );
+  const keepReconcile = (made: ExtensionHostManager): ExtensionHostManager => {
+    reconcilers.add(made.reconcile);
+    return made;
+  };
   return {
     storage,
     registry,
@@ -697,6 +706,90 @@ test("uninstall: out of the registry and the host, folder deleted, data kept or 
   assert.equal(removedRecords, 2);
   assert.equal(t.storage.getItem(globalStorageKey("acme.docker-tools")), null);
   assert.equal(t.storage.getItem(workspaceStorageKey(A, "acme.docker-tools")), null);
+  await m.dispose();
+});
+
+test("FEXT-3.2 uninstall retires the running extension before a single file is removed", async () => {
+  const t = setup();
+  const m = t.manager();
+  await t.installer.install("acme.docker-tools");
+  await m.executeCommand("acme.docker-tools.status");
+  assert.equal(m.getSnapshot().statuses["acme.docker-tools"].state, "active");
+  assert.ok(t.host.resident().includes("acme.docker-tools"), "its code is in the host");
+
+  // What was true at the moment the files were asked for, not after.
+  let atRemoval: { running: string | undefined; resident: boolean; pending: string | null } | null =
+    null;
+  const baseUninstall = t.io.uninstall;
+  t.io.uninstall = async (id) => {
+    atRemoval = {
+      running: m.getSnapshot().statuses[id]?.state,
+      resident: t.host.resident().includes(id),
+      pending: t.registry.get(id)?.pending ?? null,
+    };
+    return baseUninstall(id);
+  };
+
+  await t.installer.uninstall("acme.docker-tools", false);
+  assert.deepEqual(atRemoval, {
+    running: undefined,
+    resident: false,
+    pending: "uninstalling",
+  });
+  assert.equal(t.registry.get("acme.docker-tools"), undefined);
+  await m.dispose();
+});
+
+test("FEXT-3.2 an activation while the files are going loads nothing", async () => {
+  const t = setup();
+  const m = t.manager();
+  await t.installer.install("acme.docker-tools");
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const baseUninstall = t.io.uninstall;
+  t.io.uninstall = async (id) => {
+    await held;
+    return baseUninstall(id);
+  };
+  const removing = t.installer.uninstall("acme.docker-tools", false);
+  await Promise.resolve();
+
+  // Asking for it while its files are going is refused, and nothing is loaded for it.
+  await assert.rejects(
+    m.executeCommand("acme.docker-tools.status"),
+    (e: ExtensionError) => e.code === "Uninstalling" || e.code === "UnknownCommand",
+  );
+  await m.fire({ kind: "startup" });
+  assert.equal(t.host.resident().includes("acme.docker-tools"), false, "nothing was loaded");
+  release();
+  await removing;
+  assert.equal(t.registry.get("acme.docker-tools"), undefined);
+  await m.dispose();
+});
+
+test("FEXT-3.2 a removal that fails leaves the extension installed, enabled and usable", async () => {
+  const t = setup();
+  const m = t.manager();
+  await t.installer.install("acme.docker-tools");
+  await m.executeCommand("acme.docker-tools.status");
+  const before = t.rediscovers();
+  t.io.uninstall = async () => {
+    throw new Error("the folder is in use");
+  };
+
+  await assert.rejects(
+    t.installer.uninstall("acme.docker-tools", false),
+    (e: MarketplaceError) => e.code === "UninstallFailed" && /in use/.test(e.detail!),
+  );
+  const entry = t.registry.get("acme.docker-tools")!;
+  assert.ok(entry, "still installed");
+  assert.equal(entry.enabled, true);
+  assert.equal(entry.pending, null, "and no longer marked as going");
+  assert.equal(t.rediscovers(), before, "re-reading every extension would learn nothing");
+  // It was retired, so it starts again from what the registry still has.
+  assert.equal(await m.executeCommand("acme.docker-tools.status"), "Docker Tools: no containers");
   await m.dispose();
 });
 

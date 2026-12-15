@@ -88,12 +88,15 @@ export interface RegisteredExtension {
   /** Where the copy in use came from and its package's SHA-256 (EXT-22): null until said. */
   provenance: NativeProvenance | null;
   /**
-   * An enabled-state change asked for and not yet accepted by whoever keeps it (FEXT-3.1).
+   * A change asked for and not yet accepted by whoever keeps it (FEXT-3.1, FEXT-3.2).
    * `enabled` already shows what was asked -- the view must feel immediate -- so this is what
    * tells "shown" from "allowed to run": nothing is loaded for an extension whose change is
    * still pending, and a change that is refused goes back.
+   *
+   * `uninstalling` is the same idea for removal: the entry is still here, and still enabled,
+   * but nothing new may be loaded for it while its files are going.
    */
-  pending: "enabling" | "disabling" | null;
+  pending: "enabling" | "disabling" | "uninstalling" | null;
   /** Why its last enabled-state change was refused, if one was; cleared by the next attempt. */
   enabledProblem: string | null;
 }
@@ -261,6 +264,13 @@ export function createExtensionRegistry(options: {
     return mine;
   };
   /** What whoever keeps the state last accepted: what a refused change goes back to. */
+  /**
+   * Clears an enable or disable's marker -- unless a removal took it over meanwhile (FEXT-3.2),
+   * which outlives this write: the files are going whatever the enabled state settled to.
+   */
+  const settle = (entry: RegisteredExtension) => {
+    if (entry.pending !== "uninstalling") entry.pending = null;
+  };
   const accepted = new Map<string, boolean>();
   /**
    * The latest change asked for per id: its number, and what it asked for. A write settles the
@@ -636,6 +646,21 @@ export function createExtensionRegistry(options: {
      * disabled state goes too (a reinstall starts enabled); the native inventory forgets it
      * itself, so only this window's storage is written here.
      */
+    /**
+     * Marks an extension as being removed, or no longer being removed (FEXT-3.2).
+     *
+     * Set before the files go, so the host loads nothing more for it; cleared if the removal
+     * fails, which leaves the entry exactly as it was -- installed, enabled, and usable.
+     */
+    setUninstalling(id: string, going: boolean) {
+      const entry = extensions.get(id);
+      if (!entry || (entry.pending === "uninstalling") === going) return;
+      // Over an enable or disable still in flight, because removal is the stronger fact: the
+      // files are going whatever the inventory decides about the enabled state. That one knows
+      // not to clear this marker when it settles (`settle`).
+      entry.pending = going ? "uninstalling" : null;
+      publish();
+    },
     remove(id: string, { forget = false }: { forget?: boolean } = {}) {
       const entry = extensions.get(id);
       if (forget) grantStates.delete(id);
@@ -719,13 +744,13 @@ export function createExtensionRegistry(options: {
           // A newer ask is already waiting and owns the marker: it will settle it.
           if (!mine()) return;
           asked.delete(id);
-          entry.pending = null;
+          settle(entry);
           publish();
         } catch (error) {
           if (!mine()) return;
           asked.delete(id);
           showEnabled(entry, accepted.get(id) ?? !enabled);
-          entry.pending = null;
+          settle(entry);
           entry.enabledProblem = `It was not ${enabled ? "enabled" : "disabled"}: ${String(
             (error as Error)?.message ?? error,
           ).replace(/^[A-Za-z]+: /, "")}`;

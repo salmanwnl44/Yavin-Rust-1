@@ -4,6 +4,8 @@ export type ExtensionErrorCode =
   | "DuplicateExtension"
   | "UnknownExtension"
   | "Disabled"
+  /** Its files are being removed: there will be nothing to load (FEXT-3.2). */
+  | "Uninstalling"
   | "DuplicateCommand"
   | "DuplicateSetting"
   | "DuplicateView"
