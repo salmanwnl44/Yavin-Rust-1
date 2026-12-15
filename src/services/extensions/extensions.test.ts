@@ -1704,6 +1704,27 @@ test("FEXT-3.1 a refused change goes back, with the reason on the entry", async 
   assert.equal(t.registry.get("acme.hello")!.enabled, false);
 });
 
+test("FEXT-3.2 a removal asked for mid-toggle is not cleared by the toggle settling", async () => {
+  const writes = deferredWrites();
+  const t = setup({ persistEnabled: writes.persistEnabled });
+  t.add({}, GREETER);
+
+  const toggle = t.registry.setEnabled("acme.hello", false);
+  await tick();
+  assert.equal(t.registry.get("acme.hello")!.pending, "disabling");
+
+  // The files are going: the stronger fact, whatever the inventory decides about the state.
+  t.registry.setUninstalling("acme.hello", true);
+  assert.equal(t.registry.get("acme.hello")!.pending, "uninstalling");
+  writes.answer();
+  await toggle;
+  assert.equal(
+    t.registry.get("acme.hello")!.pending,
+    "uninstalling",
+    "the write settling does not un-mark the removal",
+  );
+});
+
 test("FEXT-3.1 toggles reach the inventory in the order they were asked, and the last one holds", async () => {
   const writes = deferredWrites();
   const t = setup({ persistEnabled: writes.persistEnabled });

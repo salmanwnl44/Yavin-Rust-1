@@ -1854,6 +1854,15 @@ export function createExtensionHost(options: ExtensionHostOptions) {
       return Promise.reject(
         new ExtensionError("Disabled", id, `${one.entry.manifest.displayName} is disabled.`),
       );
+    // FEXT-3.2: its files are going. Not a retryable failure -- there will be nothing to load.
+    if (one.entry.pending === "uninstalling")
+      return Promise.reject(
+        new ExtensionError(
+          "Uninstalling",
+          id,
+          `${one.entry.manifest.displayName} is being uninstalled.`,
+        ),
+      );
     if (one.status.state === "active") return Promise.resolve();
     if (one.activation) return one.activation;
     if (one.status.state === "failed")
@@ -2047,7 +2056,16 @@ export function createExtensionHost(options: ExtensionHostOptions) {
     const unavailable = options.registry.getSnapshot().unavailable;
     for (const [id, one] of [...running]) {
       const entry = options.registry.get(id);
-      if (entry && entry.enabled && entry === one.entry && !unavailable[id]) continue;
+      // FEXT-3.2: an entry marked `uninstalling` is still here and still enabled, but its files
+      // are about to go -- so it is retired now, while there is still code to unload.
+      if (
+        entry &&
+        entry.enabled &&
+        entry.pending !== "uninstalling" &&
+        entry === one.entry &&
+        !unavailable[id]
+      )
+        continue;
       if (retirements.has(id)) continue;
       const retirement = (async () => {
         try {
@@ -2058,11 +2076,13 @@ export function createExtensionHost(options: ExtensionHostOptions) {
               "info",
               !entry
                 ? "Uninstalled: stopped."
-                : !entry.enabled
-                  ? "Disabled: stopped."
-                  : entry !== one.entry
-                    ? "Replaced: it will start again from its new version."
-                    : `Stopped: ${unavailable[id]}`,
+                : entry.pending === "uninstalling"
+                  ? "Being uninstalled: stopped."
+                  : !entry.enabled
+                    ? "Disabled: stopped."
+                    : entry !== one.entry
+                      ? "Replaced: it will start again from its new version."
+                      : `Stopped: ${unavailable[id]}`,
             );
           } else {
             if (one.loaded && channel && !finished)

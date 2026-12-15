@@ -202,12 +202,29 @@ settings.subscribe(null, (change) => {
   if (MARKETPLACE_PROVIDER_SETTINGS.includes(change.id))
     marketplace.setProvider(configuredProvider(settings));
 });
+/**
+ * Every live workspace's `reconcile` (FEXT-3.2).
+ *
+ * The installer is the window's, one of them, while hosts are per workspace -- and removing an
+ * extension's files removes them for every host in the process, so every host is made to agree
+ * with the registry before they go, not only the one in front.
+ */
+const extensionReconcilers = new Set<() => Promise<unknown>>();
+/** Keeps a host's `reconcile` where the installer can reach it, for as long as it lives. */
+const registerReconcile = (manager: ExtensionHostManager): ExtensionHostManager => {
+  extensionReconcilers.add(manager.reconcile);
+  return manager;
+};
 export const extensionInstaller = createExtensionInstaller({
   service: marketplace,
   registry: extensionRegistry,
   storage: extensionStorage,
   root: installedRoot,
   rediscover: () => rediscoverExtensions(extensionRegistry),
+  // FEXT-3.2: the running instances are retired before their files go. One host failing to let
+  // go does not stop the others being asked, nor the removal -- `reconcile` already leaves a
+  // host it could not reach ended rather than half-alive.
+  reconcile: () => Promise.allSettled([...extensionReconcilers].map((one) => one())),
   // What a package asks to be allowed is reviewed in the window (EXT-07); none can be asked
   // before the window offers it, so none is allowed then.
   consent: (request) => (askPermissions ? askPermissions(request) : Promise.resolve([])),
@@ -418,38 +435,40 @@ export const workspaces = createWorkspaceManager<WorkspaceServices>(
         ),
         tasks,
         taskDiscovery,
-        extensions: createExtensionHostManager({
-          registry: extensionRegistry,
-          settings,
-          storage: extensionStorage,
-          workspace: folders.length ? id : null,
-          folder: folders[0] ?? null,
-          workspaceGeneration: lifecycle.generation,
-          // What only the window sees of an extension's failures, recorded natively (EXT-14).
-          report: (code, id) => void nativeDiagnostics.note(code, id).catch(() => undefined),
-          // The active extension profile's setting values (EXT-13).
-          profileSettings: () => profileStore.settings(),
-          // ... and their changes, which reach running extensions (EXT-18).
-          onProfileSettings: (listener) => profileStore.subscribe(listener),
-          // Each host starts with the user's resource settings (EXT-10).
-          transport: createNativeHostTransport(() => hostResources(settings)),
-          window: windowProxy,
-          decorations: extensionDecorations,
-          statusBar: extensionStatusBar,
-          webviews: extensionWebviews,
-          providers: extensionProviders,
-          // EXT-29: extensions' diagnostics in the Problems view, under owners of their own.
-          problems: { publish: publishProblems, clear: clearProblems },
-          rediscover: () => rediscoverExtensions(extensionRegistry),
-          // Workspace Trust, asked before any extension code runs.
-          trusted: () => readTrust().then((trust) => trust.trusted),
-          notify: (level, extensionId, text) => {
-            // Only the workspace in front speaks: a closed one's host is already inert.
-            if (!lifecycle.isActive()) return;
-            for (const listener of [...extensionMessageListeners])
-              listener({ level, extensionId, text });
-          },
-        }),
+        extensions: registerReconcile(
+          createExtensionHostManager({
+            registry: extensionRegistry,
+            settings,
+            storage: extensionStorage,
+            workspace: folders.length ? id : null,
+            folder: folders[0] ?? null,
+            workspaceGeneration: lifecycle.generation,
+            // What only the window sees of an extension's failures, recorded natively (EXT-14).
+            report: (code, id) => void nativeDiagnostics.note(code, id).catch(() => undefined),
+            // The active extension profile's setting values (EXT-13).
+            profileSettings: () => profileStore.settings(),
+            // ... and their changes, which reach running extensions (EXT-18).
+            onProfileSettings: (listener) => profileStore.subscribe(listener),
+            // Each host starts with the user's resource settings (EXT-10).
+            transport: createNativeHostTransport(() => hostResources(settings)),
+            window: windowProxy,
+            decorations: extensionDecorations,
+            statusBar: extensionStatusBar,
+            webviews: extensionWebviews,
+            providers: extensionProviders,
+            // EXT-29: extensions' diagnostics in the Problems view, under owners of their own.
+            problems: { publish: publishProblems, clear: clearProblems },
+            rediscover: () => rediscoverExtensions(extensionRegistry),
+            // Workspace Trust, asked before any extension code runs.
+            trusted: () => readTrust().then((trust) => trust.trusted),
+            notify: (level, extensionId, text) => {
+              // Only the workspace in front speaks: a closed one's host is already inert.
+              if (!lifecycle.isActive()) return;
+              for (const listener of [...extensionMessageListeners])
+                listener({ level, extensionId, text });
+            },
+          }),
+        ),
         debug: createDebugService({
           workspace: folders.length ? id : null,
           folders,
@@ -478,6 +497,7 @@ export const workspaces = createWorkspaceManager<WorkspaceServices>(
       // Its debug session ends, and the adapter and the program it debugs with it.
       services.debug.dispose();
       // Its extensions are deactivated: their subscriptions disposed, nothing of them left.
+      extensionReconcilers.delete(services.extensions.reconcile);
       await services.extensions.dispose();
       if (isTauri()) {
         // Its terminals are not ended: their views detach (the panel is remounted per
