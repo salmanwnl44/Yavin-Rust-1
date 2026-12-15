@@ -29,6 +29,12 @@ interface StatusBarProps {
   };
   /** Extensions' items (EXT-25), and what clicking one does. */
   extensionItems?: { store: StatusBarStore; onActivate(id: string): void };
+  /**
+   * Extensions stopped unexpectedly (FEXT-4.4): what to say, and what opening it does. Shown
+   * here as well as in the Extensions view, because someone whose extensions have stopped is
+   * usually looking at their code, not at the view that would have told them.
+   */
+  extensionCrash?: { text: string; title: string; onClick: () => void };
 }
 
 /** Extensions' items on one side (EXT-25): their text in Yavin's style; the tooltip names who. */
@@ -109,6 +115,7 @@ export function StatusBar({
   onGoToLine,
   languageStatus,
   extensionItems,
+  extensionCrash,
 }: StatusBarProps) {
   useSyncExternalStore(subscribeProblems, problemsVersion, problemsVersion);
   const branch = useRepoSnapshot(useActiveRepo()?.store)?.branch;
@@ -118,6 +125,16 @@ export function StatusBar({
       <div className="flex min-w-0 items-center gap-3">
         {/* Present only while restricted, so a trusted window carries no permanent badge --
             and it is the way back to the decision. */}
+        {extensionCrash && (
+          <button
+            data-testid="status-extension-crash"
+            onClick={extensionCrash.onClick}
+            title={extensionCrash.title}
+            className="flex shrink-0 items-center gap-1 rounded bg-amber-500/15 px-1.5 text-amber-300 hover:bg-amber-500/25"
+          >
+            {extensionCrash.text}
+          </button>
+        )}
         {restricted && (
           <button
             onClick={onManageTrust}

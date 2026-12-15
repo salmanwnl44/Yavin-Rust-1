@@ -181,6 +181,7 @@ import { unsavedAction, unsavedQuestion } from "./services/unsavedPrompt";
 import type { UnsavedAction, UnsavedContext } from "./services/unsavedPrompt";
 import { deleteEach, deleteProblem, outermost } from "./services/explorerDelete";
 import { ExtensionError } from "./services/extensions/errors";
+import { describeNotice } from "./services/extensions/lifecycle";
 import { asInstalled } from "./services/extensions/marketplace/provenance";
 import { registryRefusal, registryTrust } from "./services/extensions/marketplace/registryTrust";
 import { discoverInstalledOnce } from "./services/extensions/discovery";
@@ -2022,6 +2023,26 @@ export default function App() {
     setIsSidebarOpen(true);
     if (kind) setExtensionsCommand((previous) => ({ kind, nonce: (previous?.nonce ?? 0) + 1 }));
   };
+  /**
+   * Extensions stopped unexpectedly (FEXT-4.4): said in the status bar too, because someone
+   * whose extensions have stopped is usually looking at their code rather than at the Extensions
+   * view. One source of truth -- the manager's snapshot -- for both.
+   */
+  const extensionCrashNotice = useSyncExternalStore(
+    extensionHost.subscribe,
+    extensionHost.getSnapshot,
+    extensionHost.getSnapshot,
+  ).notice;
+  const extensionCrash = extensionCrashNotice
+    ? {
+        text:
+          extensionCrashNotice.kind === "restarting"
+            ? "Extensions restarting"
+            : "Extensions stopped",
+        title: `${describeNotice(extensionCrashNotice).title} ${describeNotice(extensionCrashNotice).detail} Click to open the Extensions view.`,
+        onClick: () => showExtensions(),
+      }
+    : undefined;
   const openExtensionPage = (id: string) => {
     setSettingsOpen(false);
     setExtensionPage(id);
@@ -5069,6 +5090,7 @@ export default function App() {
           cursorStatus={cursorStatus}
           languageStatus={languageStatus}
           extensionItems={extensionStatusItems}
+          extensionCrash={extensionCrash}
           onGoToLine={() => {
             const goToLine = commands.find((command) => command.id === "go.line");
             if (goToLine && !goToLine.disabled) void run(async () => goToLine.run());

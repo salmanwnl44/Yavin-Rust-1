@@ -4114,6 +4114,96 @@ test("a crashed extension host is reported; Restart starts a new one and the ext
   ).toHaveCount(2);
 });
 
+test("FEXT-4.4 a crash is said at the top of the Extensions view and in the status bar, and Restart clears it", async ({
+  page,
+}) => {
+  await desktop(page);
+  const view = await extensionsView(page);
+  await (await palette(page, "Hello World: Say Hello")).click();
+  await expect(sampleState(view)).toHaveText(/^Active/);
+
+  // Nothing said while nothing has happened.
+  await expect(view.getByTestId("host-crash-notice")).toHaveCount(0);
+  await expect(page.getByTestId("status-extension-crash")).toHaveCount(0);
+
+  await page.evaluate(() =>
+    (window as unknown as { __crashExtensionHost: () => void }).__crashExtensionHost(),
+  );
+
+  // Said where someone is looking -- at the top of the view, with Runtime Diagnostics still
+  // closed, which is where the crash reason used to be the only sign of it.
+  const notice = view.getByTestId("host-crash-notice");
+  await expect(notice).toBeVisible();
+  // Runtime Diagnostics is still closed: the banner is not hidden behind it.
+  await expect(view.getByTestId("extension-host")).toHaveCount(0);
+  await expect(notice).toContainText("Extensions stopped unexpectedly");
+  await expect(notice).toContainText("One crash in the last minute");
+  // And in the status bar, for someone looking at their code instead.
+  await expect(page.getByTestId("status-extension-crash")).toBeVisible();
+
+  // Restart from the banner itself.
+  await notice.getByTestId("host-crash-restart").click();
+  await expect(sampleState(view)).toHaveText(/^Active/);
+  // It came back, so there is nothing left to say.
+  await expect(view.getByTestId("host-crash-notice")).toHaveCount(0);
+  await expect(page.getByTestId("status-extension-crash")).toHaveCount(0);
+});
+
+test("FEXT-4.4 Dismiss puts the crash notice away without restarting anything", async ({
+  page,
+}) => {
+  await desktop(page);
+  const view = await extensionsView(page);
+  await (await palette(page, "Hello World: Say Hello")).click();
+  await expect(sampleState(view)).toHaveText(/^Active/);
+  await showDiagnostics(page, view);
+  const first = await hostGeneration(view);
+
+  await page.evaluate(() =>
+    (window as unknown as { __crashExtensionHost: () => void }).__crashExtensionHost(),
+  );
+  await expect(view.getByTestId("host-crash-notice")).toBeVisible();
+  await view.getByTestId("host-crash-dismiss").click();
+  await expect(view.getByTestId("host-crash-notice")).toHaveCount(0);
+  await expect(page.getByTestId("status-extension-crash")).toHaveCount(0);
+  // Put away, not acted on: the crash is still counted and no new host was made for it.
+  await expect(view.getByTestId("extension-host")).toContainText("1 crash");
+  expect(await hostGeneration(view)).toBe(first);
+});
+
+test("FEXT-4.4 a failed activation offers Retry, and one click makes one attempt", async ({
+  page,
+}) => {
+  await desktop(page, {
+    extensions: [
+      { folder: "/data/extensions/acme.broken", manifest: JSON.stringify(BROKEN), error: null },
+    ],
+    extensionCode: {
+      "acme.broken": 'module.exports.activate = function () { throw new Error("kaboom"); };',
+    },
+  });
+  const view = await extensionsView(page);
+  // It fails to activate, saying why.
+  await (await palette(page, "Broken: Go")).click();
+  await expect(appAlert(page)).toContainText("kaboom");
+  const broken = view.getByRole("group", { name: "Broken", exact: true });
+  await expect(broken.getByTestId("extension-state")).toContainText("kaboom");
+
+  const retry = broken.getByRole("button", { name: "Retry activating Broken" });
+  await expect(retry).toBeVisible();
+  await expect(retry).toBeEnabled();
+  await retry.click();
+  // One attempt, and it failed the same way: the button is still there to try again, and the
+  // extension is not left saying it is active.
+  await expect(broken.getByTestId("extension-state")).toContainText("kaboom");
+  await expect(retry).toBeVisible();
+  // The sample in the same host is untouched by any of it.
+  await (await palette(page, "Hello World: Say Hello")).click();
+  await expect(page.getByRole("status", { name: "Extension message" })).toContainText(
+    "Hello, world!",
+  );
+});
+
 test("Reload ends the host and finds the extensions again, without duplicating anything", async ({
   page,
 }) => {
