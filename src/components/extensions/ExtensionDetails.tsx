@@ -38,6 +38,7 @@ import { CardButton, StatusNotices } from "./ExtensionCard";
 import { ExtensionIcon } from "./ExtensionIcon";
 import { ExtensionMarkdown } from "./ExtensionMarkdown";
 import { ExtensionPermissions } from "./ExtensionPermissions";
+import { lifecycleReason } from "../../services/extensions/lifecycle";
 import { statusOf, useExtensionsState } from "./model";
 import { ExtensionSettings } from "./ExtensionSettings";
 import { profileStore, type ProfileStore } from "../../services/extensions/profiles";
@@ -498,6 +499,7 @@ export function ExtensionDetails({
               workspace={workspace}
               profiles={profiles}
               onSwitched={() => manager.reload()}
+              held={lifecycleReason(state.runtime.busy)}
               onManageProfiles={() => window.dispatchEvent(new Event(MANAGE_PROFILES_EVENT))}
             />
           )}
