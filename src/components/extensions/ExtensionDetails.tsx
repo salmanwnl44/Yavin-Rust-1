@@ -42,7 +42,7 @@ import { CardButton, StatusNotices } from "./ExtensionCard";
 import { ExtensionIcon } from "./ExtensionIcon";
 import { ExtensionMarkdown } from "./ExtensionMarkdown";
 import { ExtensionPermissions } from "./ExtensionPermissions";
-import { lifecycleReason } from "../../services/extensions/lifecycle";
+import { describeAttempts, lifecycleReason } from "../../services/extensions/lifecycle";
 import { statusOf, useExtensionsState } from "./model";
 import { ExtensionSettings } from "./ExtensionSettings";
 import { profileStore, type ProfileStore } from "../../services/extensions/profiles";
@@ -293,6 +293,22 @@ export function ExtensionDetails({
                   onClick={() => report(installer.update(id))}
                 >
                   {operation ? "Updating…" : `Update to ${update.available}`}
+                </CardButton>
+              )}
+              {/* FEXT-4.4: an activation that failed can be tried again from its own page, with
+                  what Yavin has already tried said beside it. */}
+              {entry && state.runtime.statuses[id]?.state === "failed" && !!entry.manifest.main && (
+                <CardButton
+                  label={`Retry activating ${name}`}
+                  disabled={!!operation || !!lifecycleReason(state.runtime.busy)}
+                  title={
+                    lifecycleReason(state.runtime.busy) ??
+                    describeAttempts(state.runtime.statuses[id]) ??
+                    undefined
+                  }
+                  onClick={() => report(manager.retryActivation(id))}
+                >
+                  Retry activation
                 </CardButton>
               )}
               {entry && (

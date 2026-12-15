@@ -31,7 +31,11 @@ import { ExtensionDiagnostics } from "../extensions/ExtensionDiagnostics";
 import { nativeDiagnostics } from "../../services/extensions/diagnostics";
 import { profileStore } from "../../services/extensions/profiles";
 import { statusOf, useExtensionsState, useStore } from "../extensions/model";
-import { lifecycleReason } from "../../services/extensions/lifecycle";
+import {
+  describeAttempts,
+  describeNotice,
+  lifecycleReason,
+} from "../../services/extensions/lifecycle";
 import { ContextMenu, type MenuItem } from "../ui/ContextMenu";
 import { CloseIcon, FilterIcon, MoreIcon, RefreshIcon, SearchIcon } from "../ui/Icons";
 import type { KeybindingConflict } from "../../services/extensions/contributions";
@@ -562,6 +566,20 @@ export function ExtensionsPanel({
     );
   };
 
+  /**
+   * Whether this extension's activation failed and can be tried again (FEXT-4.4). Offered for
+   * any failed activation, not only one past its own attempts: the user asking is a better
+   * reason to try than any wait, and `retryActivation` clears the wait for them.
+   */
+  const retryable = (id: string) => {
+    const status = running.statuses[id];
+    return (
+      !!status &&
+      status.state === "failed" &&
+      !!known.extensions.find((one) => one.id === id)?.manifest.main
+    );
+  };
+
   /** An installed extension's card. */
   const installedCard = (entry: RegisteredExtension) => {
     const name = entry.manifest.displayName;
@@ -606,6 +624,19 @@ export function ExtensionsPanel({
                   }
                 >
                   Reinstall
+                </CardButton>
+              )}
+              {/* FEXT-4.4: an activation that failed can be tried again from here, rather
+                  than only by finding a trigger for it. The attempt count says whether Yavin
+                  is still trying by itself. */}
+              {retryable(entry.id) && (
+                <CardButton
+                  label={`Retry activating ${name}`}
+                  disabled={busy || !!held}
+                  title={held ?? describeAttempts(running.statuses[entry.id]) ?? undefined}
+                  onClick={() => run(manager.retryActivation(entry.id))}
+                >
+                  Retry
                 </CardButton>
               )}
               {update && !registryRefusal(trustNow, !!entry.manifest.main) && (
@@ -769,6 +800,48 @@ export function ExtensionsPanel({
           </button>
         </div>
       </div>
+      {/* FEXT-4.4: the crash is said at the top of the view, where someone whose extensions have
+          stopped is looking -- not inside Runtime diagnostics, which is closed by default and is
+          where the reason used to be the only sign that anything had happened. */}
+      {running.notice && (
+        <section
+          role="alert"
+          aria-label="Extension host crash"
+          data-testid="host-crash-notice"
+          className="mx-3 mb-2 shrink-0 rounded border border-amber-500/40 bg-amber-500/5 px-2 py-1.5 text-[11px]"
+        >
+          <p className="font-semibold text-amber-200/90">{describeNotice(running.notice).title}</p>
+          <p className="mt-0.5 break-words text-zinc-400">
+            {describeNotice(running.notice).detail}
+          </p>
+          <div className="mt-1 flex gap-3">
+            {running.notice.restartable && (
+              <button
+                type="button"
+                data-testid="host-crash-restart"
+                aria-label="Restart the extension host"
+                disabled={!!held}
+                title={held}
+                onClick={() => run(manager.restart())}
+                className="text-amber-200/90 hover:text-amber-100 disabled:opacity-50 disabled:hover:text-amber-200/90"
+              >
+                Restart
+              </button>
+            )}
+            <button
+              type="button"
+              data-testid="host-crash-dismiss"
+              aria-label="Dismiss the extension host crash notice"
+              disabled={!!held}
+              title={held}
+              onClick={() => manager.dismissNotice()}
+              className="text-zinc-400 hover:text-zinc-200 disabled:opacity-50 disabled:hover:text-zinc-400"
+            >
+              Dismiss
+            </button>
+          </div>
+        </section>
+      )}
       <ProfileSwitcher
         store={profileStore}
         onSwitched={() => manager.reload()}
