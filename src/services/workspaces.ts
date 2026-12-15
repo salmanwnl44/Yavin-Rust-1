@@ -174,11 +174,11 @@ export const breakpoints = createBreakpointRegistry();
 export const extensionRegistry = createExtensionRegistry({
   settings,
   // The desktop app keeps enabled state in the native extension inventory (EXT-02).
+  // Awaited, not forgotten (FEXT-3.1): the registry shows the state asked for at once, holds the
+  // extension back until this settles, and puts it back -- with the reason on the entry, which
+  // the Extensions view shows -- if it is refused.
   persistEnabled: isTauri()
-    ? (id, enabled) =>
-        void native("extensions_set_enabled", { id, enabled }).catch((error) =>
-          console.warn(`${id}: its enabled state was not saved: ${String(error)}`),
-        )
+    ? (id, enabled) => native("extensions_set_enabled", { id, enabled })
     : undefined,
   // Grants are decided and kept natively (EXT-07): what is shown is what it then holds.
   persistGrants: isTauri()
