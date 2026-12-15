@@ -351,7 +351,11 @@ export function ExtensionsPanel({
 
   // Recommendations: from the marketplace, without what is installed.
   const wantsRecommendations =
-    visible && showRecommendations && (view === "recommended" || (view === "all" && !searching));
+    visible &&
+    showRecommendations &&
+    // FEXT-6.2: a marketplace that does not publish recommendations is not one with none today.
+    market.providerOffers.recommendations &&
+    (view === "recommended" || (view === "all" && !searching));
   useEffect(() => {
     if (!wantsRecommendations) return;
     const controller = new AbortController();
@@ -387,6 +391,7 @@ export function ExtensionsPanel({
   }, [nonce]);
 
   const loadCategories = () => {
+    if (!market.providerOffers.categories) return;
     if (categories.status === "loading" || categories.status === "loaded") return;
     setCategories({ status: "loading", items: [] });
     marketplace.getCategories().then(
@@ -414,31 +419,40 @@ export function ExtensionsPanel({
         onClick: () => search.setFilters({ compatibleOnly: !results.query.compatibleOnly }),
       },
       { divider: true },
-      ...(categories.status === "loaded"
+      ...(!market.providerOffers.categories
         ? [
             {
-              label: "Any category",
-              checked: results.query.category === null,
-              onClick: () => search.setFilters({ category: null }),
-            },
-            ...categories.items.map((c) => ({
-              label: c.label,
-              checked: results.query.category === c.id,
-              onClick: () => {
-                setView("all");
-                search.setFilters({ category: c.id });
-              },
-            })),
-          ]
-        : [
-            {
-              label:
-                categories.status === "error"
-                  ? "Categories unavailable"
-                  : "Loading categories… (open again)",
+              // FEXT-6.2: not "Any category" and nothing else, which reads as a registry whose
+              // categories failed to load.
+              label: `${market.providerLabel} publishes no categories`,
               disabled: true,
             },
-          ]),
+          ]
+        : categories.status === "loaded"
+          ? [
+              {
+                label: "Any category",
+                checked: results.query.category === null,
+                onClick: () => search.setFilters({ category: null }),
+              },
+              ...categories.items.map((c) => ({
+                label: c.label,
+                checked: results.query.category === c.id,
+                onClick: () => {
+                  setView("all");
+                  search.setFilters({ category: c.id });
+                },
+              })),
+            ]
+          : [
+              {
+                label:
+                  categories.status === "error"
+                    ? "Categories unavailable"
+                    : "Loading categories… (open again)",
+                disabled: true,
+              },
+            ]),
     ];
     openMenu("Filter extensions", x, y, items);
   };
@@ -941,6 +955,14 @@ export function ExtensionsPanel({
           </section>
         )}
 
+        {/* FEXT-6.2: the Recommended view was asked for and this marketplace has no such thing.
+            An empty view with no explanation would read as a failure to load. */}
+        {!inventoryBlocked && view === "recommended" && !market.providerOffers.recommendations && (
+          <section aria-label="Recommended extensions">
+            <SectionHeader title="Recommended" />
+            <Note>{market.providerLabel} does not publish recommendations.</Note>
+          </section>
+        )}
         {!inventoryBlocked && wantsRecommendations && (
           <section aria-label="Recommended extensions">
             <SectionHeader

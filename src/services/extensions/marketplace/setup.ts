@@ -87,7 +87,7 @@ export const MARKETPLACE_SETTING_LIST = [
  */
 export function lazyProvider(
   resolve: () => Promise<ExtensionMarketplaceProvider>,
-  identity: { id: string; label: string },
+  identity: Pick<ExtensionMarketplaceProvider, "id" | "label" | "offers">,
 ): ExtensionMarketplaceProvider {
   let pending: Promise<ExtensionMarketplaceProvider> | null = null;
   const get = () =>
@@ -141,6 +141,11 @@ export function configuredProvider(settings: SettingsRegistry): ExtensionMarketp
       const url = named || (await native("marketplace_default_registry", {}));
       return createYavinRegistryProvider(url, { cache: browserStorage() });
     },
-    { id: YAVIN_REGISTRY_PROVIDER, label: named ? "Custom registry" : "Yavin Extensions" },
+    {
+      id: YAVIN_REGISTRY_PROVIDER,
+      label: named ? "Custom registry" : "Yavin Extensions",
+      // A registry index carries both, whichever registry it is.
+      offers: { categories: true, recommendations: true },
+    },
   );
 }
