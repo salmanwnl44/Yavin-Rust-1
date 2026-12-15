@@ -9,7 +9,7 @@
  * An extension that is not running shows Permission Needed as its status, the update as a notice.
  */
 import type { RegisteredExtension } from "../registry.ts";
-import type { ExtensionStatus } from "../host.ts";
+import { ACTIVATION_ATTEMPTS, type ExtensionStatus } from "../host.ts";
 import type { HoldKind } from "../manager.ts";
 import { describeCapability } from "../permissions.ts";
 import { describeIntegrity, describeReplaced } from "../integrity.ts";
@@ -170,8 +170,20 @@ function coreStatus(input: StatusInput): DisplayStatus {
         tone: "error",
         detail: "This extension needs Yavin's extension host, which is not available.",
       };
-    return { label: "Failed", tone: "error", detail: reason.replace(/^Activation failed: /, "") };
+    return {
+      label: "Failed",
+      tone: "error",
+      detail: reason.replace(/^Activation failed: /, ""),
+    };
   }
+  // FEXT-4.1: it failed for a reason a retry could get past, and will be tried again on the next
+  // trigger. Said as what it is -- a failure, with how many tries are left -- not as "Enabled".
+  if (runtime?.attempts && runtime.reason && runtime.state !== "active")
+    return {
+      label: "Failed",
+      tone: "warning",
+      detail: `${runtime.reason.replace(/^Activation failed: /, "")} (attempt ${runtime.attempts} of ${ACTIVATION_ATTEMPTS}; it will try again)`,
+    };
   if (runs && input.held && runtime?.state !== "active")
     return {
       label: input.heldBy === "trust" ? "Untrusted" : "Host Unavailable",

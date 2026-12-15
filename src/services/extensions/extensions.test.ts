@@ -199,7 +199,12 @@ function setup(
   });
   let trusted = options.trusted ?? true;
   let rediscovered = 0;
-  const manager = (workspace: WorkspaceId | null = A, generation = 1, timeouts = {}) =>
+  const manager = (
+    workspace: WorkspaceId | null = A,
+    generation = 1,
+    timeouts = {},
+    now?: () => number,
+  ) =>
     createExtensionHostManager({
       registry,
       settings,
@@ -221,6 +226,7 @@ function setup(
       onProfileSettings: options.onProfileSettings,
       report: options.report,
       rediscover: async () => void rediscovered++,
+      ...(now ? { now } : {}),
     });
   const add = (overrides: Record<string, unknown>, code: string | null) => {
     const raw = manifest(overrides);
@@ -2019,13 +2025,19 @@ test("EXT-08 an activation that times out after registering is cleaned up and un
   );
   const m = t.manager(A, 1, quick);
   await assert.rejects(m.executeCommand("acme.hello.greet"));
-  assert.equal(m.getSnapshot().statuses["acme.hello"].state, "failed");
+  // FEXT-4.1: a timeout is a failure a retry could get past, so it goes back to registered with
+  // the attempt counted -- but everything the attempt left behind still goes.
+  const after = () => m.getSnapshot().statuses["acme.hello"];
+  assert.equal(after().state, "registered");
+  assert.equal(after().attempts, 1);
+  assert.match(after().reason!, /Activation failed/);
   assert.equal(t.providers.getSnapshot().length, 0, "its partial registrations are gone");
   assert.deepEqual(t.host.resident(), [], "its code is unloaded");
   // Its activation finishes later: its late registration, and its late answer, change nothing.
   await new Promise((resolve) => setTimeout(resolve, 400));
   await settle();
-  assert.equal(m.getSnapshot().statuses["acme.hello"].state, "failed");
+  assert.equal(after().state, "registered");
+  assert.equal(after().attempts, 1, "and no attempt was made meanwhile");
   assert.equal(t.providers.getSnapshot().length, 0);
   assert.ok(
     t.logs.get("acme.hello")?.some((line) => /Activation failed/.test(line)),
@@ -2063,6 +2075,127 @@ test("EXT-08 a host that ended removes only its own providers and decorations, n
   assert.equal(left[0].generation, second.getSnapshot().generation);
   await second.dispose();
   assert.equal(t.providers.getSnapshot().length, 0);
+});
+
+// --- FEXT-4.1: retryable and permanent activation failures ---------------------------------
+
+/** A clock the test moves itself, so the backoff is the backoff and not the machine's speed. */
+function heldClock(start = 1_700_000_000_000) {
+  let at = start;
+  return { now: () => at, advance: (ms: number) => void (at += ms) };
+}
+
+test("FEXT-4.1 an activation that timed out is tried again, and the second one succeeds", async () => {
+  let slow = true;
+  let tries = 0;
+  const clock = heldClock();
+  const reported: string[] = [];
+  const t = setup({
+    report: (code) => void reported.push(code),
+    delay: (m) => {
+      if (m.type !== "request" || m.method !== "activate") return undefined;
+      tries += 1;
+      return slow ? 300 : undefined;
+    },
+  });
+  t.add({}, HOVERING(""));
+  const m = t.manager(A, 1, quick, clock.now);
+
+  // A cold start that times out once used to end the extension for the life of the window.
+  await assert.rejects(m.executeCommand("acme.hello.greet"), /Activation failed/);
+  assert.equal(tries, 1);
+  assert.equal(m.getSnapshot().statuses["acme.hello"].state, "registered", "not failed for good");
+  assert.equal(m.getSnapshot().statuses["acme.hello"].attempts, 1);
+  assert.deepEqual(reported, ["ActivationTimeout"], "reported once, as a timeout");
+
+  // Not at once, though: a trigger inside the wait is refused without asking the host again.
+  await assert.rejects(m.activate("acme.hello"));
+  assert.equal(tries, 1, "nothing asked while it waits");
+
+  // Unless the user asks for the extension by running one of its commands, which is asking for
+  // the extension: that tries again now rather than after the wait.
+  await assert.rejects(m.executeCommand("acme.hello.greet"));
+  assert.equal(tries, 2, "the user's ask does not sit out the wait");
+  assert.equal(m.getSnapshot().statuses["acme.hello"].attempts, 1, "counted afresh");
+
+  // That attempt failed too, and its own wait holds -- counted from the reset, so it is the
+  // first wait again and not the second.
+  slow = false;
+  await assert.rejects(m.activate("acme.hello"));
+  assert.equal(tries, 2);
+
+  // And once that wait is over, the next trigger activates it.
+  clock.advance(1_000);
+  assert.equal(await m.activate("acme.hello"), undefined);
+  assert.equal(tries, 3);
+  assert.equal(m.getSnapshot().statuses["acme.hello"].state, "active");
+});
+
+test("FEXT-4.1 an activate that throws is permanent: no retry, until the user asks", async () => {
+  let tries = 0;
+  const clock = heldClock();
+  const t = setup({
+    delay: (m) => {
+      if (m.type === "request" && m.method === "activate") tries += 1;
+      return undefined;
+    },
+  });
+  t.add({}, HOVERING('throw new Error("no good");'));
+  const m = t.manager(A, 1, quick, clock.now);
+
+  await assert.rejects(m.executeCommand("acme.hello.greet"), /no good/);
+  assert.equal(tries, 1);
+  const failed = () => m.getSnapshot().statuses["acme.hello"];
+  assert.equal(failed().state, "failed");
+  assert.match(failed().reason!, /no good/);
+
+  // Any wait at all makes no difference: the extension's own code failed, and running it again
+  // would only fail again. A trigger is refused without asking the host.
+  clock.advance(60_000);
+  await assert.rejects(m.fire({ kind: "startup" }).then(() => m.activate("acme.hello")));
+  assert.equal(tries, 1, "nothing asked for a permanent failure");
+
+  // The user asking is different: that is one more attempt, and exactly one.
+  await assert.rejects(m.retryActivation("acme.hello"), /no good/);
+  assert.equal(tries, 2);
+  assert.equal(failed().state, "failed");
+  await assert.rejects(m.activate("acme.hello"));
+  assert.equal(tries, 2, "and it is failed again, not retried");
+});
+
+test("FEXT-4.1 three attempts and no more: the fourth trigger asks the host nothing", async () => {
+  let tries = 0;
+  const clock = heldClock();
+  const t = setup({
+    delay: (m) => {
+      if (m.type !== "request" || m.method !== "activate") return undefined;
+      tries += 1;
+      return 300;
+    },
+  });
+  t.add({}, HOVERING(""));
+  const m = t.manager(A, 1, quick, clock.now);
+  const state = () => m.getSnapshot().statuses["acme.hello"];
+
+  // 1 s after the first failure, 4 s after the second: each wait is served, then the next try.
+  for (const [attempt, wait] of [
+    [1, 1_000],
+    [2, 4_000],
+  ] as const) {
+    await assert.rejects(m.activate("acme.hello"));
+    assert.equal(tries, attempt);
+    assert.equal(state().state, "registered", `attempt ${attempt} is not the end`);
+    assert.equal(state().attempts, attempt);
+    clock.advance(wait);
+  }
+  // The third is the last: it fails for good, and nothing more is asked however long it waits.
+  await assert.rejects(m.activate("acme.hello"));
+  assert.equal(tries, 3);
+  assert.equal(state().state, "failed");
+  assert.equal(state().attempts, 3);
+  clock.advance(60_000);
+  await assert.rejects(m.activate("acme.hello"));
+  assert.equal(tries, 3, "no fourth request");
 });
 
 test("EXT-10 without its sandbox, no extension code runs -- and it says so, typed", async () => {
