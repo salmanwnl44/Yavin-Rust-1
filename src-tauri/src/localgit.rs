@@ -789,6 +789,18 @@ fn requested_mode(mode: &str) -> Result<RequestedMode, String> {
     }
 }
 
+/// The scan request a destructive transition plans from: every cache hit is confirmed against
+/// an open handle, whatever the file's recorded time says (LH-6.1).
+///
+/// Before a transition that rewrites the working tree, a stale cache entry is not a slow scan
+/// but a lost file: the plan would take a file being written right now for one it already has,
+/// and overwrite content no snapshot holds. The extra opens are paid once, here, and not on
+/// the ordinary scans that run while the user works.
+fn before_transition((store, mut request): (Store, SnapshotRequest)) -> (Store, SnapshotRequest) {
+    request.confirm_all = true;
+    (store, request)
+}
+
 /// The request for a snapshot of `handle`'s store: the named versions, from its pool (which
 /// forgets every document the snapshot no longer names).
 fn prepare(
@@ -1397,7 +1409,14 @@ pub fn localgit_restore(
         .map(FolderId::new)
         .transpose()
         .map_err(fail)?;
-    let (store, mut request) = prepare(&local_git, &handle, "full", !dry_run, &overlays, &[])?;
+    let (store, mut request) = before_transition(prepare(
+        &local_git,
+        &handle,
+        "full",
+        !dry_run,
+        &overlays,
+        &[],
+    )?);
     request.mode = RequestedMode::Full;
     let guard = if dry_run {
         None
@@ -1837,7 +1856,8 @@ pub fn localgit_switch(
         (None, Some(id)) => SwitchTarget::Commit(id),
         _ => return Err("InvalidFormat: name a branch or a commit, not both".into()),
     };
-    let (store, request) = prepare(&local_git, &handle, "full", true, &overlays, &[])?;
+    let (store, request) =
+        before_transition(prepare(&local_git, &handle, "full", true, &overlays, &[])?);
     let guard = if dry_run {
         None
     } else {
@@ -2081,7 +2101,8 @@ pub fn localgit_reset(
         "allowDestructive" => ResetPolicy::AllowDestructive,
         other => return Err(format!("InvalidFormat: unknown reset policy {other:?}")),
     };
-    let (store, request) = prepare(&local_git, &handle, "full", true, &overlays, &[])?;
+    let (store, request) =
+        before_transition(prepare(&local_git, &handle, "full", true, &overlays, &[])?);
     let _only = if dry_run {
         None
     } else {
@@ -2198,7 +2219,8 @@ pub fn localgit_revert(
     by: Signature,
 ) -> Result<RevertResult, String> {
     let commit = parse_id(&commit)?;
-    let (store, request) = prepare(&local_git, &handle, "full", false, &overlays, &[])?;
+    let (store, request) =
+        before_transition(prepare(&local_git, &handle, "full", false, &overlays, &[])?);
     let _only = exclusive(&store)?;
     let cancel = local_git.start_job(&handle, &job_id, false)?;
     let progress = progress_to(&app, &handle, &job_id);
@@ -2253,7 +2275,8 @@ pub fn localgit_stash_push(
     overlays: Vec<OverlayRef>,
     by: Signature,
 ) -> Result<StashPushResult, String> {
-    let (store, request) = prepare(&local_git, &handle, "full", true, &overlays, &[])?;
+    let (store, request) =
+        before_transition(prepare(&local_git, &handle, "full", true, &overlays, &[])?);
     let _only = exclusive(&store)?;
     let cancel = local_git.start_job(&handle, &job_id, false)?;
     let progress = progress_to(&app, &handle, &job_id);
@@ -2379,7 +2402,8 @@ pub fn localgit_stash_apply(
     pop: bool,
     overlays: Vec<OverlayRef>,
 ) -> Result<StashApplyResult, String> {
-    let (store, request) = prepare(&local_git, &handle, "full", true, &overlays, &[])?;
+    let (store, request) =
+        before_transition(prepare(&local_git, &handle, "full", true, &overlays, &[])?);
     let _only = exclusive(&store)?;
     let cancel = local_git.start_job(&handle, &job_id, false)?;
     let progress = progress_to(&app, &handle, &job_id);
@@ -2572,7 +2596,8 @@ fn run_operation(
     overlays: Vec<OverlayRef>,
     by: Signature,
 ) -> Result<OperationResult, String> {
-    let (store, snapshot_request) = prepare(&local_git, &handle, "full", true, &overlays, &[])?;
+    let (store, snapshot_request) =
+        before_transition(prepare(&local_git, &handle, "full", true, &overlays, &[])?);
     let _only = if dry_run {
         None
     } else {
@@ -2750,7 +2775,8 @@ pub fn localgit_resolve(
         .map(|f| FolderId::new(&f))
         .transpose()
         .map_err(fail)?;
-    let (store, snapshot_request) = prepare(&local_git, &handle, "full", true, &overlays, &[])?;
+    let (store, snapshot_request) =
+        before_transition(prepare(&local_git, &handle, "full", true, &overlays, &[])?);
     let _only = exclusive(&store)?;
     let cancel = local_git.start_job(&handle, &job_id, false)?;
     let progress = progress_to(&app, &handle, &job_id);
@@ -2834,7 +2860,8 @@ pub fn localgit_continue(
     overlays: Vec<OverlayRef>,
     by: Signature,
 ) -> Result<OperationResult, String> {
-    let (store, snapshot_request) = prepare(&local_git, &handle, "full", true, &overlays, &[])?;
+    let (store, snapshot_request) =
+        before_transition(prepare(&local_git, &handle, "full", true, &overlays, &[])?);
     let _only = exclusive(&store)?;
     let mut result = OperationResult::new(&store)?;
     let state = result
@@ -2919,7 +2946,8 @@ pub fn localgit_abort(
     overlays: Vec<OverlayRef>,
 ) -> Result<OperationResult, String> {
     let policy = policy_arg(&policy)?;
-    let (store, snapshot_request) = prepare(&local_git, &handle, "full", true, &overlays, &[])?;
+    let (store, snapshot_request) =
+        before_transition(prepare(&local_git, &handle, "full", true, &overlays, &[])?);
     let _only = exclusive(&store)?;
     let cancel = local_git.start_job(&handle, &job_id, false)?;
     let progress = progress_to(&app, &handle, &job_id);
@@ -3337,7 +3365,8 @@ pub fn localgit_ai_undo(
     dry_run: bool,
     overlays: Vec<OverlayRef>,
 ) -> Result<AiUndoResult, String> {
-    let (store, request) = prepare(&local_git, &handle, "full", true, &overlays, &[])?;
+    let (store, request) =
+        before_transition(prepare(&local_git, &handle, "full", true, &overlays, &[])?);
     let _only = if dry_run {
         None
     } else {

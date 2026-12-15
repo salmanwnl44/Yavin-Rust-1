@@ -164,6 +164,8 @@ export interface LocalGitSnapshot {
     filesHashed: number;
     bytesHashed: number;
     cacheHits: number;
+    /** Cache hits confirmed against an open handle (LH-6.1): what that confirmation costs. */
+    confirmations: number;
   };
   persisted: boolean;
 }

@@ -129,6 +129,9 @@ pub struct SnapshotRequest {
     /// and a change made within the watcher's latency (about a second) can be missed. Off, a
     /// persisted snapshot is always Full.
     pub allow_incremental_persist: bool,
+    /// Confirm every cache hit against an open handle, whatever the file's time says
+    /// (LH-6.1). Set before a destructive transition: there, being right beats being quick.
+    pub confirm_all: bool,
     pub overlays: Vec<OverlayInput>,
     pub untitled: Vec<UntitledInput>,
 }
@@ -184,6 +187,9 @@ pub struct ScanStats {
     pub files_hashed: u64,
     pub bytes_hashed: u64,
     pub cache_hits: u64,
+    /// Cache hits confirmed against an open handle (LH-6.1): what the heuristic costs, so a
+    /// test can say that an old, unchanged tree pays nothing for it.
+    pub confirmations: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1225,6 +1231,7 @@ impl SnapshotEngine {
                     folder_id: key,
                     max_blob: self.max_blob,
                     verify: plan.mode == ScanMode::Verify,
+                    confirm_all: request.confirm_all,
                     cancel: control.cancel,
                     counters: &counters,
                     tick: &tick,
@@ -1386,6 +1393,7 @@ impl SnapshotEngine {
                     files_hashed: counters.files_hashed.load(Ordering::Relaxed),
                     bytes_hashed: counters.bytes_hashed.load(Ordering::Relaxed),
                     cache_hits: counters.cache_hits.load(Ordering::Relaxed),
+                    confirmations: counters.confirmations.load(Ordering::Relaxed),
                 },
                 persisted: sink.is_some(),
             };

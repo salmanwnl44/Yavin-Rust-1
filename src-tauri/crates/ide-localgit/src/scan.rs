@@ -47,6 +47,22 @@ use std::time::UNIX_EPOCH;
 /// trusted later: more than the coarsest timestamp resolution Yavin runs on (FAT's 2 s).
 pub const RACY_WINDOW_NS: i128 = 3_000_000_000;
 
+/// How recently a file must have been written for a cache hit on it to be confirmed from a
+/// handle (LH-6.1).
+///
+/// On Windows a path stat and a directory listing both read the directory entry, which NTFS
+/// does **not** refresh while a writer holds the file open: a file being appended to right now
+/// reports the size and time it had when the writer opened it. A cache hit taken from that is
+/// a file whose new content is never recorded -- silently, since nothing failed.
+///
+/// Confirming every hit from a handle would cost an open per unchanged file, which is the whole
+/// reason the listing path exists. A file nothing has written in a day is not one a writer is
+/// holding open, so the window buys the correctness where it is at stake and leaves a large
+/// unchanged tree as cheap as it was. The size test the issue also suggested -- confirm when
+/// the size is non-zero and unchanged -- is not used: that is true of nearly every unchanged
+/// file, so it would bound nothing.
+pub const CONFIRM_WINDOW_NS: i128 = 24 * 60 * 60 * 1_000_000_000;
+
 /// A modification time that could not be read: such an entry is never trusted from the cache.
 const UNKNOWN_TIME: i128 = i128::MIN;
 
@@ -67,6 +83,16 @@ fn nanos(time: std::io::Result<std::time::SystemTime>) -> i128 {
         },
         Err(_) => UNKNOWN_TIME,
     }
+}
+
+/// What a file is, read from an open handle rather than from its directory entry.
+///
+/// `None` when it is gone or is no longer a file; an error is the caller's to treat as "cannot
+/// confirm", which means hashing it rather than trusting the cache.
+fn handle_identity(abs: &Path) -> std::io::Result<Option<FileIdentity>> {
+    let file = File::open(abs)?;
+    let meta = file.metadata()?;
+    Ok(meta.is_file().then(|| identity(&meta)))
 }
 
 pub fn identity(meta: &Metadata) -> FileIdentity {
@@ -167,6 +193,8 @@ pub struct Counters {
     pub bytes_hashed: AtomicU64,
     pub files_hashed: AtomicU64,
     pub cache_hits: AtomicU64,
+    /// Cache hits confirmed from a handle (LH-6.1): what the recent-window heuristic costs.
+    pub confirmations: AtomicU64,
 }
 
 /// What watcher events say changed in a folder, as a tree of directory names.
@@ -242,6 +270,9 @@ pub struct Walk<'a, 'r> {
     pub max_blob: u64,
     /// Ignore the cache: hash every file.
     pub verify: bool,
+    /// Confirm every cache hit from a handle, however old the file looks (LH-6.1). Set before a
+    /// destructive transition, where being right beats being quick.
+    pub confirm_all: bool,
     pub cancel: &'a AtomicBool,
     pub counters: &'a Counters,
     pub tick: &'a (dyn Fn() + Sync),
@@ -615,7 +646,12 @@ impl<'r> Walk<'_, 'r> {
             } else if file_type.is_dir() {
                 Kind::Dir
             } else if file_type.is_file() {
-                // On Windows the listing already has the metadata; elsewhere it is one stat.
+                // On Windows the listing already carries the metadata; elsewhere this is one
+                // stat. What it carries is the directory entry, which NTFS does not refresh
+                // while a writer holds the file open -- so a file being written right now
+                // looks untouched here. `confirmed` is what stops a cache hit being taken from
+                // that (LH-6.1); this path stays as it is because it is why a Windows scan is
+                // fast.
                 Kind::File(item.metadata().ok())
             } else {
                 self.problem(Problem::Unsupported {
@@ -744,7 +780,7 @@ impl<'r> Walk<'_, 'r> {
         if !self.verify {
             if let Some(cached) = self.cache.get(rel) {
                 let needs_storing = now.len <= self.max_blob && !self.sink_has(&cached.id);
-                if cached.trusted_for(&now) && !needs_storing {
+                if cached.trusted_for(&now) && !needs_storing && self.confirmed(abs, &now) {
                     self.counters.cache_hits.fetch_add(1, Ordering::Relaxed);
                     lock(&self.cache_out).insert(rel.into(), *cached);
                     return Ok(Some(entry(cached.id, now.len)));
@@ -794,6 +830,28 @@ impl<'r> Walk<'_, 'r> {
     }
 
     /// Reads (or, over the limit, only hashes) a file, with the stat-read-stat check.
+    /// Whether what the directory entry says about `abs` is what an open handle says too.
+    ///
+    /// The cache records what a handle said (`read`), so this compares like with like. A file
+    /// the listing shows as untouched for longer than [`CONFIRM_WINDOW_NS`] is taken on trust,
+    /// unless the scan asked for every hit to be confirmed.
+    ///
+    /// "Cannot confirm" is not "unchanged": a file that will not open, or that is no longer a
+    /// file, is reported here as unconfirmed and is then read, where being gone or unreadable
+    /// is already handled and said.
+    fn confirmed(&self, abs: &Path, listed: &FileIdentity) -> bool {
+        let recent = listed.modified_ns == UNKNOWN_TIME
+            || listed
+                .modified_ns
+                .saturating_add(CONFIRM_WINDOW_NS)
+                .ge(&self.started_ns);
+        if !self.confirm_all && !recent {
+            return true;
+        }
+        self.counters.confirmations.fetch_add(1, Ordering::Relaxed);
+        matches!(handle_identity(abs), Ok(Some(live)) if live == *listed)
+    }
+
     fn read(&self, abs: &Path) -> Result<ReadOutcome> {
         for attempt in 0..2 {
             self.check_cancel()?;
@@ -842,6 +900,10 @@ impl<'r> Walk<'_, 'r> {
                 Err(error) if error.kind() == ErrorKind::NotFound => return Ok(ReadOutcome::Gone),
                 Err(error) => return Ok(ReadOutcome::Unreadable(error.to_string())),
             };
+            // What the cache records is still what the directory entry said, and that is
+            // deliberate: `confirmed` compares the handle against the listing, which is the
+            // pair that can disagree, and the cached value never enters that comparison. A
+            // handle-sourced identity here would be more coherent and change no outcome.
             let identity_before = identity(&before);
             if !after.is_file() || identity(&after) != identity_before {
                 continue;

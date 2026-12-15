@@ -5,6 +5,7 @@ mod common;
 use common::*;
 use ide_localgit::fault::read_hook;
 use ide_localgit::*;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -597,4 +598,133 @@ fn nothing_is_ever_written_into_the_project() {
     status(&engine, &repo);
     assert_eq!(listing(&f.project), before);
     assert!(!f.store().starts_with(&f.project));
+}
+
+// --- LH-6.1: a cache hit is confirmed against an open handle -------------------------------
+
+/// The whole point. On Windows a directory listing and a path stat both read the directory
+/// entry, which NTFS does not refresh while a writer holds the file open: a file being appended
+/// to right now looks untouched. Taken from the cache, its new content is never recorded, and
+/// nothing fails to say so.
+#[test]
+fn a_file_a_writer_still_holds_open_is_not_taken_from_the_cache() {
+    use std::io::Write;
+    let (f, repo, engine) = setup("snap-open-writer");
+    let path = f.project.join("log.txt");
+    write(&path, "first line\n");
+    age(&path);
+    let first = persist(&engine, &repo);
+    assert_eq!(first.stats.files_hashed, 1);
+
+    // A writer appends and does not close: a build log, a test run, an editor saving.
+    let mut writer = std::fs::File::options().append(true).open(&path).unwrap();
+    writer.write_all(b"second line\n").unwrap();
+    writer.flush().unwrap();
+
+    let second = persist(&engine, &repo);
+    assert_ne!(
+        second.disk_root, first.disk_root,
+        "the appended line is recorded"
+    );
+    assert_eq!(
+        disk_listing(&repo, &second),
+        BTreeMap::from([(
+            "log.txt".to_string(),
+            format!("file {}", blob_id(b"first line\nsecond line\n"))
+        )]),
+        "and what is recorded is what the file now holds"
+    );
+    drop(writer);
+}
+
+/// A file rewritten in place with content of the same size, its modification time put back:
+/// nothing in the directory entry says it changed.
+///
+/// On Unix the handle's change time moves and cannot be set back, so the identity catches it.
+/// On Windows the identity's extra field is the creation time, which an in-place rewrite does
+/// not touch, so nothing short of hashing can tell -- which is what `Verify` is for, and what
+/// is asserted here on both platforms.
+#[test]
+fn a_rewrite_that_hides_its_time_is_caught_by_identity_on_unix_and_by_verify_everywhere() {
+    let (f, repo, engine) = setup("snap-hidden-rewrite");
+    let path = f.project.join("a.txt");
+    write(&path, "aaaa");
+    age(&path);
+    let first = snapshot_mode(&engine, &repo, RequestedMode::Full);
+    let was = std::fs::metadata(&path).unwrap().modified().unwrap();
+    write(&path, "bbbb");
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(was)
+        .unwrap();
+
+    if cfg!(unix) {
+        let second = snapshot_mode(&engine, &repo, RequestedMode::Full);
+        assert_ne!(
+            second.disk_root, first.disk_root,
+            "the change time moved, and no one can put it back"
+        );
+    }
+    let verified = snapshot_mode(&engine, &repo, RequestedMode::Verify);
+    assert_ne!(verified.disk_root, first.disk_root);
+    assert_eq!(verified.stats.cache_hits, 0);
+}
+
+/// What the recent-window heuristic is for: a file nothing has touched in days is taken on
+/// trust, so the listing path stays the reason a Windows scan is fast, while a file written
+/// within the window is opened and confirmed.
+#[test]
+fn only_a_recently_written_file_is_opened_to_be_confirmed() {
+    let (f, repo, engine) = setup("snap-confirm-cost");
+    let days = std::time::Duration::from_secs(3 * 24 * 60 * 60);
+    for i in 0..20 {
+        let path = f.project.join(format!("old{i}.txt"));
+        write(&path, format!("{i}"));
+        age_by(&path, days);
+    }
+    let recent = f.project.join("recent.txt");
+    write(&recent, "written an hour ago");
+    age(&recent);
+
+    let first = snapshot_mode(&engine, &repo, RequestedMode::Full);
+    assert_eq!(first.stats.files_hashed, 21);
+
+    let second = snapshot_mode(&engine, &repo, RequestedMode::Full);
+    assert_eq!(second.disk_root, first.disk_root);
+    assert_eq!(second.stats.cache_hits, 21, "all of them are unchanged");
+    assert_eq!(
+        second.stats.confirmations, 1,
+        "only the one written within the window was opened"
+    );
+}
+
+/// Before a destructive transition, correctness beats speed without qualification: every hit
+/// is confirmed however old the file looks.
+#[test]
+fn confirm_all_opens_every_file_the_cache_vouches_for() {
+    let (f, repo, engine) = setup("snap-confirm-all");
+    let days = std::time::Duration::from_secs(3 * 24 * 60 * 60);
+    for i in 0..5 {
+        let path = f.project.join(format!("f{i}.txt"));
+        write(&path, format!("{i}"));
+        age_by(&path, days);
+    }
+    snapshot_mode(&engine, &repo, RequestedMode::Full);
+    let careful = try_snapshot(
+        &engine,
+        &repo,
+        &SnapshotRequest {
+            mode: RequestedMode::Full,
+            confirm_all: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(careful.stats.cache_hits, 5, "they are all still unchanged");
+    assert_eq!(
+        careful.stats.confirmations, 5,
+        "and all of them were opened"
+    );
 }

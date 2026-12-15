@@ -341,8 +341,15 @@ pub fn write(path: &Path, bytes: impl AsRef<[u8]>) {
 /// Sets a file's modification time well in the past, so the scan cache may trust it (a file
 /// modified within `RACY_WINDOW_NS` of a scan is always hashed again).
 pub fn age(path: &Path) {
+    age_by(path, std::time::Duration::from_secs(3600));
+}
+
+/// Sets a file's modification time back by `how_long`. An hour is enough to leave the racy
+/// window; more than a day is what it takes to leave the handle-confirmation window too
+/// (`CONFIRM_WINDOW_NS`, LH-6.1).
+pub fn age_by(path: &Path, how_long: std::time::Duration) {
     let file = std::fs::File::options().write(true).open(path).unwrap();
-    file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+    file.set_modified(std::time::SystemTime::now() - how_long)
         .unwrap();
 }
 
