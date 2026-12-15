@@ -213,6 +213,25 @@ interface Commands {
     result: import("./extensions/profiles.ts").ProfilesView;
   };
   extensions_set_enabled: { args: { id: string; enabled: boolean }; result: void };
+  /**
+   * One extension's stored state in one scope (FEXT-7.1), shared by every window: read as it
+   * stands, or merged key by key under the lock. `changes` carries `null` to remove a key, and
+   * a key it does not name is left alone. Both answer the record afterwards.
+   */
+  extension_state_read: {
+    args: { scope: "global" | "workspace"; workspace: string | null; id: string };
+    result: { version: number; values: Record<string, unknown> };
+  };
+  extension_state_update: {
+    args: {
+      scope: "global" | "workspace";
+      workspace: string | null;
+      id: string;
+      changes: Record<string, unknown>;
+    };
+    result: { version: number; values: Record<string, unknown> };
+  };
+  extension_state_remove_all: { args: { id: string }; result: number };
   /** Allows exactly `capabilities` for the installed copy (EXT-07); the state it then holds. */
   extensions_set_grants: {
     args: { id: string; version: string; capabilities: string[] };

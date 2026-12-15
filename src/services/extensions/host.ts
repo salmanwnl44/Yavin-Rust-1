@@ -1073,8 +1073,20 @@ export function createExtensionHost(options: ExtensionHostOptions) {
     }
     return values;
   };
-  const stateOf = (memento: { keys(): string[]; get(key: string): unknown } | null) => {
+  /**
+   * What an extension is activated with: the record as it stands now, not as this window last
+   * saw it (FEXT-7.1). Another window may have stored something since, and the host keeps its
+   * own copy of this from here on, so reading it late is reading it once correctly.
+   */
+  const stateOf = async (
+    memento: {
+      keys(): string[];
+      get(key: string): unknown;
+      refresh(): Promise<void>;
+    } | null,
+  ) => {
     if (!memento) return null;
+    await memento.refresh();
     const values: Record<string, unknown> = {};
     for (const key of memento.keys()) values[key] = memento.get(key);
     return values;
@@ -1967,8 +1979,8 @@ export function createExtensionHost(options: ExtensionHostOptions) {
           id,
           "activate",
           {
-            globalState: stateOf(options.storage.global(id)),
-            workspaceState: stateOf(
+            globalState: await stateOf(options.storage.global(id)),
+            workspaceState: await stateOf(
               options.workspace ? options.storage.workspace(options.workspace, id) : null,
             ),
             configuration: configurationOf(one),
