@@ -258,6 +258,11 @@ export function createExtensionInstaller(options: {
       // a time: the window shows one dialog, and a second install's review would replace the
       // first's, which counts as a cancel -- so the first install ended as cancelled, with
       // nothing said. An install whose turn has not come says it is waiting for the review.
+      //
+      // Two things keep that true now: this queue, so a second install does not ask until the
+      // first is answered, and the window's dialog queue (FEXT-6.3, `services/dialogQueue.ts`),
+      // so nothing else -- a save prompt, a git confirmation -- can arrive and dismiss a review
+      // the user has not read. A `null` answer is therefore the user's, and only theirs.
       const wants =
         read.ok && !read.manifest.permissions.legacy ? read.manifest.permissions.requested : [];
       let allow: readonly string[] = [];

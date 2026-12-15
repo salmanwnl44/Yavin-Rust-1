@@ -32,6 +32,7 @@ import {
 } from "./registryTrust.ts";
 import { createMarketplaceService } from "./service.ts";
 import { MARKETPLACE_AUTO_CHECK, MARKETPLACE_REGISTRY, MARKETPLACE_SOURCE } from "./setup.ts";
+import { MarketplaceError } from "./types.ts";
 import type { ExtensionMarketplaceProvider, ExtensionUpdate, MarketplaceVersion } from "./types.ts";
 import { compareVersions, latestCompatible } from "./versions.ts";
 
@@ -427,6 +428,12 @@ function dialogSlot() {
         open = resolve;
       });
     },
+    /** The user dismisses the dialog that is open: Escape, Cancel, or the backdrop. */
+    dismiss() {
+      const resolve = open;
+      open = null;
+      resolve?.(null);
+    },
     /** The user picks "Install without allowing" on the dialog that is open. */
     answer() {
       const resolve = open;
@@ -504,4 +511,19 @@ test("two installs that each need a permission review are reviewed in turn, and 
   assert.ok(registry.get("acme.python-tools"), "the first install completed");
   assert.ok(registry.get("acme.docker-tools"), "the second install completed");
   assert.deepEqual(installer.getSnapshot().failures, {});
+});
+
+test("FEXT-6.3 a review the user dismisses still refuses the install, and says nothing about it", async () => {
+  const { installer, registry, slot } = installerSetup();
+  const install = installer.install("acme.python-tools");
+  await until(() => slot.shown.length === 1, "the review");
+
+  // Escape, Cancel or the backdrop: the user's answer, now that nothing else can arrive and
+  // dismiss the review for them (FEXT-6.3, `dialogQueue.ts`).
+  slot.dismiss();
+  await assert.rejects(install, (e: MarketplaceError) => e.code === "Cancelled");
+  assert.equal(registry.get("acme.python-tools"), undefined, "nothing was installed");
+  // A cancelled install is the user's doing, so it is not reported back to them as a failure.
+  assert.deepEqual(installer.getSnapshot().failures, {});
+  assert.deepEqual(installer.getSnapshot().operations, {}, "and it is no longer in progress");
 });

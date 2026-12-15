@@ -205,6 +205,7 @@ import { fileUri, formatUri, resourceId } from "./services/resource";
 import { createBackupKeeper } from "./services/backups";
 import type { BackupIO, BackupKeeper } from "./services/backups";
 import { createAutoSaver } from "./services/autosave";
+import { createDialogQueue } from "./services/dialogQueue";
 import type { AutoSaver } from "./services/autosave";
 import { loadMinimapPreferences, saveMinimapPreferences } from "./services/minimapPreferences";
 import type { MinimapPreferences } from "./services/minimapPreferences";
@@ -352,7 +353,17 @@ export default function App() {
     canRedo: false,
     selected: false,
   });
-  const [dialog, setDialog] = useState<DialogRequest | null>(null);
+  /**
+   * The window's one dialog slot, as a queue (FEXT-6.3): a request made while one is showing
+   * waits its turn rather than replacing it. `setDialog` keeps its shape for its many callers --
+   * asking for a dialog -- but a second ask no longer dismisses the first.
+   */
+  const dialogs = useRef(createDialogQueue<DialogRequest>()).current;
+  const dialog = useSyncExternalStore(dialogs.subscribe, dialogs.showing);
+  const setDialog = useCallback(
+    (request: DialogRequest) => void dialogs.request(request),
+    [dialogs],
+  );
   /**
    * One dialog element per request. A dialog's `submit` may open the next one (pick a remote,
    * then name the branch): that one must not be closed, or cleared, by the first as it closes
@@ -5082,7 +5093,7 @@ export default function App() {
           <AppDialog
             key={dialogKey(dialog)}
             request={dialog}
-            onClose={() => setDialog((current) => (current === dialog ? null : current))}
+            onClose={() => dialogs.close(dialog)}
           />
         )}
         {/* Command Palette */}

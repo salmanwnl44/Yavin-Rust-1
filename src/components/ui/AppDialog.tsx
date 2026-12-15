@@ -39,7 +39,13 @@ export interface DialogRequest {
    */
   danger?: boolean;
   afterClose?: () => void;
-  /** It closed without a choice: Escape, Cancel, the backdrop, or another dialog replaced it. */
+  /**
+   * It closed without a choice: Escape, Cancel, or the backdrop.
+   *
+   * No longer "another dialog replaced it" (FEXT-6.3): the window's slot is a queue, so a
+   * request made while this one is showing waits behind it. Whoever reads a dismissal as an
+   * answer is therefore reading the user's answer, not an unrelated prompt's arrival.
+   */
   onCancel?: () => void;
 }
 
