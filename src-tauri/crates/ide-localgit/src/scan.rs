@@ -891,11 +891,6 @@ impl<'r> Walk<'_, 'r> {
                     }
                 }
             };
-            // What the cache records is what the handle says, so that confirming a later hit
-            // compares like with like (LH-6.1). Taken from the handle already open for the
-            // read, not from a second open: on Windows the two differ exactly when it matters,
-            // because while a writer holds a file open its directory entry is stale.
-            let live = file.metadata();
             drop(file);
             self.counters.bytes_hashed.fetch_add(len, Ordering::Relaxed);
             self.counters.files_hashed.fetch_add(1, Ordering::Relaxed);
@@ -905,13 +900,12 @@ impl<'r> Walk<'_, 'r> {
                 Err(error) if error.kind() == ErrorKind::NotFound => return Ok(ReadOutcome::Gone),
                 Err(error) => return Ok(ReadOutcome::Unreadable(error.to_string())),
             };
-            let identity_before = match live {
-                Ok(meta) if meta.is_file() => identity(&meta),
-                Ok(_) => continue,
-                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(ReadOutcome::Gone),
-                Err(error) => return Ok(ReadOutcome::Unreadable(error.to_string())),
-            };
-            if !after.is_file() || identity(&before) != identity(&after) {
+            // What the cache records is still what the directory entry said, and that is
+            // deliberate: `confirmed` compares the handle against the listing, which is the
+            // pair that can disagree, and the cached value never enters that comparison. A
+            // handle-sourced identity here would be more coherent and change no outcome.
+            let identity_before = identity(&before);
+            if !after.is_file() || identity(&after) != identity_before {
                 continue;
             }
             if let (Some(bytes), Some(sink)) = (bytes, self.sink) {
