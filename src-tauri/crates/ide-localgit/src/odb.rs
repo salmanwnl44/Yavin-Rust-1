@@ -329,7 +329,10 @@ impl ObjectDb {
     }
 }
 
-#[cfg(test)]
+// Windows-only: the one test here needs an exclusive open, which is the only way to make a
+// read fail without damaging the file. Gated on the module so the imports are not unused
+// elsewhere.
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 
@@ -340,7 +343,6 @@ mod tests {
     /// there are two more attempts after that, so the margin is wide. On Windows only, because
     /// an exclusive open is the only way to make a read fail without damaging the file.
     #[test]
-    #[cfg(windows)]
     fn a_segment_held_open_for_a_moment_is_read_on_a_later_attempt() {
         use std::os::windows::fs::OpenOptionsExt;
 
