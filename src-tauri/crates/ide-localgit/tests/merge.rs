@@ -1232,3 +1232,190 @@ fn a_read_only_store_cannot_merge() {
     );
     assert_eq!(listing(&f.project), disk);
 }
+
+// LH-5.4: what a three-way merge may spend, and what it says when it cannot.
+
+/// Two 8 MiB diverged files do not exhaust memory: the size gate refuses them before `similar`
+/// is handed three files to hold at once, and the result says so rather than conflicting.
+#[test]
+fn two_very_large_diverged_files_are_refused_rather_than_merged() {
+    let base: Vec<u8> = (0..200_000u32)
+        .map(|i| format!("line {i}\n"))
+        .collect::<String>()
+        .into_bytes();
+    let ours: Vec<u8> = (0..200_000u32)
+        .map(|i| format!("ours {i}\n"))
+        .collect::<String>()
+        .into_bytes();
+    let theirs: Vec<u8> = (0..200_000u32)
+        .map(|i| format!("theirs {i}\n"))
+        .collect::<String>()
+        .into_bytes();
+    assert!(
+        base.len() as u64 > merge3::MergeLimits::default().max_side_bytes,
+        "the fixture has to be over the limit to exercise it ({} bytes)",
+        base.len()
+    );
+
+    let before = ide_localgit::diff::searches();
+    let started = std::time::Instant::now();
+    let merged = merge3::merge(&base, &ours, &theirs, ("ours", "theirs"));
+    let elapsed = started.elapsed();
+
+    assert_eq!(merged.outcome, merge3::Outcome::TooLarge);
+    assert_eq!(
+        merged.bytes, ours,
+        "ours is left untouched, so there is something to work from"
+    );
+    assert_eq!(merged.conflicts, 1, "it is one conflict, not a clean merge");
+    // The whole point: no search was run at all, so nothing was allocated to hold one.
+    assert_eq!(
+        ide_localgit::diff::searches(),
+        before,
+        "a refused merge costs no search"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "refusing took {elapsed:?}"
+    );
+}
+
+/// The gate is on the *largest* side, not the smallest: a merge where only one of the three files
+/// is huge costs just as much, because `similar` still has to hold that one.
+///
+/// This exists because a mutation changing `max` to `min` survived the first version of these
+/// tests -- every fixture there was large on all three sides, so the two spellings agreed.
+#[test]
+fn one_large_side_is_enough_to_refuse_the_merge() {
+    let limit = merge3::MergeLimits::default().max_side_bytes;
+    let small = b"one\ntwo\nthree\n".to_vec();
+    let huge: Vec<u8> = (0..200_000u32)
+        .map(|i| format!("line {i}\n"))
+        .collect::<String>()
+        .into_bytes();
+    assert!(huge.len() as u64 > limit && (small.len() as u64) < limit);
+
+    for (which, base, ours, theirs) in [
+        ("ours", small.clone(), huge.clone(), small.clone()),
+        ("theirs", small.clone(), small.clone(), huge.clone()),
+        ("base", huge.clone(), small.clone(), small.clone()),
+    ] {
+        let before = ide_localgit::diff::searches();
+        let merged = merge3::merge(&base, &ours, &theirs, ("ours", "theirs"));
+        assert_eq!(
+            merged.outcome,
+            merge3::Outcome::TooLarge,
+            "a huge {which} side has to be refused"
+        );
+        assert_eq!(
+            ide_localgit::diff::searches(),
+            before,
+            "and refused before any search is run"
+        );
+    }
+}
+
+/// Within the size limit but over the clock, the answer is "too divergent", not a conflict set
+/// that came from the deadline.
+#[test]
+fn a_merge_that_runs_out_of_clock_says_so_instead_of_conflicting() {
+    // Two sides with nothing in common, large enough that Myers cannot finish instantly.
+    let base: Vec<u8> = (0..20_000u32)
+        .map(|i| format!("base {i}\n"))
+        .collect::<String>()
+        .into_bytes();
+    let ours: Vec<u8> = (0..20_000u32)
+        .map(|i| format!("ours {i}\n"))
+        .collect::<String>()
+        .into_bytes();
+    let theirs: Vec<u8> = (0..20_000u32)
+        .map(|i| format!("theirs {i}\n"))
+        .collect::<String>()
+        .into_bytes();
+
+    // A deadline of nothing: the clock has run out before the search begins, which is the same
+    // condition an 8 MiB pair reaches the slow way and needs no 8 MiB fixture to reproduce.
+    let rushed = merge3::merge_within(
+        &base,
+        &ours,
+        &theirs,
+        ("ours", "theirs"),
+        merge3::MergeLimits {
+            deadline: std::time::Duration::ZERO,
+            ..merge3::MergeLimits::default()
+        },
+    );
+    assert_eq!(rushed.outcome, merge3::Outcome::TooDivergent);
+    assert_eq!(rushed.bytes, ours, "ours is left untouched");
+    assert_eq!(rushed.conflicts, 1);
+    // What this does *not* pin: that *either* side running out of clock is enough. A budget of
+    // zero rushes both, so a check on only one of them would pass here too. Pinning that needs a
+    // budget small enough for one side to miss and large enough for the other to meet, which is a
+    // wall-clock race the parallel test harness loses -- measured at 1 ms, the control side (10 us
+    // of work) was rushed by scheduling noise about one run in three. A bigger margin is not
+    // available cheaply either: `similar` costs about 0.9 us per line here, linearly, so a side
+    // slow enough to need a 200 ms budget would be a 14 MB fixture. It is left as a stated gap.
+
+    // And with a budget it can meet, the same three files merge for real -- so the refusal above
+    // is the clock and not the content.
+    let proper = merge3::merge_within(
+        &base,
+        &ours,
+        &theirs,
+        ("ours", "theirs"),
+        merge3::MergeLimits {
+            deadline: std::time::Duration::from_secs(30),
+            ..merge3::MergeLimits::default()
+        },
+    );
+    assert_eq!(proper.outcome, merge3::Outcome::Merged);
+    assert!(
+        proper.conflicts > 0,
+        "two sides that rewrote every line do conflict"
+    );
+    assert!(
+        ide_localgit::merge3::has_markers(&proper.bytes),
+        "a real conflict is written with markers"
+    );
+}
+
+/// A merge of ordinary files costs exactly two searches: base against ours, base against theirs.
+/// Not three, and not one per region.
+#[test]
+fn an_ordinary_merge_costs_two_searches() {
+    let base = b"one\ntwo\nthree\nfour\nfive\n";
+    let ours = b"ONE\ntwo\nthree\nfour\nfive\n";
+    let theirs = b"one\ntwo\nthree\nfour\nFIVE\n";
+
+    let before = ide_localgit::diff::searches();
+    let merged = merge3::merge(base, ours, theirs, ("ours", "theirs"));
+    let spent = ide_localgit::diff::searches() - before;
+
+    assert_eq!(merged.outcome, merge3::Outcome::Merged);
+    assert_eq!(merged.conflicts, 0, "the two changes do not overlap");
+    assert_eq!(merged.bytes, b"ONE\ntwo\nthree\nfour\nFIVE\n");
+    assert_eq!(spent, 2, "one search per side, and no more");
+}
+
+/// A merge whose files are within every limit is unaffected: the limits are a ceiling, not a
+/// change of behaviour.
+#[test]
+fn the_limits_do_not_change_an_ordinary_merge() {
+    let base = b"a\nb\nc\n";
+    let ours = b"a\nB\nc\n";
+    let theirs = b"a\nb\nC\n";
+    let plain = merge3::merge(base, ours, theirs, ("ours", "theirs"));
+    let generous = merge3::merge_within(
+        base,
+        ours,
+        theirs,
+        ("ours", "theirs"),
+        merge3::MergeLimits {
+            deadline: std::time::Duration::from_secs(60),
+            max_side_bytes: u64::MAX,
+        },
+    );
+    assert_eq!(plain.bytes, generous.bytes);
+    assert_eq!(plain.conflicts, generous.conflicts);
+    assert_eq!(plain.outcome, generous.outcome);
+}

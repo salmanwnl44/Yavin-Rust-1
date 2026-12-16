@@ -518,8 +518,19 @@ pub fn stage_hunks(
     if crate::diff::is_binary(&old_bytes) || crate::diff::is_binary(&new_bytes) {
         return Err(LgError::PartialStagingUnsupported(path));
     }
-    let merged = crate::diff::apply_hunks(&old_bytes, &new_bytes, hunks, 3)
-        .map_err(|why| LgError::StaleSelection(format!("{path}: {why}")))?;
+    // LH-5.4: the same deadline the shown diff was given, so this second search finds the same
+    // script and "hunk 1" means the same lines here as it did there. The context matches
+    // `DiffOptions::default().context` for the same reason -- both numbers have to agree with the
+    // diff the user clicked on, not merely be reasonable.
+    let shown = crate::diff::DiffOptions::default();
+    let merged = crate::diff::apply_hunks_within(
+        &old_bytes,
+        &new_bytes,
+        hunks,
+        shown.context,
+        shown.deadline(),
+    )
+    .map_err(|why| LgError::StaleSelection(format!("{path}: {why}")))?;
     let mut txn = repo.begin_write()?;
     let blob = txn.put_blob(&merged)?;
     txn.commit()?;

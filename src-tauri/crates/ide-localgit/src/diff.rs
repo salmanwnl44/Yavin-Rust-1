@@ -30,6 +30,7 @@ use crate::snapshot::ObjectIdText;
 use crate::status::{changes, side, ChangeKind, Counts, Side};
 use serde::Serialize;
 use similar::{capture_diff_slices_deadline, Algorithm, DiffOp};
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -56,7 +57,7 @@ pub struct DiffOptions {
 }
 
 impl DiffOptions {
-    fn deadline(&self) -> Duration {
+    pub fn deadline(&self) -> Duration {
         Duration::from_millis(self.deadline_ms)
     }
 }
@@ -65,7 +66,7 @@ impl Default for DiffOptions {
     fn default() -> Self {
         DiffOptions {
             line_diffs: true,
-            max_file_bytes: 2 * 1024 * 1024,
+            max_file_bytes: DEFAULT_MAX_FILE_BYTES,
             budget_bytes: 32 * 1024 * 1024,
             context: 3,
             deadline_ms: DEFAULT_DIFF_DEADLINE_MS,
@@ -375,11 +376,34 @@ pub(crate) enum Edit {
 /// care more about the shape than the wait (a merge, a test) can raise it.
 pub const DEFAULT_DIFF_DEADLINE_MS: u64 = 250;
 
-/// The shortest edit script between `a` and `b`, within the default deadline.
-pub(crate) fn edit_script(a: &[&[u8]], b: &[&[u8]]) -> Vec<Edit> {
-    edit_script_within(a, b, Duration::from_millis(DEFAULT_DIFF_DEADLINE_MS))
+/// The most one side of a file may be before it gets no line diff at all. Named rather than
+/// written twice, because `merge3`'s limits are deliberately the same ceiling (LH-5.4).
+pub const DEFAULT_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+thread_local! {
+    /// How many edit-script searches this thread has run (LH-5.4).
+    ///
+    /// Every search goes through `edit_script_timed`, so this counts all of them. It exists so a
+    /// test can assert *how many* searches an operation costs rather than only how long it took:
+    /// "this diff is fast" is a claim about the machine, "this diff searched once" is a claim
+    /// about the code.
+    ///
+    /// Per thread, not per process, and that is the whole reason it is a `Cell` in a
+    /// `thread_local!` rather than an `AtomicU64`. The test harness runs tests in parallel, so a
+    /// process-wide counter would be incremented by whatever else happened to be diffing and an
+    /// exact assertion on it would fail at random -- which is exactly how the allocation counter
+    /// in LH-5.1's tests had to be weakened. Nothing in this crate's diff or merge paths moves a
+    /// search to another thread, so per-thread is also simply the right count.
+    static SEARCHES: Cell<u64> = const { Cell::new(0) };
 }
 
+/// How many searches this thread has run. Take it before an operation and after, and the
+/// difference is what the operation cost.
+pub fn searches() -> u64 {
+    SEARCHES.with(Cell::get)
+}
+
+/// The shortest edit script between `a` and `b`, within the default deadline.
 /// [`edit_script`] with the deadline given, for a caller that can afford more or less.
 ///
 /// Past the deadline the rest is reported as deleted and then inserted -- a correct diff, and
@@ -392,13 +416,48 @@ pub(crate) fn edit_script(a: &[&[u8]], b: &[&[u8]]) -> Vec<Edit> {
 /// (measured: a one-line change in a 50,000-line file takes the same 16 ms either way), and the
 /// deadline is a real limit where a line cap is only a guess at one.
 pub(crate) fn edit_script_within(a: &[&[u8]], b: &[&[u8]], budget: Duration) -> Vec<Edit> {
+    edit_script_timed(a, b, budget).script
+}
+
+/// An edit script and whether the clock ran out while it was being found (LH-5.4).
+pub(crate) struct Timed {
+    pub script: Vec<Edit>,
+    /// The deadline had passed by the time the search returned, so the script is the rushed one:
+    /// correct, but not minimal, and past some point just "all of this was replaced".
+    ///
+    /// A caller that only shows a diff can ignore this -- a rushed diff is still a diff. A caller
+    /// that *acts* on one cannot: a merge built from a rushed script produces a conflict set that
+    /// looks like a real disagreement between two branches and is actually an artefact of the
+    /// clock, and telling the user "too divergent to merge automatically" is both truer and more
+    /// useful than handing them that.
+    pub rushed: bool,
+}
+
+/// [`edit_script_within`], and whether the deadline fired.
+///
+/// The elapsed time is the signal, because `similar` does not report one: `capture_diff_slices_
+/// deadline` takes an instant and silently emits a coarser script once it passes. So the question
+/// asked here is "had the deadline passed when this returned?", which is true exactly when the
+/// search was still going at the deadline -- a search that finishes early finishes well before it,
+/// and one that does not has by definition been cut short.
+pub(crate) fn edit_script_timed(a: &[&[u8]], b: &[&[u8]], budget: Duration) -> Timed {
+    SEARCHES.with(|n| n.set(n.get().saturating_add(1)));
+    let deadline = Instant::now() + budget;
+    let script = edit_script_raw(a, b, deadline);
+    Timed {
+        rushed: Instant::now() >= deadline,
+        script,
+    }
+}
+
+fn edit_script_raw(a: &[&[u8]], b: &[&[u8]], deadline: Instant) -> Vec<Edit> {
     // No short-circuit for an empty side: `similar` answers one `Delete` or one `Insert` for
     // that, which is the same script this would have written by hand.
     //
     // Myers rather than Patience: this replaces a hand-written Myers, and the hunk shapes every
     // consumer and test depends on are its. Patience is available here and could be offered as
     // an option later, but not as a silent change of output.
-    let ops = capture_diff_slices_deadline(Algorithm::Myers, a, b, Some(Instant::now() + budget));
+    let ops = capture_diff_slices_deadline(Algorithm::Myers, a, b, Some(deadline));
     let mut out = Vec::with_capacity(a.len() + b.len());
     for op in ops {
         match op {
@@ -470,8 +529,38 @@ pub fn apply_hunks(
     selected: &[usize],
     context: usize,
 ) -> std::result::Result<Vec<u8>, String> {
+    apply_hunks_within(
+        old,
+        new,
+        selected,
+        context,
+        Duration::from_millis(DEFAULT_DIFF_DEADLINE_MS),
+    )
+}
+
+/// [`apply_hunks`] with the deadline the diff that produced these hunk numbers was given (LH-5.4).
+///
+/// The deadline is a parameter and not a constant because this function does the search *again*:
+/// the hunks it is handed came from a `line_diff` elsewhere, and only the numbers crossed. Run at
+/// a different budget it can find a different script, and therefore a different number of hunks --
+/// so "hunk 1" would mean one thing to the diff the user clicked on and another thing here, and
+/// the bytes staged would not be the bytes shown. Passing the same budget is what makes the two
+/// searches agree.
+///
+/// Two searches rather than one is deliberate and not an oversight. The diff and the staging are
+/// two separate commands with the user in between, so there is no request for a cache to live in;
+/// keeping the script between them would mean a session-lifetime cache of large edit scripts keyed
+/// by blob pair, and the measurement in the pull request for this change shows no *single* request
+/// searching one pair twice. `searches()` is what would notice if one ever did.
+pub fn apply_hunks_within(
+    old: &[u8],
+    new: &[u8],
+    selected: &[usize],
+    context: usize,
+    budget: Duration,
+) -> std::result::Result<Vec<u8>, String> {
     let (a, b) = (lines(old), lines(new));
-    let script = edit_script(&a, &b);
+    let script = edit_script_within(&a, &b, budget);
     let changed: Vec<bool> = script.iter().map(|e| *e != Edit::Equal).collect();
     let ranges = hunk_ranges(&changed, context);
     if let Some(bad) = selected.iter().find(|h| **h >= ranges.len()) {

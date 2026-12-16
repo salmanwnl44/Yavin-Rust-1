@@ -875,3 +875,85 @@ fn an_unstored_file_over_the_limit_still_says_not_stored() {
         huge.unavailable
     );
 }
+
+/// LH-5.4: the search `apply_hunks` runs is given the same budget as the one that produced the
+/// hunk numbers, so "hunk 1" means the same lines in both.
+///
+/// Measured, not assumed. For a file whose ends differ and whose 4,000-line middle is shared:
+///
+/// | budget | hunks | additions | deletions |
+/// |---|---|---|---|
+/// | 30 s | 2 | 2 | 2 |
+/// | none | 1 | 4,002 | 4,002 |
+///
+/// So staging "hunk 0" against a rushed script would replace four thousand lines where the diff
+/// the user clicked on offered to replace one. That is the bug, and it is not hypothetical: a
+/// 20,000-line file with scattered changes gives 40 hunks thoroughly and 1 rushed, so most hunk
+/// numbers would not even be in range.
+#[test]
+fn the_second_search_is_given_the_same_budget_as_the_first() {
+    let middle: String = (0..4_000u32).map(|i| format!("mid {i}\n")).collect();
+    let old = format!("head-old\n{middle}tail-old\n").into_bytes();
+    let new = format!("head-new\n{middle}tail-new\n").into_bytes();
+
+    let generous = std::time::Duration::from_secs(30);
+    let thorough = line_diff_within(&old, &new, 3, generous);
+    assert_eq!(thorough.hunks.len(), 2, "one change at each end");
+    assert_eq!((thorough.additions, thorough.deletions), (2, 2));
+
+    // The property staging depends on: every hunk of a diff, applied at that diff's budget,
+    // reproduces the new side exactly, and none of them leaves the old side.
+    let all: Vec<usize> = (0..thorough.hunks.len()).collect();
+    assert_eq!(
+        apply_hunks_within(&old, &new, &all, 3, generous).unwrap(),
+        new
+    );
+    assert_eq!(
+        apply_hunks_within(&old, &new, &[], 3, generous).unwrap(),
+        old
+    );
+
+    // One hunk at a time, which is what partial staging actually does: hunk 0 changes the head
+    // and leaves the tail, hunk 1 the reverse. Both are one line, because the budget agrees.
+    let head_only = apply_hunks_within(&old, &new, &[0], 3, generous).unwrap();
+    assert!(head_only.starts_with(b"head-new\n") && head_only.ends_with(b"tail-old\n"));
+    let tail_only = apply_hunks_within(&old, &new, &[1], 3, generous).unwrap();
+    assert!(tail_only.starts_with(b"head-old\n") && tail_only.ends_with(b"tail-new\n"));
+
+    // And the disagreement the budget prevents, stated outright: at no budget at all the same two
+    // sides give one hunk of four thousand lines.
+    let rushed = line_diff_within(&old, &new, 3, std::time::Duration::ZERO);
+    assert_eq!(rushed.hunks.len(), 1, "rushed: one hunk, not two");
+    assert!(
+        rushed.additions > 4_000,
+        "rushed: the whole middle is reported as replaced, not one line each end (+{})",
+        rushed.additions
+    );
+    // So hunk 1 does not exist against the rushed script -- the error a mismatched budget turns
+    // into, when it is lucky enough to error rather than stage the wrong bytes.
+    assert!(
+        apply_hunks_within(&old, &new, &[1], 3, std::time::Duration::ZERO).is_err(),
+        "a hunk number from the thorough diff is out of range against the rushed one"
+    );
+}
+
+/// And the count: one line diff is one search, and applying its hunks is one more. Not more.
+#[test]
+fn a_line_diff_costs_one_search_and_applying_its_hunks_costs_one() {
+    let old = b"one\ntwo\nthree\n";
+    let new = b"one\nTWO\nthree\n";
+
+    let before = searches();
+    let diff = line_diff(old, new, 3);
+    assert_eq!(searches() - before, 1, "a line diff is one search");
+    assert_eq!(diff.hunks.len(), 1);
+
+    let before = searches();
+    apply_hunks(old, new, &[0], 3).unwrap();
+    assert_eq!(
+        searches() - before,
+        1,
+        "applying hunks searches once -- the diff and the staging are separate commands with the \
+         user in between, so there is no request for a shared script to live in"
+    );
+}
