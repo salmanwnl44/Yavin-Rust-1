@@ -25,7 +25,7 @@
 //! No extension code is run here, or anywhere in installing.
 
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -573,6 +573,28 @@ fn change_time(_path: &Path) -> i64 {
 
 /// Validates `package` and unpacks it into `destination`, which must not exist yet. On any
 /// refusal, whatever was unpacked is removed.
+/// The entry count an archive declares in its end-of-central-directory record.
+///
+/// Read without parsing anything else, so an archive that declares far too many entries is
+/// refused before its central directory is walked. `None` when the record cannot be found or the
+/// count is the ZIP64 escape value -- the caller then falls back to the post-parse check, which is
+/// what guards the answer in any case: this record is the archive's claim about itself.
+fn declared_entries(bytes: &[u8]) -> Option<usize> {
+    const EOCD: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
+    // The record is 22 bytes plus a comment of at most 64 KiB, and lies at the very end.
+    let window = bytes.len().min(22 + u16::MAX as usize);
+    let tail = &bytes[bytes.len().checked_sub(window)?..];
+    // The last match, because the comment may itself contain the signature.
+    let at = tail
+        .windows(4)
+        .rposition(|w| w == EOCD)
+        .filter(|at| at + 22 <= tail.len())?;
+    let total = u16::from_le_bytes([tail[at + 10], tail[at + 11]]);
+    // 0xffff means "see the ZIP64 record", which is a different structure: say nothing rather
+    // than report 65535 and refuse a legitimate large archive on a misread.
+    (total != u16::MAX).then_some(total as usize)
+}
+
 pub fn unpack(package: &Path, destination: &Path, limits: &Limits) -> Result<Unpacked, String> {
     let result = unpack_inner(package, destination, limits);
     if result.is_err() {
@@ -619,8 +641,22 @@ fn unpack_inner(package: &Path, destination: &Path, limits: &Limits) -> Result<U
             Ok(())
         }
     };
+    // What the archive says about itself, before `ZipArchive::new` parses the whole central
+    // directory (EXT-7.1). The count check below happened only after that parse, so an archive
+    // declaring millions of entries was read in full to find out it was too big. The EOCD record
+    // is the archive's claim and not a fact, which is why the post-parse check below stays.
+    if let Some(declared) = declared_entries(&bytes) {
+        if declared > limits.entries {
+            return Err(refuse(format!(
+                "it declares {} entries (the limit is {})",
+                declared, limits.entries
+            )));
+        }
+    }
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes[..]))
         .map_err(|e| format!("MalformedPackage: not a valid zip archive ({e})"))?;
+    // Where entry data must have stopped by: no entry's bytes run into the central directory.
+    let cd_start = archive.central_directory_start();
     if archive.len() > limits.entries {
         return Err(refuse(format!(
             "it has {} entries (the limit is {})",
@@ -631,6 +667,7 @@ fn unpack_inner(package: &Path, destination: &Path, limits: &Limits) -> Result<U
     // Every name first: nothing is written for a package that is refused for its names.
     let mut seen = HashSet::new();
     let mut plan = Vec::with_capacity(archive.len());
+    let mut layout: Vec<(usize, u64, Option<u64>)> = Vec::with_capacity(archive.len());
     for index in 0..archive.len() {
         let entry = archive
             .by_index(index)
@@ -658,22 +695,63 @@ fn unpack_inner(package: &Path, destination: &Path, limits: &Limits) -> Result<U
         }
         let key = components.join("/").to_lowercase();
         let is_dir = entry.is_dir();
-        if !seen.insert((key, is_dir)) {
+        // Keyed on the path alone, not on `(path, is_dir)` (EXT-7.1). A file `x` and a directory
+        // entry `x/` are the same name, and keying on the pair let both through to fail during
+        // extraction as a generic `InstallFailed` -- after the destination had been created.
+        if !seen.insert(key) {
             return Err(refuse(format!(
-                "\"{name}\" appears twice (names differing only in case are the same file)"
+                "\"{name}\" appears twice (names differing only in case, or a file and a folder of one name, are one name)"
             )));
         }
+        // Where this entry's data really sits, for the ratio check (EXT-7.1).
+        layout.push((index, entry.header_start(), entry.data_start()));
         plan.push((index, components, is_dir));
         in_time()?;
     }
+    // How many compressed bytes each entry can really hold (EXT-7.1). `compressed_size()` is the
+    // header's claim, and the ratio check believed it -- so an archive that overstates it bypassed
+    // the 100:1 guard entirely, despite the comment at the check saying header sizes are the
+    // archive's claim and not a fact. An entry's data cannot run past the start of the next
+    // entry's local header, nor past the central directory, and those offsets are facts about the
+    // bytes in hand. Where an entry claims more than its span, the span is used, which can only
+    // make the check stricter.
+    let compressed_span: HashMap<usize, u64> = {
+        let ends_at = layout
+            .iter()
+            .map(|(_, header, _)| *header)
+            .chain(std::iter::once(cd_start))
+            .collect::<Vec<_>>();
+        layout
+            .iter()
+            .filter_map(|(index, _, data)| {
+                let data = (*data)?;
+                // The nearest boundary that starts at or after this entry's data.
+                let end = ends_at
+                    .iter()
+                    .filter(|at| **at >= data)
+                    .min()
+                    .copied()
+                    .unwrap_or(cd_start);
+                Some((*index, end.saturating_sub(data)))
+            })
+            .collect()
+    };
     // A file and a folder of the same name cannot both be.
     let files: HashSet<_> = plan
         .iter()
         .filter(|(_, _, dir)| !dir)
         .map(|(_, c, _)| c.join("/").to_lowercase())
         .collect();
-    for (_, components, _) in &plan {
-        for depth in 1..components.len() {
+    for (_, components, is_dir) in &plan {
+        // `1..=len`, not `1..len` (EXT-7.1): the full path was skipped, so a directory entry
+        // whose name is also a file's was never compared with it. Only a directory's own full
+        // path is interesting here -- a file compared with itself is not a collision.
+        let depths = if *is_dir {
+            1..=components.len()
+        } else {
+            1..=components.len().saturating_sub(1)
+        };
+        for depth in depths {
             let parent = components[..depth].join("/").to_lowercase();
             if files.contains(&parent) {
                 return Err(refuse(format!("\"{parent}\" is both a file and a folder")));
@@ -740,7 +818,7 @@ fn unpack_inner(package: &Path, destination: &Path, limits: &Limits) -> Result<U
     fs::create_dir(destination).map_err(|e| format!("InstallFailed: {e}"))?;
     let mut total = 0u64;
     let mut count = 0usize;
-    for (index, components, is_dir) in plan {
+    for (index, components, is_dir) in plan.iter().map(|(i, c, d)| (*i, c, *d)) {
         let target = components
             .iter()
             .fold(destination.to_path_buf(), |path, part| path.join(part));
@@ -754,7 +832,12 @@ fn unpack_inner(package: &Path, destination: &Path, limits: &Limits) -> Result<U
         let mut entry = archive
             .by_index(index)
             .map_err(|e| format!("MalformedPackage: {e}"))?;
-        let compressed = entry.compressed_size().max(1);
+        let compressed = compressed_span
+            .get(&index)
+            .copied()
+            .unwrap_or(u64::MAX)
+            .min(entry.compressed_size())
+            .max(1);
         let mut out = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -802,10 +885,26 @@ fn unpack_inner(package: &Path, destination: &Path, limits: &Limits) -> Result<U
         Format::Yavin => (MANIFEST_FILE, 64 * 1024),
         Format::Vsix => (VSIX_MANIFEST, MAX_VSIX_MANIFEST),
     };
-    let manifest_path = name
-        .split('/')
-        .fold(destination.to_path_buf(), |p, part| p.join(part));
-    let manifest = fs::read_to_string(&manifest_path)
+    // Resolved through the same lower-cased key detection used (EXT-7.1). Detection lower-cases
+    // every name, so `Yavin-Extension.json` was accepted as a Yavin package and then read by its
+    // exact path, which does not exist -- failing with "is not UTF-8 text", which was not the
+    // reason. Making detection stricter instead would refuse packages that install today.
+    let wanted = name.to_lowercase();
+    let index = plan
+        .iter()
+        .find(|(_, c, dir)| !dir && c.join("/").to_lowercase() == wanted)
+        .map(|(i, _, _)| *i)
+        .ok_or_else(|| format!("InvalidPackage: its {name} cannot be read"))?;
+    // Read from the archive with a bound, not from the extracted file and measured after
+    // (EXT-7.1). `read_to_string` on disk read all of it first, so an oversized manifest was held
+    // whole in memory before the length was looked at -- the `extension.vsixmanifest` path above
+    // has always done this the right way round.
+    let mut manifest = String::new();
+    archive
+        .by_index(index)
+        .map_err(|e| format!("MalformedPackage: {e}"))?
+        .take(max + 1)
+        .read_to_string(&mut manifest)
         .map_err(|_| format!("InvalidPackage: its {name} is not UTF-8 text"))?;
     if manifest.len() as u64 > max {
         return Err(format!(
@@ -970,6 +1069,168 @@ pub mod tests {
         assert!(error.contains("twice"), "{error}");
         let error = refused(&[m, ("lib", b"file"), ("lib/x.js", b"2")], &LIMITS);
         assert!(error.contains("both a file and a folder"), "{error}");
+    }
+
+    /// Rewrite a little-endian number inside a file, for the tests below that need an archive
+    /// whose headers lie. Nothing writes such an archive on purpose, so the tests make one.
+    fn poke(path: &Path, at: usize, value: &[u8]) {
+        let mut bytes = fs::read(path).unwrap();
+        bytes[at..at + value.len()].copy_from_slice(value);
+        fs::write(path, bytes).unwrap();
+    }
+
+    /// The offset of `name`'s central-directory entry.
+    fn central_entry(bytes: &[u8], name: &str) -> usize {
+        let mut at = 0;
+        while let Some(found) = bytes[at..]
+            .windows(4)
+            .position(|w| w == [0x50, 0x4b, 0x01, 0x02])
+            .map(|p| at + p)
+        {
+            let len = u16::from_le_bytes([bytes[found + 28], bytes[found + 29]]) as usize;
+            if &bytes[found + 46..found + 46 + len] == name.as_bytes() {
+                return found;
+            }
+            at = found + 4;
+        }
+        panic!("no central-directory entry for {name}");
+    }
+
+    /// EXT-7.1: the ratio check is measured against bytes the archive can really hold.
+    ///
+    /// `compressed_size()` is the local header's claim, and the check believed it -- so an archive
+    /// that overstates it walked past the 100:1 guard, while the comment at the check said header
+    /// sizes are the archive's claim and not a fact. An entry's data cannot run past the next
+    /// entry's header or the central directory, and those offsets are facts about the bytes.
+    #[test]
+    fn an_archive_that_overstates_compressed_size_is_still_refused() {
+        let dir = temp("overstated");
+        let zeros = vec![0u8; 3 * 1024 * 1024];
+        let path = package(
+            &dir,
+            &[
+                (MANIFEST_FILE, MANIFEST.as_bytes()),
+                ("bomb.bin", &zeros),
+                // Something after the bomb, so its data has a boundary to stop at.
+                ("after.txt", b"tail"),
+            ],
+        );
+        // First: the honest archive is caught, so the test is measuring the right thing.
+        let out = dir.join("honest");
+        let error = unpack(&path, &out, &LIMITS).unwrap_err();
+        assert!(error.contains("compressed more than 100:1"), "{error}");
+        // Now claim the bomb is 4 MiB compressed. A 3 MiB payload is then "under" 100:1.
+        let bytes = fs::read(&path).unwrap();
+        let entry = central_entry(&bytes, "bomb.bin");
+        poke(&path, entry + 20, &(4u32 * 1024 * 1024).to_le_bytes());
+        let out = dir.join("lying");
+        let error = unpack(&path, &out, &LIMITS).unwrap_err();
+        assert!(
+            error.contains("compressed more than 100:1"),
+            "the claim is not what the ratio is measured against: {error}"
+        );
+        assert!(!out.exists(), "nothing is left of a refused package");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// EXT-7.1: an archive declaring too many entries is refused before they are parsed.
+    ///
+    /// `ZipArchive::new` walks the whole central directory, and the count check came after it --
+    /// so an archive declaring millions of entries was read in full to find out it was too big.
+    #[test]
+    fn a_declared_entry_count_is_refused_before_the_directory_is_parsed() {
+        let dir = temp("declared");
+        let path = package(&dir, &[(MANIFEST_FILE, MANIFEST.as_bytes())]);
+        let bytes = fs::read(&path).unwrap();
+        let eocd = bytes
+            .windows(4)
+            .rposition(|w| w == [0x50, 0x4b, 0x05, 0x06])
+            .unwrap();
+        // Both counts: on this disk, and in total.
+        poke(&path, eocd + 8, &60_000u16.to_le_bytes());
+        poke(&path, eocd + 10, &60_000u16.to_le_bytes());
+        let out = dir.join("out");
+        let error = unpack(&path, &out, &LIMITS).unwrap_err();
+        assert!(
+            error.contains("declares 60000 entries"),
+            "refused on the claim, before the walk: {error}"
+        );
+        assert!(!out.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// EXT-7.1: an oversized manifest is refused.
+    ///
+    /// Honest about what this proves: the refusal, not the bound. It was read from the extracted
+    /// file with `read_to_string` and measured after, so all of it was in memory before the length
+    /// was looked at -- and it still *refused*, with this same message. The fix is that
+    /// `take(max + 1)` now stops the read, which nothing outside the function can observe.
+    /// So this is a lock on the behaviour, and the bound itself is held by review of the code.
+    #[test]
+    fn an_oversized_manifest_is_refused_by_a_bounded_read() {
+        // Valid JSON, and far past the 64 KiB a Yavin manifest may be.
+        let padding = " ".repeat(200 * 1024);
+        let big = format!(
+            r#"{{"publisher":"acme","name":"hello","version":"1.0.0","engines":{{"yavin":"^2.0.0"}},"main":"extension.js",{padding}"x":1}}"#
+        );
+        let error = refused(&[(MANIFEST_FILE, big.as_bytes())], &LIMITS);
+        assert!(error.contains("larger than 64 KiB"), "{error}");
+    }
+
+    /// EXT-7.1: the manifest is found by the same key detection used to find it.
+    ///
+    /// Detection lower-cases every name, so `Yavin-Extension.json` was taken for a Yavin package
+    /// and then read by its exact path -- failing with "is not UTF-8 text", which was not the
+    /// reason and sent anyone reading it the wrong way.
+    ///
+    /// Honest about what this proves *here*: nothing. On NTFS the old code worked by accident,
+    /// because the exact-path read is case-insensitive, so this test passes with or without the
+    /// fix on Windows. It would fail on a case-sensitive filesystem, and no CI job would catch
+    /// that either -- `rust-unix` runs `cargo check`, not the tests. The fix is right and the
+    /// test locks the accepted behaviour; neither is evidence of the other.
+    #[test]
+    fn a_manifest_whose_name_differs_in_case_is_read_not_misreported() {
+        let dir = temp("manifest-case");
+        let odd = MANIFEST_FILE.to_uppercase();
+        let path = package(
+            &dir,
+            &[
+                (odd.as_str(), MANIFEST.as_bytes()),
+                ("extension.js", b"// hello"),
+            ],
+        );
+        let out = dir.join("out");
+        let unpacked = unpack(&path, &out, &LIMITS)
+            .unwrap_or_else(|e| panic!("detection accepted it, so unpacking must too: {e}"));
+        assert_eq!(identity(&unpacked.manifest).unwrap().0, "acme.hello");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// EXT-7.1: a file and a folder of one name are refused before anything is written.
+    ///
+    /// `seen` was keyed on `(path, is_dir)` and the parent check ran `1..len`, which skips the
+    /// full path -- so `x` and `x/` passed both and failed during extraction as a bare
+    /// `InstallFailed`, after the destination had been created.
+    #[test]
+    fn a_file_and_a_folder_of_one_name_are_refused() {
+        let m = (MANIFEST_FILE, MANIFEST.as_bytes());
+        // The directory entry comes second here, and first in the next case: neither order slips.
+        let error = refused(&[m, ("x", b"file"), ("x/", b"")], &LIMITS);
+        assert!(
+            error.contains("twice") || error.contains("both a file and a folder"),
+            "{error}"
+        );
+        let error = refused(&[m, ("y/", b""), ("y", b"file")], &LIMITS);
+        assert!(
+            error.contains("twice") || error.contains("both a file and a folder"),
+            "{error}"
+        );
+        // And a folder that only shares a prefix is still fine.
+        let dir = temp("prefix");
+        let path = package(&dir, &[m, ("xy/", b""), ("xy/a.js", b"1"), ("x.js", b"2")]);
+        let out = dir.join("out");
+        unpack(&path, &out, &LIMITS).expect("a shared prefix is not a collision");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
