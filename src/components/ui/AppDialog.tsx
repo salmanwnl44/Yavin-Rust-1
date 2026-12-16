@@ -12,6 +12,16 @@ export interface DialogRequest {
   /** A free-text prompt (New File, Go to Line, …). Mutually exclusive with `options`. */
   input?: string;
   /**
+   * A long text to read rather than a message to take in at a glance: the third-party notices
+   * (REL-9.3) are hundreds of kilobytes. Rendered in its own bounded, scrollable, monospace region
+   * so it does not grow the dialog past the window, and selectable so it can be copied out.
+   *
+   * Separate from `message` because `message` is a paragraph: a 650 KB paragraph reflowed to the
+   * dialog's width is not something anybody can read. Both may be set -- the message introduces
+   * the document.
+   */
+  document?: string;
+  /**
    * A filterable, keyboard-navigable list of choices (pick a remote, a branch, a stash, …)
    * instead of free text. Choosing one calls `submit` with that option's `value` immediately --
    * there is no separate confirm step, matching a quick-pick rather than a form field.
@@ -174,6 +184,17 @@ export function AppDialog({ request, onClose }: { request: DialogRequest; onClos
         </h2>
         {request.message && (
           <p className="mb-4 whitespace-pre-wrap text-sm text-zinc-400">{request.message}</p>
+        )}
+        {request.document && (
+          // `tabIndex` so the keyboard can reach it and scroll it: a scrollable region that only
+          // a mouse wheel can move is unreadable without one.
+          <pre
+            tabIndex={0}
+            aria-label={`${request.title}, text`}
+            className="mb-4 max-h-[60vh] overflow-auto rounded border border-zinc-700 bg-zinc-950 p-3 text-xs leading-relaxed whitespace-pre-wrap text-zinc-300"
+          >
+            {request.document}
+          </pre>
         )}
         {request.input !== undefined && !request.options && (
           <input

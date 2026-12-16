@@ -33,7 +33,8 @@
       "resources/search/LICENSE-MIT",
       "resources/search/UNLICENSE",
       "resources/search/VERSION.txt",
-      "resources/extension-host/*"
+      "resources/extension-host/*",
+    "resources/notices/*"
     ],
     "active": true,
     "windows": {
