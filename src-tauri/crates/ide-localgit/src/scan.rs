@@ -27,7 +27,7 @@
 //! for when an incremental scan is allowed at all.
 
 use crate::error::{LgError, Result};
-use crate::exclude::{is_git, IgnoreFile, Rules, GITIGNORE, YAVINIGNORE};
+use crate::exclude::{is_git, IgnoreFile, RuleSource, Rules, GITIGNORE, YAVINIGNORE};
 use crate::fault::read_hook;
 use crate::id::{hash_blob_stream, hash_object, ObjectId, ObjectKind};
 use crate::locking::lock;
@@ -35,7 +35,7 @@ use crate::object::{EntryKind, EntryName, LinkKind, Stored, Tree, TreeEntry};
 use crate::repository::WriteTxn;
 use rayon::prelude::*;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, Metadata};
 use std::io::{ErrorKind, Read};
 use std::path::Path;
@@ -259,6 +259,78 @@ impl DirtyNode {
     }
 }
 
+/// How many untouchable names one directory keeps, for the window to show (LH-6.3). A list, not
+/// a count, because "and 4 more" is only useful beside a few actual names.
+pub const UNTOUCHABLE_NAMES: usize = 5;
+
+/// Why one entry is in the workspace and not in the snapshot (LH-6.3).
+///
+/// A restore has to know the difference. An entry that is *absent* was deleted and the plan may
+/// put it back; one that is **untouchable** was never taken -- it is excluded, unreadable, or
+/// something a tree cannot hold -- and a plan that removes "everything not in the snapshot"
+/// would delete it. `node_modules` is the obvious case; a socket or a file another program has
+/// open is the one that loses work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Untouchable {
+    /// Left out by the exclusion rules, by whichever layer decided (LH-6.2).
+    Excluded(UntouchableRule),
+    /// It could not be read, and there was no previous entry to keep.
+    Unreadable,
+    /// A tree cannot hold it: a name that is not representable, a FIFO, a socket, a device.
+    Unsupported,
+}
+
+/// Which exclusion layer left an entry out, flattened from [`crate::exclude::RuleSource`] -- the
+/// layer only, without the directory, because this is per directory already.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum UntouchableRule {
+    Git,
+    YavinIgnore,
+    Secret,
+    GitIgnore,
+    Builtin,
+}
+
+impl From<&RuleSource> for UntouchableRule {
+    fn from(source: &RuleSource) -> Self {
+        match source {
+            RuleSource::Git => UntouchableRule::Git,
+            RuleSource::YavinIgnore(_) => UntouchableRule::YavinIgnore,
+            RuleSource::Secret => UntouchableRule::Secret,
+            RuleSource::GitIgnore(_) => UntouchableRule::GitIgnore,
+            RuleSource::Builtin => UntouchableRule::Builtin,
+        }
+    }
+}
+
+/// What one directory holds that the scan deliberately did not take (LH-6.3).
+///
+/// Kept **beside** the trees and never in them: a tree is content-addressed, and two workspaces
+/// with the same tracked content must produce the same tree id whatever each of them happens to
+/// have excluded. This is scan-time information about the disk, read at plan time, which is the
+/// only moment it matters.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UntouchableDir {
+    /// How many entries of this directory were left out, counting past the named ones.
+    pub count: usize,
+    /// The first few, by name, in the order the scan met them -- with why each was left out.
+    pub names: Vec<(String, Untouchable)>,
+}
+
+impl UntouchableDir {
+    fn add(&mut self, name: &str, why: Untouchable) {
+        self.count += 1;
+        if self.names.len() < UNTOUCHABLE_NAMES {
+            self.names.push((name.to_string(), why));
+        }
+    }
+
+    /// Whether more were left out than are named here.
+    pub fn more(&self) -> usize {
+        self.count.saturating_sub(self.names.len())
+    }
+}
+
 /// Where a scan finds the trees of the previous one (and of HEAD).
 pub trait TreeLookup: Sync {
     fn tree(&self, id: &ObjectId) -> Option<Tree>;
@@ -285,6 +357,9 @@ pub struct Walk<'a, 'r> {
     pub cache_out: Mutex<FolderCache>,
     pub trees: Mutex<HashMap<ObjectId, Tree>>,
     pub problems: Mutex<Vec<Problem>>,
+    /// What each directory holds that the scan did not take (LH-6.3), by relative path (the
+    /// folder's root is the empty string). Only directories with something to say are in it.
+    pub untouchable: Mutex<BTreeMap<String, UntouchableDir>>,
 }
 
 enum DirOutcome {
@@ -316,6 +391,15 @@ fn join(rel: &str, name: &str) -> String {
 impl<'r> Walk<'_, 'r> {
     fn problem(&self, problem: Problem) {
         lock(&self.problems).push(problem);
+    }
+
+    /// Records that `name`, in the directory at `rel`, is in the workspace and not in the
+    /// snapshot, and why (LH-6.3).
+    fn untouchable(&self, rel: &str, name: &str, why: Untouchable) {
+        lock(&self.untouchable)
+            .entry(rel.to_string())
+            .or_default()
+            .add(name, why);
     }
 
     fn check_cancel(&self) -> Result<()> {
@@ -623,14 +707,18 @@ impl<'r> Walk<'_, 'r> {
         for item in found {
             let os_name = item.file_name();
             let Some(name) = os_name.to_str() else {
+                let shown = os_name.to_string_lossy().into_owned();
                 self.problem(Problem::Unrepresentable {
                     folder_id: self.folder_id.into(),
-                    path: join(rel, &os_name.to_string_lossy()),
+                    path: join(rel, &shown),
                     detail: "the name is not valid Unicode".into(),
                 });
+                self.untouchable(rel, &shown, Untouchable::Unsupported);
                 continue;
             };
             if is_git(name) {
+                // Not recorded as untouchable: a restore has no business with `.git` either
+                // way, and naming it would only invite a caller to do something about it.
                 continue;
             }
             let file_type = match item.file_type() {
@@ -643,11 +731,15 @@ impl<'r> Walk<'_, 'r> {
                         detail: error.to_string(),
                         carried_forward: false,
                     });
+                    self.untouchable(rel, name, Untouchable::Unreadable);
                     continue;
                 }
             };
             let path = abs.join(name);
-            if inner.excludes(&path, name, file_type.is_dir()) {
+            if let Some(source) = inner.excluded_by(&path, name, file_type.is_dir()) {
+                if !matches!(source, RuleSource::Git) {
+                    self.untouchable(rel, name, Untouchable::Excluded((&source).into()));
+                }
                 continue;
             }
             let entry_name = match EntryName::new(name) {
@@ -658,6 +750,7 @@ impl<'r> Walk<'_, 'r> {
                         path: join(rel, name),
                         detail: error.to_string(),
                     });
+                    self.untouchable(rel, name, Untouchable::Unsupported);
                     continue;
                 }
             };
@@ -679,6 +772,7 @@ impl<'r> Walk<'_, 'r> {
                     path: join(rel, name),
                     what: "not a file, directory or link".into(),
                 });
+                self.untouchable(rel, name, Untouchable::Unsupported);
                 continue;
             };
             items.push((entry_name, kind));
@@ -837,15 +931,27 @@ impl<'r> Walk<'_, 'r> {
     }
 
     /// Keeps a file's previous entry when it cannot be read now, and reports it.
+    ///
+    /// With nothing to keep, the file is not in the snapshot at all -- and it is on disk, so it
+    /// is **untouchable** rather than absent (LH-6.3): a plan that removes what the snapshot
+    /// does not have would otherwise delete a file whose only crime was being open in another
+    /// program. `rel` is the file's own path, which is where the directory and name come from.
     fn carry(
         &self,
-        _rel: &str,
+        rel: &str,
         previous: Option<TreeEntry>,
         problem: impl FnOnce(bool) -> Problem,
     ) -> Option<TreeEntry> {
         let kept = previous
             .filter(|entry| matches!(entry.kind, EntryKind::File { .. }) && self.can_carry(entry));
         self.problem(problem(kept.is_some()));
+        if kept.is_none() {
+            let (dir, name) = match rel.rsplit_once('/') {
+                Some((dir, name)) => (dir, name),
+                None => ("", rel),
+            };
+            self.untouchable(dir, name, Untouchable::Unreadable);
+        }
         kept
     }
 
@@ -1046,7 +1152,18 @@ fn link_kind(abs: &Path, file_type: fs::FileType) -> LinkKind {
     }
 }
 
+/// What a symbolic link points at, off Windows (LH-6.3).
+///
+/// Nothing is read **through** the link: `metadata` follows it to ask what is at the other end
+/// and nothing more, which is the one question being answered. A link that is broken, or that
+/// points outside the workspace, or that points at itself, answers `File` -- the harmless
+/// default -- because `metadata` fails for all three and there is nothing to classify.
+///
+/// There are no junctions off Windows, so [`LinkKind::Junction`] is never produced here.
 #[cfg(not(windows))]
-fn link_kind(_abs: &Path, _file_type: fs::FileType) -> LinkKind {
-    LinkKind::File
+fn link_kind(abs: &Path, _file_type: fs::FileType) -> LinkKind {
+    match fs::metadata(abs) {
+        Ok(meta) if meta.is_dir() => LinkKind::Directory,
+        _ => LinkKind::File,
+    }
 }

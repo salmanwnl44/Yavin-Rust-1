@@ -42,7 +42,8 @@ use crate::locking::{lock, owned};
 use crate::object::{EntryKind, EntryName, FolderId, Root, Stored, Tree, TreeEntry};
 use crate::repository::{Mode, Repository, WriteTxn};
 use crate::scan::{
-    name_key, CacheEntry, Counters, DirtyNode, FileIdentity, FolderCache, Problem, TreeLookup, Walk,
+    name_key, CacheEntry, Counters, DirtyNode, FileIdentity, FolderCache, Problem, TreeLookup,
+    UntouchableDir, Walk,
 };
 use crate::workspace::resource_id_of;
 use serde::Serialize;
@@ -213,6 +214,18 @@ pub struct Snapshot {
     /// The canonical overlay set blob, when there were overlays or untitled documents.
     pub overlay_set: Option<ObjectIdText>,
     pub problems: Vec<Problem>,
+    /// What each directory holds that the scan deliberately did not take (LH-6.3): excluded
+    /// entries, files it could not read and had nothing to carry forward for, and things a tree
+    /// cannot hold. Keyed by folder id and the directory's path inside it (the folder's own root
+    /// is the empty string); only directories with something to say are in it.
+    ///
+    /// Deliberately **beside** the trees rather than in them: a tree is content-addressed, and
+    /// two workspaces with the same tracked content must produce the same tree id whatever each
+    /// of them happens to exclude. A restore plan reads this, which is the moment it matters --
+    /// an entry here is in the workspace and not in the snapshot, so removing "everything the
+    /// snapshot does not have" would delete it.
+    #[serde(skip)]
+    pub untouchable: BTreeMap<(String, String), UntouchableDir>,
     pub stats: ScanStats,
     /// Whether every object is now in the store.
     pub persisted: bool,
@@ -1201,6 +1214,8 @@ impl SnapshotEngine {
         let mut new_trees: HashMap<ObjectId, Tree> = HashMap::new();
         let mut disk: BTreeMap<FolderId, ObjectId> = BTreeMap::new();
         let mut problems = Vec::new();
+        // LH-6.3: what each directory holds that the scan did not take.
+        let mut untouchable: BTreeMap<(String, String), UntouchableDir> = BTreeMap::new();
         let mut caches: Vec<(String, FolderCache)> = Vec::new();
         {
             let lookup = Lookup {
@@ -1242,6 +1257,7 @@ impl SnapshotEngine {
                     cache_out: Mutex::default(),
                     trees: Mutex::default(),
                     problems: Mutex::default(),
+                    untouchable: Mutex::default(),
                 };
                 let tree = walk.scan_root(
                     &folder.path,
@@ -1250,6 +1266,11 @@ impl SnapshotEngine {
                 )?;
                 new_trees.extend(owned(walk.trees));
                 problems.extend(owned(walk.problems));
+                untouchable.extend(
+                    owned(walk.untouchable)
+                        .into_iter()
+                        .map(|(dir, held)| ((folder.folder_id.as_str().to_string(), dir), held)),
+                );
                 caches.push((key.to_string(), owned(walk.cache_out)));
                 disk.insert(folder.folder_id.clone(), tree);
             }
@@ -1386,6 +1407,7 @@ impl SnapshotEngine {
                 untitled,
                 overlay_set,
                 problems,
+                untouchable,
                 stats: ScanStats {
                     files: counters.files.load(Ordering::Relaxed),
                     directories: counters.directories.load(Ordering::Relaxed),
