@@ -1292,8 +1292,8 @@
       "edits": [
         {
           "file": "src/extension_service.rs",
-          "from": "            .find(|(_, kept)| differs(kept, inventory))\n            .map(|(found, _)| found);",
-          "to": "            .find(|(_, kept)| differs(kept, inventory))\n            .map(|(found, _)| found);\n        if let Some(found) = &set_aside {\n            let file = found.file.clone();\n            drop(inner);\n            return self.restore_set_aside(&file);\n        }"
+          "from": "        let set_aside = set_aside(&paths.root)\n            .into_iter()\n            .find(|(_, kept)| differs(kept, inventory))\n            .map(|(found, _)| found);",
+          "to": "        let whats_kept = set_aside(&paths.root)\n            .into_iter()\n            .find(|(_, kept)| differs(kept, inventory));\n        let set_aside = whats_kept.as_ref().map(|(found, _)| found.clone());\n        if let Some((_, kept)) = whats_kept {\n            let mut kept = sanitized(kept);\n            let _ = self.save_sealed(paths, &mut kept);\n        }"
         }
       ],
       "args": [
