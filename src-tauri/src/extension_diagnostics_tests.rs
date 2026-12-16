@@ -344,6 +344,44 @@ fn a_window_sees_its_own_and_the_applications_records_only() {
     assert_eq!(noted.detail.as_deref(), Some("at <path>"));
 }
 
+/// EXT-8: a very long detail is cut before it is walked, not after.
+///
+/// `detail` arrives from the window with no cap of its own, and only the *result* was ever cut to
+/// `MAX_DETAIL` -- so every character of it was processed to produce five hundred. Taking paths as
+/// whole runs made that quadratic: the run grows by a word each turn and the root test copied it,
+/// measured at 25 ms for 4 KB, 112 ms for 8 KB and 357 ms for 16 KB, which is tens of minutes of
+/// one thread for a megabyte. The window could ask for that, so it is a way to wedge Yavin and
+/// not merely a slow function.
+///
+/// Two things fix it, and this covers both: the input is cut to `MAX_CONSIDERED` before anything
+/// walks it, and the root test sits behind `&&` after the cheap ones instead of being computed
+/// eagerly every turn.
+///
+/// The bound below is wall-clock, which is not ideal, but the margin is the point rather than the
+/// number: the fixed version does this in under a millisecond, the old one would need about a
+/// thousand times the allowance. A bound that loose cannot be met by accident by quadratic code.
+#[test]
+fn a_very_long_detail_does_not_cost_more_than_a_short_one() {
+    // A megabyte of exactly the shape that was worst: an opening path, then words that each carry
+    // a separator, so the run never stops growing.
+    let mut text = String::from(r"C:\a ");
+    while text.len() < 1_000_000 {
+        text.push_str(r"b\c ");
+    }
+    let started = std::time::Instant::now();
+    let out = redact(&text);
+    let took = started.elapsed();
+    assert!(
+        out.chars().count() <= MAX_DETAIL + 1,
+        "still cut to the cap: {} characters",
+        out.chars().count()
+    );
+    assert!(
+        took < std::time::Duration::from_secs(5),
+        "a megabyte of detail took {took:?}, which is the quadratic walk again"
+    );
+}
+
 #[test]
 fn the_report_is_redacted_and_holds_only_what_the_window_may_see() {
     let log = Diagnostics::default();

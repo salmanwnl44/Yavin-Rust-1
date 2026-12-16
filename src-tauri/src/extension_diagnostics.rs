@@ -256,8 +256,36 @@ fn known_roots() -> Vec<(String, &'static str)> {
     roots
 }
 
+/// How much of a detail is looked at, however long it arrives.
+///
+/// `detail` reaches `redact` from the window with no cap of its own, and only the *result* was
+/// ever cut to `MAX_DETAIL` -- so every character of a megabyte was processed to produce five
+/// hundred.
+///
+/// Sixteen times `MAX_DETAIL`, because the worst growth any single token can manage is a short
+/// `k=v` becoming `k=<redacted>`, about fourfold: so this much input cannot yield less than
+/// `MAX_DETAIL` of output. An answer that would have reached the cap still reaches it, and that
+/// is the whole claim -- an input that redacts away to almost nothing loses its tail, which is
+/// text about to be thrown away in any case.
+const MAX_CONSIDERED: usize = MAX_DETAIL * 16;
+
 /// `redact` against a given set of roots, so a test can name its own.
 fn redact_with(text: &str, roots: &[(String, &'static str)]) -> String {
+    // Before anything else, including anything that walks the text more than once.
+    let text = match text.char_indices().nth(MAX_CONSIDERED) {
+        Some((at, _)) => &text[..at],
+        None => text,
+    };
+    // Lowered and in one separator form once, not once per word per root.
+    let roots: Vec<String> = roots
+        .iter()
+        .map(|(root, _)| root.replace('\\', "/").to_ascii_lowercase())
+        .collect();
+    let longest_root = roots.iter().map(String::len).max().unwrap_or(0);
+    let roots = Roots {
+        normalised: &roots,
+        longest: longest_root,
+    };
     // Paths that carry spaces are taken whole here, before anything is split on whitespace
     // (EXT-8). Splitting first is the bug: `C:\Users\John Smith\project\.env` became
     // `<path> Smith\project\.env`, leaving the rest of the folder name and everything under it
@@ -308,7 +336,7 @@ fn redact_with(text: &str, roots: &[(String, &'static str)]) -> String {
 ///
 /// Paths without spaces are left to the word pass, which already handles them and keeps the
 /// punctuation around them.
-fn redact_paths_with_spaces(text: &str, roots: &[(String, &'static str)]) -> String {
+fn redact_paths_with_spaces(text: &str, roots: Roots<'_>) -> String {
     let mut out = String::with_capacity(text.len());
     for line in text.split_inclusive('\n') {
         out.push_str(&redact_line_paths(line, roots));
@@ -316,15 +344,41 @@ fn redact_paths_with_spaces(text: &str, roots: &[(String, &'static str)]) -> Str
     out
 }
 
-/// Whether `run` is a known root, or the start of one, whatever its case or separators.
-///
-/// What lets a run cross a space that nothing about its shape justifies: after `C:\Users\John`,
-/// `Smith` is a plain word, and the only reason to keep going is that `C:\Users\John Smith` is
-/// a folder whose name is already known.
-fn starts_a_known_root(run: &str, roots: &[(String, &'static str)]) -> bool {
-    let normal = |text: &str| text.replace('\\', "/").to_ascii_lowercase();
-    let run = normal(run);
-    roots.iter().any(|(root, _)| normal(root).starts_with(&run))
+/// The known roots, normalised once for the whole of one `redact_with`.
+#[derive(Clone, Copy)]
+struct Roots<'a> {
+    /// Lowered, with `/` as the only separator.
+    normalised: &'a [String],
+    /// The longest of them, so a run that has outgrown every root stops asking.
+    longest: usize,
+}
+
+impl Roots<'_> {
+    /// Whether `run` is a known root, or the start of one, whatever its case or separators.
+    ///
+    /// What lets a run cross a space that nothing about its shape justifies: after
+    /// `C:\Users\John`, `Smith` is a plain word, and the only reason to keep going is that
+    /// `C:\Users\John Smith` is a folder whose name is already known.
+    fn reached_into(&self, run: &str, next: &str) -> bool {
+        // A run already longer than the longest root cannot be the start of one, and asking would
+        // mean copying the whole run to find that out.
+        if run.len() + 1 + next.len() > self.longest {
+            return false;
+        }
+        let mut candidate = String::with_capacity(run.len() + 1 + next.len());
+        for part in [run, " ", next] {
+            for c in part.chars() {
+                candidate.push(if c == '\\' {
+                    '/'
+                } else {
+                    c.to_ascii_lowercase()
+                });
+            }
+        }
+        self.normalised
+            .iter()
+            .any(|root| root.starts_with(&candidate))
+    }
 }
 
 /// Whether `word` could be the tail of a file name: `file.txt`, `app.exe`, `x.rs`.
@@ -346,7 +400,7 @@ fn looks_like_a_file_name(word: &str) -> bool {
     }
 }
 
-fn redact_line_paths(line: &str, roots: &[(String, &'static str)]) -> String {
+fn redact_line_paths(line: &str, roots: Roots<'_>) -> String {
     let words: Vec<&str> = line.split(' ').collect();
     let mut out: Vec<String> = Vec::with_capacity(words.len());
     let mut at = 0;
@@ -372,8 +426,16 @@ fn redact_line_paths(line: &str, roots: &[(String, &'static str)]) -> String {
             // separator, so the two rules above would leave `file.txt` behind. Prose does not
             // look like this -- `failed`, `could`, `denied` have no extension -- which is what
             // keeps the sentence after a path out of the replacement.
-            let into_a_root = starts_a_known_root(&format!("{run} {next}"), roots);
-            if !ends_open && !carries && !looks_like_a_file_name(next) && !into_a_root {
+            // Order matters, not just correctness: each test is cheaper than the next, and the
+            // last one copies the run. Asking it first, eagerly, made the loop quadratic --
+            // measured at 25 ms for 4 KB, 357 ms for 16 KB, which is minutes for a megabyte
+            // of a detail nothing capped. Behind `&&` it is reached only when every cheap test
+            // has said no, which is at most once per word walked into a root.
+            if !ends_open
+                && !carries
+                && !looks_like_a_file_name(next)
+                && !roots.reached_into(&run, next)
+            {
                 break;
             }
             run.push(' ');
