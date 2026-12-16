@@ -40,8 +40,15 @@ export const MAX_PANELS = 32;
  * (`protocol.rs`'s `MAX_MESSAGE`). This was exactly that, which left nothing for the JSON
  * envelope or the ids the host stamps on -- so a message just inside it still produced an
  * oversized frame, the frame was replaced on the way out, and the page's message simply never
- * arrived. The allowance is the envelope; the shim's own budget in `vscode.js` is the same
- * number, so the two sides agree about what fits.
+ * arrived. The allowance is the envelope the host wraps a message in.
+ *
+ * This is in bytes and exact, where the shim in `vscode.js` holds itself to a third of the same
+ * budget counted in UTF-16 code units. The two are enforced differently on purpose: `TextEncoder`
+ * is a native call here, so the exact answer is free, while in the extension host counting is per
+ * character and a page-sized string would cost a loop long enough to run the extension past its
+ * call deadline. Both bounds are sound; the shim's is simply the one that can be applied without
+ * walking the string, and being stricter it is the one that binds first in the direction they
+ * share.
  */
 export const MAX_MESSAGE = 1024 * 1024 - 8 * 1024;
 export const MAX_STATE = 256 * 1024;

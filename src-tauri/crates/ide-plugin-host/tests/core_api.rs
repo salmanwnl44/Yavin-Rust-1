@@ -659,14 +659,16 @@ fn a_webview_panel_speaks_the_protocol_with_a_fresh_token_and_hears_its_own_even
     );
     // Too large: refused in the extension, before any request.
     //
-    // 1016 KiB, not 1024 (HOST-2.4). The limit was exactly the frame the protocol carries, which
-    // left nothing for the JSON envelope and the ids the host stamps on -- so a message just
-    // inside it still produced an oversized frame, and that was replaced on the way out.
+    // 338 KiB (HOST-2.4). The limit was 1024 -- exactly the frame the protocol carries, leaving
+    // nothing for the JSON envelope or the ids the host stamps on, so a message just inside it
+    // still produced an oversized frame that was replaced on the way out. It is now a third of
+    // the budget, measured in UTF-16 code units: a unit is at most three bytes, so that fits
+    // whatever the content, and nothing has to walk the string to find out.
     let error = e.step(
         r#"try { await T.p.webview.postMessage("x".repeat(1024 * 1024 + 1)); return "sent"; } catch (e) { return e.message; }"#,
     );
     assert!(
-        error.as_str().unwrap().contains("at most 1016 KiB"),
+        error.as_str().unwrap().contains("at most 338 KiB"),
         "{error}"
     );
     assert_eq!(e.asked("webview.postMessage").len(), 1);
@@ -677,7 +679,7 @@ fn a_webview_panel_speaks_the_protocol_with_a_fresh_token_and_hears_its_own_even
         r#"try { T.p.webview.html = "<p>" + "x".repeat(2 * 1024 * 1024) + "</p>"; return "set"; } catch (e) { return e.message; }"#,
     );
     assert!(
-        error.as_str().unwrap().contains("at most 1016 KiB"),
+        error.as_str().unwrap().contains("at most 338 KiB"),
         "a RangeError in the author's own stack, naming the limit: {error}"
     );
     // And the panel still works: the refusal is about that one assignment, not the webview.
@@ -698,18 +700,22 @@ fn a_webview_panel_speaks_the_protocol_with_a_fresh_token_and_hears_its_own_even
         html.len()
     );
 
-    // Bytes, not characters: the same count of emoji is four times the bytes, and that mismatch
-    // is the whole class of bug. 400 K of them is 1.6 MB, over a budget 600 K ASCII sits inside.
+    // Emoji are counted as the two code units they are, so 200 K of them are refused where
+    // 200 K ASCII characters are accepted. The budget is deliberately the worst case: holding
+    // every page to what it would cost as three-byte characters is what lets the check be a
+    // comparison rather than a walk over the string. An earlier version counted bytes exactly
+    // and ran a large page past the extension's call deadline -- a timeout in place of the
+    // refusal, which is the failure this whole change exists to remove.
     let error = e.step(
-        r#"try { T.p.webview.html = "\u{1f600}".repeat(400 * 1024); return "set"; } catch (e) { return e.message; }"#,
+        r#"try { T.p.webview.html = "\u{1f600}".repeat(200 * 1024); return "set"; } catch (e) { return e.message; }"#,
     );
     assert!(
-        error.as_str().unwrap().contains("at most 1016 KiB"),
-        "measured as UTF-8, not as UTF-16 code units: {error}"
+        error.as_str().unwrap().contains("at most 338 KiB"),
+        "refused, and quickly: {error}"
     );
     assert_eq!(
-        e.step(r#"T.p.webview.html = "y".repeat(600 * 1024); return T.p.webview.html.length;"#),
-        600 * 1024,
+        e.step(r#"T.p.webview.html = "y".repeat(200 * 1024); return T.p.webview.html.length;"#),
+        200 * 1024,
         "while the same number of ASCII characters is inside the budget"
     );
     // The window closed its tab: disposed, heard once; then nothing more is sent.
