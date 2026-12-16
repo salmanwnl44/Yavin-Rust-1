@@ -65,6 +65,33 @@ test("the paths compared are the ones git reports, from the repository root", ()
   assert.ok(mutationsTouching(["src-tauri/src/openvsx.rs"], all).length > 0);
 });
 
+test("every mutation's pattern still matches its file exactly once", () => {
+  // The drift check, and the reason it is here rather than only in the runner.
+  //
+  // The runner reports DRIFTED and that is correct, but it costs a test build per mutation to
+  // find out -- four hours for the full set -- and until #683 the full set only ran on a tag. Two
+  // mutations had been pointing at code that moved: `EXT-19 M5`, whose pattern came to match
+  // twice when a second key-id check appeared, and `EXT-33 H04`, whose inline match guard was
+  // refactored into `still_the_chosen_code` and whose pattern then matched nothing at all. A
+  // pattern that matches nothing proves nothing, and the suite stayed green throughout.
+  //
+  // Reading the file is enough to know this, so it is known in under a second, on every run.
+  const drifted = [];
+  for (const m of all) {
+    for (const edit of m.edits) {
+      const source = read(`../src-tauri/${edit.file}`);
+      const found = source.split(edit.from).length - 1;
+      if (found !== 1) drifted.push(`${m.id}: ${edit.file} matches ${found} times, not once`);
+    }
+  }
+  assert.deepEqual(
+    drifted,
+    [],
+    `a mutation that does not match exactly once proves nothing about the protection it names, ` +
+      `and the runner only finds out after building its tests:\n  ${drifted.join("\n  ")}`,
+  );
+});
+
 test("every mutation names a file that exists", () => {
   // A mutation whose file was moved selects on nothing and proves nothing. The runner itself
   // catches a pattern that stopped matching; this catches a path that stopped existing.
