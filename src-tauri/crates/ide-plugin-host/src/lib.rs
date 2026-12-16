@@ -22,6 +22,13 @@
 //! - **Identity.** Every message an extension sends is stamped here with its real extension id,
 //!   workspace and host generation, whatever the script put in it.
 //!
+//! - **Scheduling (HOST-3.1).** The loop is a round-robin over extensions with a timer slice,
+//!   not a drain-the-inbox-then-timers loop. A batch is served one message per extension per
+//!   pass, so a backlog for one extension does not hold the others, and the timers are looked
+//!   at every `TIMER_SLICE` of serving as well as whenever the inbox falls quiet -- an interval
+//!   is a promise about elapsed time, and how deep the inbox is is nothing the extension that
+//!   set it can see. An extension's own messages keep their arrival order; only whose turn it
+//!   is changes.
 //! - **Watchdog.** An entry still running at twice its deadline plus a second -- code QuickJS
 //!   could not interrupt -- ends this process (`watchdog`, EXT-10).
 //! - **Workers (EXT-32).** An extension's `new Worker(...)` is a runtime of its own, owned by
@@ -43,7 +50,7 @@ use ide_workspace::lsp_framing::{frame, FrameReader};
 use protocol::{HostLimits, Inbound, MAX_MESSAGE};
 use runtime::{ExtensionRuntime, VscodeCode};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::time::Instant;
@@ -147,8 +154,145 @@ fn stamped(mut message: Value, extension_id: &str, host: &Identity) -> Value {
 const MAX_WORKER_STEPS: usize = 256;
 const MAX_WORKER_TURN: std::time::Duration = std::time::Duration::from_millis(50);
 
+/// How long the loop may spend serving messages before it looks at the timers again (HOST-3.1).
+///
+/// The same 50 ms as `MAX_WORKER_TURN`, so timers and workers get comparable attention and a
+/// busy host feels one scheduler rather than two. A time slice and not a message count, because
+/// "every N messages" means something different for a batch of two-kilobyte events than for a
+/// batch of two-hundred-kilobyte ones, and elapsed time is the quantity a starved interval is
+/// measured in -- it is what the extension asked about.
+const TIMER_SLICE: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// EXT-32: the extensions' workers' work -- each step one entry, under the watchdog, each
 /// extension in turn -- until there is none, or the turn's steps are spent.
+/// Whether a parsed frame may be served out of its arrival order relative to *other*
+/// extensions' frames (HOST-3.1).
+///
+/// `init` and `shutdown` are the host's own, and `load` and `unload` decide whether an
+/// extension's code is there to be spoken to at all: moving any of them would change what the
+/// stream means, not merely when each part of it is served. Everything else -- events,
+/// requests, responses -- is a message to one extension, and which extension's turn it is
+/// changes nothing about it.
+fn interleavable(item: &Result<Inbound, String>) -> bool {
+    matches!(
+        item,
+        Ok(Inbound::ToExtension { kind, .. }) if kind != "load" && kind != "unload"
+    )
+}
+
+/// Serves one message per extension per pass, so a backlog for one does not hold the turn
+/// (HOST-3.1).
+///
+/// A batch off `FrameReader::push` can be thousands of frames for a single extension, and they
+/// were served strictly in arrival order: another extension's one request sat behind every one
+/// of them. **An extension's own messages keep their arrival order** -- only which extension
+/// goes next changes. That distinction is the whole safety of this: Yavin orders an extension's
+/// stream causally (a `response` follows the `request` it answers), so reordering within one
+/// extension would be a protocol change, while interleaving between them is a scheduling one.
+fn round_robin(batch: Vec<Result<Inbound, String>>) -> Vec<Result<Inbound, String>> {
+    // Nothing to do for the ordinary case -- one frame, or a batch with no two extensions in it
+    // -- and this is on the hot path for every batch the host reads.
+    if batch.len() < 2 {
+        return batch;
+    }
+    let mut served = Vec::with_capacity(batch.len());
+    let mut run: Vec<Result<Inbound, String>> = Vec::new();
+    for item in batch {
+        if interleavable(&item) {
+            run.push(item);
+        } else {
+            // A frame that keeps its place ends the run before it and starts a new one after.
+            interleave(std::mem::take(&mut run), &mut served);
+            served.push(item);
+        }
+    }
+    interleave(run, &mut served);
+    served
+}
+
+/// One run of interleavable frames, emitted a turn at a time.
+fn interleave(run: Vec<Result<Inbound, String>>, served: &mut Vec<Result<Inbound, String>>) {
+    let whose = |item: &Result<Inbound, String>| match item {
+        Ok(Inbound::ToExtension { extension_id, .. }) => extension_id.clone(),
+        // Not reachable: `interleavable` admits nothing else. Grouped under one key regardless,
+        // which keeps such a frame in order rather than losing it.
+        _ => String::new(),
+    };
+    let mut order: Vec<String> = Vec::new();
+    let mut queues: HashMap<String, std::collections::VecDeque<Result<Inbound, String>>> =
+        HashMap::new();
+    for item in run {
+        let id = whose(&item);
+        if !queues.contains_key(&id) {
+            order.push(id.clone());
+        }
+        queues.entry(id).or_default().push_back(item);
+    }
+    // One extension: its order is its arrival order, and that is the answer.
+    if order.len() < 2 {
+        for id in &order {
+            if let Some(queue) = queues.get_mut(id) {
+                served.extend(queue.drain(..));
+            }
+        }
+        return;
+    }
+    loop {
+        let mut any = false;
+        for id in &order {
+            if let Some(item) = queues.get_mut(id).and_then(VecDeque::pop_front) {
+                served.push(item);
+                any = true;
+            }
+        }
+        if !any {
+            return;
+        }
+    }
+}
+
+/// Fires every timer that is due, each extension's in turn (HOST-3.1).
+///
+/// Called wherever the loop might otherwise be a while getting back here, not only when the
+/// inbox falls quiet. It used to live inside the `Timeout` arm alone, which meant a timer was
+/// served only when *nothing at all* was arriving: an extension with a backlog of events held
+/// every other extension's interval for as long as its backlog took, and a host that was busy
+/// enough never fired a timer again. An interval is a promise about elapsed time, and the
+/// inbox's depth is not something the extension that set it can see or do anything about.
+///
+/// Ids in order, so which timer goes first is the same from run to run rather than whatever the
+/// map iterates; `fire_due` takes the earliest due timer of that extension and arms the
+/// watchdog for the callback itself (EXT-4.3, #85), so there is no watchdog bookkeeping here.
+fn serve_timers(
+    extensions: &mut HashMap<String, ExtensionRuntime>,
+    host: &Identity,
+    watchdog: &watchdog::Watchdog,
+    output: &mut impl Write,
+) {
+    let now = Instant::now();
+    let mut ids: Vec<String> = extensions.keys().cloned().collect();
+    ids.sort();
+    for id in ids {
+        let Some(runtime) = extensions.get_mut(&id) else {
+            continue;
+        };
+        if runtime.next_due().is_none_or(|due| due > now) {
+            continue;
+        }
+        watchdog.enter(host.limits.call_ms, || format!("A timer of {id}"));
+        let sent = runtime.fire_due(now, &host.limits);
+        watchdog.leave();
+        for mut outgoing in sent {
+            if let Some(object) = outgoing.as_object_mut() {
+                object.insert("extensionId".into(), json!(id));
+                object.insert("workspaceId".into(), json!(host.workspace_id));
+                object.insert("hostGeneration".into(), json!(host.generation));
+            }
+            write(output, &outgoing);
+        }
+    }
+}
+
 fn pump(
     extensions: &mut HashMap<String, ExtensionRuntime>,
     host: &Identity,
@@ -412,37 +556,22 @@ pub fn run(mut input: impl Read + Send + 'static, mut output: impl Write) -> i32
             Ok(Input::End) | Err(RecvTimeoutError::Disconnected) => return 0,
             Ok(Input::Broken) => return 2,
             Err(RecvTimeoutError::Timeout) => {
-                // Timers that are due, each extension's in turn.
                 if let Some(host) = identity.as_ref() {
-                    let now = Instant::now();
-                    let mut ids: Vec<String> = extensions.keys().cloned().collect();
-                    ids.sort();
-                    for id in ids {
-                        let Some(runtime) = extensions.get_mut(&id) else {
-                            continue;
-                        };
-                        if runtime.next_due().is_none_or(|due| due > now) {
-                            continue;
-                        }
-                        watchdog.enter(host.limits.call_ms, || format!("A timer of {id}"));
-                        let sent = runtime.fire_due(now, &host.limits);
-                        watchdog.leave();
-                        for mut outgoing in sent {
-                            if let Some(object) = outgoing.as_object_mut() {
-                                object.insert("extensionId".into(), json!(id));
-                                object.insert("workspaceId".into(), json!(host.workspace_id));
-                                object.insert("hostGeneration".into(), json!(host.generation));
-                            }
-                            write(&mut output, &outgoing);
-                        }
-                    }
+                    serve_timers(&mut extensions, host, &watchdog, &mut output);
                     pump(&mut extensions, host, &watchdog, &mut output);
                 }
                 continue;
             }
         };
-        for text in messages {
-            let inbound = match protocol::parse(&text) {
+        // Parsed once, then served a turn at a time per extension (HOST-3.1) rather than
+        // strictly as they arrived, so one extension's backlog does not hold the others.
+        let batch = round_robin(messages.iter().map(|text| protocol::parse(text)).collect());
+        // When the timers were last looked at. A batch can take far longer than the interval an
+        // extension asked for, so the loop comes back to them part-way through rather than only
+        // at the end.
+        let mut turn = Instant::now();
+        for inbound in batch {
+            let inbound = match inbound {
                 Ok(inbound) => inbound,
                 Err(reason) => {
                     write(
@@ -594,9 +723,19 @@ pub fn run(mut input: impl Read + Send + 'static, mut output: impl Write) -> i32
                     }
                 }
             }
+            // The slice: long enough into this batch that a timer is owed attention (HOST-3.1).
+            if turn.elapsed() >= TIMER_SLICE {
+                if let Some(host) = identity.as_ref() {
+                    serve_timers(&mut extensions, host, &watchdog, &mut output);
+                }
+                turn = Instant::now();
+            }
         }
-        // What the messages set going in workers.
+        // What the messages set going in workers, and the timers that came due while they were
+        // being served (HOST-3.1): the loop is about to block on the inbox again, and a timer
+        // that fell due during the batch should not wait for the inbox to fall quiet.
         if let Some(host) = identity.as_ref() {
+            serve_timers(&mut extensions, host, &watchdog, &mut output);
             pump(&mut extensions, host, &watchdog, &mut output);
         }
     }
