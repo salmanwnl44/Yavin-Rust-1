@@ -188,6 +188,36 @@ jobs:
       - run: cargo test --locked -p ide-workspace file_tree
         working-directory: src-tauri
 
+  # REL-9.1: the dependency policy in `src-tauri/deny.toml`, enforced. Advisories, licences,
+  # duplicate majors and the source allow-list, all four, because `cargo-audit` alone would cover
+  # only the first and three of #125's five findings are the others.
+  #
+  # Linux, and no `setup-search.ps1`: this reads the lockfile and the advisory database and builds
+  # nothing. It runs on the daily schedule as well as on pull requests, which is the point -- an
+  # advisory published today against a lockfile nobody has touched for a month is found tomorrow
+  # morning rather than whenever somebody next opens a pull request.
+  supply-chain:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      # Pinned by digest, like every other action here, and that pin is also the tool pin: this
+      # action is a container, and the image it builds installs one named cargo-deny release
+      # (0.22.2 at this revision). So a cargo-deny release cannot turn a green gate red overnight,
+      # and taking a new one is a commit that says which.
+      #
+      # There is deliberately no advisory-database cache. The check runs inside the container,
+      # whose `$HOME` is not the runner's, so a cached `~/.cargo/advisory-dbs` on the runner would
+      # never be read -- a cache step here would be a decoration that looked like an optimisation.
+      # The clone costs a few seconds, and a fresh database every run is the behaviour the daily
+      # schedule exists for anyway.
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          manifest-path: src-tauri/Cargo.toml
+          command: check advisories licenses bans sources
+          # The action's default. Stated because `deny.toml`'s `[graph] all-features` only covers
+          # the graph it builds, and this is what the check itself is given.
+          arguments: --all-features
+
   registry:
     runs-on: ubuntu-latest
     steps:
@@ -291,7 +321,19 @@ jobs:
 
   release-gate:
     if: always()
-    needs: [version, typescript, ui, rust, rust-unix, registry, mutations, e2e-installer, installer]
+    needs:
+      [
+        version,
+        typescript,
+        ui,
+        rust,
+        rust-unix,
+        registry,
+        supply-chain,
+        mutations,
+        e2e-installer,
+        installer,
+      ]
     runs-on: ubuntu-latest
     steps:
       - name: Every required job passed
@@ -305,8 +347,8 @@ jobs:
             const needs = JSON.parse(process.env.NEEDS);
             const release = process.env.REF.startsWith("refs/tags/v") || process.env.EVENT === "workflow_dispatch";
             const required = process.env.EVENT === "schedule"
-              ? ["registry"]
-              : ["version", "typescript", "ui", "rust", "rust-unix", "registry", ...(release ? ["mutations", "e2e-installer", "installer"] : [])];
+              ? ["registry", "supply-chain"]
+              : ["version", "typescript", "ui", "rust", "rust-unix", "registry", "supply-chain", ...(release ? ["mutations", "e2e-installer", "installer"] : [])];
             const failed = required.filter((job) => needs[job]?.result !== "success");
             for (const job of required) console.log(`${job}: ${needs[job]?.result ?? "missing"}`);
             if (failed.length) { console.error(`required and not passed: ${failed.join(", ")}`); process.exit(1); }

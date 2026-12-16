@@ -22,6 +22,9 @@ version = "0.1.0"
 description = "Yavin IDE — a desktop code editor (Windows)"
 authors = ["you"]
 edition = "2021"
+# Never published to a registry: these four crates are this application, not a library anybody
+# depends on. Stated so `cargo deny` can tell its own crates from the dependency tree (REL-9.1).
+publish = false
 
 [lib]
 name = "yavin_ide_lib"

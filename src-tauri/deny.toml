@@ -1,0 +1,194 @@
+# REL-9.1: the policy for what Yavin's Rust dependencies are allowed to be.
+#
+# This file is the policy document, not a configuration detail. Everything in it is enforced by
+# the `supply-chain` job in `.github/workflows/ci.yml`, on every pull request and daily -- so an
+# advisory published against an unchanged lockfile is found the next morning rather than
+# whenever somebody next opens a pull request.
+#
+# ## Adding an exception
+#
+# Every `ignore` entry below carries, in the comment above it:
+#
+#   * **why** the risk does not apply here, in a sentence -- never "false positive",
+#   * a **link** to the advisory, and
+#   * a **review date**, as `review: YYYY-MM-DD`.
+#
+# An exception without those three is not an exception, it is a silenced alarm. When a review
+# date passes, check whether the reason still holds and either move the date with a fresh note or
+# take the entry out. An exception whose reason has stopped being true is worse than no gate at
+# all, because it looks like one.
+#
+# The licence allow-list was produced by running `cargo deny list` against this workspace's
+# lockfile and reading what it reported -- not guessed from what seemed likely. A crate under a
+# licence not on the list is a decision, and this file is where it gets made.
+
+[graph]
+# Every platform the workspace can be built for, so a Linux CI runner still judges the Windows
+# dependency tree -- and the macOS and Linux ones, which are in the lockfile because the crates
+# declare them. A gate that saw only the runner's own target would miss most of the tree.
+all-features = true
+
+[advisories]
+yanked = "deny"
+unmaintained = "all"
+ignore = [
+    # `proc-macro-error`, a build-time proc macro reached only through glib-macros -> glib -> gtk,
+    # the Linux GUI stack that `muda` and `tauri` declare. Yavin ships on Windows (REL-4), so none
+    # of it is compiled into the product; on Linux it would be, and the chain is Tauri's to break.
+    # No code of ours calls it, and it has no runtime presence.
+    # https://rustsec.org/advisories/RUSTSEC-2024-0370 -- review: 2027-03-16
+    "RUSTSEC-2024-0370",
+
+    # The five `unic-*` crates, all reached through `urlpattern` -> `tauri-utils`. Unmaintained,
+    # not vulnerable: the advisories say the rust-unic project has stopped, not that anything in
+    # it is wrong. They hold Unicode character tables that Tauri's URL-pattern parser consults;
+    # replacing them is Tauri's decision, not something a dependency pin can reach.
+    # https://rustsec.org/advisories/RUSTSEC-2025-0075 -- review: 2027-03-16
+    "RUSTSEC-2025-0075",
+    # https://rustsec.org/advisories/RUSTSEC-2025-0080 -- review: 2027-03-16
+    "RUSTSEC-2025-0080",
+    # https://rustsec.org/advisories/RUSTSEC-2025-0081 -- review: 2027-03-16
+    "RUSTSEC-2025-0081",
+    # https://rustsec.org/advisories/RUSTSEC-2025-0098 -- review: 2027-03-16
+    "RUSTSEC-2025-0098",
+    # https://rustsec.org/advisories/RUSTSEC-2025-0100 -- review: 2027-03-16
+    "RUSTSEC-2025-0100",
+
+    # `zvariant`, `zvariant_derive` and `zbus_names`: the D-Bus wire format, reached through
+    # zbus -> ashpd -> rfd, which is how `rfd` opens a file dialog through the XDG desktop portal.
+    # Compiled on Linux only -- on Windows `rfd` calls the shell's own dialog -- so none of it is
+    # in the shipped product. Unmaintained, again with no vulnerability behind it.
+    # https://rustsec.org/advisories/RUSTSEC-2026-0370 -- review: 2027-03-16
+    "RUSTSEC-2026-0370",
+    # https://rustsec.org/advisories/RUSTSEC-2026-0371 -- review: 2027-03-16
+    "RUSTSEC-2026-0371",
+    # https://rustsec.org/advisories/RUSTSEC-2026-0372 -- review: 2027-03-16
+    "RUSTSEC-2026-0372",
+
+    # The `zip` extraction advisories, every one of them against `ZipArchive::extract`,
+    # `ZipStreamReader::extract` or `ZipStreamReader`. Yavin calls none of the three: it opens an
+    # archive with `ZipArchive::new`, walks it with `by_index`, and writes every file itself
+    # (`src/extension_package.rs`), having first refused link entries, encrypted entries,
+    # duplicate and non-UTF-8 names, and names outside the destination. There is no version to
+    # upgrade to -- the advisories are open against the current release -- and the functions they
+    # concern are ones this code has never used.
+    # https://rustsec.org/advisories/RUSTSEC-2026-0367 -- review: 2027-03-16
+    "RUSTSEC-2026-0367",
+    # https://rustsec.org/advisories/RUSTSEC-2026-0368 -- review: 2027-03-16
+    "RUSTSEC-2026-0368",
+    # https://rustsec.org/advisories/RUSTSEC-2026-0369 -- review: 2027-03-16
+    "RUSTSEC-2026-0369",
+    # https://rustsec.org/advisories/RUSTSEC-2026-0429 -- review: 2027-03-16
+    "RUSTSEC-2026-0429",
+    # https://rustsec.org/advisories/RUSTSEC-2026-0546 -- review: 2027-03-16
+    "RUSTSEC-2026-0546",
+    # https://rustsec.org/advisories/RUSTSEC-2026-0548 -- review: 2027-03-16
+    "RUSTSEC-2026-0548",
+
+    # AES entries whose authentication code is not checked when the data ends early, and the
+    # legacy Shrink, Reduce and Implode decoders that preallocate a declared size. Neither is
+    # compiled: `zip` is taken with `default-features = false, features = ["deflate"]`, so the
+    # `aes-crypto` and `legacy-zip` code is not in the binary at all -- and `[[bans.features]]`
+    # below is what keeps that true, because features are additive across the whole graph and
+    # one transitive crate asking for `zip/legacy-zip` would otherwise put those decoders back
+    # without a line of this repository changing.
+    # https://rustsec.org/advisories/RUSTSEC-2026-0545 -- review: 2027-03-16
+    "RUSTSEC-2026-0545",
+    # https://rustsec.org/advisories/RUSTSEC-2026-0547 -- review: 2027-03-16
+    "RUSTSEC-2026-0547",
+
+    # A scalar-multiplication bug in curve25519-dalek's AVX-512 backend. That backend is selected
+    # only by an explicit `--cfg curve25519_dalek_backend="simd"` on a nightly toolchain with
+    # AVX-512 target features; Yavin builds on the pinned stable toolchain
+    # (`rust-toolchain.toml`) with no such flag, so the portable backend is what is compiled.
+    # https://rustsec.org/advisories/RUSTSEC-2026-0620 -- review: 2027-03-16
+    "RUSTSEC-2026-0620",
+]
+
+[licenses]
+# Exactly the licences the lockfile contains, as `cargo deny list` reports them.
+#
+# Several crates offer a choice (`MIT OR Apache-2.0 OR LGPL-2.1-or-later`, for one), and
+# `cargo-deny` satisfies such an expression from this list -- so LGPL is absent even though
+# `cargo deny list` names it: every crate offering it also offers MIT or Apache-2.0, and that is
+# the one Yavin takes.
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    # `target-lexicon`, through Tauri's build scripts. The LLVM exception only removes an
+    # obligation, so a crate under it is strictly more permissive than plain Apache-2.0.
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-1-Clause",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    # The webpki root certificate set: a data licence, for data.
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    # Weak, file-level copyleft (cssparser, selectors, option-ext, dtoa-short). Linking it into a
+    # product carries no obligation to publish the product's own source; modifying one of those
+    # files would carry an obligation to publish that file. Allowed deliberately, and REL-9.3's
+    # third-party notices name them.
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+# The workspace's own crates carry no `license` field and are never published (`publish = false`
+# in each manifest, which is what this reads).
+private = { ignore = true }
+
+[bans]
+# `warn`, not `deny`. The tree already holds about forty crates at two or three major versions --
+# `windows-sys` at 0.45, 0.59 and 0.61, `syn` at 1, 2 and 3, `toml` at three -- almost all of it
+# Tauri's own stack converging at different speeds. Denying that outright would mean an ignore
+# list longer than this file, maintained by nobody. The warning still puts every duplicate in the
+# job's output, so a *new* one is visible in the diff that introduces it, and `deny` below names
+# the crates where a duplicate is not bloat but a bug.
+multiple-versions = "warn"
+# A dependency without a version requirement cannot be audited, pinned or updated.
+wildcards = "deny"
+# Workspace members depend on each other by path, which is a wildcard by construction and is
+# exactly what a workspace is for.
+allow-wildcard-paths = true
+deny = [
+    # Two copies of the diff engine would mean two line-diff implementations behind one API, and
+    # the hunk shapes are a contract (LH-5.1).
+    { name = "similar", deny-multiple-versions = true },
+    # Two zip readers would mean the unpacking limits in `extension_package.rs` were enforced for
+    # one of them and not the other.
+    { name = "zip", deny-multiple-versions = true },
+    # Two async runtimes in one process is a hang waiting to happen.
+    { name = "tokio", deny-multiple-versions = true },
+]
+skip = []
+
+# A dependency's *features* are part of the policy too, because an advisory exception above says
+# "that code is not compiled" and only this makes that a fact rather than a hope. Features are
+# additive: any crate in the graph turning one on turns it on for everyone.
+[[bans.features]]
+name = "zip"
+deny = [
+    # The Shrink, Reduce and Implode decoders (RUSTSEC-2026-0547).
+    "legacy-zip",
+    # The AES path (RUSTSEC-2026-0545). Encrypted entries are refused by `extension_package.rs`
+    # before anything is read, and with this they cannot be decrypted even if that check moved.
+    "aes-crypto",
+    # Decoders a VSIX has no use for, each one more parsing of attacker-supplied bytes.
+    "bzip2",
+    "zstd",
+    "lzma",
+    "xz",
+    "deflate64",
+]
+
+[sources]
+# crates.io and nothing else. A git dependency is an unversioned, mutable, unaudited input; one
+# that is genuinely needed goes in `allow-git`, with a reason and a pinned revision.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
