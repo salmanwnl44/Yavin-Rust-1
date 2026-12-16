@@ -1,27 +1,9 @@
+# Fetches the bundled ripgrep. Kept as an entry point because CI, the nightly workflow and
+# RELEASE.md call it by this name; the work, and the pinned version and checksum, live in
+# scripts/setup.mjs so that there is exactly one of each (REL-1).
+#
+# Nothing is pinned in this file on purpose. Two copies of a checksum drift, and the one that
+# drifts is the one nobody is looking at -- `setup.test.mjs` fails if a pin appears here.
 $ErrorActionPreference = 'Stop'
-$version = '15.2.0'
-# The archive's SHA-256, pinned here and recorded in resources/search/VERSION.txt. The download is
-# checked against this value, never against a checksum fetched from the same release: a replaced
-# release asset would bring its own matching checksum. Raising $version means updating this hash
-# from an independent source.
-$expected = '71b2fef860abe467217a538ff31de02f5258807c0129f771846f87bd029aafc5'
-$asset = "ripgrep-$version-x86_64-pc-windows-msvc.zip"
-$base = "https://github.com/BurntSushi/ripgrep/releases/download/$version"
-$destination = Join-Path $PSScriptRoot '../src-tauri/resources/search'
-New-Item -ItemType Directory -Force -Path $destination | Out-Null
-$archive = Join-Path $destination $asset
-if (!(Test-Path -LiteralPath $archive)) { Invoke-WebRequest "$base/$asset" -OutFile $archive -UseBasicParsing }
-if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $expected) { throw 'ripgrep checksum mismatch' }
-Expand-Archive -LiteralPath $archive -DestinationPath $destination -Force
-$extracted = Join-Path $destination "ripgrep-$version-x86_64-pc-windows-msvc"
-Copy-Item -LiteralPath (Join-Path $extracted 'rg.exe') -Destination $destination
-# The licences and VERSION.txt are tracked with LF endings (.gitattributes); written the same way
-# here, so running this script leaves the working tree clean.
-$utf8 = New-Object Text.UTF8Encoding($false)
-foreach ($name in 'COPYING', 'LICENSE-MIT', 'UNLICENSE') {
-  $text = [IO.File]::ReadAllText((Join-Path $extracted $name)) -replace "`r`n", "`n"
-  [IO.File]::WriteAllText((Join-Path $destination $name), $text, $utf8)
-}
-[IO.File]::WriteAllText((Join-Path $destination 'VERSION.txt'), "$version`nSHA256 archive: $expected`n$base/$asset`n", $utf8)
-Remove-Item -LiteralPath $archive
-Write-Output "Packaged ripgrep $version (verified SHA256)"
+node (Join-Path $PSScriptRoot 'setup.mjs') --search-only
+if ($LASTEXITCODE -ne 0) { throw "setup.mjs --search-only failed with exit code $LASTEXITCODE" }

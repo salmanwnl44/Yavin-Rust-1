@@ -29,6 +29,29 @@ fn main() {
         .expect("tauri.conf.json has a version");
     println!("cargo:rustc-env=YAVIN_VERSION={version}");
 
+    // REL-1: the resources a bundle needs, checked here so that their absence says what to do.
+    //
+    // `tauri.conf.json`'s `bundle.resources` names `resources/search/rg.exe` and
+    // `resources/extension-host/*`. Neither is in the repository, so on a clean clone the build
+    // failed on a missing path with nothing to suggest -- and the two commands that produce them
+    // were discoverable only by reading `scripts/`. There is one command now, and this is where
+    // someone finds out about it.
+    //
+    // A warning rather than a hard failure: `cargo check` on the library alone is a reasonable
+    // thing to do without the bundle's payload, and `tauri_build` below fails by itself when the
+    // resources are genuinely required. What was missing was the sentence, not the failure.
+    for (path, what) in [
+        ("resources/search/rg.exe", "the search tool"),
+        ("resources/extension-host", "the extension host"),
+    ] {
+        if !std::path::Path::new(path).exists() {
+            println!(
+                "cargo:warning={path} is missing ({what}). Run `npm run setup` from the \
+                 repository root; it fetches the pinned ripgrep and builds the host."
+            );
+        }
+    }
+
     // Which flavour this build is, decided by the features cargo was actually given rather than by
     // a configuration file beside it: a test flavour accepts a loopback registry whose anchor comes
     // from the environment (`test-registry`) or registers a server profile from a test
