@@ -522,11 +522,38 @@ pub fn stage_hunks(
         return Err(LgError::PartialStagingUnsupported(path));
     };
     let old_bytes = old_bytes.map(|(bytes, _)| bytes).unwrap_or_default();
-    if crate::diff::is_binary(&old_bytes) || crate::diff::is_binary(&new_bytes) {
+    // LH-5.3: classified the same way the diff classified it, so a hunk the user was shown is a
+    // hunk that can be staged. Both sides have to agree -- splicing a decoded side into a raw one
+    // would write a file that is half one encoding and half the other.
+    let shape = match (
+        crate::diff::shape(&old_bytes),
+        crate::diff::shape(&new_bytes),
+    ) {
+        (a, b) if a == b => a,
+        // An empty old side is whatever the new side is: there is nothing to disagree with.
+        (crate::diff::Shape::Bytes, b) if old_bytes.is_empty() => b,
+        _ => crate::diff::Shape::Binary,
+    };
+    if shape == crate::diff::Shape::Binary {
         return Err(LgError::PartialStagingUnsupported(path));
     }
-    let merged = crate::diff::apply_hunks(&old_bytes, &new_bytes, hunks, 3)
-        .map_err(|why| LgError::StaleSelection(format!("{path}: {why}")))?;
+    // The splice is always on the bytes the hunks were computed from, and the result is always
+    // written back in the file's own encoding. For UTF-16 that means decode, splice, re-encode;
+    // for everything else the bytes are already the right ones and nothing is touched. Doing it
+    // the other way round -- splicing UTF-8 text into UTF-16 bytes -- is how a staged blob ends
+    // up neither one encoding nor the other, which is why the test for this stages a Latin-1 and
+    // a UTF-16 file and compares the blob byte for byte.
+    let merged = match shape {
+        crate::diff::Shape::Utf16 { little_endian } => {
+            let old_text = crate::diff::decode_utf16(&old_bytes, little_endian);
+            let new_text = crate::diff::decode_utf16(&new_bytes, little_endian);
+            let spliced = crate::diff::apply_hunks(&old_text, &new_text, hunks, 3)
+                .map_err(|why| LgError::StaleSelection(format!("{path}: {why}")))?;
+            crate::diff::encode_utf16(&spliced, little_endian)
+        }
+        _ => crate::diff::apply_hunks(&old_bytes, &new_bytes, hunks, 3)
+            .map_err(|why| LgError::StaleSelection(format!("{path}: {why}")))?,
+    };
     let mut txn = repo.begin_write()?;
     let blob = txn.put_blob(&merged)?;
     txn.commit()?;

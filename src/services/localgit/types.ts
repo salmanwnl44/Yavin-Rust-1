@@ -383,6 +383,13 @@ export interface LocalGitDiffEntry {
   contentAvailable: boolean;
   unavailable: "notStored" | "missing" | "changedOnDisk" | "notAFile" | null;
   binary: boolean;
+  /**
+   * The encoding the content had to be decoded from before it could be diffed, and `null` for
+   * everything else -- which is not "no encoding" but "the bytes were diffed as they are" (LH-5.3).
+   * UTF-8 and every single-byte encoding (Latin-1, Shift-JIS) report `null` and still get hunks;
+   * only the UTF-16 family needs decoding, and only with a byte-order mark.
+   */
+  encoding: "utf-16le" | "utf-16be" | null;
   lineDiff: { hunks: LocalGitHunk[]; additions: number; deletions: number } | null;
   lineDiffSkipped:
     "binary" | "unavailable" | "tooLarge" | "budget" | "notRequested" | "notAFile" | null;
