@@ -523,11 +523,22 @@ impl Repository {
         };
         repository.reconcile_reflog(&quarantine)?;
         repository.findings.extend(repository.dangling_refs());
-        if let Some(journal) = crate::gc::interrupted(&repository.dir) {
-            repository.findings.push(Finding::InterruptedGc {
+        // LH-3.3: the open reports rather than refuses, like `integrity` and unlike the GC entry
+        // points. A store whose GC journal cannot be read still has to be openable -- that is how
+        // somebody gets to the panel that tells them to repair it -- but it must not open
+        // *quietly*, because an interrupted collection it cannot see is exactly the state where
+        // the next purge would destroy the rolled-back-from copies. So the unreadable journal
+        // becomes a finding of its own, with the stage named as what it is.
+        match crate::gc::interrupted(&repository.dir) {
+            Ok(Some(journal)) => repository.findings.push(Finding::InterruptedGc {
                 id: journal.id,
                 stage: format!("{:?}", journal.stage),
-            });
+            }),
+            Ok(None) => {}
+            Err(why) => repository.findings.push(Finding::InterruptedGc {
+                id: 0,
+                stage: format!("unreadable journal: {why}"),
+            }),
         }
         Ok(repository)
     }
