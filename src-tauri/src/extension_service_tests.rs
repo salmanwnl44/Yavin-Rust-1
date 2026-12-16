@@ -5484,3 +5484,90 @@ fn a_disable_in_another_window_reaches_a_check_with_nothing_in_between() {
         "B stops allowing what the other window disabled, without reading anything first"
     );
 }
+
+/// EXT-3.3: `secret` decides from the inventory it is already holding, so it cannot lock twice.
+///
+/// It holds the inventory lock across its credential-store call -- its own doc comment makes that
+/// part of its contract. Routing its check through `authorization()` put a second `self.lock()`
+/// inside that hold on the one path where nothing is published or another window has written
+/// since, and a `std::sync::Mutex` taken twice by one thread deadlocks. Narrow, and still a
+/// deadlock, in the function that answers an extension's request for a secret.
+///
+/// This drives that exact path: another window writes, and then a secret is asked for with
+/// nothing in between. A regression hangs rather than fails, so the deadline is the assertion --
+/// run on a thread so the test reports it instead of taking the whole suite down with it.
+#[test]
+fn a_secret_is_served_after_another_window_wrote_and_never_locks_twice() {
+    let fx = fixture("ext33-secret-reentrant");
+    let service = std::sync::Arc::new(fx.service());
+    with_memory_secrets(&service);
+    let copy = secret_keeper(&fx, &service, "acme.keeper");
+    assert!(
+        secret(
+            &service,
+            &copy,
+            None,
+            "secrets.store",
+            serde_json::json!({"key": "token", "value": "before"})
+        )
+        .is_ok(),
+        "served to begin with"
+    );
+
+    // Another window writes, so the generation on disk moves past this one's published copy.
+    let other = fx.service();
+    install(&fx, &other, "acme.bystander", "1.0.0");
+
+    let (done, answered) = std::sync::mpsc::channel();
+    let asked = {
+        let service = std::sync::Arc::clone(&service);
+        let copy = copy.clone();
+        std::thread::spawn(move || {
+            let got = service.secret(
+                &copy,
+                None,
+                "secrets.get",
+                &serde_json::json!({"key": "token"}),
+            );
+            let _ = done.send(());
+            got
+        })
+    };
+    answered
+        .recv_timeout(Duration::from_secs(20))
+        .expect("secret answered rather than deadlocking on the inventory lock");
+    let got = asked.join().expect("the secret call finished");
+
+    assert_eq!(
+        got.unwrap(),
+        serde_json::json!("before"),
+        "and it is still the secret that was set"
+    );
+
+    // The behavioural half above does not, on its own, catch the deadlock, and saying so matters
+    // more than the test looking thorough: `secret` takes the lock at its top, and taking it
+    // publishes, so by the time the check runs the generation has not moved and the fallback is
+    // not reached. Reaching it needs another window to write *between* those two statements,
+    // which no single-threaded test can arrange.
+    //
+    // So the invariant is pinned where it actually lives: `secret` must not route its check
+    // through `authorization()`, because that is the function with a `self.lock()` in it. The
+    // needle is split so this assertion does not match itself in a file it reads.
+    let source = include_str!("extension_service.rs");
+    let secret_fn = &source[source
+        .find("    pub fn secret(")
+        .expect("`secret` is still a method of this type")..];
+    let body = &secret_fn[..secret_fn
+        .find("\n    /// ")
+        .expect("`secret` is followed by another documented item")];
+    assert!(
+        !body.contains(concat!("self.", "authorization()")),
+        "`secret` holds the inventory lock across its credential-store call, so it must build \
+         the snapshot from the inventory it already has. Calling `authorization()` here takes \
+         that lock a second time on the same thread, which deadlocks."
+    );
+    assert!(
+        body.contains(concat!("AuthSnapshot::", "of(inv)")),
+        "and it must still decide through `authorize_in`, from a snapshot of what it holds"
+    );
+}

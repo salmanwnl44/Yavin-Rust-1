@@ -2873,12 +2873,25 @@ impl ExtensionService {
             .as_ref()
             .ok_or_else(|| Denial::new("InventoryUnavailable", "The inventory is not read."))?;
         self.refuse_in_safe_mode(&copy.id)?;
-        // The published snapshot, like `authorize`. The inventory lock stays held across the
-        // credential-store call below, which this function's own doc comment makes part of its
-        // contract -- but it is not what decides the check, so the two cannot disagree about a
-        // revocation depending on which one a caller went through.
-        let snapshot = self.authorization()?;
-        authorize_in(&snapshot, copy, Some(crate::extension_permissions::SECRETS))?;
+        // Built from the inventory this function is already holding, and deliberately **not**
+        // through `authorization()`.
+        //
+        // `authorization()` falls back to `self.lock()` when nothing is published or when
+        // another window has written since, and `inner` is held right here: that second lock is
+        // re-entrant on a `std::sync::Mutex` and deadlocks. The window is narrow -- the lock
+        // above publishes as it is taken, so only another window writing in between reaches it --
+        // and a narrow deadlock is still a deadlock, in the function that answers an extension's
+        // request for a secret.
+        //
+        // Nothing is given up by building it here. This function's contract, in its own doc
+        // comment, is that the inventory lock is held across the credential-store call below, so
+        // the inventory it holds *is* the current one; and `authorize_in` is still the only
+        // thing that decides, so the two callers cannot disagree about a revocation.
+        authorize_in(
+            &AuthSnapshot::of(inv),
+            copy,
+            Some(crate::extension_permissions::SECRETS),
+        )?;
         let profile = inv.profiles.active.clone();
         // `inner` stays held until the operation is done (see above).
         let refused = |text: String| {
