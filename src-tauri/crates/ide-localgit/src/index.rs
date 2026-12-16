@@ -530,22 +530,30 @@ pub fn stage_hunks(
     if shape == crate::diff::Shape::Binary {
         return Err(LgError::PartialStagingUnsupported(path));
     }
-    // The splice is always on the bytes the hunks were computed from, and the result is always
-    // written back in the file's own encoding. For UTF-16 that means decode, splice, re-encode;
-    // for everything else the bytes are already the right ones and nothing is touched. Doing it
-    // the other way round -- splicing UTF-8 text into UTF-16 bytes -- is how a staged blob ends
-    // up neither one encoding nor the other, which is why the test for this stages a Latin-1 and
-    // a UTF-16 file and compares the blob byte for byte.
+    // Two things have to be true of this second search, and they come from different changes.
+    //
+    // LH-5.3: the splice is on the bytes the hunks were computed from, and the result is written
+    // back in the file's own encoding. For UTF-16 that means decode, splice, re-encode; for
+    // everything else the bytes are already the right ones and nothing is touched. Splicing UTF-8
+    // text into UTF-16 bytes is how a staged blob ends up neither one encoding nor the other,
+    // which is why the test for it stages a Latin-1 and a UTF-16 file and compares byte for byte.
+    //
+    // LH-5.4: both arms get the deadline and the context the *shown* diff was given, so this
+    // search finds the same script and "hunk 1" means the same lines here as it did there. Not a
+    // literal 3 and not an unbounded search: both numbers have to agree with the diff the user
+    // clicked on, not merely be reasonable on their own.
+    let shown = crate::diff::DiffOptions::default();
+    let splice = |old: &[u8], new: &[u8]| {
+        crate::diff::apply_hunks_within(old, new, hunks, shown.context, shown.deadline())
+            .map_err(|why| LgError::StaleSelection(format!("{path}: {why}")))
+    };
     let merged = match shape {
         crate::diff::Shape::Utf16 { little_endian } => {
             let old_text = crate::diff::decode_utf16(&old_bytes, little_endian);
             let new_text = crate::diff::decode_utf16(&new_bytes, little_endian);
-            let spliced = crate::diff::apply_hunks(&old_text, &new_text, hunks, 3)
-                .map_err(|why| LgError::StaleSelection(format!("{path}: {why}")))?;
-            crate::diff::encode_utf16(&spliced, little_endian)
+            crate::diff::encode_utf16(&splice(&old_text, &new_text)?, little_endian)
         }
-        _ => crate::diff::apply_hunks(&old_bytes, &new_bytes, hunks, 3)
-            .map_err(|why| LgError::StaleSelection(format!("{path}: {why}")))?,
+        _ => splice(&old_bytes, &new_bytes)?,
     };
     let mut txn = repo.begin_write()?;
     let blob = txn.put_blob(&merged)?;
