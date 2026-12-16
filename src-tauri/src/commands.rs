@@ -98,6 +98,7 @@ pub const COMMANDS: &[&str] = &[
     "search_project",
     "search_captures",
     "cancel_search",
+    "read_notices",
     "write_file_guarded",
     "git_open_repo",
     "git_init_repo",

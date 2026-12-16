@@ -356,6 +356,44 @@ pub async fn search_project(
     result?
 }
 
+/// REL-9.3: the third-party notices, read out of the bundle so the About dialog can show them.
+///
+/// The notice has to be reachable in the product and not only inside the installer: a licence that
+/// requires its text be distributed is not satisfied by a file nobody can open. The same two-branch
+/// resource lookup as `search_project` above -- the manifest directory in a development build,
+/// `resource_dir` in a packaged one -- because in development the file sits in the source tree and
+/// after packaging it sits beside the executable.
+///
+/// Capped: the dialog renders this into the window, and the file grows with the dependency tree.
+/// At 4 MB the cap is some six times today's 650 KB, so it bounds a pathological case without
+/// truncating a real one -- and a truncated notice is worse than an honest refusal, so the cap
+/// refuses rather than trims.
+#[tauri::command]
+pub fn read_notices(app: tauri::AppHandle) -> Result<String, String> {
+    const MAX_NOTICES: u64 = 4 * 1024 * 1024;
+    let path = if cfg!(debug_assertions) {
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("resources/notices/THIRD_PARTY_NOTICES.txt")
+    } else {
+        app.path()
+            .resource_dir()
+            .map_err(|e| e.to_string())?
+            .join("resources/notices/THIRD_PARTY_NOTICES.txt")
+    };
+    let size = std::fs::metadata(&path)
+        .map_err(|_| {
+            "The third-party notices are not in this build. Run scripts/notices.mjs and rebuild."
+                .to_string()
+        })?
+        .len();
+    if size > MAX_NOTICES {
+        return Err(format!(
+            "The third-party notices are {size} bytes, over the {MAX_NOTICES} this dialog shows."
+        ));
+    }
+    std::fs::read_to_string(&path).map_err(|e| format!("The notices cannot be read: {e}"))
+}
+
 /// What a guarded save says the file still holds, and proves before it writes.
 ///
 /// A save sends `Fingerprint`: the SHA-256 of the bytes the editor read, in lowercase hex. It
