@@ -67,7 +67,8 @@ export interface WebviewNative {
     html: string;
     state: string | null;
     scripts: boolean;
-    roots: string[];
+    /** Absent: the extension named no roots, so its whole copy is served. `[]`: nowhere. */
+    roots?: string[];
   }): Promise<string>;
   update(request: {
     token: string;
@@ -121,7 +122,8 @@ export interface CreateRequest {
   title: string;
   scripts: boolean;
   retain: boolean;
-  roots: string[];
+  /** Absent: no roots named, so the whole copy (EXT-6.2). `[]`: nowhere. */
+  roots?: string[];
   preserveFocus: boolean;
 }
 
