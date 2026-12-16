@@ -943,8 +943,13 @@
       "edits": [
         {
           "file": "src/extension_trust.rs",
-          "from": "        if record.key_id != self.id {\n            return Err(TrustFailure::Key);\n        }",
-          "to": ""
+          "from": "        if record.schema != POLICY_SCHEMA {\n            return Err(TrustFailure::Schema);\n        }\n        if record.key_id != self.id {\n            return Err(TrustFailure::Key);\n        }",
+          "to": "        if record.schema != POLICY_SCHEMA {\n            return Err(TrustFailure::Schema);\n        }"
+        },
+        {
+          "file": "src/extension_trust.rs",
+          "from": "        if record.schema != RECORD_SCHEMA {\n            return Err(TrustFailure::Schema);\n        }\n        if record.key_id != self.id {\n            return Err(TrustFailure::Key);\n        }",
+          "to": "        if record.schema != RECORD_SCHEMA {\n            return Err(TrustFailure::Schema);\n        }"
         }
       ],
       "args": ["-p", "yavin-ide", "--lib", "--", "ext19", "ext17", "ext15", "extension_trust"]
@@ -1287,8 +1292,8 @@
       "edits": [
         {
           "file": "src/extension_service.rs",
-          "from": "            .find(|(_, kept)| differs(kept, inventory))\n            .map(|(found, _)| found);",
-          "to": "            .find(|(_, kept)| differs(kept, inventory))\n            .map(|(found, _)| found);\n        if let Some(found) = &set_aside {\n            let file = found.file.clone();\n            drop(inner);\n            return self.restore_set_aside(&file);\n        }"
+          "from": "        let set_aside = set_aside(&paths.root)\n            .into_iter()\n            .find(|(_, kept)| differs(kept, inventory))\n            .map(|(found, _)| found);",
+          "to": "        let whats_kept = set_aside(&paths.root)\n            .into_iter()\n            .find(|(_, kept)| differs(kept, inventory));\n        let set_aside = whats_kept.as_ref().map(|(found, _)| found.clone());\n        if let Some((_, kept)) = whats_kept {\n            let mut kept = sanitized(kept);\n            let _ = self.save_sealed(paths, &mut kept);\n        }"
         }
       ],
       "args": [
@@ -1327,12 +1332,12 @@
     },
     {
       "id": "EXT-21 M9",
-      "what": "version 3 no longer read",
+      "what": "versions 3 and 4 no longer read",
       "edits": [
         {
           "file": "src/extension_service.rs",
-          "from": "        2 | 3 => Some(Inventory {",
-          "to": "        2 => Some(Inventory {"
+          "from": "        2..=4 => Some(Inventory {",
+          "to": "        2..=2 => Some(Inventory {"
         }
       ],
       "args": [
@@ -2007,8 +2012,8 @@
         },
         {
           "file": "crates/ide-plugin-host/src/worker.rs",
-          "from": "                        if data.len() > MAX_WORKER_MESSAGE || queue.len() >= MAX_QUEUED {",
-          "to": "                        if queue.len() >= MAX_QUEUED {"
+          "from": "                        if data.len() > MAX_WORKER_MESSAGE\n                            || queue.len() >= MAX_QUEUED",
+          "to": "                        if queue.len() >= MAX_QUEUED"
         }
       ],
       "args": [
@@ -2234,8 +2239,8 @@
       "edits": [
         {
           "file": "src/lsp.rs",
-          "from": "                && c.sha256.as_deref()\n                    == crate::extension_package::sha256_file(&artifact).ok().as_deref() =>",
-          "to": "                && (c.sha256.is_some()\n                    || c.sha256.as_deref()\n                        == crate::extension_package::sha256_file(&artifact).ok().as_deref()) =>"
+          "from": "    choice.sha256.as_deref() == artifact_identity(artifact).ok().as_deref()\n}",
+          "to": "    let _ = (choice, artifact);\n    true\n}"
         }
       ],
       "args": [

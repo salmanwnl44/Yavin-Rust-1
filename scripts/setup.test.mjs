@@ -88,3 +88,36 @@ test("the PowerShell entry point carries no pin of its own", () => {
   assert.ok(!/\d+\.\d+\.\d+/.test(wrapper), "no version in the wrapper");
   assert.match(wrapper, /setup\.mjs'\) --search-only/, "it delegates to the one implementation");
 });
+
+test("the build script checks the host binary, not the folder it sits in", () => {
+  // The first version of this check tested `resources/extension-host`, which is **in the
+  // repository** -- it holds a README. So on a clean clone with no host built, the folder existed,
+  // the check passed, and the warning that exists to name `npm run setup` said nothing. Precisely
+  // the case it was written for was the case it missed, and the folder being there is what made it
+  // look right.
+  const build = read("../src-tauri/build.rs");
+  assert.match(
+    build,
+    /resources\/extension-host\/yavin-extension-host/,
+    "the path checked names the binary",
+  );
+  assert.ok(
+    !/\("resources\/extension-host", /.test(build),
+    "and not the folder, which is tracked and therefore always exists",
+  );
+});
+
+test("CI runs the command the README gives a new clone", () => {
+  // #117 asks CI to prove a clean clone builds. It ran `setup-search.ps1`, which is half of
+  // setup: no job on a pull request built the extension host, so `npm run setup` could have been
+  // broken in any way that does not touch the search half and nothing would have failed. The
+  // `rust` job runs it because that job compiles the host's crate regardless.
+  const ci = read("../.github/workflows/ci.yml");
+  const rust = ci.slice(ci.indexOf("\n  rust:"), ci.indexOf("\n  rust-unix:"));
+  assert.ok(rust.length > 0, "the rust job is still named `rust`");
+  assert.match(rust, /- run: npm run setup/, "the rust job runs the documented command");
+  assert.ok(
+    !rust.includes("setup-search.ps1"),
+    "and not the search-only wrapper, which is what let the host go unbuilt",
+  );
+});
