@@ -3035,6 +3035,57 @@ test("FEXT-1.1 a send that fails during start cleans up and leaves nothing rejec
   }
 });
 
+test("FEXT-1.4 a load whose send fails leaves no waiter rejecting into nobody", async () => {
+  // The same fault as the test above, one step later and in the one place that still had it.
+  // The start path has gone through `sendAndWait` since FEXT-1.1; the activation path still
+  // paired a bare `wait("load:...")` with a bare `send`, so a host that died between the two --
+  // this channel is one that answers `ready` and is gone by the time the load goes -- left the
+  // waiter behind with its timer running. The send's own failure was reported properly; ten
+  // seconds later the orphan rejected into nobody on top of it, which Node reports as an
+  // unhandled rejection and a packaged build shows as a crash dialog about a promise.
+  const unhandled: unknown[] = [];
+  const watch = (reason: unknown) => unhandled.push(reason);
+  process.on("unhandledRejection", watch);
+  try {
+    let stops = 0;
+    const { host } = await startingHost({
+      async start() {
+        let deliver: ((text: string) => void) | null = null;
+        let answeredInit = false;
+        return {
+          async send() {
+            if (answeredInit) throw new Error("the pipe is gone");
+            answeredInit = true;
+            // A healthy host's answer to `init`, so the start succeeds and the failure lands on
+            // the load -- which is the path under test.
+            queueMicrotask(() =>
+              deliver?.(JSON.stringify({ type: "ready", workspaceId: A, hostGeneration: 1 })),
+            );
+          },
+          async stop() {
+            stops++;
+          },
+          onMessage: (listener: (text: string) => void) => {
+            deliver = listener;
+            return () => {};
+          },
+          onExit: () => () => {},
+        };
+      },
+    });
+
+    await assert.rejects(() => host.activate("acme.hello"), /the pipe is gone/);
+
+    // Longer than the harness's `load` timeout (30 ms), which is when the orphan used to fire.
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    assert.deepEqual(unhandled, [], "nothing rejected into nobody");
+    assert.ok(stops >= 1, "and the process it started was stopped");
+    await host.dispose();
+  } finally {
+    process.off("unhandledRejection", watch);
+  }
+});
+
 test("FEXT-1.1 disposing while something waits on the host rejects it at once", async () => {
   const unhandled: unknown[] = [];
   const watch = (reason: unknown) => unhandled.push(reason);
