@@ -259,6 +259,34 @@ jobs:
           node scripts/verify-registry.mjs
           ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && ' ' || '--local none' }}
 
+  # REL-5: the mutations a pull request could actually break, on every pull request.
+  #
+  # The full run below is 206 mutations at one test build each -- four hours, which is why it is
+  # tagged-only, and why a change that cost a protection its test went unnoticed until release
+  # day: the one moment nobody wants to find out. A branch can only break the protections whose
+  # files it touches, so this runs that subset, selected from the branch's own diff. A branch
+  # that touches none says so and exits; measured on two of this repository's own branches, one
+  # selected 0 of 206 and the other 31.
+  #
+  # `fetch-depth: 0` because the selection needs the merge base with main.
+  mutations-changed:
+    if: github.event_name == 'pull_request'
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .nvmrc
+      # The toolchain and its components come from rust-toolchain.toml.
+      - run: rustup toolchain install
+      - run: ./scripts/setup-search.ps1
+        shell: pwsh
+      - name: Every security protection this branch touches is still caught by its tests
+        run: node scripts/security-mutations.mjs --since origin/${{ github.base_ref }}
+
   mutations:
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
@@ -379,6 +407,7 @@ jobs:
         rust-unix,
         registry,
         supply-chain,
+        mutations-changed,
         mutations,
         e2e-installer,
         installer,
@@ -395,9 +424,14 @@ jobs:
           node -e '
             const needs = JSON.parse(process.env.NEEDS);
             const release = process.env.REF.startsWith("refs/tags/v") || process.env.EVENT === "workflow_dispatch";
+            const pr = process.env.EVENT === "pull_request";
             const required = process.env.EVENT === "schedule"
               ? ["registry", "supply-chain"]
-              : ["version", "typescript", "ui", "rust", "rust-unix", "registry", "supply-chain", ...(release ? ["mutations", "e2e-installer", "installer"] : [])];
+              : ["version", "typescript", "ui", "rust", "rust-unix", "registry", "supply-chain",
+                 // The scoped mutation run, on pull requests only -- it is the only event that
+                 // has a base branch to diff against (REL-5).
+                 ...(pr ? ["mutations-changed"] : []),
+                 ...(release ? ["mutations", "e2e-installer", "installer"] : [])];
             const failed = required.filter((job) => needs[job]?.result !== "success");
             for (const job of required) console.log(`${job}: ${needs[job]?.result ?? "missing"}`);
             if (failed.length) { console.error(`required and not passed: ${failed.join(", ")}`); process.exit(1); }
