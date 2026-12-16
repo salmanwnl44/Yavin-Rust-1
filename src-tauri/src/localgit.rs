@@ -51,6 +51,12 @@ struct Inner {
 }
 
 /// One workspace's open store and its snapshot state.
+///
+/// # Lock order
+///
+/// `engine`'s internal state is taken before `repo`, never the other way round (LH-1.1), and
+/// nothing calls into `SnapshotEngine` while holding `repo`. A caller that needs both hoists
+/// what it wants from the engine first. `mutating` is outside both and is taken first of all.
 #[derive(Clone)]
 struct Store {
     repo: Arc<Mutex<Repository>>,

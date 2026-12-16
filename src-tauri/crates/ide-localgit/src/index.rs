@@ -375,15 +375,15 @@ pub fn stage(
     crate::operation::ensure_idle(&lock(repo))?;
     let snapshot = staging_snapshot(engine, repo, request, control)?;
     let source = effective_folders(&snapshot)?;
+    // Taken before `repo`, never while holding it (LH-1.1): `memory_trees` locks the engine's
+    // state, and every other entry point -- `snapshot_in`, `status`, `diff_workspace`, every
+    // `plan_*` -- takes state first. Taking them the other way round here is an AB-BA deadlock
+    // between a stage and any concurrent status. `folders()` is a plain field and locks
+    // nothing, so it may stay where it is used.
+    let trees = engine.memory_trees();
     let mut repo = lock(repo);
-    let (changed, unchanged, unstored) = set_paths(
-        &mut repo,
-        engine.folders(),
-        &source,
-        paths,
-        "stage",
-        engine.memory_trees(),
-    )?;
+    let (changed, unchanged, unstored) =
+        set_paths(&mut repo, engine.folders(), &source, paths, "stage", trees)?;
     Ok(StageResult {
         index: index_info(&repo)?,
         changed,

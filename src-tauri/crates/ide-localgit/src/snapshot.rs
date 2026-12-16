@@ -286,6 +286,16 @@ struct EngineState {
 pub struct SnapshotEngine {
     folders: Vec<FolderRoot>,
     max_blob: u64,
+    /// # Lock order
+    ///
+    /// **This is taken before the workspace's `Mutex<Repository>`, never the other way round**
+    /// (LH-1.1), and nothing calls into `SnapshotEngine` while holding `repo`.
+    ///
+    /// Most of this type already works that way -- `snapshot_in`, `status`, `diff_workspace`
+    /// and every `plan_*` take `state` and then reach for `repo` through [`Lookup`] -- so that
+    /// is the order, and the staging entry points in `index.rs` were the exceptions. A caller
+    /// that needs both hoists whatever it wants from the engine (`memory_trees` returns an
+    /// owned copy for exactly this reason) before it locks `repo`.
     state: Mutex<EngineState>,
     watch: Mutex<WatchState>,
 }
