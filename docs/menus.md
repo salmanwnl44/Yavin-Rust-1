@@ -161,6 +161,7 @@ Shortcuts are written for Windows: `Ctrl` here is `⌘` on macOS.
 | Keyboard Shortcuts | — | `help.shortcuts` |
 | Dismiss Recovery Items | — | `help.dismissRecovery` |
 | Welcome | — | `help.welcome` |
+| Third-Party Licences | — | `help.licences` |
 | About Yavin | — | `help.about` |
 
 ## Not in the menu bar
@@ -181,7 +182,7 @@ shortcuts. Tracked as #304, which adds the menu.
 | Disable | — | `extensions.disable` | `Extensions` |
 | Uninstall | — | `extensions.uninstall` | `Extensions` |
 
-_120 commands across 8 menus._
+_121 commands across 8 menus._
 
 For the original menu plan and its verification notes, see [MENUS.md](../MENUS.md), which is
 kept as history.

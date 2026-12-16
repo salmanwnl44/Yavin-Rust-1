@@ -33,6 +33,9 @@ const HASH_SHA256: u32 = 1;
 const HEADER_LEN: u64 = 32;
 const TRAILER_LEN: u64 = 56;
 const ENTRY_HEADER_LEN: u64 = 18;
+/// How much of an object's payload is read, and allocated for, at a time (LH-4.2). The same size
+/// `stream_object` already copies in, so the two paths cost the same per read.
+const READ_CHUNK: u64 = 64 * 1024;
 const RECORD_LEN: u64 = 41;
 const CODEC_RAW: u8 = 0;
 /// The suffix of every temporary file this crate writes (the one `durable.rs` sweeps).
@@ -43,6 +46,18 @@ pub struct IndexRecord {
     pub id: ObjectId,
     pub offset: u64,
     pub kind: ObjectKind,
+    /// Payload bytes there is room for at this offset: to the next entry if there is one, else to
+    /// the index (LH-4.2).
+    ///
+    /// Computed when the index is read, because that is the only place the whole layout is known.
+    /// Records are required to be ascending by *id*, and their offsets are in no particular order,
+    /// so the neighbour is the smallest offset greater than this one and not the next record.
+    ///
+    /// It is carried rather than checked here on purpose: checking it would mean reading every
+    /// entry header, and `read_index` deliberately reads the header, the trailer and the index and
+    /// nothing else, so opening a store stays cheap however many objects it holds. The check
+    /// happens where the length is about to be believed.
+    pub available: u64,
 }
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -93,6 +108,22 @@ impl SegmentWriter {
         self.records.is_empty()
     }
 
+    // TODO(LH-4.2, segment format version 2): a checksum over the entry header itself.
+    //
+    // The bound this change adds makes a corrupt length *harmless* -- the read fails instead of
+    // asking for an impossible allocation -- but it cannot make one *detectable*: a length that
+    // was corrupted to another plausible value still reads, and the payload hash is then what
+    // catches it, after the bytes have been read. A checksum over these 18 bytes would catch it
+    // first, and would also distinguish "this header is damaged" from "this object is damaged",
+    // which the recovery tooling in LH-8 wants to tell apart.
+    //
+    // It is not done here, and not left as a zero-valued field either, because there is no room
+    // for one: the header is 1 byte of kind, 1 of codec and two 8-byte lengths, exactly the
+    // `ENTRY_HEADER_LEN` of 18, with nothing spare. Adding a field widens the header, which no
+    // released reader can parse, so it is a `SEGMENT_VERSION` bump with the migration that goes
+    // with it -- a change that should arrive on its own and not inside a bounds fix. Version 2's
+    // layout: kind (1), codec (1), len (8), stored_len (8), crc32c of the preceding 18 (4), for
+    // an `ENTRY_HEADER_LEN` of 22.
     fn entry_header(&mut self, kind: ObjectKind, len: u64) -> Result<u64> {
         let offset = self.offset;
         let mut header = [0u8; ENTRY_HEADER_LEN as usize];
@@ -115,7 +146,13 @@ impl SegmentWriter {
         let offset = self.entry_header(kind, payload.len() as u64)?;
         self.file.write_all(payload)?;
         self.offset += payload.len() as u64;
-        self.records.push(IndexRecord { id, offset, kind });
+        // The writer lays entries end to end, so the room for this one is exactly what it wrote.
+        self.records.push(IndexRecord {
+            id,
+            offset,
+            kind,
+            available: payload.len() as u64,
+        });
         self.ids.insert(id);
         if self.records.len() == 2 {
             fault::hit(FaultPoint::SegmentPartlyWritten);
@@ -158,6 +195,7 @@ impl SegmentWriter {
                 id,
                 offset,
                 kind: ObjectKind::Blob,
+                available: len,
             });
         }
         Ok(id)
@@ -287,6 +325,8 @@ pub fn read_index(path: &Path) -> Result<Vec<IndexRecord>> {
             id: ObjectId::from_bytes(&raw[..32])?,
             offset: u64::from_le_bytes(le_bytes(raw, 32)),
             kind: ObjectKind::from_u8(raw[40]).map_err(|e| corrupt(path, e.to_string()))?,
+            // Filled in below, once every offset is known.
+            available: 0,
         };
         if record.offset < HEADER_LEN || record.offset + ENTRY_HEADER_LEN > index_offset {
             return Err(corrupt(path, "an object lies outside the segment"));
@@ -299,14 +339,32 @@ pub fn read_index(path: &Path) -> Result<Vec<IndexRecord>> {
         }
         records.push(record);
     }
+    // LH-4.2: the room each entry has, now that the whole layout is known. The records are in id
+    // order and their offsets are in no order at all, so the neighbour above an entry is found by
+    // sorting the offsets rather than by looking at the next record -- getting that wrong would
+    // compute a bound from an unrelated entry, which is either uselessly large or wrongly small.
+    let mut offsets: Vec<u64> = records.iter().map(|r| r.offset).collect();
+    offsets.sort_unstable();
+    for record in &mut records {
+        // The first offset strictly greater than this one, or the index if this is the last entry.
+        let next = offsets
+            .get(offsets.partition_point(|&o| o <= record.offset))
+            .copied()
+            .unwrap_or(index_offset);
+        record.available = match room_for_payload(record.offset, next) {
+            Some(room) => room,
+            // `read_index` has already refused an offset that leaves no room for a header, so
+            // this means two entries share an offset, or one sits inside another's header.
+            None => return Err(corrupt(path, "two objects overlap")),
+        };
+    }
     Ok(records)
 }
 
 /// The size and kind stored for the object at `offset`, from its entry header only.
 pub fn entry_info(path: &Path, offset: u64) -> Result<(ObjectKind, u64)> {
     let mut file = File::open(path)?;
-    let (kind, len) = read_entry_header(path, &mut file, offset)?;
-    Ok((kind, len))
+    read_entry_header(path, &mut file, offset, None)
 }
 
 /// `entry_info` through a file already open.
@@ -315,10 +373,40 @@ pub(crate) fn entry_info_in(
     file: &mut File,
     offset: u64,
 ) -> Result<(ObjectKind, u64)> {
-    read_entry_header(path, file, offset)
+    read_entry_header(path, file, offset, None)
 }
 
-fn read_entry_header(path: &Path, file: &mut File, offset: u64) -> Result<(ObjectKind, u64)> {
+/// How many payload bytes could possibly follow the entry header at `offset` in a file of
+/// `file_len` bytes (LH-4.2).
+///
+/// This is the bound that makes a corrupt length harmless. A length is read out of the file and
+/// then used to size an allocation, so without a bound derived from the file itself a flipped high
+/// bit asks for 16 exabytes -- and `vec![0u8; n]` does not return an error for that, it aborts the
+/// process. An abort is not recoverable, not catchable, and takes the user's unsaved work with it,
+/// which is a worse outcome than any corruption it was reacting to.
+///
+/// `None` means the offset leaves no room for even a header, so there is no entry there at all.
+fn room_for_payload(offset: u64, file_len: u64) -> Option<u64> {
+    file_len.checked_sub(offset)?.checked_sub(ENTRY_HEADER_LEN)
+}
+
+/// The header of the entry at `offset`, with its declared length checked against the room the
+/// file actually has for it.
+///
+/// `room` is the tighter bound when the caller knows one -- the space to the next entry, from
+/// `IndexRecord::available` -- and the file's own length is used when it does not. Either way the
+/// declared length is checked before anything is sized by it.
+fn read_entry_header(
+    path: &Path,
+    file: &mut File,
+    offset: u64,
+    room: Option<u64>,
+) -> Result<(ObjectKind, u64)> {
+    let file_len = file.metadata()?.len();
+    let available = match room_for_payload(offset, file_len) {
+        Some(from_file) => from_file.min(room.unwrap_or(u64::MAX)),
+        None => return Err(corrupt(path, format!("no object fits at {offset}"))),
+    };
     file.seek(SeekFrom::Start(offset))?;
     let mut header = [0u8; ENTRY_HEADER_LEN as usize];
     file.read_exact(&mut header)
@@ -335,6 +423,19 @@ fn read_entry_header(path: &Path, file: &mut File, offset: u64) -> Result<(Objec
             "stored length differs from length (raw codec)",
         ));
     }
+    // Both lengths are checked, and against the same bound, because both are read from the file
+    // and either could have been the one that was corrupted. They are equal under the raw codec,
+    // so this is one condition today -- but a codec where they differ is the next format version,
+    // and a bound that quietly only covered one of them would be the bug that arrives with it.
+    if len > available || stored > available {
+        return Err(corrupt(
+            path,
+            format!(
+                "the object at {offset} declares {len} bytes ({stored} stored) and has room for \
+                 {available}"
+            ),
+        ));
+    }
     Ok((kind, len))
 }
 
@@ -346,8 +447,19 @@ pub fn read_object(
     expected: &ObjectId,
     max_len: u64,
 ) -> Result<(ObjectKind, Vec<u8>)> {
+    read_object_bounded(path, offset, expected, max_len, None)
+}
+
+/// [`read_object`] with the room the caller knows this entry has (`IndexRecord::available`).
+pub fn read_object_bounded(
+    path: &Path,
+    offset: u64,
+    expected: &ObjectId,
+    max_len: u64,
+    room: Option<u64>,
+) -> Result<(ObjectKind, Vec<u8>)> {
     let mut file = File::open(path)?;
-    read_object_in(path, &mut file, offset, expected, max_len)
+    read_object_in(path, &mut file, offset, expected, max_len, room)
 }
 
 /// `read_object` through a file already open (many objects of one segment).
@@ -357,19 +469,32 @@ pub(crate) fn read_object_in(
     offset: u64,
     expected: &ObjectId,
     max_len: u64,
+    room: Option<u64>,
 ) -> Result<(ObjectKind, Vec<u8>)> {
-    let (kind, len) = read_entry_header(path, file, offset)?;
+    let (kind, len) = read_entry_header(path, file, offset, room)?;
     if len > max_len {
         return Err(LgError::InvalidFormat(format!(
             "{expected} is {len} bytes, more than the {max_len} asked for"
         )));
     }
-    let mut payload = vec![0u8; len as usize];
-    file.read_exact(&mut payload)
-        .map_err(|_| LgError::CorruptObject {
-            id: *expected,
-            detail: "truncated".into(),
-        })?;
+    // Grown as the bytes arrive rather than `vec![0u8; len]` in one go (LH-4.2). `len` has been
+    // checked against the room the file has for it, so it cannot be absurd any more -- but a
+    // segment may legitimately hold a large blob, and a single up-front allocation of a length
+    // that merely *fits the file* still asks the allocator for the whole thing before a single
+    // byte is known to be readable. Reserving in steps means a truncated file costs one chunk.
+    let mut payload: Vec<u8> = Vec::new();
+    let mut left = len;
+    while left > 0 {
+        let want = left.min(READ_CHUNK) as usize;
+        let at = payload.len();
+        payload.resize(at + want, 0);
+        file.read_exact(&mut payload[at..])
+            .map_err(|_| LgError::CorruptObject {
+                id: *expected,
+                detail: "truncated".into(),
+            })?;
+        left -= want as u64;
+    }
     if hash_object(kind, &payload) != *expected {
         return Err(LgError::CorruptObject {
             id: *expected,
@@ -388,7 +513,7 @@ pub fn stream_object(
     out: &mut impl Write,
 ) -> Result<u64> {
     let mut file = File::open(path)?;
-    let (kind, len) = read_entry_header(path, &mut file, offset)?;
+    let (kind, len) = read_entry_header(path, &mut file, offset, None)?;
     let mut hasher = ObjectHasher::new(kind, len);
     let mut buffer = vec![0u8; 64 * 1024];
     let mut left = len;

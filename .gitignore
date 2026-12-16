@@ -41,6 +41,10 @@ src-tauri/resources/search/ripgrep-*/
 src-tauri/resources/search/*.zip
 src-tauri/resources/extension-host/yavin-extension-host
 src-tauri/resources/extension-host/yavin-extension-host.exe
+# REL-9.3: generated from the two lockfiles by scripts/notices.mjs, like the two resources above.
+# Committing it would mean a notices file that stops naming a dependency the moment one is added,
+# with nothing to say so; the build regenerates it and refuses a copy older than either lockfile.
+src-tauri/resources/notices/THIRD_PARTY_NOTICES.txt
 
 # Claude Code session state
 .claude/
