@@ -52,4 +52,3 @@ src-tauri/resources/notices/THIRD_PARTY_NOTICES.txt
 # The extension packages scripts/fixtures.mjs downloads for the real-host specs: pinned by
 # hash in that script, megabytes of signed binary, never committed.
 .fixtures/
-
