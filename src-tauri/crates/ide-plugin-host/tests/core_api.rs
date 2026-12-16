@@ -210,6 +210,40 @@ fn quick_pick_and_input_box_ask_the_window_with_an_owned_id_and_return_what_it_a
         json!(["a", "c"]),
         "the items checked (a promise of items too)"
     );
+
+    // HOST-2.4: the item and character caps bound each entry; nothing bounded the list. Five
+    // thousand labels of five hundred characters is 2.5 MB in one frame, over the 1 MiB a frame
+    // carries -- so the request was replaced on the way out and the picker never opened, with
+    // the promise behind it never settling. It is refused here instead, and the refusal says how
+    // far the list got.
+    let asked_before = e.asked("window.quickPick").len();
+    let error = e.step(
+        r#"try { await vscode.window.showQuickPick(Array.from({ length: 5000 }, (_, i) => "x".repeat(500) + i)); return "shown"; } catch (e) { return e.message; }"#,
+    );
+    let error = error.as_str().unwrap();
+    // 338 KiB, a third of the byte budget: the accumulated size is counted in UTF-16 code units,
+    // which is free, and a unit is at most three bytes -- so a third of the budget in units fits
+    // in bytes whatever the content. Counting bytes exactly per item costs a pass over
+    // everything being sent, and that pass is what pushed a large set past its call deadline.
+    assert!(
+        error.contains("at most 338 KiB in all") && error.contains("of 5000"),
+        "a RangeError naming the limit and how far the list got: {error}"
+    );
+    assert_eq!(
+        e.asked("window.quickPick").len(),
+        asked_before,
+        "and nothing was asked of the window: refused before the request, in the author's stack"
+    );
+
+    // A list that is long but inside the budget still goes, and settles.
+    e.window.pick = json!(0);
+    assert_eq!(
+        e.step(
+            r#"return await vscode.window.showQuickPick(Array.from({ length: 1000 }, (_, i) => "item " + i));"#
+        ),
+        "item 0",
+        "a thousand short items are inside the budget and the promise settles"
+    );
     // The input box: its options as asked, and the window's answer.
     e.window.input = json!("typed");
     assert_eq!(
@@ -325,6 +359,41 @@ fn diagnostics_go_to_the_window_in_batches_of_the_collection_owned_by_the_extens
             "source": "lint", "code": {"value": "MD001", "target": "https://example.com"}, "tags": ["deprecated"],
             "related": [{"uri": "file:///C:/work/b.md", "range": {"startLine": 1, "startColumn": 1, "endLine": 1, "endColumn": 2}, "message": "there"}]}])
     );
+    // HOST-2.4: chunked by bytes as well as by count. Two hundred URIs was the only bound, and
+    // it bounds the wrong thing -- one file with a thousand long diagnostics is a single
+    // oversized frame, which was replaced on the way out, so the squiggles never appeared and
+    // nothing said why. Ten files of a hundred 2000-character messages is about 2 MB.
+    let mut big = Ext::start();
+    big.step(
+        r#"T.d = vscode.languages.createDiagnosticCollection("big");
+        const entries = [];
+        for (let f = 0; f < 10; f++) {
+          const list = [];
+          for (let i = 0; i < 100; i++) list.push(new vscode.Diagnostic(new vscode.Range(0, 0, 0, 1), "m".repeat(2000)));
+          entries.push([vscode.Uri.file("C:/work/big" + f + ".md"), list]);
+        }
+        T.d.set(entries);
+        await new Promise((r) => setTimeout(r, 0));"#,
+    );
+    let sets = big.asked("diagnostics.set");
+    assert!(
+        sets.len() > 1,
+        "ten files of 200 KB each went as several frames, not one: {}",
+        sets.len()
+    );
+    for one in &sets {
+        let bytes = serde_json::to_string(one).unwrap().len();
+        assert!(
+            bytes < 1024 * 1024,
+            "every frame is under the limit a frame carries: {bytes} bytes"
+        );
+    }
+    let files: usize = sets
+        .iter()
+        .map(|one| one["entries"].as_array().unwrap().len())
+        .sum();
+    assert_eq!(files, 10, "and between them the window got every file");
+
     e.step("T.d.clear(); T.d.dispose(); T.d.set(vscode.Uri.file('C:/work/x.md'), [new vscode.Diagnostic(new vscode.Range(0,0,0,1), 'late')]); await new Promise((r) => setTimeout(r, 0));");
     assert_eq!(
         e.asked("diagnostics.clear").len(),
@@ -589,14 +658,60 @@ fn a_webview_panel_speaks_the_protocol_with_a_fresh_token_and_hears_its_own_even
         json!([[{"from": "page"}], [[false, false]], false])
     );
     // Too large: refused in the extension, before any request.
+    //
+    // 1016 KiB, not 1024 (HOST-2.4). The limit was exactly the frame the protocol carries, which
+    // left nothing for the JSON envelope and the ids the host stamps on -- so a message just
+    // inside it still produced an oversized frame, and that was replaced on the way out.
     let error = e.step(
         r#"try { await T.p.webview.postMessage("x".repeat(1024 * 1024 + 1)); return "sent"; } catch (e) { return e.message; }"#,
     );
     assert!(
-        error.as_str().unwrap().contains("at most 1024 KiB"),
+        error.as_str().unwrap().contains("at most 1016 KiB"),
         "{error}"
     );
     assert_eq!(e.asked("webview.postMessage").len(), 1);
+
+    // HOST-2.4: the HTML limit was four times the frame, so a 2 MiB page passed the check here
+    // and was then lost on the way out -- the page never appeared and nothing said why.
+    let error = e.step(
+        r#"try { T.p.webview.html = "<p>" + "x".repeat(2 * 1024 * 1024) + "</p>"; return "set"; } catch (e) { return e.message; }"#,
+    );
+    assert!(
+        error.as_str().unwrap().contains("at most 1016 KiB"),
+        "a RangeError in the author's own stack, naming the limit: {error}"
+    );
+    // And the panel still works: the refusal is about that one assignment, not the webview.
+    assert_eq!(
+        e.step(r#"T.p.webview.html = "<p>small</p>"; return T.p.webview.html;"#),
+        "<p>small</p>"
+    );
+    let html = e.asked("webview.update");
+    assert!(
+        html.last().unwrap()["html"] == "<p>small</p>",
+        "the smaller page reached the window: {html:?}"
+    );
+    assert!(
+        !html.iter().any(|one| one["html"]
+            .as_str()
+            .is_some_and(|text| text.len() > 1024 * 1024)),
+        "and no oversized page was ever sent: {}",
+        html.len()
+    );
+
+    // Bytes, not characters: the same count of emoji is four times the bytes, and that mismatch
+    // is the whole class of bug. 400 K of them is 1.6 MB, over a budget 600 K ASCII sits inside.
+    let error = e.step(
+        r#"try { T.p.webview.html = "\u{1f600}".repeat(400 * 1024); return "set"; } catch (e) { return e.message; }"#,
+    );
+    assert!(
+        error.as_str().unwrap().contains("at most 1016 KiB"),
+        "measured as UTF-8, not as UTF-16 code units: {error}"
+    );
+    assert_eq!(
+        e.step(r#"T.p.webview.html = "y".repeat(600 * 1024); return T.p.webview.html.length;"#),
+        600 * 1024,
+        "while the same number of ASCII characters is inside the budget"
+    );
     // The window closed its tab: disposed, heard once; then nothing more is sent.
     e.event("webview.disposed", json!({"id": id}));
     assert_eq!(

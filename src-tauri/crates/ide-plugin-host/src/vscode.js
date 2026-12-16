@@ -10,6 +10,100 @@
   // `src/services/extensions/vscodeApi.json`, which the host's tests check against this file.
   function vscodeRuntime(meta, modules, mainPath, mainSource) {
     const LEVEL = meta.level || "1.90.0";
+    // --- What fits in a frame (HOST-2.4) --------------------------------------------------------
+    //
+    // Every limit in this file that guards something destined for a protocol frame is listed
+    // here, because the bug this exists for was a limit in the wrong place and the wrong unit.
+    //
+    // `protocol.rs` carries one message of at most `MAX_MESSAGE` (1 MiB). This file used to
+    // accept four times that for a webview's HTML and exactly that -- with no room for the JSON
+    // envelope around it -- for a webview message. What the extension saw was neither an error
+    // nor a page: the frame was replaced on the way out, and the promise behind it never
+    // settled. A `RangeError` thrown in the author's own stack, naming the limit, is a better
+    // answer than a page that never appears.
+    //
+    // | Guards                | Limit            | Checked in       |
+    // |-----------------------|------------------|------------------|
+    // | webview message JSON  | BYTE_BUDGET      | `messageText`    |
+    // | webview HTML          | BYTE_BUDGET      | `set html`       |
+    // | quick-pick items      | BYTE_BUDGET      | `showQuickPick`  |
+    // | diagnostics per frame | BYTE_BUDGET      | `diagnostics.set`|
+    // | worker message JSON   | MAX_WORKER_MESSAGE (worker.rs owns this pipe, not this one) |
+    // | virtual document      | MAX_VIRTUAL_DOCUMENT (read back by the IDE, not sent whole)  |
+    //
+    // The allowance is for the envelope: `{"type":"request","requestId":…,"method":…,"params":…}`
+    // plus the extension, workspace and generation ids the host stamps on.
+    const FRAME_LIMIT = 1024 * 1024;
+    const BYTE_BUDGET = FRAME_LIMIT - 8 * 1024;
+    /**
+     * How many bytes `text` is as UTF-8 -- the unit a frame is measured in.
+     *
+     * Counted, not encoded, so nothing of the string is copied. `.length` counts UTF-16 code
+     * units, which is the same number only for ASCII: 600 K emoji are 2.4 MB and pass a check
+     * written as `text.length > 1024 * 1024`. That mismatch is the whole class of bug here.
+     *
+     * This is a lower bound on the frame: JSON escaping only ever grows a string (a quote
+     * becomes two bytes, a control character six). A page of ordinary HTML is well inside the
+     * envelope allowance; a pathological one full of quotes could still exceed the frame, and
+     * there the frame limit is the backstop -- which since HOST-2.2 answers with
+     * `MessageTooLarge` **carrying the requestId**, so the promise is rejected rather than
+     * abandoned. Refusing early and loudly is what this budget is for; not hanging is what the
+     * backstop is for.
+     */
+    const utf8Length = (text) => {
+      let bytes = 0;
+      for (let i = 0; i < text.length; i++) {
+        const code = text.charCodeAt(i);
+        if (code < 0x80) bytes += 1;
+        else if (code < 0x800) bytes += 2;
+        else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+          const low = text.charCodeAt(i + 1);
+          // A surrogate pair is one code point of four bytes; a lone surrogate is counted as
+          // three, which is what it occupies unescaped.
+          if (low >= 0xdc00 && low <= 0xdfff) {
+            bytes += 4;
+            i++;
+          } else bytes += 3;
+        } else bytes += 3;
+      }
+      return bytes;
+    };
+    /**
+     * Whether `text` fits in `budget` bytes, deciding without counting wherever it can.
+     *
+     * Counting is per character, and a webview's HTML is the one string here that can be
+     * megabytes: the first version of this looped over a two-megabyte page and ran the
+     * extension past its call deadline, which turned a refusal into a timeout -- the very
+     * failure this is meant to remove.
+     *
+     * Two bounds settle almost every case without looking at the string at all. Every UTF-16
+     * code unit is at least one byte, so more units than the budget cannot fit; and at most
+     * three (a surrogate pair is two units and four bytes, so two is its average), so three
+     * times the units within the budget always fits. Only the band between them is counted,
+     * and that band is bounded by the budget itself.
+     */
+    const withinBudget = (text, budget) => {
+      if (text.length > budget) return false;
+      if (text.length * 3 <= budget) return true;
+      return utf8Length(text) <= budget;
+    };
+    /**
+     * A budget in UTF-16 code units that cannot be exceeded in bytes, for adding things up.
+     *
+     * `withinBudget` answers about one string and can lean on the cheap bounds. Accumulating --
+     * quick-pick items, diagnostics chunks -- needs a size per item, and counting each one
+     * character by character costs a pass over everything being sent: a thousand diagnostics of
+     * two thousand characters took the extension past its call deadline, turning a refusal into
+     * a timeout, which is the failure this all exists to remove.
+     *
+     * `JSON.stringify(x).length` is free (the string is built anyway) but counts code units, and
+     * a unit is at most three bytes. So a third of the byte budget in units always fits in
+     * bytes, whatever the content. For ASCII -- which diagnostics and labels nearly always are
+     * -- that sends about three times as many frames as strictly needed, each a third of a
+     * megabyte. For a background push that is a fair price for a bound that holds for every
+     * input rather than for the ones we thought of.
+     */
+    const UNIT_BUDGET = Math.floor(BYTE_BUDGET / 3);
     // Node's globals, as far as they are computation: `process` knows no environment and cannot
     // reach the system; `Buffer` does not exist.
     globalThis.global = globalThis;
@@ -1951,8 +2045,11 @@
     // page natively, in an isolated frame, and relays messages (`extension_webviews.rs`,
     // `services/extensions/webviews.ts`). What VS Code offers that Yavin does not is said once.
     const WEBVIEW_ORIGIN = "https://yavin-webview.invalid";
-    const MAX_WEBVIEW_MESSAGE = 1024 * 1024;
-    const MAX_WEBVIEW_HTML = 4 * 1024 * 1024;
+    // Both were wrong by a different amount: the message limit was exactly the frame with no
+    // room for the envelope, and the HTML limit was four times the frame. See the table at the
+    // top of this file.
+    const MAX_WEBVIEW_MESSAGE = BYTE_BUDGET;
+    const MAX_WEBVIEW_HTML = BYTE_BUDGET;
     const MAX_WEBVIEWS = 32;
     let nextWebview = 1;
     const webviewPanels = new Map();
@@ -2079,7 +2176,7 @@
     const messageText = (message) => {
       const text = JSON.stringify(message === undefined ? null : message);
       if (text === undefined) throw new TypeError("A webview message is JSON: this one cannot be sent.");
-      if (text.length > MAX_WEBVIEW_MESSAGE) throw new RangeError(`A webview message is at most ${MAX_WEBVIEW_MESSAGE / 1024} KiB of JSON.`);
+      if (!withinBudget(text, MAX_WEBVIEW_MESSAGE)) throw new RangeError(`A webview message is at most ${Math.floor(MAX_WEBVIEW_MESSAGE / 1024)} KiB of JSON.`);
       return text;
     };
     let followingWebviews = false;
@@ -2175,7 +2272,7 @@
         },
         set html(value) {
           const text = String(value ?? "");
-          if (text.length > MAX_WEBVIEW_HTML) throw new RangeError(`A webview's HTML is at most ${MAX_WEBVIEW_HTML / 1024 / 1024} MiB.`);
+          if (!withinBudget(text, MAX_WEBVIEW_HTML)) throw new RangeError(`A webview's HTML is at most ${Math.floor(MAX_WEBVIEW_HTML / 1024)} KiB.`);
           html = text;
           update({ html: text });
         },
@@ -2352,6 +2449,19 @@
         if (one.kind === enums.QuickPickItemKind.Separator) out.separator = true;
         return out;
       });
+      // The item and character caps above bound each entry; nothing bounded the list (HOST-2.4).
+      // Five thousand entries of five hundred characters each is 2.5 MB in one frame -- over the
+      // 1 MiB a frame carries, so the request was replaced on the way out and the picker never
+      // opened. A picker is a list a person is waiting to be shown: refusing it loudly, naming
+      // how many would have fitted, beats a promise that never resolves.
+      let picked = 0;
+      for (let i = 0; i < wire.length; i++) {
+        picked += JSON.stringify(wire[i]).length + 1;
+        if (picked > UNIT_BUDGET)
+          throw new RangeError(
+            `showQuickPick's items are at most ${Math.floor(UNIT_BUDGET / 1024)} KiB in all; these are longer than that by item ${i + 1} of ${wire.length}.`,
+          );
+      }
       const id = `${init.extensionId}#prompt#${nextPrompt++}`;
       const answer = await promptAnswer(id, token, () =>
         call("window.quickPick", {
@@ -2622,10 +2732,28 @@
         if (!queued) return;
         const entries = [...queued.values()];
         queued = null;
-        for (let i = 0; i < entries.length; i += 200)
-          call("diagnostics.set", { collection: id, name: String(name || "").slice(0, 100) || undefined, entries: entries.slice(i, i + 200) }).catch((error) =>
-            log("error")(`Diagnostics were not shown: ${error && error.message}`),
-          );
+        // Chunked by bytes as well as by count (HOST-2.4). Two hundred URIs was the only bound,
+        // and it is a bound on the wrong thing: one file with a thousand diagnostics of two
+        // thousand characters is a single over-sized frame, which was replaced on the way out --
+        // so the squiggles never appeared and nothing said why. Counting as we go sends several
+        // frames instead, and a single entry too large for any frame still goes on its own
+        // rather than silently holding up the ones after it.
+        const collection = String(name || "").slice(0, 100) || undefined;
+        const send = (part) =>
+          call("diagnostics.set", { collection: id, name: collection, entries: part }).catch((error) => log("error")(`Diagnostics were not shown: ${error && error.message}`));
+        let part = [];
+        let bytes = 0;
+        for (const entry of entries) {
+          const size = JSON.stringify(entry).length + 1;
+          if (part.length && (part.length >= 200 || bytes + size > UNIT_BUDGET)) {
+            send(part);
+            part = [];
+            bytes = 0;
+          }
+          part.push(entry);
+          bytes += size;
+        }
+        if (part.length) send(part);
       };
       const push = (text, list) => {
         if (disposed) return;
