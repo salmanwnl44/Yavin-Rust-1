@@ -206,6 +206,10 @@ struct Merger<'t, 'r> {
     pending: Pending,
     folder: String,
     labels: (String, String),
+    /// What one file's three-way merge may spend (LH-5.4). On the context rather than hard-coded
+    /// in `merge3` so a caller that can afford more, or less, can say so -- and so a test can
+    /// make the clock run out without an 8 MiB fixture.
+    limits: merge3::MergeLimits,
     conflicts: Vec<Conflict>,
     /// Two names in one folder of the result that one disk may take for the same file.
     clashes: Vec<(String, String, String)>,
@@ -487,7 +491,24 @@ impl Merger<'_, '_> {
             self.conflict(path, kind, be, &oe, &te, false, true, None);
             return Ok((oe.clone(), oe));
         }
-        let merged = merge3::merge(&base, &ours, &theirs, (&self.labels.0, &self.labels.1));
+        let merged = merge3::merge_within(
+            &base,
+            &ours,
+            &theirs,
+            (&self.labels.0, &self.labels.1),
+            self.limits,
+        );
+        // LH-5.4: a merge that was not attempted is a conflict the user resolves by hand, not a
+        // merge whose conflict regions came from the clock. `ours` is left in place either way,
+        // so the working tree is what it was and the user has something to work from.
+        if let Some(why) = match merged.outcome {
+            merge3::Outcome::Merged => None,
+            merge3::Outcome::TooLarge => Some("tooLarge"),
+            merge3::Outcome::TooDivergent => Some("tooDivergent"),
+        } {
+            self.conflict(path, kind, be, &oe, &te, false, false, Some(why));
+            return Ok((oe.clone(), oe));
+        }
         let id = self.txn.put_blob(&merged.bytes)?;
         let result = TreeEntry {
             name: o.name.clone(),
@@ -760,6 +781,7 @@ pub fn plan(
             pending: Pending::default(),
             folder: String::new(),
             labels: (ours_label, label.clone()),
+            limits: merge3::MergeLimits::default(),
             conflicts: Vec::new(),
             clashes: Vec::new(),
         };

@@ -357,6 +357,12 @@ interface Commands {
     result: ({ groups: (string | null)[]; names: Record<string, string> } | null)[];
   };
   cancel_search: { args: { id: string }; result: void };
+  /**
+   * The third-party notices the installer carries (REL-9.3), read out of the bundle. Refused
+   * rather than truncated when the file is absent or implausibly large, so the dialog never shows
+   * a partial notice as though it were the whole one.
+   */
+  read_notices: { args: Record<string, never>; result: string };
   git_open_repo: { args: { path: string }; result: { repoId: string; root: string } };
   git_init_repo: { args: { path: string }; result: { repoId: string; root: string } };
   git_clone_repo: {

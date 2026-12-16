@@ -379,6 +379,188 @@ fn staging_is_deterministic_and_stage_then_unstage_is_head_again() {
     assert_eq!(same.unchanged.len(), 1);
 }
 
+/// LH-5.3: a hunk of a file that is not UTF-8 stages, and the blob is the bytes that were meant.
+///
+/// Two files, two reasons. Latin-1 is the case the old `is_binary` refused outright. UTF-16 is the
+/// subtle one: staging writes bytes, so the hunk's lines have to be spliced into the file's own
+/// bytes and the result written back in the file's own encoding -- splice UTF-8 text into a
+/// UTF-16 file and the blob is neither. The byte-for-byte comparison is what pins that.
+#[test]
+fn a_hunk_of_a_file_that_is_not_utf8_stages_as_the_bytes_that_were_meant() {
+    let w = World::new("idx-encodings");
+    let utf16le = |text: &str| {
+        let mut out: Vec<u8> = vec![0xff, 0xfe];
+        for unit in text.encode_utf16() {
+            out.extend_from_slice(&unit.to_le_bytes());
+        }
+        out
+    };
+    // Twelve lines, changed at the first and the last: with three lines of context each way the
+    // two hunks cannot touch, so the first can be staged and the second left alone.
+    const MIDDLE: &str = "two\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\neleven\n";
+    let latin1 = |first: &str, last: &str| {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"caf\xe9 ");
+        out.extend_from_slice(first.as_bytes());
+        out.push(b'\n');
+        out.extend_from_slice(MIDDLE.as_bytes());
+        out.extend_from_slice(b"th\xe9 ");
+        out.extend_from_slice(last.as_bytes());
+        out.push(b'\n');
+        out
+    };
+    let latin1_old = latin1("one", "twelve");
+    let latin1_new = latin1("ONE", "TWELVE");
+    let text_old = format!("one\n{MIDDLE}twelve\n");
+    let text_new = format!("ONE\n{MIDDLE}TWELVE\n");
+
+    write(&w.p("latin1.rs"), &latin1_old);
+    write(&w.p("utf16.ps1"), utf16le(&text_old));
+    w.stage_all();
+    w.commit("base").unwrap();
+    write(&w.p("latin1.rs"), &latin1_new);
+    write(&w.p("utf16.ps1"), utf16le(&text_new));
+
+    let cancel = AtomicBool::new(false);
+    let (_, diff) = w
+        .engine
+        .diff_workspace(
+            &w.repo,
+            &SnapshotRequest::default(),
+            &quiet(&cancel),
+            None,
+            &DiffOptions::default(),
+        )
+        .unwrap();
+    let of = |path: &str| {
+        diff.entries
+            .iter()
+            .find(|e| e.path == path)
+            .unwrap_or_else(|| panic!("no entry for {path}"))
+    };
+
+    // Both are text, and both have two hunks -- which is already the fix: before this, neither
+    // had a line diff at all and `stage_hunks` refused them as binary.
+    for path in ["latin1.rs", "utf16.ps1"] {
+        let e = of(path);
+        assert!(!e.binary, "{path} is text");
+        assert_eq!(
+            e.line_diff.as_ref().unwrap().hunks.len(),
+            2,
+            "{path}: two changes, far enough apart to be two hunks"
+        );
+    }
+    assert_eq!(of("latin1.rs").encoding, None);
+    assert_eq!(of("utf16.ps1").encoding, Some("utf-16le"));
+
+    let stage = |path: &str| {
+        let e = of(path);
+        stage_hunks(
+            &w.engine,
+            &w.repo,
+            &SnapshotRequest::default(),
+            &quiet(&cancel),
+            None,
+            path,
+            &[0],
+            (
+                e.old.as_ref().map(|s| s.id.0),
+                e.new.as_ref().map(|s| s.id.0),
+            ),
+        )
+        .unwrap_or_else(|why| panic!("{path} would not stage: {why}"));
+    };
+    stage("latin1.rs");
+    stage("utf16.ps1");
+
+    let staged = |name: &str| -> Vec<u8> {
+        let repo = w.repo.lock().unwrap();
+        let index = index_state(&repo).unwrap();
+        let tree = *index.folders.values().next().unwrap();
+        let entry = repo
+            .read_tree(&tree)
+            .unwrap()
+            .entries()
+            .iter()
+            .find(|e| e.name.as_str() == name)
+            .unwrap_or_else(|| panic!("{name} is not staged"))
+            .clone();
+        repo.read_blob(&entry.id, u64::MAX).unwrap()
+    };
+
+    // The first hunk staged, the second not: byte for byte, with the Latin-1 bytes intact and no
+    // replacement character anywhere.
+    let expected_latin1 = latin1("ONE", "twelve");
+    assert_eq!(
+        staged("latin1.rs"),
+        expected_latin1,
+        "the staged blob is the Latin-1 bytes, not a lossy decode of them"
+    );
+
+    // And the UTF-16 file comes back as UTF-16, mark and all.
+    let expected_utf16 = utf16le(&format!("ONE\n{MIDDLE}twelve\n"));
+    assert_eq!(
+        staged("utf16.ps1"),
+        expected_utf16,
+        "the staged blob is UTF-16LE with its mark, not the UTF-8 the hunks were spliced in"
+    );
+    assert_eq!(
+        &staged("utf16.ps1")[..2],
+        &[0xff, 0xfe],
+        "the byte-order mark survived the round trip"
+    );
+
+    // Neither workspace file was touched.
+    assert_eq!(std::fs::read(w.p("latin1.rs")).unwrap(), latin1_new);
+    assert_eq!(std::fs::read(w.p("utf16.ps1")).unwrap(), utf16le(&text_new));
+}
+
+/// And a genuinely binary file still cannot be staged in parts.
+#[test]
+fn a_hunk_of_a_binary_file_is_still_refused() {
+    let w = World::new("idx-binary-hunk");
+    write(&w.p("blob.bin"), b"head\0one\n");
+    w.stage_all();
+    w.commit("base").unwrap();
+    write(&w.p("blob.bin"), b"head\0two\n");
+    let cancel = AtomicBool::new(false);
+    // The real pair of ids from a current diff, so the refusal below is the binary check and not
+    // the staleness check firing first.
+    let (_, diff) = w
+        .engine
+        .diff_workspace(
+            &w.repo,
+            &SnapshotRequest::default(),
+            &quiet(&cancel),
+            None,
+            &DiffOptions::default(),
+        )
+        .unwrap();
+    let e = diff
+        .entries
+        .iter()
+        .find(|e| e.path == "blob.bin")
+        .expect("the binary file is in the diff");
+    assert!(e.binary, "the fixture is binary");
+    let refused = stage_hunks(
+        &w.engine,
+        &w.repo,
+        &SnapshotRequest::default(),
+        &quiet(&cancel),
+        None,
+        "blob.bin",
+        &[0],
+        (
+            e.old.as_ref().map(|s| s.id.0),
+            e.new.as_ref().map(|s| s.id.0),
+        ),
+    );
+    assert!(
+        matches!(refused, Err(LgError::PartialStagingUnsupported(_))),
+        "a NUL-bearing file has no hunks to stage: {refused:?}"
+    );
+}
+
 #[test]
 fn chosen_hunks_are_staged_and_the_rest_stays_unstaged() {
     let w = World::new("idx-hunks");
@@ -491,6 +673,36 @@ fn content_that_was_not_stored_cannot_be_staged_in_parts() {
     assert!(
         matches!(result, Err(LgError::ContentUnavailableForStaging(_))),
         "{result:?}"
+    );
+}
+
+/// LH-4.2: staging reads the blob under the same per-file ceiling the diff uses, not `u64::MAX`.
+///
+/// A file over `DiffOptions::max_file_bytes` gets no line diff, so there are no hunks to offer for
+/// it and nothing legitimate reaches here with one. Staging used to read it unbounded anyway --
+/// one corrupt length away from an allocation the process does not survive -- so the ceiling is
+/// both the safer and the more coherent answer: the same limit decides what can be shown in parts
+/// and what can be staged in parts.
+#[test]
+fn a_file_too_large_for_a_line_diff_is_too_large_to_stage_in_parts() {
+    let w = World::new("idx-hunks-over-the-diff-limit");
+    let limit = ide_localgit::diff::DiffOptions::default().max_file_bytes;
+    let text = "x\n".repeat((limit as usize / 2) + 64);
+    assert!(text.len() as u64 > limit, "the fixture has to be over it");
+    write(&w.p("huge.txt"), &text);
+
+    let result = hunk_for(&w, "huge.txt", &[0]);
+    let why = format!("{result:?}");
+    assert!(
+        result.is_err(),
+        "a file the diff will not show in parts is not staged in parts: {why}"
+    );
+    // Specifically the diff's ceiling, named with both numbers -- not the store's own size limit,
+    // which would refuse a file this size for an unrelated reason and make this test pass without
+    // testing anything.
+    assert!(
+        why.contains(&format!("more than the {limit} asked for")),
+        "and it says which limit it was: {why}"
     );
 }
 
