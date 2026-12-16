@@ -306,3 +306,42 @@ test("the licences about.toml accepts are the licences deny.toml allows", () => 
   const about = readFileSync(join(ROOT, "src-tauri", "about.toml"), "utf8");
   assert.deepEqual(allowed(about, "accepted = "), allowed(deny, "allow = "));
 });
+
+// The arrangement that lets a generated resource exist at all: `bundle.resources` names a glob,
+// a committed README satisfies it, and the release gate is what refuses a bundle without the real
+// file. Pinned because getting this wrong does not fail quietly -- naming the generated file
+// directly made `cargo check` panic in `build.rs` on every Rust CI job, in a fresh clone, and for
+// anybody who had not installed `cargo-about`.
+test("the notices resource is a glob a committed file satisfies", () => {
+  const conf = JSON.parse(readFileSync(join(ROOT, "src-tauri", "tauri.conf.json"), "utf8"));
+  const resources = conf.bundle.resources;
+  assert.ok(
+    resources.includes("resources/notices/*"),
+    "bundle.resources names the notices folder as a glob",
+  );
+  assert.ok(
+    !resources.some((r) => r.endsWith("THIRD_PARTY_NOTICES.txt")),
+    "and not the generated file itself, which tauri_build checks at build time",
+  );
+  assert.ok(
+    existsSync(join(ROOT, "src-tauri", "resources", "notices", "README.md")),
+    "a committed file satisfies the glob, so a fresh clone builds",
+  );
+  // The same arrangement, for the same reason, as the host binary beside it.
+  assert.ok(
+    resources.includes("resources/extension-host/*"),
+    "which is how the extension host already does it",
+  );
+});
+
+test("the generated notices file is not committed", () => {
+  const ignored = readFileSync(join(ROOT, ".gitignore"), "utf8");
+  assert.ok(
+    ignored.includes("src-tauri/resources/notices/THIRD_PARTY_NOTICES.txt"),
+    "a committed notices file would stop naming a dependency the moment one was added",
+  );
+  assert.ok(
+    !ignored.includes("src-tauri/resources/notices/README.md"),
+    "but the file that satisfies the glob has to be committed to satisfy it",
+  );
+});

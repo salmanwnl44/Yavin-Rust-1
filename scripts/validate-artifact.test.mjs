@@ -311,12 +311,17 @@ test("a lockfile that does not exist is a problem, not a pass", () => {
   for (const p of problems) assert.match(p, /cannot be shown to be current/);
 });
 
-test("the notices file is a declared bundle resource, so packaging carries it", () => {
+test("the notices folder is a declared bundle resource, so packaging carries it", () => {
   const conf = JSON.parse(
     readFileSync(join(import.meta.dirname, "..", "src-tauri", "tauri.conf.json"), "utf8"),
   );
+  // The folder, not the file. `tauri_build` checks every resource path at build time, so naming
+  // the generated file directly panics `build.rs` wherever it has not been generated -- which is
+  // a fresh clone and every Rust CI job. The glob plus a committed README satisfies the build;
+  // `noticesProblems` is what refuses to ship a bundle without the real file. The arrangement
+  // itself is pinned in scripts/notices.test.mjs.
   assert.ok(
-    conf.bundle.resources.includes("resources/notices/THIRD_PARTY_NOTICES.txt"),
+    conf.bundle.resources.includes("resources/notices/*"),
     "the notices are generated and validated but not bundled",
   );
 });

@@ -34,7 +34,7 @@
       "resources/search/UNLICENSE",
       "resources/search/VERSION.txt",
       "resources/extension-host/*",
-    "resources/notices/THIRD_PARTY_NOTICES.txt"
+    "resources/notices/*"
     ],
     "active": true,
     "windows": {
