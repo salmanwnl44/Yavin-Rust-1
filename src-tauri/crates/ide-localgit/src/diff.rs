@@ -31,7 +31,7 @@ use crate::status::{changes, side, ChangeKind, Counts, Side};
 use serde::Serialize;
 use similar::{capture_diff_slices_deadline, Algorithm, DiffOp};
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -49,6 +49,10 @@ pub struct DiffOptions {
     /// How long one file's line diff may take before the rest of it is reported as replaced
     /// (LH-5.1). A diff that is correct but not minimal beats a window that stops responding.
     pub deadline_ms: u64,
+    /// The most entries one diff reports. Past it the rest are left out and
+    /// [`DiffResult::truncated`] says so (LH-5.2) -- a diff that quietly omits changes is worse
+    /// than one that admits it.
+    pub max_entries: usize,
 }
 
 impl DiffOptions {
@@ -65,6 +69,7 @@ impl Default for DiffOptions {
             budget_bytes: 32 * 1024 * 1024,
             context: 3,
             deadline_ms: DEFAULT_DIFF_DEADLINE_MS,
+            max_entries: 10_000,
         }
     }
 }
@@ -149,6 +154,12 @@ pub struct DiffResult {
     pub identical: bool,
     pub entries: Vec<DiffEntry>,
     pub counts: Counts,
+    /// Content bytes this diff actually read (LH-5.2). `counts` says what changed; this says
+    /// what finding out cost, which is what `budget_bytes` is measured against.
+    pub bytes_read: u64,
+    /// More changed than `entries` holds: [`DiffOptions::max_entries`] bit, and `counts` is
+    /// still the whole truth about how many.
+    pub truncated: bool,
 }
 
 /// A side's bytes, or why they cannot be had.
@@ -159,7 +170,17 @@ pub enum Content {
 
 /// Where one end of a diff gets file content.
 pub trait ContentSource {
-    fn content(&self, folder: &FolderId, path: &str, entry: &TreeEntry) -> Content;
+    /// The bytes `entry` would cost to read, without reading it (LH-5.2).
+    ///
+    /// `None` means the size is not knowable without reading -- treated as "no gate", so an
+    /// unknown size is never silently reported as too large. The point of this method is that
+    /// every caller it matters for *can* answer: a segment's entry header carries the length,
+    /// an unstored entry carries it in the tree, and a file on disk has a `stat`.
+    fn size(&self, folder: &FolderId, path: &str, entry: &TreeEntry) -> Option<u64>;
+
+    /// `entry`'s bytes, reading at most `max` of them: past that the answer is
+    /// `Unavailable("tooLarge")` rather than an allocation nobody asked for.
+    fn content(&self, folder: &FolderId, path: &str, entry: &TreeEntry, max: u64) -> Content;
 }
 
 /// History: the store, and nothing else.
@@ -168,19 +189,60 @@ pub struct StoreContent<'a> {
 }
 
 impl ContentSource for StoreContent<'_> {
-    fn content(&self, _folder: &FolderId, _path: &str, entry: &TreeEntry) -> Content {
+    fn size(&self, _folder: &FolderId, _path: &str, entry: &TreeEntry) -> Option<u64> {
+        stored_size(self.repo, entry)
+    }
+
+    fn content(&self, _folder: &FolderId, _path: &str, entry: &TreeEntry, max: u64) -> Content {
         match entry.kind {
             EntryKind::File {
                 stored: Stored::No { .. },
                 ..
             } => Content::Unavailable("notStored"),
             EntryKind::Directory => Content::Unavailable("notAFile"),
-            _ => match self.repo.read_blob(&entry.id, u64::MAX) {
+            _ if stored_size(self.repo, entry).is_some_and(|size| size > max) => {
+                Content::Unavailable("tooLarge")
+            }
+            // `max` is still passed down as a backstop. It can only fire if the entry header
+            // disagrees with the size just read from it, which is corruption, and corruption
+            // is what "missing" has always meant here.
+            _ => match self.repo.read_blob(&entry.id, max) {
                 Ok(bytes) => Content::Bytes(Arc::new(bytes)),
                 Err(_) => Content::Unavailable("missing"),
             },
         }
     }
+}
+
+/// What `entry` costs to read out of `repo`, from the tree or the segment's entry header --
+/// never from the payload.
+fn stored_size(repo: &Repository, entry: &TreeEntry) -> Option<u64> {
+    match entry.kind {
+        // Zero, and truthfully: there is nothing to read. Both answer immediately with a reason
+        // of their own (`notStored`, `notAFile`), which is more use than "too large" -- so they
+        // must not be gated out before `content` can say it.
+        EntryKind::File {
+            stored: Stored::No { .. },
+            ..
+        }
+        | EntryKind::Directory => Some(0),
+        _ => repo.object_size(&entry.id),
+    }
+}
+
+/// Whether either side is a file the store deliberately did not keep because it was over the
+/// storage limit. Taken from the size recorded in the tree, which is the only size there is for
+/// one of these.
+fn declared_too_large(leaf: &[&Option<TreeEntry>; 2], max_file_bytes: u64) -> bool {
+    leaf.iter().any(|side| {
+        side.as_ref().is_some_and(|e| match e.kind {
+            EntryKind::File {
+                stored: Stored::No { size },
+                ..
+            } => size > max_file_bytes,
+            _ => false,
+        })
+    })
 }
 
 /// The workspace as a snapshot saw it: unsaved documents' bytes, then the store, then the file
@@ -192,7 +254,19 @@ pub struct WorkspaceContent<'a> {
 }
 
 impl ContentSource for WorkspaceContent<'_> {
-    fn content(&self, folder: &FolderId, path: &str, entry: &TreeEntry) -> Content {
+    fn size(&self, folder: &FolderId, path: &str, entry: &TreeEntry) -> Option<u64> {
+        if let Some(bytes) = self.overlays.get(&entry.id) {
+            return Some(bytes.len() as u64);
+        }
+        stored_size(self.repo, entry).or_else(|| {
+            let root = self.folders.get(folder)?;
+            std::fs::metadata(root.join(path))
+                .ok()
+                .map(|meta| meta.len())
+        })
+    }
+
+    fn content(&self, folder: &FolderId, path: &str, entry: &TreeEntry, max: u64) -> Content {
         match entry.kind {
             EntryKind::File {
                 stored: Stored::No { .. },
@@ -202,9 +276,15 @@ impl ContentSource for WorkspaceContent<'_> {
             _ => {}
         }
         if let Some(bytes) = self.overlays.get(&entry.id) {
+            if bytes.len() as u64 > max {
+                return Content::Unavailable("tooLarge");
+            }
             return Content::Bytes(bytes.clone());
         }
-        if let Ok(bytes) = self.repo.read_blob(&entry.id, u64::MAX) {
+        if stored_size(self.repo, entry).is_some_and(|size| size > max) {
+            return Content::Unavailable("tooLarge");
+        }
+        if let Ok(bytes) = self.repo.read_blob(&entry.id, max) {
             return Content::Bytes(Arc::new(bytes));
         }
         if let EntryKind::Symlink(_) = entry.kind {
@@ -213,13 +293,33 @@ impl ContentSource for WorkspaceContent<'_> {
         let Some(root) = self.folders.get(folder) else {
             return Content::Unavailable("missing");
         };
-        match std::fs::read(root.join(path)) {
-            Ok(bytes) if hash_object(ObjectKind::Blob, &bytes) == entry.id => {
+        let path = root.join(path);
+        // No stat first. One would only be a hint -- the file can grow between the stat and the
+        // read -- and the bounded read is what actually holds, so a stat would be a syscall
+        // buying a branch nothing can distinguish. `size()` above does stat, for the gate; this
+        // is the read that has to be safe whatever the gate believed.
+        match read_bounded(&path, max) {
+            Some(bytes) if hash_object(ObjectKind::Blob, &bytes) == entry.id => {
                 Content::Bytes(Arc::new(bytes))
             }
-            _ => Content::Unavailable("changedOnDisk"),
+            Some(_) => Content::Unavailable("changedOnDisk"),
+            None => Content::Unavailable("tooLarge"),
         }
     }
+}
+
+/// At most `max` bytes of the file at `path`, or `None` if it holds more than that (or cannot
+/// be read at all, which the caller reports the same way the old `fs::read` did).
+fn read_bounded(path: &Path, max: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    // One over the bound, so a file of exactly `max` bytes still reads and one byte more is
+    // caught without reading the rest of it.
+    file.take(max.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= max).then_some(bytes)
 }
 
 /// A store's trees, plus the empty tree (which may never have been stored).
@@ -532,7 +632,7 @@ pub fn diff_trees(
     old_src: &dyn ContentSource,
     new_src: &dyn ContentSource,
     options: &DiffOptions,
-) -> Result<(Vec<DiffEntry>, Counts)> {
+) -> Result<Compared> {
     let empty = Tree::default().id();
     let mut folders: Vec<&FolderId> = old.keys().chain(new.keys()).collect();
     folders.sort();
@@ -540,6 +640,8 @@ pub fn diff_trees(
     let mut entries = Vec::new();
     let mut counts = Counts::default();
     let mut budget = options.budget_bytes;
+    let mut bytes_read = 0u64;
+    let mut truncated = false;
     for folder in folders {
         let from = old.get(folder).copied();
         let to = new.get(folder).copied().unwrap_or(empty);
@@ -551,9 +653,23 @@ pub fn diff_trees(
                 ChangeKind::TypeChanged => counts.type_changed += 1,
                 ChangeKind::Renamed => counts.renamed += 1,
             }
+            if entries.len() >= options.max_entries {
+                // Counted above, so `counts` is still the whole truth; only the list stops.
+                truncated = true;
+                continue;
+            }
             let old_path = leaf.from.clone();
-            let read = |src: &dyn ContentSource, entry: &Option<TreeEntry>, path: &str| {
-                entry.as_ref().map(|entry| src.content(folder, path, entry))
+            let read =
+                |src: &dyn ContentSource, entry: &Option<TreeEntry>, path: &str, max: u64| {
+                    entry
+                        .as_ref()
+                        .map(|entry| src.content(folder, path, entry, max))
+                };
+            let size = |src: &dyn ContentSource, entry: &Option<TreeEntry>, path: &str| {
+                entry
+                    .as_ref()
+                    .and_then(|entry| src.size(folder, path, entry))
+                    .unwrap_or(0)
             };
             let files = (leaf.old.is_none() || is_file(&leaf.old))
                 && (leaf.new.is_none() || is_file(&leaf.new));
@@ -577,21 +693,29 @@ pub fn diff_trees(
                 entries.push(entry);
                 continue;
             }
-            let too_large = [&leaf.old, &leaf.new].iter().any(|side| {
-                side.as_ref().is_some_and(|e| match e.kind {
-                    EntryKind::File {
-                        stored: Stored::No { size },
-                        ..
-                    } => size > options.max_file_bytes,
-                    _ => false,
-                })
-            });
-            let old_content = read(
-                old_src,
-                &leaf.old,
-                old_path.as_deref().unwrap_or(&leaf.path),
-            );
-            let new_content = read(new_src, &leaf.new, &leaf.path);
+            let old_name = old_path.as_deref().unwrap_or(&leaf.path);
+            // Decided from the sizes the trees and the segment headers already carry, *before*
+            // anything is read (LH-5.2). An unstored entry carries its size in the tree, a
+            // stored one in its segment's entry header, and a file on disk has a `stat`: none
+            // of the three costs a payload read, and reading 5 MiB to then announce it is too
+            // large to diff is the bug this closes.
+            let old_size = size(old_src, &leaf.old, old_name);
+            let new_size = size(new_src, &leaf.new, &leaf.path);
+            let too_large = old_size.max(new_size) > options.max_file_bytes;
+            let over_budget = old_size.saturating_add(new_size) > budget;
+            // Only a read worth skipping is skipped. A side that answers for free -- an unstored
+            // file, a directory -- is still asked, because `notStored` tells the reader more
+            // than `tooLarge`, and asking costs nothing.
+            if too_large || over_budget {
+                entry.content_available = false;
+                entry.unavailable = Some(if too_large { "tooLarge" } else { "budget" });
+                entry.line_diff_skipped = entry.unavailable;
+                entries.push(entry);
+                continue;
+            }
+            let declared = declared_too_large(&[&leaf.old, &leaf.new], options.max_file_bytes);
+            let old_content = read(old_src, &leaf.old, old_name, options.max_file_bytes);
+            let new_content = read(new_src, &leaf.new, &leaf.path, options.max_file_bytes);
             let mut texts: Vec<Arc<Vec<u8>>> = Vec::new();
             for content in [&old_content, &new_content].into_iter().flatten() {
                 match content {
@@ -602,26 +726,20 @@ pub fn diff_trees(
                     }
                 }
             }
+            // What was actually read, which is what the budget is spent on. The sizes above are
+            // a gate; this is the bill.
+            let cost: u64 = texts.iter().map(|t| t.len() as u64).sum();
+            bytes_read = bytes_read.saturating_add(cost);
+            budget = budget.saturating_sub(cost);
             entry.binary = texts.iter().any(|bytes| is_binary(bytes));
             entry.line_diff_skipped = if !entry.content_available {
-                Some(if too_large { "tooLarge" } else { "unavailable" })
+                Some(if declared { "tooLarge" } else { "unavailable" })
             } else if entry.binary {
                 Some("binary")
             } else if !options.line_diffs {
                 Some("notRequested")
-            } else if texts
-                .iter()
-                .any(|t| t.len() as u64 > options.max_file_bytes)
-            {
-                Some("tooLarge")
             } else {
-                let cost: u64 = texts.iter().map(|t| t.len() as u64).sum();
-                if cost > budget {
-                    Some("budget")
-                } else {
-                    budget -= cost;
-                    None
-                }
+                None
             };
             if entry.line_diff_skipped.is_none() {
                 let empty = Vec::new();
@@ -643,7 +761,20 @@ pub fn diff_trees(
             entries.push(entry);
         }
     }
-    Ok((entries, counts))
+    Ok(Compared {
+        entries,
+        counts,
+        bytes_read,
+        truncated,
+    })
+}
+
+/// What one comparison produced, and what producing it cost.
+pub struct Compared {
+    pub entries: Vec<DiffEntry>,
+    pub counts: Counts,
+    pub bytes_read: u64,
+    pub truncated: bool,
 }
 
 /// A commit's root folders.
@@ -682,6 +813,8 @@ pub fn diff_commits(
             identical: true,
             entries: Vec::new(),
             counts: Counts::default(),
+            bytes_read: 0,
+            truncated: false,
         });
     }
     let trees = Trees {
@@ -689,7 +822,7 @@ pub fn diff_commits(
         extra: None,
     };
     let source = StoreContent { repo };
-    let (entries, counts) = diff_trees(
+    let compared = diff_trees(
         &trees,
         &from_folders,
         &to_folders,
@@ -701,8 +834,10 @@ pub fn diff_commits(
         from: end(from, from_root),
         to: end(Some(to), Some(to_root)),
         identical: false,
-        entries,
-        counts,
+        entries: compared.entries,
+        counts: compared.counts,
+        bytes_read: compared.bytes_read,
+        truncated: compared.truncated,
     })
 }
 

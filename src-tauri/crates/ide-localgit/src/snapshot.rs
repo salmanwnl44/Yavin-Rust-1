@@ -569,6 +569,8 @@ impl SnapshotEngine {
                     identical: true,
                     entries: Vec::new(),
                     counts: Default::default(),
+                    bytes_read: 0,
+                    truncated: false,
                 },
             ));
         }
@@ -593,16 +595,17 @@ impl SnapshotEngine {
         };
         let history = StoreContent { repo: &repo };
         let old = base.map(|(_, _, folders)| folders).unwrap_or_default();
-        let (entries, counts) =
-            diff_trees(&trees, &old, &effective, &history, &workspace, options)?;
+        let compared = diff_trees(&trees, &old, &effective, &history, &workspace, options)?;
         Ok((
             snapshot,
             DiffResult {
                 from: from_end,
                 to,
                 identical: false,
-                entries,
-                counts,
+                entries: compared.entries,
+                counts: compared.counts,
+                bytes_read: compared.bytes_read,
+                truncated: compared.truncated,
             },
         ))
     }

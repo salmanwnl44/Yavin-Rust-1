@@ -390,6 +390,10 @@ export interface LocalGitDiff {
   identical: boolean;
   entries: LocalGitDiffEntry[];
   counts: LocalGitCounts;
+  /** Content bytes the diff read; `counts` says what changed, this says what it cost. */
+  bytesRead: number;
+  /** More changed than `entries` holds, so the panel can say "showing the first N of M". */
+  truncated: boolean;
 }
 
 export type LocalGitRestorePolicy = "refuseIfDirty" | "replaceDocument";
