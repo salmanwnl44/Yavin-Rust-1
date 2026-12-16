@@ -1975,10 +1975,18 @@ export function createExtensionHost(options: ExtensionHostOptions) {
       try {
         await ensureHost();
         if (!one.loaded) {
-          const loaded = wait(`load:${id}`, timeouts.load, `load ${id}`);
+          // Through `sendAndWait`, like every other send that expects an answer (FEXT-1.4).
+          // This was the last place that paired a bare `wait` with a bare `send`: if the send
+          // rejected -- a host that died between `ensureHost` and here -- the waiter was left
+          // behind with its timer running, and ten seconds later it rejected into nobody, which
+          // Node reports as an unhandled rejection and a packaged build shows as a crash dialog
+          // about a promise. The failure the person actually needs to see is the send's, and it
+          // was already being reported; this was a second, later, meaningless one on top of it.
           sent = true;
-          await send({ type: "load", extensionId: id });
-          await loaded;
+          await sendAndWait(`load:${id}`, timeouts.load, `load ${id}`, {
+            type: "load",
+            extensionId: id,
+          });
           one.loaded = true;
         }
         await ask(
