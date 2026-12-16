@@ -53,6 +53,17 @@ export default tseslint.config(
       // reading of what the effect does, not a bulk edit. A warning rather than an error, with
       // `--max-warnings` pinning the count so the number can fall and cannot rise.
       "react-hooks/exhaustive-deps": "warn",
+      // `console` in the window, triaged (REL-3). The audit called 32 non-test calls
+      // "untriaged", and the triage's answer is that there was nothing to clean up: every
+      // `console.log` under `src/` is in a test file, and all but one of them is a benchmark
+      // printing its own measurements. Non-test source uses `warn` (14), `error` (11) and
+      // `debug` (1), and no `log` at all.
+      //
+      // So this is a ratchet rather than a cleanup. `log` is how a debugging print is spelled
+      // and `warn`/`error`/`debug` are how a diagnostic is, and the rule now says so: it passes
+      // today with nothing to fix, and the next stray `console.log` fails the build instead of
+      // shipping.
+      "no-console": ["error", { allow: ["warn", "error", "debug"] }],
       // `no-control-regex` is not configured, after measuring what it had to say: all 14 of its
       // findings are deliberate. A tab-name validator excluding `\u0000-\u001f`, an ANSI escape
       // stripper matching `\u001b[`, a path validator doing the same -- a control-character
@@ -61,5 +72,17 @@ export default tseslint.config(
       // suppression comments for nothing. The one `eslint-disable no-control-regex` that was in
       // the tree is removed with it.
     },
+  },
+  {
+    // Last on purpose. Flat config is ordered and a later entry wins for a file both match, so
+    // this has to come after the block that sets the rule -- put first, it is simply overridden
+    // and 49 findings come back (measured, after doing exactly that).
+    //
+    // A command-line tool's output *is* the console: `scripts/` holds the release gates, the
+    // registry builder and the mutation runners, and 80 of the 111 `no-console` findings in the
+    // tree are there. A test prints its measurements for the same reason -- a benchmark with
+    // nothing to say is not a benchmark.
+    files: ["scripts/**/*.mjs", "src/**/*.test.{ts,tsx}", "tests/**/*.ts"],
+    rules: { "no-console": "off" },
   },
 );

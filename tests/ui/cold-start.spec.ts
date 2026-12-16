@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 import { readFileSync } from "node:fs";
 
-import { COLD_STARTUP, explain, openApp, STARTUP } from "./app-harness";
+import { COLD_STARTUP, explain, openApp, STARTUP, whatThePageSaid } from "./app-harness";
 import { WARMUP_RECORD, type Warmup } from "./global-setup";
 
 /**
@@ -96,4 +96,70 @@ test("a failure says whether the server was cold or the app never mounted", () =
   // The two have to read differently. A message that said the same thing both times is exactly
   // what `the app did not become interactive` was.
   expect(cold).not.toBe(broken);
+});
+
+/**
+ * #684: a page that does not mount says why.
+ *
+ * The app intermittently fails to mount -- about one page load in 550, on a warm server, with the
+ * navigation answered in 54 ms -- and has taken three unrelated pull requests down. Every
+ * occurrence reported only that the Activity Bar never appeared, which is the one thing the test
+ * failing had already said.
+ *
+ * These test the reporting, not the app. The failure itself cannot be summoned: that is the whole
+ * difficulty with #684.
+ */
+
+test("a page that threw during startup says what it threw", () => {
+  const said = whatThePageSaid([
+    "page error: Cannot read properties of undefined (reading 'workspace')",
+    "console error: Failed to load module /src/main.tsx",
+  ]);
+  expect(said).toContain("Cannot read properties of undefined");
+  expect(said).toContain("Failed to load module");
+  expect(said).toContain("#684");
+});
+
+test("a page that said nothing is reported as having said nothing", () => {
+  // Silence is evidence: it rules out a throw in a startup effect, which is the first thing
+  // anyone debugging this will want to know. An empty section reads as one nobody filled in.
+  const said = whatThePageSaid([]);
+  expect(said).toContain("no errors of its own");
+  expect(said).toContain("quietly");
+  expect(said).toContain("#684");
+});
+
+test("a repeated error is counted rather than repeated", () => {
+  // A render loop can say the same thing hundreds of times and bury the first error, which is the
+  // one that matters.
+  const said = whatThePageSaid(
+    Array.from({ length: 300 }, () => "page error: Maximum update depth"),
+  );
+  expect(said).toContain("(\u00d7300)");
+  expect(said.split("Maximum update depth")).toHaveLength(2);
+});
+
+test("a real page that cannot load its modules reports the browser's own error", async ({
+  page,
+}) => {
+  // The end-to-end half: a genuine blank page, made by refusing the entry module, and the failure
+  // message carries what the browser said about it. Proves the listeners are attached before the
+  // navigation and that the catch-and-append path runs -- neither of which the unit tests above
+  // can show.
+  await page.route("**/src/main.tsx", (route) => route.abort());
+
+  const failure = await openApp(page).then(
+    () => null,
+    (error: Error) => error,
+  );
+
+  expect(
+    failure,
+    "a page with no entry module must not be reported as a started app",
+  ).not.toBeNull();
+  // The original message is kept whole ...
+  expect(failure?.message).toContain("did not become interactive");
+  // ... and the page's own account is under it.
+  expect(failure?.message).toMatch(/console error:|page error:/);
+  expect(failure?.message).toContain("#684");
 });

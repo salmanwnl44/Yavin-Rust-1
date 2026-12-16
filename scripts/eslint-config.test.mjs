@@ -107,6 +107,47 @@ test("the Rust crate's JavaScript is not linted here", async () => {
   assert.equal(await eslint.isPathIgnored("src/App.tsx"), false, "the window itself is linted");
 });
 
+// REL-3: `console` in the window. The audit called 32 non-test calls "untriaged"; the triage's
+// answer was that there was nothing to clean up -- every `console.log` under `src/` is in a test
+// file, and non-test source uses only `warn`, `error` and `debug`. So the rule is a ratchet, and
+// what has to hold is the shape of it rather than a count.
+test("a stray console.log in the window is an error", async () => {
+  const messages = await lint(`export const go = () => console.log("left in by mistake");`, INSIDE);
+  const logs = messages.filter((m) => m.ruleId === "no-console");
+  assert.equal(logs.length, 1, `no-console said nothing: ${JSON.stringify(messages)}`);
+  assert.equal(logs[0].severity, 2, "a debugging print does not ship");
+});
+
+test("a deliberate diagnostic is not", async () => {
+  // `warn`, `error` and `debug` are how the window reports; banning them would mean 26 findings
+  // and no way to say anything at all. The distinction is the triage, not an oversight.
+  for (const method of ["warn", "error", "debug"]) {
+    const messages = await lint(
+      `export const go = (why: string) => console.${method}("something went wrong:", why);`,
+      INSIDE,
+    );
+    assert.deepEqual(
+      messages.filter((m) => m.ruleId === "no-console"),
+      [],
+      `console.${method} is a diagnostic the window is allowed to make`,
+    );
+  }
+});
+
+test("a script and a test may print, because printing is what they are for", async () => {
+  // `scripts/` holds the release gates, the registry builder and the mutation runners: 80 of the
+  // 111 findings in the tree. This exemption is last in the config on purpose -- flat config is
+  // ordered, and put first it is overridden and all 80 come back.
+  for (const where of ["scripts/a-fixture.mjs", "src/services/a-fixture.test.ts"]) {
+    const messages = await lint(`console.log("the output of this tool");`, where);
+    assert.deepEqual(
+      messages.filter((m) => m.ruleId === "no-console"),
+      [],
+      `${where} may print`,
+    );
+  }
+});
+
 test("the ratchet is wired up, in the script and in CI", () => {
   // The config can be perfect and still report into a void if nothing runs it. `--max-warnings`
   // is what makes the warning count a number that can fall and cannot rise.

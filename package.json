@@ -8,6 +8,7 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
+    "setup": "node scripts/setup.mjs",
     "typecheck": "tsc --noEmit",
     "lint": "eslint . --max-warnings 24",
     "test": "node --experimental-strip-types --test src/**/*.test.ts scripts/*.test.mjs",
