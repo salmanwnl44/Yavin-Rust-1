@@ -161,9 +161,38 @@ jobs:
   # A nightly group that fails where nobody looks has not been reported. One issue per group,
   # reopened and commented rather than duplicated, so the tracker holds one thread per group
   # however many nights it takes to fix.
+  # REL-9.2: the full advisory picture, dev dependencies included.
+  #
+  # The supply-chain job in ci.yml gates `--omit=dev` at high and above, because a dev-only
+  # advisory should not stop a release. That is the right gate and the wrong report: a dev-only
+  # advisory is still a thing somebody runs on their machine and in this CI, and left ungated it
+  # also becomes uncounted. So the whole tree is audited here, at every severity, and a failure
+  # opens a tracking issue like any other nightly group rather than blocking anybody.
+  #
+  # Expect this to be red more often than the gate. That is the arrangement: visible, and not in
+  # the way of a release.
+  advisories:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci
+      # The gate itself, so an expired exception is caught nightly rather than on the next
+      # release attempt.
+      - run: node scripts/npm-audit-gate.mjs
+      # Then everything, at every level. This step decides the job, and a red job here opens a
+      # tracking issue through `report` below -- which is the whole mechanism: noticed, recorded,
+      # and not blocking a release.
+      - name: Every advisory, dev dependencies included
+        run: npm audit --audit-level=low
   report:
     if: always() && github.event_name != 'pull_request'
-    needs: [scale, network, downloaded-extension, conformance]
+    needs: [scale, network, downloaded-extension, conformance, advisories]
     runs-on: ubuntu-latest
     permissions:
       issues: write
@@ -178,6 +207,7 @@ jobs:
             network=${{ needs.network.result }}
             downloaded-extension=${{ needs['downloaded-extension'].result }}
             conformance=${{ needs.conformance.result }}
+            advisories=${{ needs.advisories.result }}
         shell: bash
         run: |
           set -euo pipefail
