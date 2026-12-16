@@ -40,8 +40,15 @@ fn only_main(repo: &Repository) -> ObjectId {
     *repo.refs().refs.get(&main_ref()).expect("main exists")
 }
 
+/// Note on the name this test used to have ("...but a swept temp"): it asserted that the open
+/// *found* a temporary to sweep. Since LH-6.4 a transaction cleans up when it is dropped, and
+/// the fault here is a panic, so the unwind takes the temporary with it and there is nothing
+/// left for the open to find. That is strictly better, and the property this test is really
+/// about -- nothing half-published, nothing left behind -- is what it asserts now. The sweep
+/// itself is covered in `storage.rs`, by planting the temporaries a *real* process death
+/// leaves, which no unwinding harness can produce.
 #[test]
-fn a_crash_before_the_segment_is_published_leaves_no_trace_but_a_swept_temp() {
+fn a_crash_before_the_segment_is_published_leaves_no_trace() {
     for point in [
         FaultPoint::SegmentTempCreated,
         FaultPoint::SegmentPartlyWritten,
@@ -55,12 +62,10 @@ fn a_crash_before_the_segment_is_published_leaves_no_trace_but_a_swept_temp() {
         };
         let mut repo = f.open().unwrap();
         assert_eq!(only_main(&repo), first, "{point:?}: the ref never moved");
-        assert!(
-            repo.findings()
-                .iter()
-                .any(|finding| matches!(finding, Finding::StaleTempsRemoved { .. })),
-            "{point:?}: {:?}",
-            repo.findings()
+        assert_eq!(
+            repo.stray_temporaries(),
+            Vec::<String>::new(),
+            "{point:?}: nothing left behind",
         );
         assert_eq!(
             repo.object_count(),

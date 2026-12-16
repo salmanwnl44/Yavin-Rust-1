@@ -21,7 +21,7 @@ use crate::object::{Commit, EntryKind, Root, Stored, Tree};
 use crate::odb::ObjectDb;
 use crate::reflog::{self, ReflogRecord};
 use crate::refs::{Head, RefUpdate, RefsState};
-use crate::segment::SegmentWriter;
+use crate::segment::{SegmentWriter, TEMP_SUFFIX};
 use crate::workspace::WorkspaceSpec;
 use ide_workspace::durable::{now_millis, sweep_stale_temps, write_durably};
 use serde_json::{json, Value};
@@ -190,6 +190,15 @@ pub enum Object {
     Commit(Box<Commit>),
 }
 
+/// Every folder of a store this crate writes durably into, and so every folder that can hold
+/// one of its temporaries after a process died mid-write (LH-6.4). The store root is swept
+/// too, separately, because it is not a sub-folder of itself.
+///
+/// `gc/` and `cache/` hold live files, so what makes this safe is not the folder list but the
+/// suffix match in `sweep_stale_temps`: only `.<name>.<pid>-<n>` names ending in the temp
+/// suffix are removed. Widening that match, rather than this list, is what would be dangerous.
+const TEMP_FOLDERS: [&str; 3] = ["tmp", "gc", "cache"];
+
 pub struct Repository {
     dir: PathBuf,
     key: String,
@@ -303,8 +312,18 @@ impl Repository {
 
         // Only the writer may clean up, and it is the only process that could have left these.
         if writer {
-            let removed = sweep_stale_temps(&dir, Duration::ZERO)
-                + sweep_stale_temps(&dir.join("tmp"), Duration::ZERO);
+            // Every folder this crate writes durably into, not only the segment folder
+            // (LH-6.4): `gc/journal.json` and the scan caches are written the same way and
+            // leave the same temporaries behind when the process dies mid-write.
+            //
+            // `gc/` and `cache/` hold live files too, so this stays suffix-matched -- the
+            // sweep removes only names this crate itself produced (`.<name>.<pid>-<n>`
+            // ending in the temp suffix) and never a file it merely found there.
+            let removed: usize = TEMP_FOLDERS
+                .iter()
+                .map(|at| sweep_stale_temps(&dir.join(at), Duration::ZERO))
+                .sum::<usize>()
+                + sweep_stale_temps(&dir, Duration::ZERO);
             if removed > 0 {
                 findings.push(Finding::StaleTempsRemoved { count: removed });
             }
@@ -548,6 +567,37 @@ impl Repository {
     /// Nothing in it is ever needed for correctness.
     pub fn cache_dir(&self) -> PathBuf {
         self.dir.join("cache")
+    }
+
+    /// Every temporary of this crate's own making still lying about in the store, by path
+    /// relative to it -- for tests, which assert that a failed operation left none.
+    ///
+    /// It looks for exactly what the sweep removes, so a test that passes here is a test about
+    /// the sweep and not about a second idea of what a temporary is.
+    pub fn stray_temporaries(&self) -> Vec<String> {
+        let mut found = Vec::new();
+        for at in std::iter::once("").chain(TEMP_FOLDERS) {
+            let folder = if at.is_empty() {
+                self.dir.clone()
+            } else {
+                self.dir.join(at)
+            };
+            let Ok(entries) = fs::read_dir(&folder) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') && name.ends_with(TEMP_SUFFIX) {
+                    found.push(if at.is_empty() {
+                        name
+                    } else {
+                        format!("{at}/{name}")
+                    });
+                }
+            }
+        }
+        found.sort();
+        found
     }
 
     pub fn key(&self) -> &str {
@@ -979,8 +1029,16 @@ impl std::io::Write for PrefixWriter {
 
 /// A set of new objects, written into one segment and published together. Every object it
 /// adds must refer only to objects already stored or added before it in the same transaction,
-/// so nothing published can dangle. Dropped without `commit`, nothing is published (the
-/// temporary segment is left for the next open to sweep, exactly as after a crash).
+/// so nothing published can dangle.
+///
+/// Dropped without `commit`, nothing is published and the temporary segment is removed there
+/// and then (LH-6.4). It used to be left for the next open to sweep, which is right after a
+/// crash and wrong after a `?`: every early return out of a caller -- `set_paths` and the rest
+/// -- left a `tmp/.seg-*` behind until the store was next opened by a writer, and a session
+/// that hits many of them never reaches that open.
+///
+/// `Drop` rather than an abandon on each `?`, because such an audit is only correct until the
+/// next early return is added.
 pub struct WriteTxn<'a> {
     repo: &'a mut Repository,
     segment: Option<SegmentWriter>,
@@ -1069,25 +1127,40 @@ impl WriteTxn<'_> {
 
     /// Publishes the transaction's objects: synced, then renamed into `objects/`. Refs may
     /// point at them only after this returns.
-    pub fn commit(self) -> Result<()> {
-        let WriteTxn { repo, segment } = self;
-        let Some(segment) = segment else {
+    pub fn commit(mut self) -> Result<()> {
+        // Taken, not borrowed: this is also what tells `Drop` the segment is spoken for, so an
+        // error from `finish` below cannot make the drop remove a file it has already renamed.
+        let Some(segment) = self.segment.take() else {
             return Ok(());
         };
         if segment.is_empty() {
             segment.abandon();
             return Ok(());
         }
-        let name = repo.odb.next_segment_name();
-        let objects_dir = repo.odb.objects_dir().to_path_buf();
+        let name = self.repo.odb.next_segment_name();
+        let objects_dir = self.repo.odb.objects_dir().to_path_buf();
         let records = segment.finish(&objects_dir, &name)?;
-        repo.odb.publish(objects_dir.join(name), &records);
+        self.repo.odb.publish(objects_dir.join(name), &records);
         Ok(())
     }
 
-    /// Discards everything added: nothing is published.
-    pub fn abandon(self) {
-        if let Some(segment) = self.segment {
+    /// Discards everything added: nothing is published, and the temporary is removed now.
+    pub fn abandon(mut self) {
+        if let Some(segment) = self.segment.take() {
+            segment.abandon();
+        }
+    }
+}
+
+impl Drop for WriteTxn<'_> {
+    /// Removes the temporary segment unless it has been spoken for.
+    ///
+    /// No `finished` flag: `commit` and `abandon` both take the segment out, so there is
+    /// nothing here for them to switch off, and a flag would be a branch no test could tell
+    /// apart from this. What this does rely on is that every path which hands the segment
+    /// somewhere else takes it out of `self` -- keep it that way.
+    fn drop(&mut self) {
+        if let Some(segment) = self.segment.take() {
             segment.abandon();
         }
     }
