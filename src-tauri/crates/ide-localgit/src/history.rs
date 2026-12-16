@@ -457,13 +457,18 @@ pub struct CheckpointEntry {
 /// The newest `limit` checkpoints, newest first (updates that were interrupted are left out).
 pub fn checkpoints(repo: &Repository, limit: usize) -> Result<Vec<CheckpointEntry>> {
     let records = repo.reflog()?;
-    let aborted: std::collections::HashSet<u64> = records
+    // Both ways a revision can be known not to have happened (LH-2.2): the log's own `Aborted`
+    // markers, which outlive the session, and what this session found out -- a `refs.json`
+    // write that failed and whose batch could be neither cut back nor marked. Without the
+    // second, a checkpoint that was never recorded is offered until the store is reopened.
+    let mut aborted: std::collections::HashSet<u64> = records
         .iter()
         .filter_map(|record| match record {
             ReflogRecord::Aborted { revision, .. } => Some(*revision),
             _ => None,
         })
         .collect();
+    aborted.extend(repo.unapplied_revisions());
     let mut out: Vec<CheckpointEntry> = records
         .iter()
         .filter_map(|record| match record {

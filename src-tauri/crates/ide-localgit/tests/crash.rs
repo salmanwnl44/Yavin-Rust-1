@@ -234,6 +234,182 @@ fn a_log_left_unfinished_says_so_and_refuses_every_later_append() {
     assert_eq!(only_main(&repo), first);
 }
 
+/// LH-2.2: the reflog never holds an applied-looking record for a revision `refs.json` does
+/// not have.
+///
+/// The append succeeds, the `refs.json` write fails. Left alone, the log claims the update
+/// happened -- and a checkpoint list reads the log, so it would offer a commit nothing points
+/// at. The batch is cut back out instead.
+#[test]
+fn a_refs_write_that_fails_takes_its_reflog_batch_back_out() {
+    let f = Fixture::new("refs-write-fails");
+    let mut repo = f.open().unwrap();
+    let first = write_commit(&mut repo, "first", None);
+    advance(&mut repo, first);
+    let before = reflog_len(&f);
+    let revision_before = repo.refs().revision;
+
+    let second = write_commit(&mut repo, "second", Some(first));
+    fault::arm_error(FaultPoint::RefsWrite);
+    let failed = try_advance(&mut repo, second);
+    fault::disarm();
+    assert!(failed.is_err(), "{failed:?}");
+
+    assert_eq!(reflog_len(&f), before, "the batch is out of the log again");
+    assert_eq!(only_main(&repo), first, "and the ref never moved");
+    assert_eq!(repo.refs().revision, revision_before);
+
+    // The next attempt works and takes the revision the failed one would have had, which is
+    // only safe because the log does not already hold a record for it.
+    let revision = try_advance(&mut repo, second).expect("the next one works");
+    drop(repo);
+    let repo = f.open().unwrap();
+    assert_eq!(only_main(&repo), second);
+    let log = reflog::read(&f.store().join("logs").join("refs.log")).unwrap();
+    assert_eq!(
+        log.records
+            .iter()
+            .filter(|record| record.revision() == revision)
+            .count(),
+        1,
+        "logged once: {:?}",
+        log.records,
+    );
+    assert!(repo.findings().is_empty(), "{:?}", repo.findings());
+}
+
+/// And when the cut-back cannot be done either: an `Aborted` marker says the same thing in a
+/// way the log itself carries, so every later reader knows the revision was not applied.
+#[test]
+fn a_batch_that_cannot_be_cut_back_is_marked_aborted() {
+    let f = Fixture::new("refs-write-fails-no-cut");
+    let mut repo = f.open().unwrap();
+    let first = write_commit(&mut repo, "first", None);
+    advance(&mut repo, first);
+
+    let second = write_commit(&mut repo, "second", Some(first));
+    fault::arm_error(FaultPoint::RefsWrite);
+    fault::arm_error(FaultPoint::ReflogUndo);
+    let failed = try_advance(&mut repo, second);
+    fault::disarm();
+    assert!(failed.is_err(), "{failed:?}");
+    assert_eq!(only_main(&repo), first);
+
+    let log = reflog::read(&f.store().join("logs").join("refs.log")).unwrap();
+    let marked: Vec<u64> = log
+        .records
+        .iter()
+        .filter_map(|record| match record {
+            ReflogRecord::Aborted { revision, .. } => Some(*revision),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(marked.len(), 1, "one marker: {:?}", log.records);
+
+    // Reopened, the store says what was interrupted and the ref is still the old one.
+    drop(repo);
+    let repo = f.open().unwrap();
+    assert_eq!(only_main(&repo), first);
+    assert!(
+        !reflog::read(&f.store().join("logs").join("refs.log"))
+            .unwrap()
+            .torn
+    );
+}
+
+/// A line holding a torn record followed by a whole one: the whole one is kept and the store
+/// opens. Before LH-2.2 `Repository::open` refused, which made one bad line in the middle of a
+/// log cost the user their entire history.
+#[test]
+fn a_line_of_two_records_run_together_is_split_and_the_store_opens() {
+    let f = Fixture::new("reflog-concatenated");
+    let mut repo = f.open().unwrap();
+    let first = write_commit(&mut repo, "first", None);
+    advance(&mut repo, first);
+    let second = write_commit(&mut repo, "second", Some(first));
+    advance(&mut repo, second);
+    let log = f.store().join("logs").join("refs.log");
+    let lines: Vec<String> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert!(lines.len() >= 2);
+    drop(repo);
+
+    // The first line cut in half with the second line's text run onto it: what a torn append
+    // followed by a successful one leaves.
+    let torn = &lines[0][..lines[0].len() / 2];
+    let rest = lines[1..].join("\n");
+    std::fs::write(&log, format!("{torn}{}\n{rest}\n", lines[0])).unwrap();
+
+    let repo = f.open().unwrap();
+    assert_eq!(only_main(&repo), second, "the refs are untouched");
+    assert!(
+        repo.findings()
+            .iter()
+            .any(|finding| matches!(finding, Finding::RepairedReflogLine { .. })),
+        "{:?}",
+        repo.findings(),
+    );
+    assert!(
+        repo.findings().iter().any(|finding| matches!(
+            finding,
+            Finding::ReflogRewritten {
+                quarantined: Some(_)
+            }
+        )),
+        "the log as it was is kept: {:?}",
+        repo.findings(),
+    );
+    // Every valid record survived, and the repaired line's complete half with them.
+    let read = reflog::read(&log).unwrap();
+    assert_eq!(read.records.len(), lines.len(), "{:?}", read.records);
+    assert!(!read.torn);
+}
+
+/// A line that cannot be read at all is dropped with a finding, and the log as it was is in
+/// `quarantine/` -- so nothing is actually gone, and the rest of the history is usable.
+#[test]
+fn an_unreadable_line_is_dropped_and_the_original_is_quarantined() {
+    let f = Fixture::new("reflog-unreadable-line");
+    let mut repo = f.open().unwrap();
+    let first = write_commit(&mut repo, "first", None);
+    advance(&mut repo, first);
+    let second = write_commit(&mut repo, "second", Some(first));
+    advance(&mut repo, second);
+    let log = f.store().join("logs").join("refs.log");
+    let lines: Vec<String> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    drop(repo);
+
+    let mut rewritten = lines.clone();
+    rewritten.insert(1, "{not a record at all".into());
+    std::fs::write(&log, format!("{}\n", rewritten.join("\n"))).unwrap();
+
+    let repo = f.open().unwrap();
+    assert_eq!(only_main(&repo), second);
+    assert!(
+        repo.findings()
+            .iter()
+            .any(|finding| matches!(finding, Finding::DroppedReflogLine { .. })),
+        "{:?}",
+        repo.findings(),
+    );
+    assert_eq!(
+        reflog::read(&log).unwrap().records.len(),
+        lines.len(),
+        "every readable record survived",
+    );
+    assert!(
+        !listing(&f.store().join("quarantine")).is_empty(),
+        "the pre-repair log is kept",
+    );
+}
+
 fn only_main(repo: &Repository) -> ObjectId {
     *repo.refs().refs.get(&main_ref()).expect("main exists")
 }

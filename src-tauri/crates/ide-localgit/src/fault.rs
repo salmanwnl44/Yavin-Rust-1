@@ -48,6 +48,10 @@ pub enum FaultPoint {
     /// Cutting the reflog back after a failed append (LH-2.1). Also an error point, and the
     /// only way to reach the state where a fragment is left that nobody can undo.
     ReflogUndo,
+    /// Writing `refs.json`, after the reflog already recorded the update (LH-2.2). An error
+    /// point: the log then says a revision happened that `refs.json` does not have, which is
+    /// the state the batch has to be taken back out of.
+    RefsWrite,
 }
 
 #[cfg(any(test, feature = "fault-injection"))]

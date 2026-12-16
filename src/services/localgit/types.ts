@@ -18,6 +18,11 @@ export type LocalGitFinding =
       updates: { name: string; old: string | null; new: string | null }[];
     }
   | { kind: "tornReflog"; quarantined: string | null }
+  // LH-2.2: the log was rewritten after repairing or dropping lines, with what it held before
+  // kept in `quarantine/`. A read-only open reports the lines and rewrites nothing.
+  | { kind: "reflogRewritten"; quarantined: string | null }
+  | { kind: "repairedReflogLine"; detail: string }
+  | { kind: "droppedReflogLine"; detail: string }
   | { kind: "reflogBehind"; refs: number; reflog: number }
   | { kind: "unreadableSegment"; segment: string; reason: string; quarantined: string | null }
   | { kind: "danglingRef"; name: string; id: string }

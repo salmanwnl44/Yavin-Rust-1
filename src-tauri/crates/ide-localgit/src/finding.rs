@@ -19,6 +19,20 @@ pub enum Finding {
     /// `quarantine/` and the half record removed, so later appends start on a clean line.
     #[serde(rename_all = "camelCase")]
     TornReflog { quarantined: Option<String> },
+    /// The reflog was rewritten after repairing or dropping lines, with the log as it was
+    /// copied to `quarantine/` first -- so a repair is never the only copy of what was there.
+    /// A read-only open reports the lines and rewrites nothing, and then this is absent.
+    #[serde(rename_all = "camelCase")]
+    ReflogRewritten { quarantined: Option<String> },
+    /// A reflog line held a partial record followed by a whole one (a torn append and the
+    /// append after it). The whole one was kept and the partial one dropped; the log as it was
+    /// is in `quarantine/`.
+    #[serde(rename_all = "camelCase")]
+    RepairedReflogLine { detail: String },
+    /// A reflog line that could not be read at all, and was dropped. The log as it was is in
+    /// `quarantine/`, so nothing is actually gone.
+    #[serde(rename_all = "camelCase")]
+    DroppedReflogLine { detail: String },
     /// `refs.json` is at a newer revision than the reflog records (reflog records were lost).
     #[serde(rename_all = "camelCase")]
     ReflogBehind { refs: u64, reflog: u64 },
