@@ -505,7 +505,14 @@ pub fn stage_hunks(
                 kind: EntryKind::File { executable, .. },
                 id,
                 ..
-            }) => Ok(Some((repo.read_blob(id, u64::MAX)?, *executable))),
+            }) => Ok(Some((
+                // LH-4.2: the same per-file ceiling the diff that produced these hunks used. An
+                // unbounded read here would have been a corrupt length away from an allocation
+                // the process cannot survive, and staging a file the diff refused to show as text
+                // is not something this path wants to do either.
+                repo.read_blob(id, crate::diff::DiffOptions::default().max_file_bytes)?,
+                *executable,
+            ))),
             Some(_) => Err(LgError::PartialStagingUnsupported(path.clone())),
         }
     };
