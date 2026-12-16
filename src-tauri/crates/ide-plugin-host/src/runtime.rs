@@ -710,31 +710,45 @@ impl ExtensionRuntime {
     /// Fires its timers due by `now` (earliest first), each an entry of its own: an interval is
     /// due again a period later, a timeout is gone. Returns what it sent.
     pub fn fire_due(&mut self, now: Instant, limits: &HostLimits) -> Vec<Value> {
-        let mut due: Vec<(Instant, u32)> = self
+        // The earliest due timer, and only that one (HOST-1).
+        //
+        // This fired every due timer in one call, and the host arms its watchdog around the
+        // call -- so three timers of an extension due in the same turn ran under one allowance
+        // while each was given a fresh `callMs` deadline of its own. Three callbacks of 1.8s,
+        // none of them interrupted because none was over its own 2s limit, came to 5.4s under
+        // an allowance of 5s, and the watchdog ended the host. Every other extension in the
+        // workspace stopped because one extension had three slow timers that were each legal.
+        //
+        // One per call makes the watchdog's unit the callback, which is the thing that has a
+        // deadline. It also hands the loop back between callbacks, so the next turn can serve
+        // another extension's message or timer before this extension's remaining ones -- the
+        // time slice HOST-1.3 asks for, for free, rather than a budget counted by hand.
+        //
+        // It costs no delay: the loop waits until the earliest `next_due`, so with one still
+        // due that wait is zero and the next turn comes round immediately.
+        let due = self
             .timers
             .borrow()
             .iter()
             .filter(|(_, t)| t.due <= now)
             .map(|(id, t)| (t.due, *id))
-            .collect();
-        due.sort();
-        let mut sent = Vec::new();
-        for (_, id) in due {
-            {
-                let mut timers = self.timers.borrow_mut();
-                let Some(timer) = timers.get_mut(&id) else {
-                    continue;
-                };
-                match timer.every {
-                    Some(every) => timer.due = now + every,
-                    None => {
-                        timers.remove(&id);
-                    }
+            .min();
+        let Some((_, id)) = due else {
+            return Vec::new();
+        };
+        {
+            let mut timers = self.timers.borrow_mut();
+            let Some(timer) = timers.get_mut(&id) else {
+                return Vec::new();
+            };
+            match timer.every {
+                Some(every) => timer.due = now + every,
+                None => {
+                    timers.remove(&id);
                 }
             }
-            sent.extend(self.deliver(&json!({"type": "timer", "id": id}), limits));
         }
-        sent
+        self.deliver(&json!({"type": "timer", "id": id}), limits)
     }
 
     /// Runs pending promise jobs within the current deadline, then takes the outbox.
