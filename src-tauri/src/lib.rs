@@ -524,6 +524,37 @@ impl Planned {
     }
 }
 
+/// The intent log once recovery has set it, waiting up to `RECOVERY_WAIT` for that (WS-4).
+///
+/// With recovery on a thread of its own, an operation can now arrive while it is still running.
+/// Waiting is the right answer there and refusing is not: recovery is undoing interrupted work,
+/// so letting the operation through would race it, and failing the user's first save after launch
+/// to say so would be a worse way to be correct.
+///
+/// Polled rather than parked on `OnceLock::wait`, because that cannot be given a bound and this
+/// runs on a command's thread: a recovery that panicked before setting the log would park every
+/// operation for the rest of the session with nothing to wake them. The poll is coarse on purpose
+/// -- recovery takes as long as it takes, and 20 ms of latency on a path that was blocking the
+/// whole of startup until now is not worth a condition variable.
+fn intents_when_ready(watch: &Watch) -> Option<&Result<IntentLog, String>> {
+    intents_within(watch, RECOVERY_WAIT)
+}
+
+/// `intents_when_ready` with the bound given, so a test need not wait out the real one.
+fn intents_within(watch: &Watch, bound: std::time::Duration) -> Option<&Result<IntentLog, String>> {
+    if let Some(opened) = watch.intents.get() {
+        return Some(opened);
+    }
+    let until = std::time::Instant::now() + bound;
+    while std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        if let Some(opened) = watch.intents.get() {
+            return Some(opened);
+        }
+    }
+    None
+}
+
 /// Durably records an operation's intent, before it touches the disk.
 ///
 /// `None` means the operation goes ahead unrecorded (WS-3). Crash recovery is a safety net,
@@ -540,9 +571,7 @@ pub(crate) fn record_intent<'a>(
     kind: OperationKind,
     effects: Vec<Effect>,
 ) -> Result<Option<Intent<'a>>, String> {
-    let log = match watch
-        .intents
-        .get()
+    let log = match intents_when_ready(watch)
         .ok_or("Crash recovery has not started yet; try again in a moment.")?
     {
         Ok(log) => log,
@@ -1014,6 +1043,45 @@ fn copy_path(
 /// before any window can start a new operation. Cost follows the number of interrupted
 /// operations and, for an interrupted copy, the size of what it had copied -- which is read
 /// in bounded memory, but still read (WS-4).
+/// How long an operation waits for recovery to finish before giving up on it (WS-4).
+///
+/// Not a deadline recovery has to meet -- it finishes when it finishes -- but a bound on how long
+/// one command will sit waiting. Past it the caller gets the "not started yet" refusal that was
+/// already the answer for an operation arriving before recovery had set up at all.
+const RECOVERY_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Recovery, on a thread of its own (WS-4).
+///
+/// It used to run inside `.setup`, which is the main thread, before any window exists. Cost
+/// follows the number of interrupted operations and, for an interrupted copy, the size of what had
+/// been copied -- bounded in memory since this issue's first half, but still read, and still read
+/// before the window appears. A workspace whose last session was interrupted mid-copy opened to
+/// nothing for as long as comparing that copy took.
+///
+/// The ordering it guaranteed is kept: recovery is *undoing* interrupted operations, so a new
+/// operation must not run beside it. What enforces that is `watch.intents`, which no operation can
+/// record through until this thread sets it -- the refusal for an unset log was already written
+/// and already says to try again in a moment. `intents_when_ready` turns that into a short wait
+/// instead, so the first save after launch does not have to fail to be safe.
+///
+/// `intents` is set on every path out of `recover_at_startup`, including the failing ones, so a
+/// waiter is never left for the whole bound by anything but real work.
+fn recover_on_a_worker(app: &AppHandle) {
+    let handle = app.clone();
+    // Named, because a panic here is reported against the thread and "unnamed" would not say
+    // which part of startup had stopped.
+    let spawned = std::thread::Builder::new()
+        .name("yavin-recovery".into())
+        .spawn(move || recover_at_startup(&handle));
+    if let Err(error) = spawned {
+        // The thread could not start, so nothing will ever set `intents` and every operation
+        // would wait out its bound and then refuse. Better to run it here, on the main thread,
+        // exactly as before: slow is a great deal better than broken.
+        eprintln!("Recovery could not be given a thread ({error}); running it inline.");
+        recover_at_startup(app);
+    }
+}
+
 fn recover_at_startup(app: &AppHandle) {
     let watch = app.state::<Watch>();
     let state = app.state::<Recovery>();
@@ -1141,7 +1209,7 @@ pub fn run() {
         .manage(Recovery::default())
         .manage(LocalGit::default())
         .setup(|app| {
-            recover_at_startup(app.handle());
+            recover_on_a_worker(app.handle());
             // The window's focus as the OS says it (EXT-27), followed from the UI thread.
             window_focus::follow(app.handle());
             // WS-6.4: what another window may write under this window's feet, and the tick that
@@ -1714,6 +1782,106 @@ mod tests {
                  checked too. Put it back, or argue for the change here as well."
             );
         }
+    }
+
+    /// WS-4: recovery runs on a thread of its own now, so an operation can arrive while it is
+    /// still going. It has to wait for it -- recovery is undoing interrupted work, and letting
+    /// the operation through beside it would race exactly the files it is putting back.
+    #[test]
+    fn an_operation_waits_for_recovery_instead_of_racing_it() {
+        let root = temp_folder("recovery-waits");
+        let watch = Arc::new(Watch::default());
+
+        // Nothing has set the log yet, which is what the window sees during recovery. A bound is
+        // passed so the test does not sit out the real twenty seconds; what it pins is that the
+        // wait happens at all, and the bound is the same code path either way.
+        let began = std::time::Instant::now();
+        assert!(
+            intents_within(&watch, std::time::Duration::from_millis(120)).is_none(),
+            "an operation cannot be given a log that recovery has not produced"
+        );
+        assert!(
+            began.elapsed() >= std::time::Duration::from_millis(100),
+            "it waited rather than refusing at once: {:?}",
+            began.elapsed()
+        );
+
+        // And once recovery finishes -- on its thread, as it now does -- the operation that was
+        // waiting gets the log rather than the refusal.
+        let setter = Arc::clone(&watch);
+        let opened = IntentLog::open(&root).unwrap();
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            let _ = setter.intents.set(Ok(opened));
+        });
+        let waited = std::time::Instant::now();
+        assert!(
+            intents_within(&watch, std::time::Duration::from_secs(10)).is_some(),
+            "the log recovery produced is what the waiting operation records through"
+        );
+        assert!(
+            waited.elapsed() >= std::time::Duration::from_millis(40),
+            "and it was still waiting when recovery set it: {:?}",
+            waited.elapsed()
+        );
+        thread.join().unwrap();
+
+        // Thereafter it costs nothing: every operation for the rest of the session takes the
+        // first branch and never sleeps.
+        let settled = std::time::Instant::now();
+        assert!(intents_within(&watch, std::time::Duration::from_secs(10)).is_some());
+        assert!(
+            settled.elapsed() < std::time::Duration::from_millis(20),
+            "a set log is returned without a poll: {:?}",
+            settled.elapsed()
+        );
+    }
+
+    /// The two tests above exercise the helper; this one pins the call site, which is what
+    /// actually matters. `record_intent` reached for `intents.get()` before this change and
+    /// refused outright when it was unset -- so with recovery moved to a thread, the user's first
+    /// save after launch would have failed rather than waited.
+    #[test]
+    fn the_first_save_after_launch_waits_for_recovery_rather_than_failing() {
+        let root = temp_folder("recovery-first-save");
+        let watch = Arc::new(Watch::default());
+
+        let setter = Arc::clone(&watch);
+        let opened = IntentLog::open(&root).unwrap();
+        let recovery = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            let _ = setter.intents.set(Ok(opened));
+        });
+
+        // Recovery is still running at this point, exactly as it is for a save made in the first
+        // moments after launch.
+        assert!(watch.intents.get().is_none());
+        let recorded = record_intent(&watch, 1, OperationKind::Save, Vec::new());
+        recovery.join().unwrap();
+
+        match recorded {
+            Ok(Some(intent)) => intent.close(),
+            Ok(None) => panic!("the log opened, so the operation is recorded, not waved through"),
+            Err(error) => panic!("the save should have waited for recovery, not failed: {error}"),
+        }
+    }
+
+    /// The bound exists so that a recovery which panicked before setting the log cannot park
+    /// every operation for the rest of the session. Past it the caller gets the refusal that was
+    /// already the answer for an operation arriving before recovery had set up at all.
+    #[test]
+    fn a_recovery_that_never_finishes_does_not_hold_operations_for_ever() {
+        let watch = Watch::default();
+        let began = std::time::Instant::now();
+        assert!(intents_within(&watch, std::time::Duration::from_millis(80)).is_none());
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(5),
+            "the wait is bounded, not indefinite: {:?}",
+            began.elapsed()
+        );
+        // Which is the refusal `record_intent` turns into "try again in a moment" -- an operation
+        // is never let through unrecorded on this path, because recovery may still be running.
+        assert!(watch.intents.get().is_none());
     }
 
     fn records_in(root: &Path) -> usize {

@@ -13,6 +13,7 @@ import {
   validateInstaller,
   locateInstaller,
   markerProblems,
+  flavourProblems,
   mergeConfig,
   noticesProblems,
   MIN_NOTICES_BYTES,
@@ -188,6 +189,82 @@ test("a binary built with a test-only feature or a debugging port is not shippab
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// REL-6.2: refusing the test marker is not the same requirement as demanding the production one.
+// A binary with no flavour marker at all -- from a tree where `build.rs` did not run, or linked in
+// a way that dropped the `#[used]` static, or simply not this product -- passed every check the
+// validator made.
+test("a binary must say it is a production build, not merely fail to say it is a test one", () => {
+  const dir = mkdtempSync(join(tmpdir(), "yavin-flavour-"));
+  try {
+    const fixture = (name, marker, encoding) => {
+      const path = join(dir, name);
+      writeFileSync(
+        path,
+        Buffer.concat([
+          Buffer.from("MZ\u0000\u0000", "latin1"),
+          Buffer.alloc(64, 0),
+          ...(marker === null ? [] : [Buffer.from(marker, encoding)]),
+          Buffer.alloc(64, 0xff),
+        ]),
+      );
+      return path;
+    };
+
+    const production = fixture("prod.exe", "yavin-build-flavor=production", "latin1");
+    const judged = flavourProblems(production);
+    assert.deepEqual(judged.problems, [], "the production marker is what the gate is looking for");
+    assert.equal(judged.flavour, "production");
+
+    // Wide as well as narrow: a Windows build holds its string literals as UTF-16, and a gate
+    // that only looked one way would refuse every real release binary.
+    const wide = fixture("prod-wide.exe", "yavin-build-flavor=production", "utf16le");
+    assert.deepEqual(flavourProblems(wide).problems, []);
+    assert.equal(flavourProblems(wide).flavour, "production");
+
+    // The case this change is for.
+    const none = fixture("unflavoured.exe", null);
+    const missing = flavourProblems(none);
+    assert.equal(missing.flavour, null);
+    assert.equal(missing.problems.length, 1);
+    assert.match(missing.problems[0], /no build-flavour marker/);
+    // The message has to name the thing that carries the marker, or the reader has nowhere to go.
+    assert.match(missing.problems[0], /src-tauri\/src\/lib\.rs/);
+    assert.match(missing.problems[0], /src-tauri\/build\.rs/);
+
+    // A test build is refused, but by `markerProblems` and only once: the two checks must not
+    // both report the same binary, which reads as two separate faults.
+    const test = fixture("test.exe", "yavin-build-flavor=test", "latin1");
+    assert.match(markerProblems(test).join(), /test build flavour/);
+    assert.deepEqual(
+      flavourProblems(test).problems,
+      [],
+      "the test flavour is already reported by the marker scan; saying it twice reads as two bugs",
+    );
+    assert.equal(flavourProblems(test).flavour, "test", "but it is still reported in the note");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// REL-6.2: `--installer auto` finds a file by the expected name, so it cannot be the wrong file.
+// `--installer <path>` took whatever it was given.
+test("an installer given by path is held to the name the build would produce", () => {
+  const name = expectedInstallerName("2.2.1", "Yavin IDE");
+  assert.equal(name, "Yavin IDE_2.2.1_x64_en-US.msi");
+  // The check the script makes is this comparison; the test pins the pieces it is made of, since
+  // the script's own `main` is a process that exits rather than a function to call.
+  assert.notEqual(
+    "Yavin IDE_2.2.0_x64_en-US.msi",
+    name,
+    "last release's installer does not pass for this one",
+  );
+  assert.notEqual(
+    expectedInstallerName("2.2.1", "Yavin IDE E2E"),
+    name,
+    "and neither does the end-to-end build's, which is the one most likely to be lying around",
+  );
 });
 
 test("the configuration a build actually used is the one that is judged", () => {
