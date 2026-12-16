@@ -132,11 +132,35 @@ pub const MAX_MODULE_FILES: usize = 2000;
 /// 1 MiB, UTF-8; at most `MAX_MODULE_FILES` and `MAX_MODULES_TOTAL` in all, or none is loaded.
 /// The copy's files are the ones its integrity record binds (EXT-17): this reads the folder the
 /// inventory verified, as `read_main` does.
-pub fn read_modules(folder: &Path) -> Result<BTreeMap<String, String>, String> {
+/// A file inside an extension's copy that `read_modules` did not load, and why.
+///
+/// Reported rather than refused (EXT-7.2). An extension whose optional module is oversize may
+/// still work, and refusing the load would break copies that work today -- but until this existed
+/// the load "succeeded" and then `require()` failed in the host with nothing anywhere naming the
+/// file. The point of the finding is that the failure was unexplainable, which saying so fixes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Skipped {
+    /// Where it is in the copy, `/`-separated, spelled as a module key would be.
+    pub path: String,
+    /// Why it was not loaded, in words meant for whoever has to read it.
+    pub reason: &'static str,
+}
+
+pub fn read_modules(folder: &Path) -> Result<(BTreeMap<String, String>, Vec<Skipped>), String> {
     let base = folder
         .canonicalize()
         .map_err(|e| format!("LoadFailed: {e}"))?;
     let mut modules = BTreeMap::new();
+    let mut skipped: Vec<Skipped> = Vec::new();
+    // Spelled from the copy's root, for a file that is not loaded and so has no module key.
+    let named = |path: &Path| {
+        path.strip_prefix(&base)
+            .unwrap_or(path)
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/")
+    };
     let mut total = 0u64;
     let mut pending = vec![base.join("extension")];
     while let Some(dir) = pending.pop() {
@@ -147,6 +171,12 @@ pub fn read_modules(folder: &Path) -> Result<BTreeMap<String, String>, String> {
             let path = entry.path();
             let meta = fs::symlink_metadata(&path).map_err(|e| format!("LoadFailed: {e}"))?;
             if meta.file_type().is_symlink() {
+                // The skip is deliberate -- a link may point outside what the copy's integrity
+                // record binds -- but it is worth saying for the same reason as the others.
+                skipped.push(Skipped {
+                    path: named(&path),
+                    reason: "it is a link, and only the copy's own files are loaded",
+                });
                 continue;
             }
             if meta.is_dir() {
@@ -163,6 +193,10 @@ pub fn read_modules(folder: &Path) -> Result<BTreeMap<String, String>, String> {
                 continue;
             };
             if meta.len() > max {
+                skipped.push(Skipped {
+                    path: named(&path),
+                    reason: "it is larger than an extension's files may be",
+                });
                 continue;
             }
             total += meta.len();
@@ -183,12 +217,21 @@ pub fn read_modules(folder: &Path) -> Result<BTreeMap<String, String>, String> {
                 .map(|c| c.as_os_str().to_string_lossy())
                 .collect::<Vec<_>>()
                 .join("/");
-            if let Ok(text) = fs::read_to_string(&real) {
-                modules.insert(key, text);
+            match fs::read_to_string(&real) {
+                Ok(text) => {
+                    modules.insert(key, text);
+                }
+                Err(_) => skipped.push(Skipped {
+                    path: key,
+                    reason: "it is not UTF-8 text",
+                }),
             }
         }
     }
-    Ok(modules)
+    // A stable order, so a diagnostic reads the same twice: `pending.pop()` walks the tree in
+    // whatever order the directories came back in.
+    skipped.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok((modules, skipped))
 }
 
 fn read_inside(folder: &Path, main: &str, max: u64) -> Result<String, String> {
@@ -341,6 +384,72 @@ mod tests {
         assert!(read_main(&folder, "big.js")
             .unwrap_err()
             .contains("larger than"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// EXT-7.2: a module that was not loaded is named, with the reason.
+    ///
+    /// Each of these was a bare `continue`. A VS Code extension loaded "successfully" and then
+    /// failed at `require()` time with nothing anywhere pointing at the file -- so the load was
+    /// fine, the failure was real, and the two could not be connected by anyone looking.
+    #[test]
+    fn a_module_that_was_skipped_is_said() {
+        let root = temp("skipped");
+        let inside = root.join("extension");
+        fs::create_dir_all(inside.join("lib")).unwrap();
+        fs::write(inside.join("ok.js"), "module.exports = 1;").unwrap();
+        fs::write(inside.join("lib").join("deep.js"), "module.exports = 2;").unwrap();
+        // Too big for its kind.
+        fs::write(
+            inside.join("huge.js"),
+            "x".repeat((crate::vsix::MAX_CODE + 1) as usize),
+        )
+        .unwrap();
+        // Not UTF-8: a lone surrogate half, which no decoder accepts.
+        fs::write(inside.join("bytes.json"), [0xffu8, 0xfe, 0x00, 0x80]).unwrap();
+        let (modules, skipped) = read_modules(&root).unwrap();
+        // The load still has everything that was readable: a skip is not a refusal.
+        assert!(modules.contains_key("extension/ok.js"), "{modules:?}");
+        assert!(modules.contains_key("extension/lib/deep.js"), "{modules:?}");
+        assert!(!modules.contains_key("extension/huge.js"));
+        assert!(!modules.contains_key("extension/bytes.json"));
+        // And both are named, each with its own reason rather than one lumped message.
+        let said: Vec<(&str, &str)> = skipped
+            .iter()
+            .map(|s| (s.path.as_str(), s.reason))
+            .collect();
+        assert_eq!(
+            said,
+            vec![
+                ("extension/bytes.json", "it is not UTF-8 text"),
+                (
+                    "extension/huge.js",
+                    "it is larger than an extension's files may be"
+                ),
+            ],
+            "sorted, and distinct reasons"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// EXT-7.2: a copy with nothing skipped says nothing.
+    ///
+    /// The counterpart that matters: the diagnostic is only worth having if it is quiet when
+    /// there is nothing to report, or every load would carry noise no one can act on.
+    #[test]
+    fn a_copy_with_no_skipped_module_records_nothing() {
+        let root = temp("nothing-skipped");
+        let inside = root.join("extension");
+        fs::create_dir_all(inside.join("lib")).unwrap();
+        fs::write(inside.join("main.js"), "module.exports = 1;").unwrap();
+        fs::write(inside.join("lib").join("a.js"), "module.exports = 2;").unwrap();
+        fs::write(inside.join("package.json"), r#"{"name":"x"}"#).unwrap();
+        // A file of a kind that is not code at all is not "skipped" -- it was never wanted.
+        fs::write(inside.join("README.md"), "# hello").unwrap();
+        fs::write(inside.join("icon.png"), [0x89u8, 0x50, 0x4e, 0x47]).unwrap();
+        let (modules, skipped) = read_modules(&root).unwrap();
+        assert_eq!(modules.len(), 3, "{modules:?}");
+        assert!(skipped.is_empty(), "nothing to say: {skipped:?}");
         let _ = fs::remove_dir_all(&root);
     }
 }
