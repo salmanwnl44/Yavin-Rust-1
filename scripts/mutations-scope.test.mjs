@@ -92,6 +92,32 @@ test("every mutation's pattern still matches its file exactly once", () => {
   );
 });
 
+test("every conformance mutation's pattern still matches its file exactly once", () => {
+  // The same check for the other set, which had none -- and that is how it was found out. The
+  // reasoning above applies here word for word, but it was written about `security-mutations.json`
+  // and only ever run against it, so `conformance-mutations.json` kept the hazard its comment
+  // describes. `EXT-31 V07`'s pattern stopped matching when EXT-6.2 removed the `.yavin-none`
+  // sentinel it selected on, and nothing said so until the runner reported DRIFTED in CI -- which
+  // is exactly the slow, expensive way this test exists to replace.
+  //
+  // Their paths differ: a security mutation's file is relative to `src-tauri/`, a conformance
+  // mutation's to the repository root.
+  const conformance = JSON.parse(read("./conformance-mutations.json")).mutations;
+  const drifted = [];
+  for (const m of conformance) {
+    for (const edit of m.edits) {
+      const source = read(`../${edit.file}`);
+      const found = source.split(edit.from).length - 1;
+      if (found !== 1) drifted.push(`${m.id}: ${edit.file} matches ${found} times, not once`);
+    }
+  }
+  assert.deepEqual(
+    drifted,
+    [],
+    `a mutation that does not match exactly once proves nothing about the behaviour it names:\n  ${drifted.join("\n  ")}`,
+  );
+});
+
 test("every mutation names a file that exists", () => {
   // A mutation whose file was moved selects on nothing and proves nothing. The runner itself
   // catches a pattern that stopped matching; this catches a path that stopped existing.
