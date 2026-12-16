@@ -7,7 +7,7 @@ use ide_localgit::diff::*;
 use ide_localgit::history::*;
 use ide_localgit::*;
 use ide_workspace::file_tree::clean_path_str;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 struct World {
@@ -54,13 +54,11 @@ impl World {
     }
 
     fn diff(&self, from: Option<ObjectId>, to: ObjectId) -> DiffResult {
-        diff_commits(
-            &self.repo.lock().unwrap(),
-            from,
-            to,
-            &DiffOptions::default(),
-        )
-        .unwrap()
+        self.diff_with(from, to, &DiffOptions::default())
+    }
+
+    fn diff_with(&self, from: Option<ObjectId>, to: ObjectId, options: &DiffOptions) -> DiffResult {
+        diff_commits(&self.repo.lock().unwrap(), from, to, options).unwrap()
     }
 
     fn workspace(&self, overlays: Vec<OverlayInput>) -> DiffResult {
@@ -275,4 +273,241 @@ fn a_workspace_file_that_changes_after_the_snapshot_is_not_shown_as_its_content(
     let a = entry(&diff, "a.txt");
     assert!(!a.content_available);
     assert_eq!(a.unavailable, Some("changedOnDisk"));
+}
+
+// --- LH-5.1: a linear-space diff with a deadline -------------------------------------------
+
+/// Counts bytes handed out and handed back, so a test can say what a diff cost rather than
+/// guess. Installed for the whole binary; every test in this file allocates through it, which
+/// is fine because only the measuring ones read it.
+struct Counting;
+
+static LIVE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+static PEAK: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+// SAFETY: every method forwards to the system allocator with the same arguments, and only adds
+// bookkeeping that does not touch the allocation itself.
+unsafe impl std::alloc::GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        let live = LIVE.fetch_add(layout.size() as i64, Ordering::Relaxed) + layout.size() as i64;
+        PEAK.fetch_max(live, Ordering::Relaxed);
+        // SAFETY: the caller's contract for `alloc`, forwarded unchanged.
+        unsafe { std::alloc::System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        LIVE.fetch_sub(layout.size() as i64, Ordering::Relaxed);
+        // SAFETY: the caller's contract for `dealloc`, forwarded unchanged.
+        unsafe { std::alloc::System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+/// Runs `work` and returns what it cost at its peak, in bytes above where it started.
+fn peak_bytes<T>(work: impl FnOnce() -> T) -> (T, i64) {
+    let before = LIVE.load(Ordering::Relaxed);
+    PEAK.store(before, Ordering::Relaxed);
+    let out = work();
+    (out, PEAK.load(Ordering::Relaxed) - before)
+}
+
+/// The bug this flow is about: the old implementation kept one frontier vector *per round*, so
+/// two unrelated files cost O(d²) memory and the UI stopped while it happened.
+#[test]
+fn two_unrelated_large_files_diff_quickly_and_in_bounded_space() {
+    let old: String = (0..10_000).map(|n| format!("left line {n}\n")).collect();
+    let new: String = (0..10_000).map(|n| format!("right line {n}\n")).collect();
+
+    let started = std::time::Instant::now();
+    let (diff, peak) = peak_bytes(|| line_diff(old.as_bytes(), new.as_bytes(), 3));
+    let took = started.elapsed();
+
+    // Well inside the deadline, with the slack a loaded CI machine needs.
+    assert!(took.as_millis() < 4_000, "took {took:?}");
+    // The answer itself is tens of thousands of lines, so the bound is about the *search*: a
+    // few megabytes, not the hundreds the quadratic frontier used.
+    // Measured at about 3.0 MB while this was written, nearly all of it the two line vectors
+    // and the answer. The bound is four times that -- loose enough for allocator differences,
+    // tight enough to fail if the search ever goes quadratic again: the old implementation kept
+    // one 64 KB frontier per round for up to 4,000 rounds, which is 256 MB.
+    assert!(peak < 12 * 1024 * 1024, "peak was {peak} bytes");
+    // Correct, if not minimal: every old line gone and every new line present.
+    let lines = text_of(&diff);
+    assert!(lines.iter().any(|line| line.starts_with("-left line 0")));
+    assert!(lines.iter().any(|line| line.starts_with("+right line 0")));
+    assert!(
+        apply_hunks(
+            old.as_bytes(),
+            new.as_bytes(),
+            &(0..diff.hunks.len()).collect::<Vec<_>>(),
+            3,
+        )
+        .unwrap()
+            == new.as_bytes(),
+        "applying every hunk gives the new text",
+    );
+}
+
+/// The deadline is what the fallback hangs on, so the test has to be a pair the diff *would*
+/// have taken apart: 4,000 lines with eight changes among them, which is eight hunks given
+/// time and one replacement without. The old `MAX_EDIT_DISTANCE` cap gave the same answer,
+/// reached by finishing a bounded search instead of by the clock.
+#[test]
+fn a_pair_that_cannot_be_diffed_in_time_becomes_one_replacement() {
+    let old: String = (0..4_000).map(|n| format!("line {n}\n")).collect();
+    let new: String = (0..4_000)
+        .map(|n| {
+            if n % 500 == 0 {
+                format!("changed {n}\n")
+            } else {
+                format!("line {n}\n")
+            }
+        })
+        .collect();
+
+    // Given its usual quarter of a second, the eight changes are eight hunks.
+    let full = line_diff(old.as_bytes(), new.as_bytes(), 3);
+    assert_eq!(full.hunks.len(), 8, "{:?}", full.hunks.len());
+
+    // Given a deadline no search can meet, one replacement -- still a correct diff.
+    let rushed = line_diff_within(
+        old.as_bytes(),
+        new.as_bytes(),
+        3,
+        std::time::Duration::from_nanos(1),
+    );
+    assert_eq!(rushed.hunks.len(), 1, "{:?}", rushed.hunks.len());
+    // Everything from the first change to the last, in one piece. Not quite the whole file:
+    // `similar` trims the common ends before it looks at the clock, so the lines before the
+    // first change and after the last are still context.
+    let hunk = &rushed.hunks[0];
+    assert_eq!(hunk.old_lines, hunk.new_lines);
+    assert!(hunk.old_lines > 3_000, "{} lines", hunk.old_lines);
+    // Still a correct diff: applying every hunk gives the new text. Note that `apply_hunks`
+    // recomputes the script itself at the default deadline, so it is the eight hunks of
+    // `full` that it is numbering here, not the one of `rushed` -- a hunk number only means
+    // something next to the deadline the diff that produced it ran under.
+    assert_eq!(
+        apply_hunks(
+            old.as_bytes(),
+            new.as_bytes(),
+            &(0..full.hunks.len()).collect::<Vec<_>>(),
+            3,
+        )
+        .unwrap(),
+        new.as_bytes(),
+    );
+}
+
+/// Myers and Patience are not the same diff, and which one this crate uses is part of its
+/// output. Found by brute force over every pair of line sequences up to five lines from a
+/// three-letter alphabet: 17,676 of the 131,769 pairs get different hunks, and this is the
+/// shortest of them. Pinned so swapping the algorithm cannot be a silent change -- Patience
+/// may be worth offering one day, but as an option and not as a surprise.
+#[test]
+fn the_algorithm_is_myers_and_its_hunk_shapes_are_the_contract() {
+    let diff = line_diff(b"b\na\n", b"a\na\nb\n", 0);
+    let shape: Vec<(u32, u32, u32, u32)> = diff
+        .hunks
+        .iter()
+        .map(|hunk| {
+            (
+                hunk.old_start,
+                hunk.old_lines,
+                hunk.new_start,
+                hunk.new_lines,
+            )
+        })
+        .collect();
+    // Myers deletes the leading `b`, then adds `a` and `b` at the end. Patience instead adds
+    // two lines at the front and deletes the trailing `a`: the same text, different hunks, and
+    // a different thing to stage.
+    assert_eq!(shape, [(1, 1, 0, 0), (2, 0, 2, 2)], "{:?}", diff.hunks);
+    assert_eq!(
+        apply_hunks(b"b\na\n", b"a\na\nb\n", &[0, 1], 0).unwrap(),
+        b"a\na\nb\n",
+    );
+}
+
+/// A file with one changed line in the middle is cheap however long it is: `similar` trims the
+/// common ends itself, which is why this crate does not.
+#[test]
+fn one_changed_line_in_a_long_file_is_still_one_hunk() {
+    let make = |at: usize, text: &str| -> String {
+        (0..50_000)
+            .map(|n| {
+                if n == at {
+                    format!("{text}\n")
+                } else {
+                    format!("line {n}\n")
+                }
+            })
+            .collect()
+    };
+    let old = make(25_000, "line 25000");
+    let new = make(25_000, "changed");
+
+    let started = std::time::Instant::now();
+    let (diff, _) = peak_bytes(|| line_diff(old.as_bytes(), new.as_bytes(), 3));
+    assert!(
+        started.elapsed().as_millis() < 2_000,
+        "the common ends cost nothing"
+    );
+    assert_eq!(diff.hunks.len(), 1);
+    assert_eq!(
+        diff.hunks[0].old_lines, 7,
+        "three lines of context each side"
+    );
+}
+
+/// `DiffOptions::deadline_ms` reaches the diff, so a caller that wants an answer sooner than a
+/// quarter of a second gets one -- with a coarser diff, which is the trade it asked for.
+#[test]
+fn a_tightened_deadline_reaches_the_diff() {
+    let w = World::new("lh51-deadline-option");
+    let old: String = (0..4_000).map(|n| format!("line {n}\n")).collect();
+    let new: String = (0..4_000)
+        .map(|n| {
+            if n % 500 == 0 {
+                format!("changed {n}\n")
+            } else {
+                format!("line {n}\n")
+            }
+        })
+        .collect();
+    std::fs::write(w.p("long.txt"), &old).unwrap();
+    let first = w.commit("first");
+    std::fs::write(w.p("long.txt"), &new).unwrap();
+    let second = w.commit("second");
+
+    let patient = w.diff_with(Some(first), second, &DiffOptions::default());
+    assert_eq!(
+        entry(&patient, "long.txt")
+            .line_diff
+            .as_ref()
+            .unwrap()
+            .hunks
+            .len(),
+        8,
+    );
+
+    let hurried = w.diff_with(
+        Some(first),
+        second,
+        &DiffOptions {
+            deadline_ms: 0,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        entry(&hurried, "long.txt")
+            .line_diff
+            .as_ref()
+            .unwrap()
+            .hunks
+            .len(),
+        1,
+        "a zero deadline is one replacement, not eight hunks",
+    );
 }

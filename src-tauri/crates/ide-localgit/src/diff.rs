@@ -29,9 +29,11 @@ use crate::scan::TreeLookup;
 use crate::snapshot::ObjectIdText;
 use crate::status::{changes, side, ChangeKind, Counts, Side};
 use serde::Serialize;
+use similar::{capture_diff_slices_deadline, Algorithm, DiffOp};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// How much a diff reads and compares.
 #[derive(Clone, Copy, Debug)]
@@ -44,6 +46,15 @@ pub struct DiffOptions {
     pub budget_bytes: u64,
     /// Unchanged lines around each change.
     pub context: usize,
+    /// How long one file's line diff may take before the rest of it is reported as replaced
+    /// (LH-5.1). A diff that is correct but not minimal beats a window that stops responding.
+    pub deadline_ms: u64,
+}
+
+impl DiffOptions {
+    fn deadline(&self) -> Duration {
+        Duration::from_millis(self.deadline_ms)
+    }
 }
 
 impl Default for DiffOptions {
@@ -53,6 +64,7 @@ impl Default for DiffOptions {
             max_file_bytes: 2 * 1024 * 1024,
             budget_bytes: 32 * 1024 * 1024,
             context: 3,
+            deadline_ms: DEFAULT_DIFF_DEADLINE_MS,
         }
     }
 }
@@ -256,101 +268,57 @@ pub(crate) enum Edit {
     Insert,
 }
 
-/// The most differences the exact algorithm looks for before treating the rest of the file
-/// as replaced (still a correct diff, just not a minimal one).
-const MAX_EDIT_DISTANCE: usize = 4000;
+/// How long one file's diff may take before the rest of it is reported as replaced.
+///
+/// A diff that is still correct but not minimal is a far better answer than a window that
+/// stops responding, and a quarter of a second is about where someone notices. Callers that
+/// care more about the shape than the wait (a merge, a test) can raise it.
+pub const DEFAULT_DIFF_DEADLINE_MS: u64 = 250;
 
-/// Myers' O(ND) shortest edit script between `a` and `b`, after trimming their common start
-/// and end. Beyond `MAX_EDIT_DISTANCE` the middle is reported as deleted then inserted.
+/// The shortest edit script between `a` and `b`, within the default deadline.
 pub(crate) fn edit_script(a: &[&[u8]], b: &[&[u8]]) -> Vec<Edit> {
-    let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
-    let suffix = a[prefix..]
-        .iter()
-        .rev()
-        .zip(b[prefix..].iter().rev())
-        .take_while(|(x, y)| x == y)
-        .count();
-    let (am, bm) = (&a[prefix..a.len() - suffix], &b[prefix..b.len() - suffix]);
-    let mut script = vec![Edit::Equal; prefix];
-    script.extend(middle(am, bm));
-    script.extend(std::iter::repeat_n(Edit::Equal, suffix));
-    script
+    edit_script_within(a, b, Duration::from_millis(DEFAULT_DIFF_DEADLINE_MS))
 }
 
-fn middle(a: &[&[u8]], b: &[&[u8]]) -> Vec<Edit> {
-    let (n, m) = (a.len(), b.len());
-    if n == 0 || m == 0 {
-        let mut out = vec![Edit::Delete; n];
-        out.extend(std::iter::repeat_n(Edit::Insert, m));
-        return out;
-    }
-    let max = (n + m).min(MAX_EDIT_DISTANCE);
-    let offset = max as isize;
-    let mut v = vec![0isize; 2 * max + 2];
-    let mut trace: Vec<Vec<isize>> = Vec::new();
-    let mut found = None;
-    'outer: for d in 0..=max as isize {
-        trace.push(v.clone());
-        let mut k = -d;
-        while k <= d {
-            let at = (k + offset) as usize;
-            let mut x = if k == -d || (k != d && v[at - 1] < v[at + 1]) {
-                v[at + 1]
-            } else {
-                v[at - 1] + 1
-            };
-            let mut y = x - k;
-            while (x as usize) < n && (y as usize) < m && a[x as usize] == b[y as usize] {
-                x += 1;
-                y += 1;
+/// [`edit_script`] with the deadline given, for a caller that can afford more or less.
+///
+/// Past the deadline the rest is reported as deleted and then inserted -- a correct diff, and
+/// the same fallback the hand-written Myers had, reached by the clock rather than by finishing
+/// a bounded search. That search kept one frontier vector *per round*, so two unrelated files
+/// cost O(d²) memory: with the old cap of 4,000 rounds, 4,000 vectors of 8,002 `isize`, about
+/// 256 MB, allocated before it gave up and said "replaced" anyway.
+///
+/// No hand-rolled trimming of the common ends and no line cap here: `similar` trims internally
+/// (measured: a one-line change in a 50,000-line file takes the same 16 ms either way), and the
+/// deadline is a real limit where a line cap is only a guess at one.
+pub(crate) fn edit_script_within(a: &[&[u8]], b: &[&[u8]], budget: Duration) -> Vec<Edit> {
+    // No short-circuit for an empty side: `similar` answers one `Delete` or one `Insert` for
+    // that, which is the same script this would have written by hand.
+    //
+    // Myers rather than Patience: this replaces a hand-written Myers, and the hunk shapes every
+    // consumer and test depends on are its. Patience is available here and could be offered as
+    // an option later, but not as a silent change of output.
+    let ops = capture_diff_slices_deadline(Algorithm::Myers, a, b, Some(Instant::now() + budget));
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    for op in ops {
+        match op {
+            DiffOp::Equal { len, .. } => out.extend(std::iter::repeat_n(Edit::Equal, len)),
+            DiffOp::Delete { old_len, .. } => {
+                out.extend(std::iter::repeat_n(Edit::Delete, old_len))
             }
-            v[at] = x;
-            if x as usize >= n && y as usize >= m {
-                found = Some(d);
-                break 'outer;
+            DiffOp::Insert { new_len, .. } => {
+                out.extend(std::iter::repeat_n(Edit::Insert, new_len))
             }
-            k += 2;
+            // Deletions then insertions, in that order: the shape the hand-written script
+            // produced and the one the hunk builder reads.
+            DiffOp::Replace {
+                old_len, new_len, ..
+            } => {
+                out.extend(std::iter::repeat_n(Edit::Delete, old_len));
+                out.extend(std::iter::repeat_n(Edit::Insert, new_len));
+            }
         }
     }
-    let Some(d_end) = found else {
-        // Too different to find the shortest script: replace the whole middle.
-        let mut out = vec![Edit::Delete; n];
-        out.extend(std::iter::repeat_n(Edit::Insert, m));
-        return out;
-    };
-    // Walk back through the recorded frontiers.
-    let mut out = Vec::new();
-    let (mut x, mut y) = (n as isize, m as isize);
-    for d in (1..=d_end).rev() {
-        let v = &trace[d as usize];
-        let k = x - y;
-        let at = (k + offset) as usize;
-        let prev_k = if k == -d || (k != d && v[at - 1] < v[at + 1]) {
-            k + 1
-        } else {
-            k - 1
-        };
-        let prev_x = v[(prev_k + offset) as usize];
-        let prev_y = prev_x - prev_k;
-        while x > prev_x && y > prev_y {
-            out.push(Edit::Equal);
-            x -= 1;
-            y -= 1;
-        }
-        if x == prev_x {
-            out.push(Edit::Insert);
-        } else {
-            out.push(Edit::Delete);
-        }
-        x = prev_x;
-        y = prev_y;
-    }
-    while x > 0 && y > 0 {
-        out.push(Edit::Equal);
-        x -= 1;
-        y -= 1;
-    }
-    out.reverse();
     out
 }
 
@@ -444,10 +412,21 @@ pub fn apply_hunks(
     Ok(out)
 }
 
-/// The line diff of two texts, in hunks with `context` unchanged lines around each change.
+/// The line diff of two texts, in hunks with `context` unchanged lines around each change,
+/// within the default deadline.
 pub fn line_diff(old: &[u8], new: &[u8], context: usize) -> LineDiff {
+    line_diff_within(
+        old,
+        new,
+        context,
+        Duration::from_millis(DEFAULT_DIFF_DEADLINE_MS),
+    )
+}
+
+/// [`line_diff`] with the deadline given, for a caller that can afford more or less.
+pub fn line_diff_within(old: &[u8], new: &[u8], context: usize, budget: Duration) -> LineDiff {
     let (a, b) = (lines(old), lines(new));
-    let script = edit_script(&a, &b);
+    let script = edit_script_within(&a, &b, budget);
     // Every line, numbered.
     let mut all = Vec::with_capacity(script.len());
     let (mut i, mut j) = (0usize, 0usize);
@@ -654,7 +633,12 @@ pub fn diff_trees(
                     Some(Content::Bytes(bytes)) => bytes.as_slice(),
                     _ => &empty,
                 };
-                entry.line_diff = Some(line_diff(old_bytes, new_bytes, options.context));
+                entry.line_diff = Some(line_diff_within(
+                    old_bytes,
+                    new_bytes,
+                    options.context,
+                    options.deadline(),
+                ));
             }
             entries.push(entry);
         }
