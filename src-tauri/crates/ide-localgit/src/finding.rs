@@ -1,6 +1,24 @@
 use crate::id::ObjectId;
 use serde::Serialize;
 
+/// Why a segment could not be read (LH-4.1), which decides what is done about it.
+///
+/// Quarantining is the right answer to proven corruption and the wrong answer to everything
+/// else: from the store's point of view it is irreversible, because refs into the segment then
+/// dangle. A file that is merely busy, or merely newer, is left exactly where it is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SegmentFault {
+    /// The bytes are not a segment any more: a bad checksum, an out-of-order index, an object
+    /// outside the file. The only cause that moves the file aside.
+    Corrupt,
+    /// Written by a newer Yavin. Not damaged, and nothing to decide: update Yavin.
+    Unsupported,
+    /// The file could not be read right now -- locked, busy, out of handles. Retried first;
+    /// never moved, because trying again later is the fix.
+    Unreadable,
+}
+
 /// Something found while opening or verifying a store that needs to be known -- and, for
 /// some, decided by the user -- but that Local Git never resolves by guessing. The store stays
 /// usable and inspectable; nothing it held is deleted.
@@ -27,6 +45,10 @@ pub enum Finding {
     #[serde(rename_all = "camelCase")]
     UnreadableSegment {
         segment: String,
+        /// Which kind of unreadable (LH-4.1): the window says "a newer Yavin wrote this" or
+        /// "this file is damaged" or "something else has it open", and those are three
+        /// different things to tell someone to do about it.
+        cause: SegmentFault,
         reason: String,
         quarantined: Option<String>,
     },

@@ -753,15 +753,29 @@ impl Repository {
         self.reload_objects()
     }
 
+    /// Re-indexes the segments, for the test that a reload keeps what it found (LH-4.1).
+    ///
+    /// The real callers are inside the crate (GC moves segments and re-indexes afterwards);
+    /// this is the same call from a test, behind `fault-injection` so no shipped build has it.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub fn reload_objects_for_test(&mut self) -> Result<()> {
+        self.reload_objects()
+    }
+
     /// Re-indexes the segments only.
+    ///
+    /// Anything it finds is kept (LH-4.1): a reload that quarantines a segment used to discard
+    /// the finding, so a GC step could take a segment away and the command that ran it would
+    /// report success with nothing said.
     pub(crate) fn reload_objects(&mut self) -> Result<()> {
         let quarantine = self.dir.join("quarantine");
         let writer = self.mode == Mode::Writer;
-        let (odb, _) = ObjectDb::load(
+        let (odb, findings) = ObjectDb::load(
             &self.dir.join("objects"),
             writer.then_some(quarantine.as_path()),
         )?;
         self.odb = odb;
+        self.findings.extend(findings);
         Ok(())
     }
 

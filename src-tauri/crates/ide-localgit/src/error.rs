@@ -26,6 +26,13 @@ pub enum LgError {
         segment: String,
         detail: String,
     },
+    /// A segment written by a newer Yavin (LH-4.1). Not corrupt and never moved: a build that
+    /// cannot read it must not take it away from the build that can.
+    StoreFromNewerVersion {
+        segment: String,
+        found: u64,
+        supported: u64,
+    },
     MissingObject(ObjectId),
     /// A ref names an object the store does not have.
     DanglingRef {
@@ -116,6 +123,7 @@ impl LgError {
             LgError::InvalidObjectId(_) => "InvalidObjectId",
             LgError::CorruptObject { .. } => "CorruptObject",
             LgError::CorruptSegment { .. } => "CorruptSegment",
+            LgError::StoreFromNewerVersion { .. } => "StoreFromNewerVersion",
             LgError::MissingObject(_) => "MissingObject",
             LgError::DanglingRef { .. } => "DanglingRef",
             LgError::RefConflict { .. } => "RefConflict",
@@ -166,6 +174,15 @@ impl fmt::Display for LgError {
             LgError::InvalidName(detail) => write!(f, "Invalid name: {detail}"),
             LgError::InvalidObjectId(detail) => write!(f, "Invalid object id: {detail}"),
             LgError::CorruptObject { id, detail } => write!(f, "Object {id} is corrupt: {detail}"),
+            LgError::StoreFromNewerVersion {
+                segment,
+                found,
+                supported,
+            } => write!(
+                f,
+                "{segment} was written by a newer Yavin (format {found}, this one reads \
+                 {supported}); update Yavin to open this history"
+            ),
             LgError::CorruptSegment { segment, detail } => {
                 write!(f, "Segment {segment} is corrupt: {detail}")
             }
