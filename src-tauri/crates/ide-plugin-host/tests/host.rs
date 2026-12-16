@@ -58,6 +58,32 @@ impl Host {
         self.stdin.write_all(&frame(text)).unwrap();
         self.stdin.flush().unwrap();
     }
+    /// Every message in one write, so the host reads them as one batch (HOST-3.1).
+    ///
+    /// Sending them one at a time would let the loop come back to the inbox between each, which
+    /// is the opposite of what a test about serving a *backlog* wants: the batch has to already
+    /// be in hand when the loop picks it up, the way `FrameReader::push` hands one over.
+    fn send_batch(&mut self, messages: &[Value]) {
+        let mut batch = Vec::new();
+        for message in messages {
+            batch.extend_from_slice(&frame(&message.to_string()));
+        }
+        self.stdin.write_all(&batch).unwrap();
+        self.stdin.flush().unwrap();
+    }
+    /// `to`'s stamps, for a whole batch, without sending any of it yet.
+    fn batch_to(&self, extension: &str, messages: Vec<Value>) -> Vec<Value> {
+        messages
+            .into_iter()
+            .map(|mut message| {
+                let object = message.as_object_mut().unwrap();
+                object.insert("extensionId".into(), json!(extension));
+                object.insert("workspaceId".into(), json!(WS));
+                object.insert("hostGeneration".into(), json!(3));
+                message
+            })
+            .collect()
+    }
     fn recv(&self) -> Value {
         self.messages
             .recv_timeout(Duration::from_secs(10))
@@ -759,5 +785,174 @@ fn a_load_answer_echoes_the_token_the_load_carried() {
         loaded["loadToken"],
         json!(null),
         "nothing invented: {loaded}"
+    );
+}
+
+// --- HOST-3.1: timers are served whatever the inbox holds -------------------------------------
+
+/// An extension that ticks on an interval, and one that does real work per document change.
+const TICKER: &str = r#"
+module.exports.activate = function (context, yavin) {
+  setInterval(function () { console.log("tick"); }, 20);
+};
+"#;
+const BUSY: &str = r#"
+let seen = 0;
+module.exports.activate = function (context, yavin) {
+  yavin.documents.onDidChange(function () {
+    let n = 0;
+    for (let i = 0; i < 20000; i += 1) n += i;
+    seen += 1;
+    if (n < 0) console.log("never");
+    if (seen === 300) console.log("busy done");
+  });
+};
+"#;
+
+/// Activates `id`, answering the requests activation makes (`events.subscribe` among them).
+fn activate(host: &mut Host, id: &str) {
+    assert_eq!(
+        host.ask(
+            id,
+            "up",
+            "activate",
+            json!({"globalState": {}, "configuration": {}}),
+            json!(null)
+        )["ok"],
+        true,
+        "{id} activates"
+    );
+}
+
+/// HOST-3.1: one extension's backlog does not hold another extension's interval.
+///
+/// The timer sweep lived inside the loop's `Timeout` arm alone, so a timer was served only when
+/// *nothing at all* was arriving. An extension with a backlog of events held every other
+/// extension's interval for as long as its backlog took, and a host busy enough never fired one
+/// again. An interval is a promise about elapsed time; how deep the inbox is is nothing the
+/// extension that set it can see or do anything about.
+#[test]
+fn a_busy_inbox_does_not_starve_another_extensions_interval() {
+    let mut host =
+        Host::start_with(json!({"memoryBytes": 32 * 1024 * 1024, "loadMs": 2000, "callMs": 2000}));
+    host.load("acme.ticker", TICKER);
+    host.load("acme.busy", BUSY);
+    activate(&mut host, "acme.ticker");
+    activate(&mut host, "acme.busy");
+
+    // The flood, in one write: the batch is already in hand when the loop picks it up, which is
+    // how `FrameReader::push` hands one over. Each event is enough work that the backlog takes
+    // real time -- without which there is no backlog to be held by, and the test would pass
+    // whatever the loop did.
+    let flood = host.batch_to(
+        "acme.busy",
+        (0..300)
+            .map(|i| {
+                json!({"type": "event", "event": "documents.change",
+                       "payload": {"uri": format!("file://c:/work/{i}.txt")}})
+            })
+            .collect(),
+    );
+    host.send_batch(&flood);
+
+    // Ticks heard before the backlog is finished. Two is a low bar on purpose: the assertion is
+    // that the interval is served *at all* while another extension is busy, and a loaded CI
+    // machine should not have to meet a number tuned on a quiet one.
+    let mut ticks = 0;
+    let mut done = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !done && std::time::Instant::now() < deadline {
+        let message = host.until(|m| m["type"] == "log");
+        let text = message["text"].as_str().unwrap_or_default();
+        if text.contains("tick") {
+            ticks += 1;
+        } else if text.contains("busy done") {
+            done = true;
+        }
+    }
+    assert!(done, "the busy extension got through its backlog");
+    assert!(
+        ticks >= 2,
+        "the ticker's interval fired while the busy extension's backlog was being served, \
+         not only once it had finished: {ticks} ticks"
+    );
+}
+
+/// HOST-3.1: a batch is served a message per extension per pass, not one extension at a time.
+///
+/// A batch can be thousands of frames for a single extension, and they were served strictly in
+/// arrival order -- so another extension's one event sat behind every one of them. This is the
+/// scheduling half of the same fault, and unlike the interval above it does not depend on how
+/// fast anything runs: the second extension's first message is served second, whatever the
+/// machine is doing.
+#[test]
+fn one_extensions_backlog_does_not_hold_the_turn() {
+    let mut host =
+        Host::start_with(json!({"memoryBytes": 32 * 1024 * 1024, "loadMs": 2000, "callMs": 2000}));
+    let code = r#"
+module.exports.activate = function (context, yavin) {
+  yavin.documents.onDidChange(function (payload) { console.log(payload.uri); });
+};
+"#;
+    host.load("acme.first", code);
+    host.load("acme.second", code);
+    activate(&mut host, "acme.first");
+    activate(&mut host, "acme.second");
+
+    // Two hundred each, the first extension's all ahead of the second's, in one write.
+    let each = 200;
+    let mut batch = host.batch_to(
+        "acme.first",
+        (0..each)
+            .map(|i| {
+                json!({"type": "event", "event": "documents.change",
+                       "payload": {"uri": format!("first-{i}")}})
+            })
+            .collect(),
+    );
+    batch.extend(
+        host.batch_to(
+            "acme.second",
+            (0..each)
+                .map(|i| {
+                    json!({"type": "event", "event": "documents.change",
+                       "payload": {"uri": format!("second-{i}")}})
+                })
+                .collect(),
+        ),
+    );
+    host.send_batch(&batch);
+
+    // The second extension's first log before the first extension's last, which is only
+    // possible if the turn was shared.
+    let mut firsts = 0;
+    let mut seconds = 0;
+    let mut shared = false;
+    while firsts < each {
+        let message = host.until(|m| m["type"] == "log");
+        let text = message["text"].as_str().unwrap_or_default().to_string();
+        if let Some(n) = text.strip_prefix("first-") {
+            // Per-extension order is untouched: only whose turn it is changes.
+            assert_eq!(
+                n.parse::<i32>().ok(),
+                Some(firsts),
+                "an extension's own messages keep their arrival order"
+            );
+            firsts += 1;
+        } else if let Some(n) = text.strip_prefix("second-") {
+            if seconds == 0 {
+                shared = true;
+            }
+            assert_eq!(
+                n.parse::<i32>().ok(),
+                Some(seconds),
+                "and so do the other's"
+            );
+            seconds += 1;
+        }
+    }
+    assert!(
+        shared,
+        "the second extension was served while the first still had a backlog"
     );
 }
