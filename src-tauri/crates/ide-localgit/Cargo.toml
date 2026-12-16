@@ -2,6 +2,9 @@
 name = "ide-localgit"
 version = "0.1.0"
 edition = "2021"
+# Never published to a registry: these four crates are this application, not a library anybody
+# depends on. Stated so `cargo deny` can tell its own crates from the dependency tree (REL-9.1).
+publish = false
 description = "Yavin Local Git: a workspace-scoped, content-addressed local history store (never real Git)"
 
 [dependencies]
