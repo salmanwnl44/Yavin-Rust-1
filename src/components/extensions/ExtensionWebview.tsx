@@ -37,7 +37,6 @@ export function ExtensionWebview({
   latestLight.current = light;
   const src = useMemo(
     () => `${panel.url}?v=${panel.revision}&theme=${latestLight.current ? "light" : "dark"}`,
-    // eslint-disable-next-line react-hooks/exhaustive-deps
     [panel.url, panel.revision],
   );
   /** Tells the page the theme, as its own listener takes it (`webview_bootstrap.js`). */

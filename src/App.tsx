@@ -2895,7 +2895,6 @@ export default function App() {
       },
     }),
     // Stable: it reads the live git registry and documents through refs on each call.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
     [],
   );
 
