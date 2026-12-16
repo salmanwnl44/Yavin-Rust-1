@@ -455,12 +455,32 @@ fn write_journal(repo: &Repository, journal: &GcJournal) -> Result<()> {
     ide_workspace::durable::write_durably(&journal_path(repo), &bytes).map_err(LgError::Io)
 }
 
-/// An interrupted GC (a journal that is neither done nor rolled back).
-pub fn interrupted(store_dir: &Path) -> Option<GcJournal> {
-    journal(store_dir)
-        .ok()
-        .flatten()
-        .filter(|j| matches!(j.stage, GcStage::Copying | GcStage::Retiring))
+/// An interrupted GC (a journal that is neither done nor rolled back), or an error if the journal
+/// cannot be read at all (LH-3.3).
+///
+/// It used to answer `Option` and reach it with `.ok().flatten()`, which made "there is no
+/// interrupted GC" and "I could not tell" the same answer. They are not remotely the same answer:
+///
+/// - `purge` deletes the quarantine, and the quarantine is what an interrupted GC is rolled back
+///   *from*. Purging while one is in flight destroys the only copy of the retired segments.
+/// - `run` starts a second collection over the first one's half-finished state.
+/// - `roll_back` reports "nothing to roll back" to somebody whose store needs rolling back.
+///
+/// So an unreadable journal now refuses, and says so. A journal that is *absent* is still `None`:
+/// that is a store which has never collected, which is the ordinary case and not a problem.
+pub fn interrupted(store_dir: &Path) -> Result<Option<GcJournal>> {
+    Ok(journal(store_dir)?.filter(|j| matches!(j.stage, GcStage::Copying | GcStage::Retiring)))
+}
+
+/// What every GC entry point says when the journal cannot be read. One wording, in one place, so
+/// the four of them cannot drift into describing the same state four ways.
+fn unreadable_journal(why: &LgError) -> LgError {
+    LgError::RecoveryRequired(format!(
+        "the garbage-collection journal cannot be read ({why}), so whether a collection was \
+         interrupted is unknown; nothing has been changed. Inspect {GC_JOURNAL} in the store, or \
+         remove it if no collection is in flight -- a collection that was interrupted must be \
+         rolled back before anything else, and that cannot be decided without this file."
+    ))
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -504,7 +524,7 @@ pub fn run(repo: &mut Repository, plan: &GcPlan, now_ms: u64) -> Result<GcOutcom
     if !repo.is_writer() {
         return Err(LgError::ReadOnly);
     }
-    if let Some(journal) = interrupted(repo.store_dir()) {
+    if let Some(journal) = interrupted(repo.store_dir()).map_err(|e| unreadable_journal(&e))? {
         return Err(LgError::RecoveryRequired(format!(
             "GC {} was interrupted ({:?}): roll it back first",
             journal.id, journal.stage
@@ -639,7 +659,10 @@ pub fn roll_back(repo: &mut Repository) -> Result<Option<GcJournal>> {
     if !repo.is_writer() {
         return Err(LgError::ReadOnly);
     }
-    let Some(mut journal) = interrupted(repo.store_dir()) else {
+    // `Ok(None)` here means "there was nothing to roll back", and the caller is entitled to
+    // believe it. An unreadable journal must not be able to say that.
+    let Some(mut journal) = interrupted(repo.store_dir()).map_err(|e| unreadable_journal(&e))?
+    else {
         return Ok(None);
     };
     let from = repo.store_dir().join(&journal.quarantine);
@@ -681,7 +704,9 @@ pub fn purge(repo: &mut Repository) -> Result<PurgeOutcome> {
     if !repo.is_writer() {
         return Err(LgError::ReadOnly);
     }
-    if let Some(journal) = interrupted(repo.store_dir()) {
+    // The order matters here more than anywhere: purge removes the quarantine, which is the only
+    // copy of the segments an interrupted collection would be rolled back from.
+    if let Some(journal) = interrupted(repo.store_dir()).map_err(|e| unreadable_journal(&e))? {
         return Err(LgError::RecoveryRequired(format!(
             "GC {} was interrupted: roll it back before purging",
             journal.id
@@ -803,10 +828,16 @@ pub fn integrity(repo: &Repository, full: bool) -> IntegrityReport {
     if let Err(error) = list_runs(repo, usize::MAX) {
         records.push(format!("AI run records: {error}"));
     }
-    if let Err(error) = journal(repo.store_dir()) {
-        records.push(format!("GC journal: {error}"));
-    }
-    let interrupted_gc = interrupted(repo.store_dir());
+    // Integrity is the one entry point that reports rather than refuses: its whole job is to say
+    // what is wrong with a store, so failing because part of it is unreadable would withhold the
+    // answer somebody opened it to get. It records the unreadable journal and carries on.
+    let interrupted_gc = match interrupted(repo.store_dir()) {
+        Ok(found) => found,
+        Err(error) => {
+            records.push(format!("GC journal: {error}"));
+            None
+        }
+    };
     let mut repair = Vec::new();
     for finding in &findings {
         let (problem, suggestion) = match finding {

@@ -60,6 +60,11 @@ jobs:
           cache-dependency-path: package-lock.json
       - run: npm ci --strict-allow-scripts
       - run: npm run format:check
+      # The window's lint rules (REL-3). There was no JavaScript or TypeScript linter at all,
+      # and nine `eslint-disable` comments that nothing read. `--max-warnings 24` pins the
+      # current count of `exhaustive-deps` findings: the number can fall and cannot rise, so
+      # working through them is progress a build can see and a new one fails straight away.
+      - run: npm run lint
       # The extension host's JavaScript, assembled as the host assembles it (HOST-11).
       - run: node scripts/check-host-js.mjs
       # The window's command type against the native command list (WS-12.3). The parity check

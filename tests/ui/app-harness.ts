@@ -9,10 +9,23 @@ import { WARMUP_RECORD, type Warmup } from "./global-setup";
  * budget.
  *
  * This is the ordinary case and the number that matters: `globalSetup` has already paid for the
- * module graph, so a page that is not mounted in ten seconds is a page that is not mounting. Kept
- * tight on purpose -- every second here is a second that a genuine mount failure takes to report.
+ * module graph, so what is left is the app mounting, not Vite compiling.
+ *
+ * It was ten seconds when the warm-up landed, on the reasoning that a page not mounted in ten
+ * seconds is a page that is not mounting. CI disproved that within a day: a run with 550 tests
+ * across parallel workers missed it on `terminal.spec.ts:1758` with the navigation itself at
+ * 51 ms and the server warmed in 7,356 ms -- so the server was warm, the page was fetched at
+ * once, and mounting a development-mode React app simply took longer than ten seconds on a
+ * runner that was doing a great deal else at that moment. One failed, one flaky, 548 passed.
+ *
+ * So the budget is not a performance assertion, and ten seconds was being read as one. What it is
+ * for is telling a mount failure apart from a slow compile, and twenty-five seconds does that job
+ * as well as ten while leaving room for a loaded runner: a page that has not mounted in
+ * twenty-five seconds on a warm server is not mounting, and a cold compile still has its own
+ * budget on top. The cost is that a genuine mount failure takes fifteen seconds longer to say so,
+ * which is worth paying for not failing PRs that have nothing wrong with them.
  */
-export const STARTUP = 10_000;
+export const STARTUP = 25_000;
 
 /**
  * How long the *first* page of a run may take, when the warm-up could not pay for it.
