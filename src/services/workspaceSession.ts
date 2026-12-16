@@ -283,6 +283,14 @@ export interface WorkspaceSessionHandle {
   dispose(): Promise<void>;
 }
 
+/**
+ * How many times `flush` will write before giving up on reaching a quiet session.
+ *
+ * Each round is one write, so this is a bound on how long a closing window can be held, not a
+ * retry count: a session that is genuinely quiet leaves after the first.
+ */
+const FLUSH_ROUNDS = 5;
+
 export interface SessionCoordinatorOptions {
   /** Persists one workspace's record (`save_workspace_session`). */
   write(state: WorkspaceSession): Promise<unknown>;
@@ -383,6 +391,32 @@ export function createSessionCoordinator(options: SessionCoordinatorOptions) {
       return writing;
     };
 
+    /**
+     * Writes until the session has nothing pending, or until the bound says to stop.
+     *
+     * One write is not enough and neither are two. A write that settles while something changed
+     * *during* it re-arms the debounce in `write`'s `finally`, and any fixed number of rounds can
+     * have its last round settle exactly that way -- leaving a caller that has been told the
+     * session is drained with a change still waiting on a timer.
+     *
+     * Whether that is late or lost depends on who asked, and `flush` is the caller that cannot
+     * tell. On a live window a change left armed is merely late -- the timer fires and the record
+     * catches up. On a window that is closing it is gone: the re-arm is guarded by
+     * `state === "active"`, and the window does not live long enough to be active again. `flush`
+     * is called on both, so it has to leave nothing armed either way.
+     *
+     * Bounded, because this runs on the path that closes a window: a session marking itself dirty
+     * faster than a write completes must not be able to hold the window open. When the bound is
+     * reached it writes once more, so the change on the floor is written rather than dropped.
+     */
+    const drain = async (): Promise<void> => {
+      for (let round = 0; round < FLUSH_ROUNDS; round += 1) {
+        await write();
+        if (!dirty && !timer) return;
+      }
+      await write();
+    };
+
     const handle: WorkspaceSessionHandle = {
       sessionId: `session-${mine}`,
       workspaceId: input.workspaceId,
@@ -412,12 +446,11 @@ export function createSessionCoordinator(options: SessionCoordinatorOptions) {
         if (!timer) timer = setTimeout(() => void write(), delay);
       },
       async flush() {
-        await write();
-        // Twice over (ED-10): a save already on its way when the flush arrived left what came
-        // after it waiting on the debounce, and a window being closed never lives long enough
-        // to reach that. The second call writes it, or waits on the first, and the flush does
-        // not resolve with anything of the session still pending.
-        await write();
+        // ED-10: until the session is quiet, not a fixed number of writes. See `drain`.
+        //
+        // Found as an intermittent `ui` failure -- `typing does not rewrite the session` seeing
+        // two writes where it had drained to one -- which is this race from the outside.
+        await drain();
       },
       async dispose() {
         if (state === "disposing" || state === "disposed") return writing;
@@ -429,6 +462,11 @@ export function createSessionCoordinator(options: SessionCoordinatorOptions) {
         dirty = keep;
         move("disposing");
         if (current === handle) current = null;
+        // One write, not `drain`. It looks like the path that would need draining most -- nothing
+        // re-arms the debounce for a session that is disposing -- but `markDirty` refuses once
+        // disposal has begun, so no new change can appear while this write is out. The change
+        // that *was* pending, marked while the session was still saving, is what `write` writes
+        // here. Mutation-tested: a drain here passes every test a single write passes.
         await write();
         move("disposed");
       },
