@@ -1951,11 +1951,13 @@ fn prepare(shared: &Shared, message: &str) -> Result<String, String> {
             // bytes in hand, and they are measured as they stand before any of them is code.
             let mut read: std::collections::BTreeMap<String, Vec<u8>> =
                 std::collections::BTreeMap::new();
+            let mut skipped: Vec<crate::extensions::Skipped> = Vec::new();
             let (code, modules, main) = if copy.runtime.is_some() {
                 // A VS Code extension (EXT-25): its entry point and the modules it may
                 // `require`, all from its verified copy.
                 let main = copy.main.replace('\\', "/");
-                let mut modules = read_modules(folder)?;
+                let (mut modules, not_loaded) = read_modules(folder)?;
+                skipped = not_loaded;
                 modules.remove(&main); // sent once, as the code
                 let code = read_vscode_main(folder, &copy.main)?;
                 for (path, text) in std::iter::once((&main, &code)).chain(modules.iter()) {
@@ -1976,6 +1978,37 @@ fn prepare(shared: &Shared, message: &str) -> Result<String, String> {
                 object.insert("vscode".into(), runtime.clone());
             }
             object.insert("extensionPath".into(), Value::String(copy.folder.clone()));
+            // What was not loaded, said where someone can see it (EXT-7.2). The load still
+            // succeeds -- a skipped module is not a refusal -- but a `require()` that fails later
+            // in the host had nothing anywhere naming the file, which made it unexplainable.
+            if !skipped.is_empty() {
+                // One record naming them all, not one each. The store coalesces by code and
+                // extension, so one-per-file became a single record with `count: 2` that kept
+                // only the last path -- which is the opposite of the point: the window is meant
+                // to be able to show which files, and a count of two names neither.
+                let named = skipped
+                    .iter()
+                    .map(|file| format!("{} ({})", file.path, file.reason))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                shared.note(
+                    "ModuleSkipped",
+                    "load",
+                    Some(&id),
+                    Some(format!(
+                        "{} of its files were not loaded: {named}",
+                        skipped.len()
+                    )),
+                );
+                // And in the load itself, so the host can match a `require()` failure to it.
+                object.insert(
+                    "skipped".into(),
+                    json!(skipped
+                        .iter()
+                        .map(|file| json!({ "path": file.path, "reason": file.reason }))
+                        .collect::<Vec<_>>()),
+                );
+            }
             // A name for this load, carried out and echoed back (EXT-4.3). Without one, every
             // answer was matched by extension id alone -- so a reload racing an update had the
             // first load's `loaded` register the second load's copy, or the first's failure
@@ -3383,6 +3416,86 @@ mod tests {
     }
 
     const PROBE_MANIFEST: &str = r#"{"publisher":"acme","name":"probe","version":"1.0.0","engines":{"yavin":"^2.0.0"},"main":"extension.js","permissions":{"version":1,"request":["documents.read"]}}"#;
+
+    /// EXT-7.2: what a load did not load is said, where someone can see it.
+    ///
+    /// The load still succeeds -- a skipped module is not a refusal, and refusing would break
+    /// copies that work today. What was missing is any link between the load that said it went
+    /// fine and the `require()` that failed afterwards, which left the failure unexplainable.
+    #[test]
+    fn a_module_the_load_skipped_is_recorded_and_carried() {
+        const VSCODE_MANIFEST: &str = r#"{"publisher":"acme","name":"probe","version":"1.0.0","engines":{"yavin":"^2.0.0"},"main":"extension/extension.js","permissions":{"version":1,"request":[]},"vsix":{"runtime":{"api":"vscode","activationEvents":["*"],"contributes":{}}}}"#;
+        let dir = std::env::temp_dir().join(format!("yavin-ext72-skipped-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::test_scratch::Scratch::new(dir);
+        let folder = dir.join("samples").join("acme.probe");
+        std::fs::create_dir_all(folder.join("extension")).unwrap();
+        std::fs::create_dir_all(dir.join("extensions")).unwrap();
+        std::fs::write(folder.join("yavin-extension.json"), VSCODE_MANIFEST).unwrap();
+        std::fs::write(
+            folder.join("extension").join("extension.js"),
+            "module.exports = {};",
+        )
+        .unwrap();
+        // One of each reason, so the two are told apart rather than lumped together.
+        std::fs::write(
+            folder.join("extension").join("huge.js"),
+            "x".repeat((crate::vsix::MAX_CODE + 1) as usize),
+        )
+        .unwrap();
+        std::fs::write(
+            folder.join("extension").join("bytes.json"),
+            [0xffu8, 0xfe, 0x00, 0x80],
+        )
+        .unwrap();
+        let service = Arc::new(ExtensionService::new(
+            dir.join("extensions"),
+            vec![dir.join("samples")],
+        ));
+        let authority = ServiceAuthority::new(service.clone());
+        let shared = Shared::new(authority);
+        let load = json!({"type": "load", "extensionId": "acme.probe", "workspaceId": "w", "hostGeneration": 1}).to_string();
+        let sent = prepare(&shared, &load).expect("a skipped module is not a refusal");
+        let sent: Value = serde_json::from_str(&sent).unwrap();
+        // Carried in the load, so the host can match a later `require()` failure to it.
+        let carried = sent["skipped"]
+            .as_array()
+            .expect("the load says what it left");
+        let mut said: Vec<(&str, &str)> = carried
+            .iter()
+            .map(|s| (s["path"].as_str().unwrap(), s["reason"].as_str().unwrap()))
+            .collect();
+        said.sort();
+        assert_eq!(
+            said,
+            vec![
+                ("extension/bytes.json", "it is not UTF-8 text"),
+                (
+                    "extension/huge.js",
+                    "it is larger than an extension's files may be"
+                ),
+            ]
+        );
+        // And recorded natively, one event per file, naming the extension.
+        let recorded = service.diagnostics().visible("", Some("acme.probe"));
+        let notes: Vec<_> = recorded
+            .iter()
+            .filter(|e| e.code == "ModuleSkipped")
+            .collect();
+        // One record naming them all: the store coalesces by code and extension, so one event
+        // per file collapsed into a single `count: 2` that kept only the last path.
+        assert_eq!(notes.len(), 1, "one record, not one each: {notes:?}");
+        assert_eq!(notes[0].extension.as_deref(), Some("acme.probe"));
+        let detail = notes[0].detail.as_deref().unwrap_or("");
+        assert!(
+            detail.starts_with("2 of its files were not loaded"),
+            "{detail}"
+        );
+        for path in ["extension/huge.js", "extension/bytes.json"] {
+            assert!(detail.contains(path), "{path} is named: {detail}");
+        }
+        let _ = std::fs::remove_dir_all(&*dir);
+    }
 
     fn request(method: &str) -> String {
         json!({"type": "request", "requestId": "r", "method": method, "params": {"id": "acme.probe.go"}, "extensionId": "acme.probe", "workspaceId": "w", "hostGeneration": 1}).to_string()
