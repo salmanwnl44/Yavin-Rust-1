@@ -183,6 +183,33 @@ impl LocalGit {
         action(&mut repo).map_err(fail)
     }
 
+    /// `with`, for a command that only reads (LH-4.3).
+    ///
+    /// Two things a plain `with` does not do, both of which a reader needs and a writer does not:
+    ///
+    /// 1. A cheap staleness check first, so a handle that has fallen behind catches up. Before
+    ///    this, only `localgit_info` reloaded, which meant the panel's own refresh saw new
+    ///    commits and every other read command kept answering from whatever the handle had
+    ///    indexed when it was opened -- a reader could sit on a view of history for the life of
+    ///    the window.
+    /// 2. One reload-and-retry if the read fails in a way a stale handle explains, which is the
+    ///    backstop behind the cheap check being a heuristic.
+    ///
+    /// Both are no-ops for a writer, which holds the lock and cannot be behind.
+    ///
+    /// `action` takes `&Repository`, not `&mut`, and that is the point: it may be run twice, so a
+    /// command that changes anything must not use this.
+    fn reading<T>(
+        &self,
+        handle: &str,
+        action: impl FnMut(&Repository) -> Result<T, LgError>,
+    ) -> Result<T, String> {
+        let store = self.handle_store(handle)?;
+        let mut repo = store.repo.lock().map_err(|e| e.to_string())?;
+        repo.refresh().map_err(fail)?;
+        repo.with_fresh(action).map_err(fail)
+    }
+
     /// Registers a job of `handle` and returns its cancellation flag. A status job cancels
     /// the status job it replaces.
     fn start_job(&self, handle: &str, job: &str, status: bool) -> Result<Arc<AtomicBool>, String> {
@@ -475,13 +502,10 @@ pub fn localgit_close(local_git: State<'_, LocalGit>, handle: String) -> Result<
 
 #[tauri::command(async)]
 pub fn localgit_info(local_git: State<'_, LocalGit>, handle: String) -> Result<RepoInfo, String> {
-    local_git.with(&handle, |repo| {
-        if !matches!(repo.mode(), Mode::Writer) {
-            // A reader sees what the writer has published since.
-            repo.reload()?;
-        }
-        Ok(info(&handle, repo))
-    })
+    // LH-4.3: this used to be the only command that caught up, and it did so by reloading every
+    // time it was called. `reading` keeps the catching up and drops the unconditional cost: an
+    // unchanged store is no longer re-indexed on every poll of the panel.
+    local_git.reading(&handle, |repo| Ok(info(&handle, repo)))
 }
 
 #[tauri::command(async)]
@@ -490,7 +514,7 @@ pub fn localgit_verify(
     handle: String,
     full: bool,
 ) -> Result<Vec<Finding>, String> {
-    local_git.with(&handle, |repo| Ok(repo.verify(full)))
+    local_git.reading(&handle, |repo| Ok(repo.verify(full)))
 }
 
 #[derive(Serialize)]
@@ -503,7 +527,7 @@ pub struct RefsView {
 
 #[tauri::command(async)]
 pub fn localgit_refs(local_git: State<'_, LocalGit>, handle: String) -> Result<RefsView, String> {
-    local_git.with(&handle, |repo| {
+    local_git.reading(&handle, |repo| {
         let refs = repo.refs();
         Ok(RefsView {
             revision: refs.revision,
@@ -541,7 +565,7 @@ pub fn localgit_reflog(
     handle: String,
     limit: usize,
 ) -> Result<Vec<ReflogView>, String> {
-    local_git.with(&handle, |repo| {
+    local_git.reading(&handle, |repo| {
         let records = repo.reflog()?;
         let skip = records.len().saturating_sub(limit);
         Ok(records
@@ -596,7 +620,7 @@ pub fn localgit_read_commit(
     id: String,
 ) -> Result<CommitView, String> {
     let id = parse_id(&id)?;
-    local_git.with(&handle, |repo| {
+    local_git.reading(&handle, |repo| {
         let commit = repo.read_commit(&id)?;
         Ok(CommitView {
             id: id.to_hex(),
@@ -642,7 +666,7 @@ pub fn localgit_read_tree(
     id: String,
 ) -> Result<Vec<TreeEntryView>, String> {
     let id = parse_id(&id)?;
-    local_git.with(&handle, |repo| {
+    local_git.reading(&handle, |repo| {
         Ok(repo
             .read_tree(&id)?
             .entries()
@@ -694,7 +718,7 @@ pub fn localgit_blob_info(
     id: String,
 ) -> Result<BlobInfo, String> {
     let id = parse_id(&id)?;
-    local_git.with(&handle, |repo| {
+    local_git.reading(&handle, |repo| {
         let (size, binary) = repo.blob_info(&id)?;
         Ok(BlobInfo { size, binary })
     })
@@ -710,7 +734,7 @@ pub fn localgit_read_blob(
 ) -> Result<tauri::ipc::Response, String> {
     let id = parse_id(&id)?;
     local_git
-        .with(&handle, |repo| repo.read_blob(&id, max_bytes))
+        .reading(&handle, |repo| repo.read_blob(&id, max_bytes))
         .map(tauri::ipc::Response::new)
 }
 
@@ -1259,7 +1283,7 @@ pub fn localgit_commit(
 
 #[tauri::command(async)]
 pub fn localgit_head(local_git: State<'_, LocalGit>, handle: String) -> Result<HeadInfo, String> {
-    local_git.with(&handle, |repo| history::head_info(repo))
+    local_git.reading(&handle, history::head_info)
 }
 
 /// Up to `limit` commits along first parents from `cursor` (or HEAD), newest first.
@@ -1271,7 +1295,7 @@ pub fn localgit_history(
     limit: usize,
 ) -> Result<HistoryPage, String> {
     let cursor = parse_opt(cursor)?;
-    local_git.with(&handle, |repo| Ok(history::history(repo, cursor, limit)))
+    local_git.reading(&handle, |repo| Ok(history::history(repo, cursor, limit)))
 }
 
 #[tauri::command(async)]
@@ -1280,7 +1304,7 @@ pub fn localgit_checkpoints(
     handle: String,
     limit: usize,
 ) -> Result<Vec<CheckpointEntry>, String> {
-    local_git.with(&handle, |repo| history::checkpoints(repo, limit))
+    local_git.reading(&handle, |repo| history::checkpoints(repo, limit))
 }
 
 /// The entries of a directory (`path`, `""` for the folder) in a commit.
@@ -1293,7 +1317,7 @@ pub fn localgit_tree(
     path: String,
 ) -> Result<Vec<TreeItem>, String> {
     let commit = parse_id(&commit)?;
-    local_git.with(&handle, |repo| {
+    local_git.reading(&handle, |repo| {
         let root = repo.read_commit(&commit)?.root;
         let folder = folder_id.as_deref().map(FolderId::new).transpose()?;
         history::list_tree(repo, root, folder.as_ref(), &path)
@@ -1317,7 +1341,7 @@ pub fn localgit_diff_commits(
     line_diffs: bool,
 ) -> Result<DiffResult, String> {
     let (from, to) = (parse_opt(from)?, parse_id(&to)?);
-    local_git.with(&handle, |repo| {
+    local_git.reading(&handle, |repo| {
         ide_localgit::diff::diff_commits(repo, from, to, &diff_options(line_diffs))
     })
 }
@@ -1647,7 +1671,7 @@ fn stage_paths(paths: Vec<PathArg>) -> Result<Vec<StagePath>, String> {
 
 #[tauri::command(async)]
 pub fn localgit_index(local_git: State<'_, LocalGit>, handle: String) -> Result<IndexInfo, String> {
-    local_git.with(&handle, |repo| local_index::index_info(repo))
+    local_git.reading(&handle, local_index::index_info)
 }
 
 /// Stages paths as the workspace has them (unsaved documents included; nothing is saved).
@@ -1748,7 +1772,7 @@ pub fn localgit_branches(
     local_git: State<'_, LocalGit>,
     handle: String,
 ) -> Result<Vec<BranchInfo>, String> {
-    local_git.with(&handle, |repo| Ok(branches::list_branches(repo)))
+    local_git.reading(&handle, |repo| Ok(branches::list_branches(repo)))
 }
 
 /// A new branch at `start` (HEAD's commit by default). HEAD does not move.
@@ -1784,7 +1808,7 @@ pub fn localgit_tags(
     local_git: State<'_, LocalGit>,
     handle: String,
 ) -> Result<Vec<TagInfo>, String> {
-    local_git.with(&handle, |repo| Ok(branches::list_tags(repo)))
+    local_git.reading(&handle, |repo| Ok(branches::list_tags(repo)))
 }
 
 #[tauri::command(async)]
@@ -1793,7 +1817,7 @@ pub fn localgit_get_tag(
     handle: String,
     name: String,
 ) -> Result<TagInfo, String> {
-    local_git.with(&handle, |repo| branches::get_tag(repo, &name))
+    local_git.reading(&handle, |repo| branches::get_tag(repo, &name))
 }
 
 /// A lightweight tag at `target` (HEAD's commit by default); never replaces one.
@@ -2375,7 +2399,7 @@ pub fn localgit_stash_list(
     handle: String,
     limit: usize,
 ) -> Result<StashList, String> {
-    local_git.with(&handle, |repo| stash::list(repo, limit))
+    local_git.reading(&handle, |repo| stash::list(repo, limit))
 }
 
 #[derive(Serialize)]
@@ -2744,7 +2768,7 @@ pub fn localgit_operation(
     local_git: State<'_, LocalGit>,
     handle: String,
 ) -> Result<Option<OperationState>, String> {
-    local_git.with(&handle, |repo| {
+    local_git.reading(&handle, |repo| {
         Ok(operation_state::current(repo)?.map(|(_, state)| state))
     })
 }

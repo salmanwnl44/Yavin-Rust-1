@@ -592,3 +592,165 @@ test("WS-6.2 a write that fails is reported, and does not fail what the user was
   const after = ui.parts();
   assert.ok(after, "the window is still working");
 });
+
+test("ED-10 a flush resolves with nothing armed, however late the change arrives", async () => {
+  // The race behind an intermittent `ui` failure (`typing does not rewrite the session` saw two
+  // writes where it had drained to one), seen from the inside.
+  //
+  // `write`'s `finally` re-arms the debounce when something changed *during* the write -- which
+  // is right, or the change would sit unsaved with nothing to write it. But a `flush` of a fixed
+  // number of rounds can have its last round settle exactly that way, and then resolves with a
+  // timer armed. On a window that is closing, that write never fires: the change is not late,
+  // it is gone.
+  const ui = window();
+  const written: WorkspaceSession[] = [];
+  let dirtyDuringWrite: (() => void) | null = null;
+  const sessions = createSessionCoordinator({
+    write: async (state) => {
+      written.push(state);
+      // Something changes while this write is on its way, every time, for as many writes as the
+      // flush cares to make. A fixed round count cannot win against this; stopping when the
+      // session is actually quiet can.
+      dirtyDuringWrite?.();
+    },
+    snapshot: (owner) => snapshotSession(owner, ui.parts()),
+    // Long, so a timer that is armed when the flush resolves has visibly not fired yet.
+    delay: 10_000,
+  });
+  const a = sessions.begin({ folder: "C:/work/a", workspaceId: A, saved: null });
+  await a.restore(async () => {});
+
+  let changes = 0;
+  dirtyDuringWrite = () => {
+    // A bounded number, so the session does become quiet: an unbounded one is the case the
+    // round limit exists for, and is the test below.
+    if (changes >= 3) return;
+    changes += 1;
+    ui.now.layout = {
+      sidebarView: changes % 2 === 0 ? "search" : "explorer",
+      sidebarOpen: true,
+      panelOpen: true,
+    };
+    a.markDirty();
+  };
+
+  a.markDirty();
+  await a.flush();
+
+  // The flush has resolved. Nothing may be left waiting on a ten-second debounce, so waiting
+  // that long must change nothing at all.
+  const after = written.length;
+  await wait(50);
+  assert.equal(
+    written.length,
+    after,
+    "a change was still armed when the flush resolved; on a closing window it would be lost",
+  );
+  // And the last thing written is the last thing that changed, not an earlier snapshot.
+  assert.equal(
+    written[written.length - 1].layout?.sidebarView,
+    changes % 2 === 0 ? "search" : "explorer",
+    "the final record is the final state",
+  );
+});
+
+test("ED-10 a session dirtier than the flush's bound still ends it, and loses nothing", async () => {
+  // The bound. `flush` runs on the path that closes a window, so a session marking itself dirty
+  // faster than a write completes must not hold the window open indefinitely.
+  //
+  // What the bound costs is that the last change can be left to the debounce rather than written
+  // by the flush -- which is correct and is why the re-arm in `write`'s `finally` exists. This
+  // asserts both halves: the flush gives up, and the change is not dropped on the way.
+  const ui = window();
+  const written: WorkspaceSession[] = [];
+  let changes = 0;
+  const sessions = createSessionCoordinator({
+    write: async (state) => {
+      written.push(state);
+      // Dirty again on every write, for more rounds than the flush will run -- then quiet, so
+      // the session can finish and the test can say what the final record was.
+      if (changes >= 8) return;
+      changes += 1;
+      ui.now.layout = { sidebarView: `view-${changes}`, sidebarOpen: true, panelOpen: true };
+      a.markDirty();
+    },
+    snapshot: (owner) => snapshotSession(owner, ui.parts()),
+    delay: 5,
+  });
+  const a = sessions.begin({ folder: "C:/work/a", workspaceId: A, saved: null });
+  await a.restore(async () => {});
+
+  a.markDirty();
+  // It resolves rather than spinning. A test that hung here would be the bug it guards against.
+  await a.flush();
+  const atTheBound = written.length;
+  assert.ok(atTheBound > 1, "it did try more than once");
+  assert.ok(
+    atTheBound <= 8,
+    `it stopped instead of chasing a session that keeps changing: ${atTheBound} writes`,
+  );
+
+  // The change still on the floor when the flush gave up is carried by the re-armed debounce,
+  // not dropped. This is the part that makes giving up safe.
+  await wait(80);
+  assert.ok(written.length > atTheBound, "the re-armed write carried on after the flush returned");
+  assert.equal(
+    written[written.length - 1].layout?.sidebarView,
+    `view-${changes}`,
+    "and the record on disk ends up as the final state",
+  );
+});
+
+test("ED-10 a change made while a save was out is written by dispose, not lost with the window", async () => {
+  // The disposal path's own version of the race. Nothing re-arms the debounce for a session that
+  // is disposing, so a change still pending when the window closes has nothing to carry it: if
+  // the disposal's write does not pick it up, it is gone rather than late.
+  //
+  // Note what this does *not* test. `markDirty` refuses once disposal has begun, so a change made
+  // during the disposal write itself is deliberately ignored -- a window that is going away is not
+  // meant to be producing session state. The change that matters is one marked while the session
+  // was still saving, which is the ordinary close-while-busy case.
+  const ui = window();
+  const written: WorkspaceSession[] = [];
+  let release: (() => void) | null = null;
+  const sessions = createSessionCoordinator({
+    write: (state) =>
+      new Promise<void>((resolve) => {
+        const done = () => {
+          written.push(state);
+          resolve();
+        };
+        if (written.length === 0 && !release) release = done;
+        else done();
+      }),
+    snapshot: (owner) => snapshotSession(owner, ui.parts()),
+    // Long enough that nothing here can be explained by a debounce firing.
+    delay: 10_000,
+  });
+  const a = sessions.begin({ folder: "C:/work/a", workspaceId: A, saved: null });
+  await a.restore(async () => {});
+
+  a.markDirty();
+  const saving = a.flush();
+  await wait(0);
+  assert.equal(written.length, 0, "the first save is still out");
+
+  // The change that must not be lost, made while that save is on its way.
+  ui.now.layout = { sidebarView: "search", sidebarOpen: true, panelOpen: true };
+  a.markDirty();
+
+  const closing = a.dispose();
+  release!();
+  await closing;
+  await saving;
+
+  assert.equal(
+    written[written.length - 1].layout?.sidebarView,
+    "search",
+    "the pending change went to disk as the session ended",
+  );
+  // And once disposed, nothing further arrives: there is no timer left to fire.
+  const final = written.length;
+  await wait(50);
+  assert.equal(written.length, final, "a disposed session writes nothing more");
+});
