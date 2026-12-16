@@ -26,6 +26,7 @@ use crate::workspace::WorkspaceSpec;
 use ide_workspace::durable::{now_millis, sweep_stale_temps, write_durably};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions as FileOptions};
 use std::io::Read;
@@ -212,6 +213,10 @@ pub struct Repository {
     meta: WorkspaceMeta,
     odb: ObjectDb,
     refs: RefsState,
+    /// What the store looked like when this handle last re-read it (LH-4.3): the refs revision
+    /// and the objects directory's change stamp. Compared against `stamp()` to decide whether a
+    /// read needs a reload, so an unchanged store is not re-indexed on every read command.
+    seen: (u64, Option<std::time::SystemTime>),
     /// The highest revision the reflog has used, applied or not: the next update is above it.
     reflog_revision: u64,
     /// An append failed and could not be undone (LH-2.1), so the log may end in a fragment.
@@ -234,6 +239,49 @@ impl std::fmt::Debug for Repository {
     }
 }
 
+thread_local! {
+    /// How many times this thread has re-read a store's refs and segment indexes (LH-4.3).
+    ///
+    /// A reload reads every segment's index, so "did this read reload?" is a real cost question
+    /// and not a curiosity: the point of `refresh`'s cheap check is that an unchanged store is
+    /// not re-indexed on every read command, and only a count can show that it is not.
+    ///
+    /// Per thread rather than process-wide, so an exact assertion does not have to share a
+    /// counter with whatever else the parallel test harness is doing.
+    static RELOADS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// How many reloads this thread has done. Take it before and after, and the difference is what
+/// an operation cost.
+pub fn reloads() -> u64 {
+    RELOADS.with(Cell::get)
+}
+
+/// Whether this error is one a handle that has fallen behind would explain (LH-4.3).
+///
+/// Three shapes, and each is a thing a writer did after this handle last looked:
+/// - it published a segment and moved a ref into it, so the ref names an object not indexed here;
+/// - the same, seen as a ref that resolves to nothing;
+/// - its GC retired a segment, so a path this handle still holds is gone.
+///
+/// Deliberately not every error. A corrupt object, a bad hash or a refused length are not things
+/// looking again will fix, and retrying them would turn one clear failure into two.
+///
+/// `Io` is included whole rather than narrowed to `NotFound`, because `LgError::Io` keeps only the
+/// message and not the `io::ErrorKind`, and matching on the text of an OS error is not something
+/// to build correctness on. Including it is the safe direction: the overwhelmingly common I/O
+/// failure during a reader's read *is* a file the writer has moved, and a real disk error fails
+/// the same way the second time, so the cost of being wrong here is one wasted reload.
+fn stale_explains(why: &LgError) -> bool {
+    matches!(
+        why,
+        LgError::MissingObject(_)
+            | LgError::DanglingRef { .. }
+            | LgError::NotFound(_)
+            | LgError::Io(_)
+    )
+}
+
 /// Reads a file that must be exactly right. Missing is `None`; unreadable content is an error,
 /// never "empty". When the writer finds it damaged (not merely newer), a copy goes to
 /// `quarantine/` -- the original stays where it is, so every later open fails the same way
@@ -243,6 +291,17 @@ fn read_strict<T>(
     quarantine: Option<&Path>,
     parse: impl Fn(&str) -> Result<T>,
 ) -> Result<Option<T>> {
+    // LH-4.3: a point where a test may let a writer move, just before this file is read.
+    //
+    // The ordering `open` and `reload` depend on is a race, and a race cannot be tested by running
+    // its two halves one after the other: both orders then see the same final state. A test needs
+    // to act *inside* one of the two reads, and this is the hook that lets it.
+    //
+    // Deliberately before the read and not after it, unlike `scan.rs`'s use of the same hook: a
+    // writer that moves after the bytes are in hand cannot affect them, so firing afterwards would
+    // make the wrong order look correct. (It did: the first version of this passed with the reads
+    // reversed.) Compiled away entirely without the `fault-injection` feature.
+    crate::fault::read_hook::run(path, 0);
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -410,10 +469,22 @@ impl Repository {
                 }
             };
 
+        // LH-4.3: refs before objects, and the order is the whole point.
+        //
+        // A writer publishes a segment and then moves a ref into it, in that order. A reader that
+        // indexed the objects first and read the refs second can catch both halves of that: an
+        // object index from before the segment appeared, and a ref that points into it. Every
+        // read of that ref then fails with `MissingObject`, and nothing is wrong with the store.
+        //
+        // Reading refs first can only go wrong in the harmless direction -- refs no newer than
+        // the object index, so every ref resolves and the reader is merely a moment behind, which
+        // is what a reader without a lock is anyway. This is why the store can stay single-writer
+        // with no lock shared across processes.
+        let refs_on_disk = read_strict(&refs_path, quarantine_dir, RefsState::parse)?;
         let (odb, segment_findings) = ObjectDb::load(&objects_dir, quarantine_dir)?;
         findings.extend(segment_findings);
 
-        let refs = match read_strict(&refs_path, quarantine_dir, RefsState::parse)? {
+        let refs = match refs_on_disk {
             Some(refs) => refs,
             None => {
                 // Only a store that never got past creation has no refs: anything else lost
@@ -433,6 +504,11 @@ impl Repository {
         };
 
         let mut repository = Repository {
+            // What the open just read, so the first read after it does not reload for nothing.
+            seen: (
+                refs.revision,
+                fs::metadata(&objects_dir).and_then(|m| m.modified()).ok(),
+            ),
             dir,
             key,
             mode,
@@ -855,16 +931,85 @@ impl Repository {
         Ok(reflog::read(&self.log_path())?.records)
     }
 
+    /// What this handle would have to re-read to be current: the refs revision on disk and the
+    /// objects directory's change stamp (LH-4.3).
+    ///
+    /// Both, because they answer different questions. A writer that moves a ref bumps the
+    /// revision, so that catches ordinary commits cheaply -- one small file, not every segment
+    /// index. But GC publishes a segment and retires others without necessarily touching a ref,
+    /// and the directory's modification time is what notices that.
+    ///
+    /// The stamp is a heuristic and is treated as one: a filesystem with timestamps too coarse to
+    /// notice a change within one tick will miss it here, which is why a read that then fails
+    /// because a segment is gone retries once (see `with_fresh`). The cheap check is an
+    /// optimisation; the retry is the correctness.
+    fn stamp(&self) -> (u64, Option<std::time::SystemTime>) {
+        let revision = read_strict(&self.dir.join("refs.json"), None, RefsState::parse)
+            .ok()
+            .flatten()
+            .map(|refs| refs.revision)
+            .unwrap_or(self.refs.revision);
+        let published = fs::metadata(self.dir.join("objects"))
+            .and_then(|m| m.modified())
+            .ok();
+        (revision, published)
+    }
+
+    /// Re-reads refs and segments only if the store has changed since this handle last looked,
+    /// and answers whether it did (LH-4.3).
+    ///
+    /// A writer never reloads: it holds the lock, so nothing changes underneath it, and re-reading
+    /// would at best waste the work and at worst pick up a half-published state it is itself in
+    /// the middle of writing.
+    pub fn refresh(&mut self) -> Result<bool> {
+        if self.mode == Mode::Writer {
+            return Ok(false);
+        }
+        let now = self.stamp();
+        if now == self.seen {
+            return Ok(false);
+        }
+        self.reload()?;
+        self.seen = now;
+        Ok(true)
+    }
+
+    /// Runs a read, and if it fails in a way a stale handle explains, reloads once and runs it
+    /// again (LH-4.3).
+    ///
+    /// The retry is the backstop behind `refresh`'s cheap check, and it is what makes the whole
+    /// arrangement correct rather than merely usually right: whatever the directory stamp missed,
+    /// a ref pointing at an object this handle has not indexed, or a segment the writer's GC
+    /// retired out from under it, both show up as a failed read and both are fixed by looking
+    /// again.
+    ///
+    /// Once, and only for a reader. A writer holds the lock, so the same failure there is real
+    /// corruption, and retrying would turn a diagnosis into a loop.
+    pub fn with_fresh<T>(&mut self, mut read: impl FnMut(&Repository) -> Result<T>) -> Result<T> {
+        match read(self) {
+            Err(why) if self.mode != Mode::Writer && stale_explains(&why) => {
+                self.reload()?;
+                self.seen = self.stamp();
+                read(self)
+            }
+            other => other,
+        }
+    }
+
     /// Re-reads refs and segments: how a read-only handle sees what the writer published.
+    ///
+    /// Refs first, then objects, for the reason `open` gives at length: the other order can leave
+    /// a reader holding a ref that points into a segment it has not indexed (LH-4.3).
     pub fn reload(&mut self) -> Result<()> {
+        RELOADS.with(|n| n.set(n.get().saturating_add(1)));
         let quarantine = self.dir.join("quarantine");
         let writer = self.mode == Mode::Writer;
+        let refs = read_strict(&self.dir.join("refs.json"), None, RefsState::parse)?
+            .ok_or_else(|| LgError::RecoveryRequired("refs.json disappeared".into()))?;
         let (odb, _) = ObjectDb::load(
             &self.dir.join("objects"),
             writer.then_some(quarantine.as_path()),
         )?;
-        let refs = read_strict(&self.dir.join("refs.json"), None, RefsState::parse)?
-            .ok_or_else(|| LgError::RecoveryRequired("refs.json disappeared".into()))?;
         self.odb = odb;
         self.refs = refs;
         Ok(())
