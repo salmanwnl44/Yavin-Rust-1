@@ -737,6 +737,15 @@ pub struct ExtensionService {
     /// Test only: the step at which to stop as if Yavin crashed there.
     #[cfg(test)]
     pub crash_at: Mutex<Option<&'static str>>,
+    /// Test only: run between `commit`'s hashing and its lock (EXT-3.4).
+    ///
+    /// A seam because that moment cannot be observed from outside: the whole point of the change
+    /// is that no lock is held there, and "no lock is held" is only visible by trying to take it
+    /// while the commit is parked. `crash_at` cannot stand in -- it aborts, so the commit is not
+    /// in progress at all and the test would pass with the hashing put back under the lock.
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub between_hashing_and_locking: Mutex<Option<Box<dyn Fn() + Send>>>,
     /// Test only: how many times `reconcile` has walked the copies (EXT-3.2), so a test can
     /// show that reading twice does not read the files twice.
     #[cfg(test)]
@@ -1096,6 +1105,20 @@ fn folders_of(record: Option<&Record>) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// What `commit` hashed before it took the lock (EXT-3.4), and the fingerprint that says the
+/// staged folder has not changed since.
+struct HashedBeforeCommitting {
+    /// The staged tree's digest: what binds the files to the verified package (EXT-15).
+    staged: String,
+    /// The staged tree's cheap fingerprint -- paths, sizes and times -- taken immediately after
+    /// the digest, to be compared again under the lock.
+    fingerprint: String,
+    /// The digest of each store folder the copy could go to that already exists, by folder.
+    /// Both candidates are hashed, because which of the two is used depends on the inventory as
+    /// it reads *under* the lock, and hashing there is the thing being avoided.
+    in_place: HashMap<String, String>,
+}
+
 impl ExtensionService {
     #[cfg(test)]
     pub fn new(root: PathBuf, development: Vec<PathBuf>) -> Self {
@@ -1118,6 +1141,23 @@ impl ExtensionService {
             .get()
             .ok_or_else(|| "InstallFailed: Yavin's extensions folder is not known.".to_string())
     }
+
+    /// The EXT-3.4 seam, where a test can see that no lock is held after the hashing.
+    #[cfg(test)]
+    fn between_hashing_and_locking(&self) {
+        // Taken out of the mutex before it runs: the hook may itself call back into the service,
+        // and holding this while it does would be a lock of my own making in the very window the
+        // test exists to prove is free of them.
+        let hook = self.between_hashing_and_locking.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+            *self.between_hashing_and_locking.lock().unwrap() = Some(hook);
+        }
+    }
+
+    #[cfg(not(test))]
+    #[inline]
+    fn between_hashing_and_locking(&self) {}
 
     #[cfg(test)]
     fn crash(&self, step: &'static str) -> Result<(), String> {
@@ -2015,11 +2055,85 @@ impl ExtensionService {
         Ok(())
     }
 
+    /// Hashes what `commit` needs, holding no lock (EXT-3.4).
+    ///
+    /// Nothing should be writing into `.staging/<op>/files` while an operation is staged, so the
+    /// fingerprint taken here is expected to still hold when the lock is granted; `commit`
+    /// refuses rather than hashing again if it does not, because a difference there is a real
+    /// fault and not a race to paper over.
+    fn hash_before_committing(
+        &self,
+        op: &str,
+        peeked: &Operation,
+    ) -> Result<HashedBeforeCommitting, String> {
+        let paths = self.paths()?;
+        let root = &paths.root;
+        let staged_folder = root.join(STAGING).join(op).join("files");
+        let staged = crate::extension_package::tree_digest(&staged_folder)
+            .map_err(|why| format!("InstallFailed: the staged package cannot be read: {why}."))?;
+        // After the digest, not before: what it has to prove is that the bytes just read are the
+        // bytes still there when the lock is granted.
+        let fingerprint = crate::extension_package::tree_fingerprint(&staged_folder)
+            .map_err(|why| format!("InstallFailed: the staged package cannot be read: {why}."))?;
+        // The two folder names the copy could take (EXT-15): the short one, and the full-hash one
+        // for when a different package has already taken it. Both come from the operation alone,
+        // so neither depends on anything the lock protects.
+        let mut in_place = HashMap::new();
+        if let Some(sha256) = peeked.sha256.as_deref().filter(|s| s.len() == 64) {
+            for folder in [
+                format!("{STORE}/{}/{}-{}", peeked.id, peeked.version, &sha256[..8]),
+                format!(
+                    "{STORE}/{}/{}-{}",
+                    peeked.id,
+                    peeked.version,
+                    sha256.to_ascii_lowercase()
+                ),
+            ] {
+                let path = join(root, &folder);
+                if path.exists() {
+                    if let Ok(digest) = crate::extension_package::tree_digest(&path) {
+                        in_place.insert(folder, digest);
+                    }
+                }
+            }
+        }
+        Ok(HashedBeforeCommitting {
+            staged,
+            fingerprint,
+            in_place,
+        })
+    }
+}
+
+impl ExtensionService {
     /// Puts staged `op` in place: a new immutable store copy, made active in one inventory
     /// write. `requested` is the renderer's id: it must be the operation's -- the id itself
     /// comes from the staged manifest, read again here.
     pub fn commit(&self, op: &str, requested: &str) -> Result<Committed, String> {
         operation_id_ok(op)?;
+        // --- Before the lock (EXT-3.4) -------------------------------------------------------
+        //
+        // Hashing a staged copy reads every byte of it, and an extension can be tens of
+        // megabytes. Doing that while holding the inventory lock made every other window's
+        // reads of the inventory wait on a disk's worth of work -- an install of one extension
+        // froze the rest of extension management for as long as it took.
+        //
+        // What follows is a peek at what is staged, the hashing, and then the lock. The peek is
+        // taken under the lock and let go of at once: it reads two short fields, and nothing
+        // expensive happens while it is held.
+        let peeked = {
+            let (inner, _) = self.lock()?;
+            inner
+                .inventory
+                .as_ref()
+                .and_then(|inv| inv.operations.get(op).cloned())
+        };
+        let peeked = peeked
+            .filter(|operation| operation.state == OpState::Staged)
+            .ok_or_else(|| format!("InvalidRequest: nothing is staged as {op}."))?;
+        let hashed = self.hash_before_committing(op, &peeked)?;
+        self.between_hashing_and_locking();
+        // --- Under the lock ------------------------------------------------------------------
         let (mut inner, paths) = self.lock()?;
         let root = &paths.root;
         let operation = inner
@@ -2073,12 +2187,31 @@ impl ExtensionService {
             short
         };
         let mut target = join(root, &folder);
-        // What binds the files to the verified package (EXT-15): their digest, as staged.
-        let files_sha256 = Some(
-            crate::extension_package::tree_digest(&staged).map_err(|why| {
-                format!("InstallFailed: the staged package cannot be read: {why}.")
-            })?,
-        );
+        // What binds the files to the verified package (EXT-15): their digest, hashed before the
+        // lock was taken (EXT-3.4).
+        //
+        // Only a cheap fingerprint is checked here -- paths, sizes and times -- not the bytes
+        // again. Nothing should be writing into `.staging/<op>/files` while an operation is
+        // staged, so a difference is a real fault and refusing is the right answer to it;
+        // hashing again would turn a fault into a silent retry and put the cost back under the
+        // lock, which is the whole thing being fixed.
+        let now_staged = crate::extension_package::tree_fingerprint(&staged)
+            .map_err(|why| format!("InstallFailed: the staged package cannot be read: {why}."))?;
+        if now_staged != hashed.fingerprint {
+            return Err(format!(
+                "InstallFailed: the staged files of {op} changed while it was being installed."
+            ));
+        }
+        // And that it is still the same operation: a peek, a hash and a lock is three moments,
+        // and what was hashed has to be what is being committed.
+        if (&peeked.id, &peeked.version, &peeked.sha256)
+            != (&operation.id, &operation.version, &operation.sha256)
+        {
+            return Err(format!(
+                "InstallFailed: {op} changed while it was being installed."
+            ));
+        }
+        let files_sha256 = Some(hashed.staged.clone());
         let mut in_use = folders_of(before.as_ref()).contains(&folder);
         // The same package again (a reinstall) into a copy already in place (EXT-17): its files
         // are compared with the verified package's. The same: they are bound to it (and its
@@ -2086,7 +2219,10 @@ impl ExtensionService {
         // fall back on -- the package gets a folder of its own.
         let mut mismatched: Option<String> = None;
         if in_use {
-            let actual = crate::extension_package::tree_digest(&target).ok();
+            // Hashed before the lock, for both folders the copy could take (EXT-3.4). A folder
+            // that was not there to hash then is treated as not matching, which sends the
+            // package to a folder of its own -- the safe answer either way.
+            let actual = hashed.in_place.get(&folder).cloned();
             if actual.as_deref() != files_sha256.as_deref() {
                 mismatched = Some(folder.clone());
                 let short = format!("{STORE}/{id}/{}-{}", operation.version, &sha256[..8]);

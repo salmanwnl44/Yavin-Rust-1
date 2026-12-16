@@ -5571,3 +5571,110 @@ fn a_secret_is_served_after_another_window_wrote_and_never_locks_twice() {
         "and it must still decide through `authorize_in`, from a snapshot of what it holds"
     );
 }
+
+// --- EXT-3.4: commit hashes before it locks ----------------------------------------------------
+
+/// EXT-3.4: nothing holds the inventory lock while a commit is hashing.
+///
+/// Hashing a staged copy reads every byte of it, and an extension can be tens of megabytes. That
+/// ran while the inventory lock was held, so every other window's reads waited on a disk's worth
+/// of work: installing one extension froze the rest of extension management for as long as it
+/// took.
+///
+/// The seam parks the commit at the moment that matters -- after its hashing, before its lock --
+/// and the test takes the lock from another thread. `crash_at` could not stand in for it: that
+/// aborts, so the commit would not be in progress at all and the test would pass with the hashing
+/// put straight back under the lock.
+#[test]
+fn the_inventory_is_free_while_a_commit_is_hashing() {
+    let fx = fixture("ext34-free-while-hashing");
+    let service = std::sync::Arc::new(fx.service());
+    let op = stage_file(
+        &service,
+        &fx.package("acme.hello", "1.0.0"),
+        "acme.hello",
+        "1.0.0",
+    )
+    .unwrap();
+
+    // Parked after the hashing. The hook reports that it is parked and waits to be let go.
+    let (parked, is_parked) = std::sync::mpsc::channel();
+    let (let_go, wait) = std::sync::mpsc::channel::<()>();
+    let wait = std::sync::Mutex::new(wait);
+    *service.between_hashing_and_locking.lock().unwrap() = Some(Box::new(move || {
+        let _ = parked.send(());
+        let _ = wait.lock().unwrap().recv();
+    }));
+
+    let committing = {
+        let service = service.clone();
+        let op = op.clone();
+        std::thread::spawn(move || service.commit(&op, "acme.hello"))
+    };
+    is_parked.recv().expect("the commit reached the seam");
+
+    // The lock, from here, while that commit is parked. On another thread so that a regression
+    // is a failure rather than a deadlock of the test itself; the generous window is a liveness
+    // guard and not a measurement -- a listing takes microseconds, and the assertion is that it
+    // happens at all.
+    let (listed, was_listed) = std::sync::mpsc::channel();
+    let reader = {
+        let service = service.clone();
+        std::thread::spawn(move || {
+            let _ = listed.send(service.list(None).is_ok());
+        })
+    };
+    let answered = was_listed.recv_timeout(std::time::Duration::from_secs(20));
+    assert_eq!(
+        answered,
+        Ok(true),
+        "the inventory was read while a commit was hashing, not after it"
+    );
+    reader.join().unwrap();
+
+    let _ = let_go.send(());
+    committing
+        .join()
+        .unwrap()
+        .expect("and the commit itself goes through");
+}
+
+/// EXT-3.4: a staged folder that changed between the hash and the lock is refused.
+///
+/// The hash is taken before the lock, so something has to say it is still the hash of what is
+/// about to be published -- otherwise the digest recorded against the copy (EXT-15) could be of
+/// bytes that are no longer there. A cheap fingerprint answers that, and refusing is the right
+/// answer to a difference: nothing should be writing into `.staging/<op>/files` while an
+/// operation is staged, so a difference is a real fault and not a race to paper over.
+#[test]
+fn a_staged_copy_changed_after_hashing_is_refused() {
+    let fx = fixture("ext34-changed-after-hashing");
+    let service = fx.service();
+    let op = stage_file(
+        &service,
+        &fx.package("acme.hello", "1.0.0"),
+        "acme.hello",
+        "1.0.0",
+    )
+    .unwrap();
+
+    // Someone writes into the staged folder in the window the fingerprint covers.
+    let staged = fx.root.join(".staging").join(&op).join("files");
+    *service.between_hashing_and_locking.lock().unwrap() = Some(Box::new(move || {
+        fs::write(
+            staged.join("extension.js"),
+            "module.exports.sneaked = true;",
+        )
+        .unwrap();
+    }));
+
+    let refused = service.commit(&op, "acme.hello").unwrap_err();
+    assert!(
+        refused.starts_with("InstallFailed:"),
+        "refused, and as an install failure: {refused}"
+    );
+    assert!(
+        refused.contains("changed while it was being installed"),
+        "and said why: {refused}"
+    );
+}
