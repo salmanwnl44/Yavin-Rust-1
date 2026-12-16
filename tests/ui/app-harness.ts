@@ -73,6 +73,22 @@ function warmupRecord(): Warmup | undefined {
  * through to reach anything else.
  */
 export async function openApp(page: Page): Promise<void> {
+  // What the page itself said while it was failing to mount (#684).
+  //
+  // The app intermittently fails to mount -- about one page load in 550, on a warm server, with
+  // the navigation answered in 54 ms -- and takes an unrelated pull request down with it. Three
+  // in a row so far. Every occurrence said only that the landmark never appeared, which is the
+  // one thing already obvious from the test failing.
+  //
+  // A throw in a startup effect renders nothing at all, because the root has no error boundary
+  // (ED-7), so a blank page is exactly what the most likely cause looks like. The browser knows
+  // why and nobody was asking it. Collected before the navigation, so nothing is missed.
+  const said: string[] = [];
+  page.on("pageerror", (error) => said.push(`page error: ${error.message}`));
+  page.on("console", (message) => {
+    if (message.type() === "error") said.push(`console error: ${message.text()}`);
+  });
+
   // The first open in a worker gets the cold budget only when the warm-up did not land. If it
   // did, the module graph is already compiled and this page has no more excuse than any other.
   const record = warmupRecord();
@@ -91,10 +107,43 @@ export async function openApp(page: Page): Promise<void> {
   await page.goto("/");
   const ms = Date.now() - navigated;
 
-  await expect(
-    page.getByRole("complementary", { name: "Activity Bar" }),
-    explain({ record, cold, budget, ms }),
-  ).toBeVisible({ timeout: budget });
+  // The message is built before the wait, so what the page says during the wait cannot be in it.
+  // Hence catch-and-append rather than a better message: the original is kept whole and the
+  // page's own account is added under it.
+  try {
+    await expect(
+      page.getByRole("complementary", { name: "Activity Bar" }),
+      explain({ record, cold, budget, ms }),
+    ).toBeVisible({ timeout: budget });
+  } catch (failure) {
+    const because = failure instanceof Error ? failure.message : String(failure);
+    throw new Error(`${because}\n\n${whatThePageSaid(said)}`);
+  }
+}
+
+/**
+ * The page's own account of why it did not mount, for the end of a failure message.
+ *
+ * Exported so it can be tested without an app that fails to start, which is the whole difficulty
+ * with #684: it happens about once in 550 page loads and never on demand.
+ *
+ * Silence is reported as silence, and deliberately so. "The page reported no errors" rules out
+ * a throw in a startup effect, which is the first thing anyone will want to know and is real
+ * evidence -- whereas an empty section reads as a section nobody filled in.
+ */
+export function whatThePageSaid(said: readonly string[]): string {
+  if (said.length === 0) {
+    return (
+      "The page reported no errors of its own, so nothing threw during startup and no module " +
+      "failed to load. Whatever stopped the app mounting did so quietly (#684)."
+    );
+  }
+  // Repeats collapse: a render loop can say the same thing hundreds of times and bury the first
+  // error, which is the one that matters.
+  const counted = new Map<string, number>();
+  for (const line of said) counted.set(line, (counted.get(line) ?? 0) + 1);
+  const lines = [...counted].map(([line, times]) => (times > 1 ? `${line} (×${times})` : line));
+  return `The page said this while it was failing to mount (#684):\n  ${lines.join("\n  ")}`;
 }
 
 /**
