@@ -427,9 +427,18 @@ pub(crate) fn is_binary(bytes: &[u8]) -> bool {
 /// is still a file somebody wants to see the changes in, and the alternative -- calling it binary
 /// because of a single bad code unit -- is the behaviour this change exists to remove.
 pub(crate) fn decode_utf16(bytes: &[u8], little_endian: bool) -> Vec<u8> {
+    // The mark is stripped only where there is one. An added or deleted file hands this function
+    // the *other* side as an empty slice -- the shape was decided by the one side that exists --
+    // and `bytes[2..]` on an empty slice panics, which would be a crash on adding a UTF-16 file to
+    // the repository. `strip_prefix` answers `None` instead, and an empty side then decodes to
+    // nothing, which is what an absent side is.
+    let body = bytes
+        .strip_prefix(BOM_UTF16_LE)
+        .or_else(|| bytes.strip_prefix(BOM_UTF16_BE))
+        .unwrap_or(bytes);
     // `as_chunks` and not `chunks_exact`: a trailing odd byte is dropped either way (a half code
     // unit is not a character), and this is the form that gives a fixed-size array per pair.
-    let units: Vec<u16> = bytes[2..]
+    let units: Vec<u16> = body
         .as_chunks::<2>()
         .0
         .iter()

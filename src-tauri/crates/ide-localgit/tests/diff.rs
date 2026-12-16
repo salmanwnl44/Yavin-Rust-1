@@ -304,6 +304,51 @@ fn utf16_diffs_with_a_mark_and_is_binary_without_one() {
     assert_eq!(bare.encoding, None);
 }
 
+/// A UTF-16 file that is added, or deleted, has only one side -- and the other side must not
+/// crash the diff.
+///
+/// The shape is decided by the side that exists, and both sides are then decoded. The absent one
+/// arrives as an empty slice, so stripping a two-byte mark from it without checking it is there
+/// panics: adding a UTF-16 file to the repository would have taken the whole diff down. Found by
+/// review rather than by the tests above, which is why this one exists.
+#[test]
+fn an_added_or_deleted_utf16_file_has_one_side_and_does_not_panic() {
+    let w = World::new("diff-utf16-onesided");
+    let utf16le = |text: &str| {
+        let mut out: Vec<u8> = vec![0xff, 0xfe];
+        for unit in text.encode_utf16() {
+            out.extend_from_slice(&unit.to_le_bytes());
+        }
+        out
+    };
+    write(&w.p("kept.txt"), "unchanged\n");
+    write(&w.p("goes.ps1"), utf16le("Write-Host gone\n"));
+    let a = w.commit("a");
+    std::fs::remove_file(w.p("goes.ps1")).unwrap();
+    write(&w.p("comes.ps1"), utf16le("Write-Host new\nand more\n"));
+    let b = w.commit("b");
+
+    let diff = w.diff(Some(a), b);
+
+    // Added: every line is an addition, and the encoding is reported.
+    let added = entry(&diff, "comes.ps1");
+    assert!(!added.binary, "an added UTF-16 file is text");
+    assert_eq!(added.encoding, Some("utf-16le"));
+    let line_diff = added.line_diff.as_ref().unwrap();
+    assert_eq!(
+        (line_diff.additions, line_diff.deletions),
+        (2, 0),
+        "two lines added, nothing deleted"
+    );
+
+    // Deleted: the mirror image.
+    let gone = entry(&diff, "goes.ps1");
+    assert!(!gone.binary, "a deleted UTF-16 file is text");
+    assert_eq!(gone.encoding, Some("utf-16le"));
+    let line_diff = gone.line_diff.as_ref().unwrap();
+    assert_eq!((line_diff.additions, line_diff.deletions), (0, 1));
+}
+
 /// A file whose two sides are not the same kind of thing has no line diff worth showing.
 ///
 /// Diffing a decoded side against a raw one, or text against binary, gives a hunk for every line:
