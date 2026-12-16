@@ -382,6 +382,42 @@ fn a_very_long_detail_does_not_cost_more_than_a_short_one() {
     );
 }
 
+/// EXT-8: the cut that bounds the work never halves a token.
+///
+/// Cutting the input mid-token is a way *past* redaction, not merely a shortening of it. A prefix
+/// that redacts away to almost nothing leaves whatever follows it well inside `MAX_DETAIL`, and a
+/// halved token can fall under the rule that would have caught it whole: a long credential cut
+/// short stops looking like one.
+///
+/// Measured, with the cut taken at the character: eight kilobytes of path followed by a GitHub
+/// token gave `<path> ghp_abcdef12345678` -- sixteen characters of a credential in clear, where
+/// the whole token is `<redacted>`. So the cut now only ever lands on whitespace, and whatever is
+/// considered is considered entire.
+#[test]
+fn the_cut_that_bounds_the_work_never_halves_a_token() {
+    // A single long path token, so the prefix redacts to six characters and leaves room.
+    let mut prefix = String::from(r"C:\a");
+    while prefix.len() < MAX_DETAIL * 16 - 20 {
+        prefix.push_str(r"\xx");
+    }
+    let secret = "ghp_abcdef1234567890ABCDEF1234567890xyz";
+    let out = redact(&format!("{prefix} {secret}"));
+    assert!(
+        !out.contains("ghp_"),
+        "no part of a credential straddling the cut survives it: {out}"
+    );
+    // Not even a fragment of it: the whole token is either considered or dropped.
+    for take in [8usize, 12, 16, 20] {
+        assert!(
+            !out.contains(&secret[..take]),
+            "a {take}-character fragment of the credential survived: {out}"
+        );
+    }
+    // And a secret safely inside the cap is still redacted, so the cut has not simply hidden it.
+    let near = redact(&format!("a {secret}"));
+    assert_eq!(near, "a <redacted>");
+}
+
 #[test]
 fn the_report_is_redacted_and_holds_only_what_the_window_may_see() {
     let log = Diagnostics::default();

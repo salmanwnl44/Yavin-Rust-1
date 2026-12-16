@@ -272,9 +272,25 @@ const MAX_CONSIDERED: usize = MAX_DETAIL * 16;
 /// `redact` against a given set of roots, so a test can name its own.
 fn redact_with(text: &str, roots: &[(String, &'static str)]) -> String {
     // Before anything else, including anything that walks the text more than once.
+    //
+    // Only ever at a whitespace boundary. Cutting mid-token is a way *past* redaction, not just a
+    // shortening of it: a prefix that redacts away to almost nothing leaves what follows well
+    // inside `MAX_DETAIL`, and a halved token can fall under the rule that would have caught it
+    // whole. Measured, with a naive cut at the character: 8 KB of path followed by a GitHub token
+    // gave `<path> ghp_abcdef12345678` -- sixteen characters of a credential in clear, where the
+    // whole token is `<redacted>`. Whatever is considered is now considered entire.
     let text = match text.char_indices().nth(MAX_CONSIDERED) {
-        Some((at, _)) => &text[..at],
         None => text,
+        Some((at, _)) => match text[..at].rfind(char::is_whitespace) {
+            Some(space) => &text[..space],
+            // No boundary behind the cap means the prefix is one long word. Keeping it whole is
+            // right and cheap: the cost of a single word is linear in its length, and it is the
+            // *number* of words that this cap is here to bound.
+            None => match text[at..].find(char::is_whitespace) {
+                Some(space) => &text[..at + space],
+                None => text,
+            },
+        },
     };
     // Lowered and in one separator form once, not once per word per root.
     let roots: Vec<String> = roots
