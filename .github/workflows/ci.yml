@@ -246,8 +246,10 @@ jobs:
           "$RUNNER_TEMP/cargo-deny/cargo-deny" --version
           echo "$RUNNER_TEMP/cargo-deny" >> "$GITHUB_PATH"
       # `--all-features` is stated because `deny.toml`'s `[graph] all-features` only covers the
-      # graph it builds, and this is what the check itself is given.
-      - run: cargo-deny --manifest-path src-tauri/Cargo.toml check advisories licenses bans sources --all-features
+      # graph it builds, and this is what the check itself is given. It goes before `check`, not
+      # after: it is one of cargo-deny's own options, not one of the subcommand's, and `check`
+      # takes nothing but the list of what to check ("Usage: cargo-deny check <WHICH>...").
+      - run: cargo-deny --manifest-path src-tauri/Cargo.toml --all-features check advisories licenses bans sources
 
       # REL-9.2: the npm half of the same gate. `--omit=dev` is the whole point -- a dev-only
       # advisory is a real thing to fix but not a reason to stop a release, and gating on one
