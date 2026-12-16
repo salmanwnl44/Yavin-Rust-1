@@ -285,3 +285,121 @@ fn an_entry_is_recorded_under_its_own_directory() {
         )],
     );
 }
+
+// LH-4.4: a file big enough to be worth streaming is stored by streaming, and the two paths
+// agree about what they stored.
+//
+// Above `STREAM_BLOB_BYTES` (1 MiB) the scan opens the file and copies it into the segment
+// 64 KiB at a time, hashing as it goes, instead of reading it whole into a buffer the rayon
+// thread owns. With `max_blob` at 20 MiB, the read-whole path's peak was a multiple of 20 MiB
+// across threads for files that are rare in a source tree in the first place.
+//
+// The thing that must not drift is the id. If the two paths ever disagreed about the hash of the
+// same bytes, every checkpoint taken after a file crossed the threshold would look like a change
+// nobody made, and the history would fill with duplicates of untouched files.
+
+/// Content that is not a repeating byte, so a hash taken over the wrong length cannot agree by
+/// accident, and `n` is its exact size.
+fn varied(n: usize) -> Vec<u8> {
+    (0..n).map(|i| (i % 251) as u8).collect()
+}
+
+#[test]
+fn a_file_above_the_streaming_threshold_is_stored_under_the_id_of_its_own_bytes() {
+    let (f, repo, engine) = setup("stream-large-blob");
+    // Either side of 1 MiB, so one file takes each path in the same scan.
+    let big = varied(1024 * 1024 + 4096);
+    let small = varied(4096);
+    write(&f.project.join("big.bin"), &big);
+    write(&f.project.join("small.bin"), &small);
+
+    let snap = persist(&engine, &repo);
+    let listing = disk_listing(&repo, &snap);
+    assert!(
+        listing.contains_key("big.bin"),
+        "the large file is in the tree"
+    );
+    assert!(listing.contains_key("small.bin"));
+    // Which path each file took. Without this the test passes whether or not the streaming path
+    // exists, because the read-whole path stores a 1 MiB file perfectly well -- measured by
+    // disabling the streaming branch and watching every assertion below still pass.
+    assert_eq!(
+        snap.stats.blobs_streamed, 1,
+        "exactly the file over the threshold was streamed, and the one under it was not"
+    );
+    assert_eq!(snap.stats.files_hashed, 2, "both files were hashed");
+
+    let guard = repo.lock().unwrap();
+    let tree = guard
+        .read_tree(&folder_tree(&guard, snap.disk_root.0))
+        .unwrap();
+    for (name, bytes) in [("big.bin", &big), ("small.bin", &small)] {
+        let entry = tree
+            .entries()
+            .iter()
+            .find(|e| e.name.as_str() == name)
+            .unwrap_or_else(|| panic!("{name} is in the tree"));
+        assert_eq!(
+            entry.id,
+            hash_object(ObjectKind::Blob, bytes),
+            "{name} is recorded under the id of its own bytes, whichever path stored it"
+        );
+        // And the object is really there. For the streamed one this is what says
+        // `put_blob_stream` wrote the bytes rather than only hashing them -- before this change
+        // it had no caller at all, so a file of this size was hashed into a tree with nothing
+        // behind the id.
+        let stored = guard
+            .read_blob(&entry.id, u64::MAX)
+            .unwrap_or_else(|why| panic!("{name} was hashed but not stored: {why}"));
+        assert_eq!(
+            stored.len(),
+            bytes.len(),
+            "{name} is stored at its full length"
+        );
+        assert_eq!(&stored[..], &bytes[..], "{name} reads back byte for byte");
+    }
+}
+
+#[test]
+fn a_file_above_max_blob_is_still_recorded_without_being_stored() {
+    // The threshold this change adds is not the cap that already existed. `max_blob` is the point
+    // at which a file is deliberately *not* stored (`Stored::No`), and the streaming path must sit
+    // below it rather than quietly start storing files the store had decided to leave out.
+    let f = Fixture::new("stream-above-max-blob");
+    let repo = Mutex::new(f.open().unwrap());
+    // A cap below the streaming threshold, so "would be streamed" and "is too big to store" can
+    // be told apart: this file is over both.
+    let engine = engine_with(&repo.lock().unwrap(), &f.project, 64 * 1024);
+    let huge = varied(1024 * 1024 + 4096);
+    write(&f.project.join("huge.bin"), &huge);
+
+    let snap = persist(&engine, &repo);
+    assert_eq!(
+        snap.stats.blobs_streamed, 0,
+        "a file the cap excludes is not streamed either: it is not stored at all"
+    );
+    let guard = repo.lock().unwrap();
+    let tree = guard
+        .read_tree(&folder_tree(&guard, snap.disk_root.0))
+        .unwrap();
+    let entry = tree
+        .entries()
+        .iter()
+        .find(|e| e.name.as_str() == "huge.bin")
+        .expect("it is in the tree");
+    assert!(
+        matches!(
+            entry.kind,
+            EntryKind::File {
+                stored: Stored::No { size },
+                ..
+            } if size == huge.len() as u64
+        ),
+        "over max_blob it is recorded with its size and not stored: {:?}",
+        entry.kind
+    );
+    assert!(
+        guard.read_blob(&entry.id, u64::MAX).is_err(),
+        "and the bytes really are absent, rather than streamed in behind the cap's back"
+    );
+}

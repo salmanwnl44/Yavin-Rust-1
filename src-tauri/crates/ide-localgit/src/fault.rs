@@ -36,6 +36,11 @@ pub enum FaultPoint {
     GcCopied,
     /// GC: the old segments are in quarantine; the journal does not say done yet.
     GcRetired,
+    /// Undoing a failed streamed entry, before the file is put back (LH-4.4). Armed with
+    /// `arm_error`, this is the only way to reach the writer's poisoned state: a truncation that
+    /// fails leaves bytes in the file that nothing can account for, and `finish` must then refuse
+    /// rather than publish a segment whose index describes a file that is not there.
+    SegmentEntryUndone,
     /// The reflog's single `write_all` (LH-2.1). An **error** point, not a crash point: a
     /// failed write is not a dead process, and the difference is the whole subject -- a
     /// process that dies leaves the fragment for recovery, while a write that returns an
