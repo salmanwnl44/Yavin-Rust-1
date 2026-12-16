@@ -2,6 +2,11 @@ import { defineConfig } from "@playwright/test";
 
 export default defineConfig({
   testDir: "./tests/ui",
+  // Pays for the development server's first page load before any test can be charged for it
+  // (#639). `webServer.url` waits for the server to answer, which is not the same as the server
+  // having compiled the module graph Vite builds on request -- and the first `goto("/")` of a run
+  // pays for all of it, inside whichever test went first.
+  globalSetup: "./tests/ui/global-setup.ts",
   fullyParallel: false,
   workers: 1,
   // Never retried, here or on CI: a second attempt hides an intermittent product failure exactly

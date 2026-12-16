@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { openApp, STARTUP } from "./app-harness";
+import { COLD_STARTUP, openApp } from "./app-harness";
 
 /**
  * REL-5.11 (#594): the app's startup is added to a test's budget, not taken out of it.
@@ -18,7 +18,11 @@ test("opening the app adds its startup to the test's own budget", async ({ page 
   expect(
     test.info().timeout,
     "the startup allowance is added to the budget, not spent from it",
-  ).toBe(own + STARTUP);
+    // `COLD_STARTUP` rather than `STARTUP` since #639 split the two: the allowance added to a
+    // test's clock is the larger of them unconditionally, so that this assertion can be made at
+    // all. Which budget the landmark itself gets depends on whether the warm-up landed, and that
+    // is not something a test can know in advance.
+  ).toBe(own + COLD_STARTUP);
   // And the app is interactive by the time the helper returns: this click, the one that used to
   // do the waiting, has the whole of the test's own budget to itself.
   await page.getByTitle("Source Control (Ctrl+Shift+G)").click();
