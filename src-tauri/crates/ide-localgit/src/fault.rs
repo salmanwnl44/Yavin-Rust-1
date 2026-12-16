@@ -52,6 +52,10 @@ pub enum FaultPoint {
     /// point: the log then says a revision happened that `refs.json` does not have, which is
     /// the state the batch has to be taken back out of.
     RefsWrite,
+    /// Reading an object out of a segment (LH-3.1). An error point, and it fires once, which
+    /// is exactly the transient failure GC retries: a segment held open for a moment by a
+    /// backup or an indexer, or one open handle too many.
+    ObjectRead,
 }
 
 #[cfg(any(test, feature = "fault-injection"))]

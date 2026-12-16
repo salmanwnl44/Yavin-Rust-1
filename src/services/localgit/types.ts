@@ -36,6 +36,7 @@ export type LocalGitFinding =
   | { kind: "danglingRef"; name: string; id: string }
   | { kind: "corruptObject"; id: string; detail: string }
   | { kind: "missingObject"; id: string; from: string }
+  | { kind: "unreadableObject"; id: string; from: string; reason: string }
   | { kind: "staleTempsRemoved"; count: number }
   | { kind: "interruptedGc"; id: number; stage: string };
 
@@ -122,6 +123,7 @@ export type LocalGitProblem =
   | { kind: "unstable"; folderId: string; path: string; carriedForward: boolean }
   | { kind: "unreadable"; folderId: string; path: string; detail: string; carriedForward: boolean }
   | { kind: "unrepresentable"; folderId: string; path: string; detail: string }
+  | { kind: "tooLarge"; folderId: string; path: string; detail: string }
   | { kind: "unsupported"; folderId: string; path: string; what: string }
   | { kind: "invalidIgnorePattern"; folderId: string; path: string; line: number; detail: string }
   | { kind: "overlayRefused"; path: string; reason: string };

@@ -66,6 +66,17 @@ pub enum LgError {
         complete_len: u64,
         detail: String,
     },
+    /// A tree, root or commit whose serialised form is over the metadata limit (LH-3.1).
+    ///
+    /// Refused at write time rather than at read time: a limit enforced only on the way out
+    /// means the object is already in the store, permanently unreadable, and raising the read
+    /// limit would only move the cliff.
+    ObjectTooLarge {
+        kind: String,
+        detail: String,
+        bytes: u64,
+        limit: u64,
+    },
     /// A blob that was hashed but deliberately not stored (over the size limit).
     ContentUnavailable(ObjectId),
     /// An object of another kind than the caller asked for.
@@ -162,6 +173,7 @@ impl LgError {
             LgError::AiRunState(_) => "AiRunState",
             LgError::ChangeSetMismatch(_) => "ChangeSetMismatch",
             LgError::AttributionAmbiguous(_) => "AttributionAmbiguous",
+            LgError::ObjectTooLarge { .. } => "ObjectTooLarge",
             LgError::Io(_) => "Io",
         }
     }
@@ -290,6 +302,15 @@ impl fmt::Display for LgError {
             LgError::AttributionAmbiguous(detail) => write!(
                 f,
                 "{detail}: the AI's change cannot be told apart from others, so it was not recorded"
+            ),
+            LgError::ObjectTooLarge {
+                kind,
+                detail,
+                bytes,
+                limit,
+            } => write!(
+                f,
+                "a {kind} for {detail} is {bytes} bytes, over the {limit}-byte limit for stored metadata"
             ),
             LgError::Io(detail) => write!(f, "{detail}"),
         }
