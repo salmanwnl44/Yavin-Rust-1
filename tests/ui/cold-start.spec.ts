@@ -129,6 +129,18 @@ test("a page that said nothing is reported as having said nothing", () => {
   expect(said).toContain("#684");
 });
 
+test("the report says what the page was doing, so it can be reused", () => {
+  // #685 reuses this for an editor that closed by itself, where "failing to mount" would be
+  // wrong. The default stays the mount wording, because that is the common caller.
+  expect(whatThePageSaid(["page error: boom"], "while the editor was closing")).toContain(
+    "while the editor was closing",
+  );
+  expect(whatThePageSaid([], "while the editor was closing")).toContain(
+    "while the editor was closing",
+  );
+  expect(whatThePageSaid(["page error: boom"])).toContain("failing to mount (#684)");
+});
+
 test("a repeated error is counted rather than repeated", () => {
   // A render loop can say the same thing hundreds of times and bury the first error, which is the
   // one that matters.

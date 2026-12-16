@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { test, expect } from "@playwright/test";
 import type { Locator, Page } from "@playwright/test";
-import { openApp } from "./app-harness";
+import { openApp, whatThePageSaid } from "./app-harness";
 import { appAlert, editorSelections, menuCommand, openMenu, withEditor } from "./editor-harness";
 import {
   FIXTURE_DOCUMENTS,
@@ -5128,6 +5128,20 @@ test.describe("EXT-27, while an editor that closes by itself is unexplained", ()
     // server. About a tenth of its budget on an idle machine, and the default 30 s is not much on
     // a loaded one. Said once and shown in the report (REL-8.2), not three attempts.
     test.slow();
+    // #685: this test fails its first attempt in every CI run and passes on retry, with "the
+    // demo.probe editor closed on its own" -- an editor that was open and drawn, gone again
+    // within twenty seconds. The suite around it is named for that being unexplained.
+    //
+    // It would not reproduce here: seventeen consecutive local runs passed, including twelve in a
+    // row, while CI reproduces it every time at test 530 of 550. So the evidence is collected
+    // where it happens rather than guessed at here -- what the page said, and which tabs are open
+    // at the moment the probe's tab is not.
+    const said: string[] = [];
+    page.on("console", (message) => {
+      if (message.type() === "error") said.push(`console error: ${message.text()}`);
+      if (message.type() === "warning") said.push(`console warning: ${message.text()}`);
+    });
+    page.on("pageerror", (error) => said.push(`page error: ${error.message}`));
     // The native window's focus, as the test sets it (the packaged test uses the OS's).
     await page.addInitScript(() => {
       const state = window as unknown as { __focused: boolean };
@@ -5222,7 +5236,21 @@ test.describe("EXT-27, while an editor that closes by itself is unexplained", ()
     await expect
       .poll(
         async () => {
-          if (!(await probeTab.isVisible())) return "the demo.probe editor closed on its own";
+          if (!(await probeTab.isVisible())) {
+            // Which tabs *are* open separates the two candidates: an empty list is a workspace
+            // or window that reset, and a list with something else in it is a preview tab that
+            // was replaced -- a double-click is supposed to pin it against exactly that.
+            // Scoped to "Open editors" -- a bare `getByRole("tab")` also matches the Activity
+            // Bar's tablist, which reported seven empty strings and buried the two that mattered.
+            const open = await page
+              .getByRole("tablist", { name: "Open editors" })
+              .getByRole("tab")
+              .allTextContents();
+            return (
+              `the demo.probe editor closed on its own (#685). Open editor tabs now: ` +
+              `${JSON.stringify(open)}. ${whatThePageSaid(said, "while the editor was closing")}`
+            );
+          }
           const lines = await spans();
           const first = lines.find((line) => line.some(([text]) => text?.includes("line")));
           if (!first) return "not rendered";
