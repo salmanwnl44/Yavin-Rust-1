@@ -8,6 +8,7 @@
 
 use crate::error::{LgError, Result};
 use crate::fault::{self, FaultPoint};
+use crate::finding::Finding;
 use serde_json::{json, Value};
 use std::fs::{self, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
@@ -178,12 +179,148 @@ fn undo(file: &mut fs::File, before: u64, cause: std::io::Error) -> LgError {
     }
 }
 
+/// Cuts a batch back out of the log after a *later* step failed (LH-2.2).
+///
+/// The append succeeded, so the log holds records for a revision `refs.json` does not have --
+/// which reads as an applied update of something that never happened. Cutting back to `to` is
+/// the clean answer; where it cannot be done, an `Aborted` marker for the revision says the
+/// same thing in a way the log itself can carry, which is what `reconcile_reflog` collects.
+///
+/// Returns what was left behind, for the caller to report; the original error is the one the
+/// caller returns, because this is the undo of a failure and not a failure of its own.
+pub fn undo_batch(path: &Path, to: u64, revision: u64, ms: u64) -> UndoOutcome {
+    let cut = OpenOptions::new()
+        .write(true)
+        .truncate(false)
+        .open(path)
+        .and_then(|file| {
+            fault::failed(FaultPoint::ReflogUndo)?;
+            file.set_len(to)?;
+            file.sync_data()
+        });
+    if cut.is_ok() {
+        return UndoOutcome::CutBack;
+    }
+    // The records stay. An abort marker for the revision is the next best thing: every reader
+    // of this log, now and after a reopen, sees that the revision was never applied.
+    match append(path, &[ReflogRecord::Aborted { revision, ms }]) {
+        Ok(_) => UndoOutcome::Marked,
+        Err(_) => UndoOutcome::Neither,
+    }
+}
+
+/// What [`undo_batch`] managed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UndoOutcome {
+    /// The batch is gone from the log.
+    CutBack,
+    /// The batch is still there, with an `Aborted` marker after it.
+    Marked,
+    /// Neither: the log holds an applied-looking batch for a revision `refs.json` lacks, and
+    /// the open has to work it out by replaying.
+    Neither,
+}
+
 fn length_of(path: &Path) -> std::io::Result<u64> {
     match fs::metadata(path) {
         Ok(meta) => Ok(meta.len()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
         Err(error) => Err(error),
     }
+}
+
+/// Reads every record, repairing what can be repaired and saying what it did (LH-2.2).
+///
+/// `read` refuses a log with an unparseable line, which is right for a caller that must not
+/// guess -- and wrong for *opening* the store, where refusing means the user's whole history
+/// is unavailable because of one bad line in the middle of it.
+///
+/// One repair: a line that is two records run together, which is what a torn append followed by
+/// a successful one leaves behind. If the text has a second `{"v":` in it, and the prefix is
+/// not valid JSON while the suffix is, the suffix is kept. The prefix is by definition a
+/// partial record whose content cannot be trusted; the suffix is a complete record that must
+/// not be lost. Splitting is the only move -- the prefix is never "recovered".
+///
+/// Anything else that does not parse is dropped, with a finding naming it. Nothing is ever
+/// rewritten into something it was not.
+pub fn read_repairing(path: &Path) -> Result<(ReflogRead, Vec<Finding>)> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((
+                ReflogRead {
+                    records: Vec::new(),
+                    torn: false,
+                    complete_len: 0,
+                },
+                Vec::new(),
+            ))
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let complete_len = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    let torn = complete_len < bytes.len();
+    let text = std::str::from_utf8(&bytes[..complete_len])
+        .map_err(|_| LgError::InvalidFormat("reflog: not UTF-8".into()))?;
+    let mut records = Vec::new();
+    let mut findings = Vec::new();
+    for line in text.lines() {
+        match ReflogRecord::parse(line) {
+            Ok(record) => records.push(record),
+            // A version from a newer Yavin is not damage and is never guessed at: the whole
+            // log is refused, as `read` would.
+            Err(error @ LgError::UnsupportedVersion { .. }) => return Err(error),
+            Err(_) => match split_concatenated(line) {
+                Some(record) => {
+                    findings.push(Finding::RepairedReflogLine {
+                        detail: format!("two records run together: {line:?}"),
+                    });
+                    records.push(record);
+                }
+                None => findings.push(Finding::DroppedReflogLine {
+                    detail: format!("{line:?}"),
+                }),
+            },
+        }
+    }
+    Ok((
+        ReflogRead {
+            records,
+            torn,
+            complete_len: complete_len as u64,
+        },
+        findings,
+    ))
+}
+
+/// The complete record at the end of a line that holds a partial one followed by a whole one.
+///
+/// Split at the *last* `{` that yields a parseable suffix, so a line holding more than two
+/// run-together records still gives up the one that is certainly complete. `None` when the
+/// prefix parses on its own (then the line is two whole records, a shape this repair does not
+/// know and must not invent an answer for) or when no suffix parses.
+///
+/// The issue proposed splitting at a second `{"v":`. That marker does not exist: a record is
+/// serialised through `serde_json`, whose maps are ordered, so every line begins `{"ms":` and
+/// carries `"v"` at the end. Looking for `{` and asking the parser is the same idea without
+/// the assumption about key order -- and it keeps working if a field is ever added.
+fn split_concatenated(line: &str) -> Option<ReflogRecord> {
+    let boundaries: Vec<usize> = line
+        .char_indices()
+        .skip(1)
+        .filter(|(_, c)| *c == '{')
+        .map(|(at, _)| at)
+        .collect();
+    for start in boundaries.into_iter().rev() {
+        let (prefix, suffix) = line.split_at(start);
+        if ReflogRecord::parse(prefix).is_ok() {
+            return None;
+        }
+        if let Ok(record) = ReflogRecord::parse(suffix) {
+            return Some(record);
+        }
+    }
+    None
 }
 
 pub struct ReflogRead {

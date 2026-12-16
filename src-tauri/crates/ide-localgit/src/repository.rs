@@ -20,7 +20,7 @@ use crate::id::{hash_object, ObjectId, ObjectKind};
 use crate::object::{Commit, EntryKind, Root, Stored, Tree};
 use crate::odb::ObjectDb;
 use crate::reflog::{self, ReflogRecord};
-use crate::refs::{Head, RefUpdate, RefsState};
+use crate::refs::{Head, RefName, RefUpdate, RefsState};
 use crate::segment::{SegmentWriter, TEMP_SUFFIX};
 use crate::workspace::WorkspaceSpec;
 use ide_workspace::durable::{now_millis, sweep_stale_temps, write_durably};
@@ -448,6 +448,23 @@ impl Repository {
         Ok(repository)
     }
 
+    /// Revisions this store knows were never applied, from the reconciliation at open and from
+    /// any failure since (LH-2.2).
+    ///
+    /// The reflog's own `Aborted` markers say the same thing and outlive the session; this
+    /// covers the window before one could be written -- a `refs.json` write that failed *and*
+    /// whose batch could be neither cut back nor marked. Without it, a checkpoint that was
+    /// never recorded is offered for the rest of the session.
+    pub fn unapplied_revisions(&self) -> HashSet<u64> {
+        self.findings
+            .iter()
+            .filter_map(|finding| match finding {
+                Finding::InterruptedRefUpdate { revision, .. } => Some(*revision),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Appends to the reflog, and refuses once an append has been left unfinished (LH-2.1).
     ///
     /// Returns the length the log had before this batch, so the caller can cut the batch back
@@ -472,8 +489,29 @@ impl Repository {
     /// completed. A half-written last line is copied aside and removed.
     fn reconcile_reflog(&mut self, quarantine: &Path) -> Result<()> {
         let log_path = self.log_path();
-        let mut read = reflog::read(&log_path)?;
+        // The tolerant read (LH-2.2): refusing the open because of one bad line in the middle
+        // of the log would make the user's whole history unavailable, which is a worse answer
+        // than reporting what could not be read. A version from a newer Yavin is still a
+        // refusal -- that is not damage and must not be guessed at.
+        let (mut read, repairs) = reflog::read_repairing(&log_path)?;
         let writer = self.mode == Mode::Writer;
+        if !repairs.is_empty() {
+            // The log as it was goes to `quarantine/` before anything is rewritten, exactly as
+            // the torn-tail path does, so a repair is never the only copy of what was there.
+            let mut quarantined = None;
+            if writer {
+                let bytes = fs::read(&log_path)?;
+                quarantined = quarantine_copy(quarantine, &log_path, &bytes, "repaired");
+                let rewritten: String = read.records.iter().map(ReflogRecord::to_line).collect();
+                write_durably(&log_path, rewritten.as_bytes()).map_err(LgError::Io)?;
+                read.complete_len = rewritten.len() as u64;
+                read.torn = false;
+            }
+            self.findings.extend(repairs);
+            if writer {
+                self.findings.push(Finding::ReflogRewritten { quarantined });
+            }
+        }
         if read.torn {
             let mut quarantined = None;
             if writer {
@@ -521,6 +559,51 @@ impl Repository {
                             new: new.clone(),
                         });
                 }
+            }
+        }
+        // The case a revision comparison cannot see (LH-2.2): an update that failed, and then a
+        // *later* update succeeded and raised `refs.revision` past it. Its revision is no
+        // longer above the current one, so the test above lets it through as applied, and the
+        // checkpoint list offers a commit that was never recorded.
+        //
+        // Found by replaying in revision order: for each ref, the last update of it that the
+        // log holds is what `refs.json` should say. Where it does not, that update never
+        // happened. Only the last one per ref is judged -- an earlier value being gone is what
+        // a later update of the same ref is *for*.
+        let mut last_per_ref: BTreeMap<&str, (u64, &Option<String>)> = BTreeMap::new();
+        for record in &read.records {
+            if let ReflogRecord::Update {
+                revision,
+                name,
+                new,
+                ..
+            } = record
+            {
+                if !aborted.contains(revision) {
+                    last_per_ref.insert(name.as_str(), (*revision, new));
+                }
+            }
+        }
+        for (name, (revision, new)) in last_per_ref {
+            if revision > self.refs.revision || interrupted.contains_key(&revision) {
+                continue;
+            }
+            let held = if name == "HEAD" {
+                Some(self.refs.head.describe())
+            } else {
+                RefName::new(name)
+                    .ok()
+                    .and_then(|parsed| self.refs.refs.get(&parsed).map(ObjectId::to_hex))
+            };
+            if held.as_ref() != new.as_ref() {
+                interrupted
+                    .entry(revision)
+                    .or_default()
+                    .push(InterruptedUpdate {
+                        name: name.to_string(),
+                        old: held,
+                        new: new.clone(),
+                    });
             }
         }
         let mut markers = Vec::new();
@@ -947,10 +1030,41 @@ impl Repository {
             next.head = head.clone();
         }
         next.revision = revision;
-        self.append_reflog(&records)?;
+        let before = self.append_reflog(&records)?;
         self.reflog_revision = revision;
-        write_durably(&self.dir.join("refs.json"), next.to_json().as_bytes())
-            .map_err(LgError::Io)?;
+        let written = fault::failed(FaultPoint::RefsWrite)
+            .map_err(|error| error.to_string())
+            .and_then(|()| write_durably(&self.dir.join("refs.json"), next.to_json().as_bytes()));
+        if let Err(error) = written {
+            // The log says this revision happened and `refs.json` does not (LH-2.2). Left
+            // alone, the next open reads an applied update of something nobody did, so the
+            // batch is cut back out -- or, failing that, marked aborted.
+            let outcome = reflog::undo_batch(&self.log_path(), before, revision, ms);
+            if outcome == reflog::UndoOutcome::CutBack {
+                self.reflog_revision = self.refs.revision;
+            }
+            if outcome == reflog::UndoOutcome::Neither {
+                self.findings.push(Finding::InterruptedRefUpdate {
+                    revision,
+                    updates: records
+                        .iter()
+                        .filter_map(|record| match record {
+                            ReflogRecord::Update { name, old, new, .. } => {
+                                Some(InterruptedUpdate {
+                                    name: name.clone(),
+                                    old: old.clone(),
+                                    new: new.clone(),
+                                })
+                            }
+                            ReflogRecord::Aborted { .. } => None,
+                        })
+                        .collect(),
+                });
+            }
+            // The original failure is what the caller hears: the undo is the cleanup, not the
+            // news.
+            return Err(LgError::Io(error));
+        }
         fault::hit(FaultPoint::RefsWritten);
         self.refs = next;
         Ok(revision)

@@ -253,6 +253,148 @@ fn identical_commits_are_one_object_and_the_same_tree_is_never_stored_twice() {
     assert_eq!(repo.object_count(), count);
 }
 
+/// LH-2.2: a checkpoint whose `refs.json` write failed is not offered.
+///
+/// The reflog records the checkpoint before `refs.json` does. If the second step fails, the
+/// log says the checkpoint happened and the ref does not point at it -- and the checkpoint
+/// list reads the log, so without this the window offers to restore a checkpoint nothing
+/// points at.
+#[test]
+fn a_checkpoint_whose_refs_write_failed_is_never_listed() {
+    let w = World::new("hist-checkpoint-refs-failed");
+    write(&w.f.project.join("a.txt"), "one");
+    let good = w.checkpoint_with(Vec::new()).1;
+
+    // A second checkpoint whose refs.json write fails.
+    write(&w.f.project.join("a.txt"), "two");
+    let snap = try_snapshot(
+        &w.engine,
+        &w.repo,
+        &SnapshotRequest {
+            persist: true,
+            allow_incremental_persist: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    fault::arm_error(FaultPoint::RefsWrite);
+    let failed = checkpoint_snapshot(
+        &mut w.repo.lock().unwrap(),
+        &snap,
+        Source::Checkpoint,
+        &request("never recorded"),
+    );
+    fault::disarm();
+    assert!(failed.is_err(), "{failed:?}");
+
+    // Still only the one that was recorded, in this session...
+    let listed = checkpoints(&w.repo.lock().unwrap(), 10).unwrap();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0].id, good.commit.id);
+
+    // ...and after a reopen, where the log is read from scratch.
+    drop(w.repo.lock().unwrap());
+    let reopened = w.f.open().unwrap();
+    let listed = checkpoints(&reopened, 10).unwrap();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0].id, good.commit.id);
+}
+
+/// The case a revision comparison cannot see: the failed update is followed by one that
+/// *succeeds*, which raises `refs.revision` past it. Its revision is then no longer above the
+/// current one, so the old test let it through as applied -- and it was never applied.
+///
+/// Set up on disk rather than through a fault point, because that is the state: the checkpoint
+/// reached the log, `refs.json` never got it, and a later commit then raised the revision past
+/// it. A fault point can produce the first half; only time produces the second.
+#[test]
+fn a_failed_update_that_a_later_one_overtook_is_still_found_at_open() {
+    let w = World::new("hist-superseded");
+    write(&w.f.project.join("a.txt"), "one");
+    let lost = w.checkpoint_with(Vec::new()).1;
+    // A later update that succeeds, raising the revision past the checkpoint's.
+    write(&w.f.project.join("a.txt"), "two");
+    let kept = w.commit("after the lost checkpoint");
+    drop(w.repo.lock().unwrap());
+
+    // What a failed `refs.json` write leaves: the log has the checkpoint, `refs.json` does not.
+    let refs_path = w.f.store().join("refs.json");
+    let text = std::fs::read_to_string(&refs_path).unwrap();
+    let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let removed = value
+        .get_mut("refs")
+        .and_then(|refs| refs.as_object_mut())
+        .and_then(|refs| refs.remove("refs/yavin/checkpoint"));
+    assert!(removed.is_some(), "the checkpoint ref was there: {text}");
+    std::fs::write(&refs_path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+
+    let reopened = w.f.open().unwrap();
+    // Said, not silently dropped: the objects are still there and recovery can offer it.
+    assert!(
+        reopened
+            .findings()
+            .iter()
+            .any(|finding| matches!(finding, Finding::InterruptedRefUpdate { .. })),
+        "{:?}",
+        reopened.findings(),
+    );
+    // And not offered as a checkpoint, because nothing points at it.
+    let listed: Vec<_> = checkpoints(&reopened, 10)
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.id)
+        .collect();
+    assert!(!listed.contains(&lost.commit.id), "{listed:?}");
+    assert!(reopened.contains(&kept.commit.id.0), "history is intact");
+}
+
+/// The same shape, with the abort marker that the failure path writes when it cannot cut the
+/// batch back. The log already says the revision was not applied, so the replay has nothing to
+/// add -- reporting it again as newly interrupted would be noise on every open from then on.
+#[test]
+fn a_revision_the_log_already_calls_aborted_is_not_reported_again() {
+    let w = World::new("hist-superseded-marked");
+    write(&w.f.project.join("a.txt"), "one");
+    let lost = w.checkpoint_with(Vec::new()).1;
+    let lost_revision = w.repo.lock().unwrap().refs().revision;
+    write(&w.f.project.join("a.txt"), "two");
+    w.commit("after the lost checkpoint");
+    drop(w.repo.lock().unwrap());
+
+    // `refs.json` never got the checkpoint...
+    let refs_path = w.f.store().join("refs.json");
+    let mut value: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&refs_path).unwrap()).unwrap();
+    value
+        .get_mut("refs")
+        .and_then(|refs| refs.as_object_mut())
+        .and_then(|refs| refs.remove("refs/yavin/checkpoint"))
+        .expect("the checkpoint ref was there");
+    std::fs::write(&refs_path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+    // ...and the failure path managed to say so in the log.
+    let log = w.f.store().join("logs").join("refs.log");
+    let marker = format!("{{\"aborted\":true,\"ms\":1,\"rev\":{lost_revision},\"v\":1}}\n");
+    let mut text = std::fs::read_to_string(&log).unwrap();
+    text.push_str(&marker);
+    std::fs::write(&log, text).unwrap();
+
+    let reopened = w.f.open().unwrap();
+    assert!(
+        !reopened
+            .findings()
+            .iter()
+            .any(|finding| matches!(finding, Finding::InterruptedRefUpdate { .. })),
+        "the log already said it: {:?}",
+        reopened.findings(),
+    );
+    let listed: Vec<_> = checkpoints(&reopened, 10)
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.id)
+        .collect();
+    assert!(!listed.contains(&lost.commit.id), "{listed:?}");
+}
+
 #[test]
 fn a_checkpoint_keeps_unsaved_work_without_moving_head_and_becomes_a_commit_without_a_scan() {
     let w = World::new("hist-checkpoint");
