@@ -1654,6 +1654,11 @@
           "file": "src/extension_package.rs",
           "from": "if archive.len() > limits.entries {",
           "to": "if false {"
+        },
+        {
+          "file": "src/extension_package.rs",
+          "from": "        if declared > limits.entries {",
+          "to": "        if false {"
         }
       ],
       "args": ["-p", "yavin-ide", "--lib", "--", "extension_package"]
