@@ -216,6 +216,58 @@ pub fn code_of(error: &str) -> &str {
 /// `text` made safe to keep and show: no absolute paths, nothing that looks like a credential
 /// or an environment assignment, no control characters, at most `MAX_DETAIL` characters.
 pub fn redact(text: &str) -> String {
+    redact_with(text, &known_roots())
+}
+
+/// The folders whose names a run may cross a space to reach the end of.
+///
+/// Read from the environment rather than registered, so `redact` stays a function of its input.
+///
+/// EXT-8 asks for each of these to become a placeholder of its own -- `<home>`, `<temp>` -- with
+/// the path below it kept. That is not done, because it would *weaken* redaction rather than
+/// strengthen it: every absolute path becomes `<path>` today, with nothing of it kept, and the
+/// existing tests pin that. `<home>\project\.env` says less than `C:\Users\John Smith\...`
+/// but more than `<path>`, and the folder names below a home directory are a person's own too.
+/// Tried that way first, and it showed: a recovery path under the temp folder came out as
+/// `<temp>\yavin-ext02-...\inventory.json.corrupt-....bak`, where it had been `<path>` before.
+/// So a root here only tells the run where to stop; what it becomes is `<path>`, as ever.
+///
+/// The second entry for one folder is dropped, and the longest is kept, so that a run reaching
+/// into `%LOCALAPPDATA%` is not stopped early by `%USERPROFILE%` being a root as well.
+fn known_roots() -> Vec<(String, &'static str)> {
+    let mut roots: Vec<(String, &'static str)> = [
+        ("LOCALAPPDATA", "<localappdata>"),
+        ("APPDATA", "<appdata>"),
+        ("USERPROFILE", "<home>"),
+        ("HOME", "<home>"),
+        ("TEMP", "<temp>"),
+        ("TMP", "<temp>"),
+        ("TMPDIR", "<temp>"),
+    ]
+    .iter()
+    .filter_map(|(name, as_what)| {
+        let value = std::env::var(name).ok()?;
+        let value = value.trim_end_matches(['/', '\\']);
+        (value.len() > 3).then(|| (value.to_string(), *as_what))
+    })
+    .collect();
+    roots.sort_by_key(|(path, _)| std::cmp::Reverse(path.len()));
+    roots.dedup_by(|a, b| a.0.eq_ignore_ascii_case(&b.0));
+    roots
+}
+
+/// `redact` against a given set of roots, so a test can name its own.
+fn redact_with(text: &str, roots: &[(String, &'static str)]) -> String {
+    // Paths that carry spaces are taken whole here, before anything is split on whitespace
+    // (EXT-8). Splitting first is the bug: `C:\Users\John Smith\project\.env` became
+    // `<path> Smith\project\.env`, leaving the rest of the folder name and everything under it
+    // in clear text, in the stored record and in the report a person is invited to copy.
+    //
+    // The known roots are used to decide where such a run *ends*, not to label it. A bare
+    // `C:\Users\John Smith` ends on a plain word -- `Smith` holds no separator and nothing
+    // follows it -- so no rule about path shape can tell it from prose; knowing the folder's name
+    // can. What it becomes is still `<path>`, with nothing of the path kept: see `known_roots`.
+    let text = &redact_paths_with_spaces(text, roots);
     let mut out = String::with_capacity(text.len().min(MAX_DETAIL + 16));
     for word in text.split_inclusive(|c: char| c.is_whitespace()) {
         let (core, space) = match word.char_indices().last() {
@@ -244,6 +296,106 @@ pub fn redact(text: &str) -> String {
     } else {
         joined
     }
+}
+
+/// Replaces absolute paths that carry spaces, taking each run whole (EXT-8).
+///
+/// Run on the whole text, before it is split on whitespace, because splitting first is what loses
+/// the rest of such a path. A run starts where `is_path` would say a path starts, and continues
+/// across a space only while the text is still a path: the next token holds a separator, or what
+/// is collected so far ends with one. `C:\Users\a b\x.js failed to load` keeps `failed to
+/// load` and loses the rest; `C:\a\b and C:\c\d` is two paths, not one.
+///
+/// Paths without spaces are left to the word pass, which already handles them and keeps the
+/// punctuation around them.
+fn redact_paths_with_spaces(text: &str, roots: &[(String, &'static str)]) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        out.push_str(&redact_line_paths(line, roots));
+    }
+    out
+}
+
+/// Whether `run` is a known root, or the start of one, whatever its case or separators.
+///
+/// What lets a run cross a space that nothing about its shape justifies: after `C:\Users\John`,
+/// `Smith` is a plain word, and the only reason to keep going is that `C:\Users\John Smith` is
+/// a folder whose name is already known.
+fn starts_a_known_root(run: &str, roots: &[(String, &'static str)]) -> bool {
+    let normal = |text: &str| text.replace('\\', "/").to_ascii_lowercase();
+    let run = normal(run);
+    roots.iter().any(|(root, _)| normal(root).starts_with(&run))
+}
+
+/// Whether `word` could be the tail of a file name: `file.txt`, `app.exe`, `x.rs`.
+///
+/// Deliberately narrow. It decides whether a word that carries no separator is swallowed into a
+/// path, so anything it says yes to that is really prose is diagnostic text thrown away, and
+/// anything it says no to that is really a file name is part of a path kept.
+fn looks_like_a_file_name(word: &str) -> bool {
+    let word = word.trim_end_matches([
+        '"', '\'', ')', ']', '}', ',', ';', '.', ':', '`', '\r', '\n',
+    ]);
+    match word.rsplit_once('.') {
+        Some((before, ext)) => {
+            !before.is_empty()
+                && (1..=8).contains(&ext.len())
+                && ext.chars().all(|c| c.is_ascii_alphanumeric())
+        }
+        None => false,
+    }
+}
+
+fn redact_line_paths(line: &str, roots: &[(String, &'static str)]) -> String {
+    let words: Vec<&str> = line.split(' ').collect();
+    let mut out: Vec<String> = Vec::with_capacity(words.len());
+    let mut at = 0;
+    while at < words.len() {
+        let trim: &[char] = &['"', '\'', '(', '[', '{', '`'];
+        let word = words[at];
+        let opened = word.trim_start_matches(trim);
+        let lead = &word[..word.len() - opened.len()];
+        if !is_path(opened.trim_end_matches(['\r', '\n'])) {
+            out.push(word.to_string());
+            at += 1;
+            continue;
+        }
+        // A path. Take the words after it for as long as they continue it.
+        let mut run = opened.to_string();
+        let mut last = at;
+        while last + 1 < words.len() {
+            let next = words[last + 1];
+            let ends_open = run.ends_with(['/', '\\']);
+            let carries = next.contains('/') || next.contains('\\');
+            // One more word when the run stopped mid-name and the next looks like the rest of a
+            // file name: `\\server\Team Share\the file.txt` ends on `the`, which carries no
+            // separator, so the two rules above would leave `file.txt` behind. Prose does not
+            // look like this -- `failed`, `could`, `denied` have no extension -- which is what
+            // keeps the sentence after a path out of the replacement.
+            let into_a_root = starts_a_known_root(&format!("{run} {next}"), roots);
+            if !ends_open && !carries && !looks_like_a_file_name(next) && !into_a_root {
+                break;
+            }
+            run.push(' ');
+            run.push_str(next);
+            last += 1;
+        }
+        // Only a run that actually took a space is this pass's business; the rest is the word
+        // pass's, which keeps surrounding punctuation the way it always has.
+        if last == at {
+            out.push(word.to_string());
+            at += 1;
+            continue;
+        }
+        // Whatever closed the run -- a quote, a comma, a full stop -- is kept, as is the line end.
+        let tail_trim: &[char] = &['"', '\'', ')', ']', '}', ',', ';', '.', ':', '`'];
+        let body = run.trim_end_matches(['\r', '\n']);
+        let newline = &run[body.len()..];
+        let kept = body.trim_end_matches(tail_trim);
+        out.push(format!("{lead}<path>{}{newline}", &body[kept.len()..]));
+        at = last + 1;
+    }
+    out.join(" ")
 }
 
 fn redact_word(word: &str) -> String {
