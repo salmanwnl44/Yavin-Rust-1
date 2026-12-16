@@ -1472,8 +1472,8 @@
       "edits": [
         {
           "file": "src/extension_service.rs",
-          "from": "authorize_in(inv, copy, Some(crate::extension_permissions::SECRETS))?;",
-          "to": "authorize_in(inv, copy, None)?;"
+          "from": "            Some(crate::extension_permissions::SECRETS),",
+          "to": "            None,"
         }
       ],
       "args": ["-p", "yavin-ide", "--lib", "--", "ext13", "extension_secrets", "secret"]

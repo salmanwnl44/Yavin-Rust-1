@@ -5378,3 +5378,196 @@ fn the_copy_about_to_run_is_checked_even_from_a_cached_listing() {
         "and it is recorded, not merely refused for this call"
     );
 }
+
+/// EXT-3.3: a capability check reads a published snapshot, not the inventory lock.
+///
+/// `authorize` is on the hot path -- every capability-bearing request from every extension host
+/// goes through it -- and it used to take the lock an install holds while it hashes a package and
+/// copies it into the store. A request could therefore wait out a multi-second install to be told
+/// something that had not changed since before the install began.
+#[test]
+fn a_capability_check_does_not_wait_for_the_inventory_lock() {
+    let fx = fixture("ext33-not-waiting");
+    let service = std::sync::Arc::new(fx.service());
+    install(&fx, &service, "acme.hello", "1.0.0");
+    let copy = service.host_copy("acme.hello").unwrap();
+    // Read once, so there is something published to read back.
+    assert!(
+        service.authorize(&copy, None).is_ok(),
+        "allowed to begin with"
+    );
+
+    let (ready, held) = std::sync::mpsc::channel();
+    let (let_go, release) = std::sync::mpsc::channel();
+    let holder = {
+        let service = std::sync::Arc::clone(&service);
+        std::thread::spawn(move || service.while_the_inventory_is_held(&ready, &release))
+    };
+    held.recv_timeout(Duration::from_secs(10))
+        .expect("the other thread took the inventory lock");
+
+    // The lock is held for as long as this takes, so a check that waited for it would not
+    // return at all until the send below -- which never happens before the assertion.
+    let began = std::time::Instant::now();
+    let allowed = service.authorize(&copy, None);
+    let took = began.elapsed();
+
+    let _ = let_go.send(());
+    holder.join().expect("the holder finished");
+
+    assert!(allowed.is_ok(), "allowed while the inventory lock is held");
+    assert!(
+        took < Duration::from_secs(5),
+        "the check waited {took:?} for a lock it should not need"
+    );
+}
+
+/// EXT-3.3: and a revocation is refused by the very next check, with nothing in between.
+///
+/// The invariant the snapshot must not cost: `set_grants` returning means the next `authorize`
+/// is already refused. Published inside `hold`, which runs only after a successful save, so a
+/// refused mutation can never be observed as applied either.
+#[test]
+fn a_revocation_is_refused_by_the_very_next_check() {
+    let fx = fixture("ext33-revoked");
+    let service = std::sync::Arc::new(fx.service());
+    install(&fx, &service, "acme.hello", "1.0.0");
+    let copy = service.host_copy("acme.hello").unwrap();
+    service
+        .set_grants("acme.hello", None, &strings(&["documents.read"]))
+        .unwrap();
+    assert!(
+        service.authorize(&copy, Some("documents.read")).is_ok(),
+        "granted to begin with"
+    );
+
+    service.set_grants("acme.hello", None, &[]).unwrap();
+
+    // On another thread, and with nothing between the revocation and the check.
+    let asked = {
+        let service = std::sync::Arc::clone(&service);
+        let copy = copy.clone();
+        std::thread::spawn(move || service.authorize(&copy, Some("documents.read")))
+    }
+    .join()
+    .expect("the check finished");
+    assert!(
+        asked.is_err(),
+        "a revoked capability is refused by the next check, on any thread"
+    );
+}
+
+/// EXT-3.3 and EXT-1.1 together: another window's change reaches `authorize` with nothing in
+/// between.
+///
+/// `a_change_in_one_window_is_noticed_by_another_and_changes_what_it_allows` looks like it covers
+/// this and does not: it calls `written_elsewhere` twice first, and that takes the inventory lock
+/// itself, which is what replaces the cached copy. So it passes whether or not `authorize` can
+/// notice anything on its own. This leaves nothing in between.
+#[test]
+fn a_disable_in_another_window_reaches_a_check_with_nothing_in_between() {
+    let fx = fixture("ext33-other-window");
+    let b = fx.service();
+    install(&fx, &b, "acme.hello", "1.0.0");
+    let copy = b.host_copy("acme.hello").unwrap();
+    assert!(
+        b.authorize(&copy, None).is_ok(),
+        "B allows it to begin with"
+    );
+
+    let a = fx.service();
+    a.set_enabled("acme.hello", false).unwrap();
+
+    // No `written_elsewhere`, no `list`, no read of any kind: the next thing B does is ask.
+    assert!(
+        b.authorize(&copy, None).is_err(),
+        "B stops allowing what the other window disabled, without reading anything first"
+    );
+}
+
+/// EXT-3.3: `secret` decides from the inventory it is already holding, so it cannot lock twice.
+///
+/// It holds the inventory lock across its credential-store call -- its own doc comment makes that
+/// part of its contract. Routing its check through `authorization()` put a second `self.lock()`
+/// inside that hold on the one path where nothing is published or another window has written
+/// since, and a `std::sync::Mutex` taken twice by one thread deadlocks. Narrow, and still a
+/// deadlock, in the function that answers an extension's request for a secret.
+///
+/// This drives that exact path: another window writes, and then a secret is asked for with
+/// nothing in between. A regression hangs rather than fails, so the deadline is the assertion --
+/// run on a thread so the test reports it instead of taking the whole suite down with it.
+#[test]
+fn a_secret_is_served_after_another_window_wrote_and_never_locks_twice() {
+    let fx = fixture("ext33-secret-reentrant");
+    let service = std::sync::Arc::new(fx.service());
+    with_memory_secrets(&service);
+    let copy = secret_keeper(&fx, &service, "acme.keeper");
+    assert!(
+        secret(
+            &service,
+            &copy,
+            None,
+            "secrets.store",
+            serde_json::json!({"key": "token", "value": "before"})
+        )
+        .is_ok(),
+        "served to begin with"
+    );
+
+    // Another window writes, so the generation on disk moves past this one's published copy.
+    let other = fx.service();
+    install(&fx, &other, "acme.bystander", "1.0.0");
+
+    let (done, answered) = std::sync::mpsc::channel();
+    let asked = {
+        let service = std::sync::Arc::clone(&service);
+        let copy = copy.clone();
+        std::thread::spawn(move || {
+            let got = service.secret(
+                &copy,
+                None,
+                "secrets.get",
+                &serde_json::json!({"key": "token"}),
+            );
+            let _ = done.send(());
+            got
+        })
+    };
+    answered
+        .recv_timeout(Duration::from_secs(20))
+        .expect("secret answered rather than deadlocking on the inventory lock");
+    let got = asked.join().expect("the secret call finished");
+
+    assert_eq!(
+        got.unwrap(),
+        serde_json::json!("before"),
+        "and it is still the secret that was set"
+    );
+
+    // The behavioural half above does not, on its own, catch the deadlock, and saying so matters
+    // more than the test looking thorough: `secret` takes the lock at its top, and taking it
+    // publishes, so by the time the check runs the generation has not moved and the fallback is
+    // not reached. Reaching it needs another window to write *between* those two statements,
+    // which no single-threaded test can arrange.
+    //
+    // So the invariant is pinned where it actually lives: `secret` must not route its check
+    // through `authorization()`, because that is the function with a `self.lock()` in it. The
+    // needle is split so this assertion does not match itself in a file it reads.
+    let source = include_str!("extension_service.rs");
+    let secret_fn = &source[source
+        .find("    pub fn secret(")
+        .expect("`secret` is still a method of this type")..];
+    let body = &secret_fn[..secret_fn
+        .find("\n    /// ")
+        .expect("`secret` is followed by another documented item")];
+    assert!(
+        !body.contains(concat!("self.", "authorization()")),
+        "`secret` holds the inventory lock across its credential-store call, so it must build \
+         the snapshot from the inventory it already has. Calling `authorization()` here takes \
+         that lock a second time on the same thread, which deadlocks."
+    );
+    assert!(
+        body.contains(concat!("AuthSnapshot::", "of(inv)")),
+        "and it must still decide through `authorize_in`, from a snapshot of what it holds"
+    );
+}
