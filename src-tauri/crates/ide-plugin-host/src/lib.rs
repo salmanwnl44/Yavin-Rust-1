@@ -290,6 +290,29 @@ fn serve_timers(
         let Some(runtime) = extensions.get_mut(&id) else {
             continue;
         };
+        // The rest of a drain that stopped at its cap or its deadline (HOST-3.2). No callback is
+        // entered and nothing is delivered: this is the same extension's own work, picked back
+        // up. A chain longer than the cap used to stop dead and stay stopped until an unrelated
+        // message arrived -- the cap bounded how long one chain could hold the thread, which is
+        // right, but nothing came back for the remainder, which is not.
+        if runtime.has_jobs_left() {
+            watchdog.enter(host.limits.call_ms, || {
+                format!("The rest of a step of {id}")
+            });
+            let sent = runtime.resume(&host.limits);
+            watchdog.leave();
+            for mut outgoing in sent {
+                if let Some(object) = outgoing.as_object_mut() {
+                    object.insert("extensionId".into(), json!(id));
+                    object.insert("workspaceId".into(), json!(host.workspace_id));
+                    object.insert("hostGeneration".into(), json!(host.generation));
+                }
+                write(output, &outgoing);
+            }
+        }
+        let Some(runtime) = extensions.get_mut(&id) else {
+            continue;
+        };
         if runtime.next_due().is_none_or(|due| due > now) {
             continue;
         }

@@ -1186,3 +1186,52 @@ fn calls_waiting_for_an_answer_cannot_grow_without_bound() {
     );
     assert_eq!(e.ok("return 1 + 1;"), json!(2), "the host is still working");
 }
+
+// --- HOST-3.2: a truncated drain comes back on the next turn -----------------------------------
+
+/// HOST-3.2: a promise chain longer than one drain finishes on its own.
+///
+/// `drain` stops after a hundred thousand jobs -- rightly, since one chain must not hold the
+/// thread -- but nothing came back for the remainder. A chain longer than the cap stopped dead
+/// and stayed stopped until an unrelated message happened to arrive, so an extension waiting on
+/// it waited on the next thing Yavin sent, whenever that was. On a quiet workspace that is for
+/// ever.
+#[test]
+fn a_long_promise_chain_finishes_with_no_external_event() {
+    let mut e = Ext::start(json!({}));
+    // Three hundred thousand links: more than one drain's cap, and more than two, so a host
+    // that only drained per message would still be short after the step that reads the flag.
+    assert_eq!(
+        e.ok(r#"T.done = false;
+               T.ran = 0;
+               // One promise alive at a time: three hundred thousand *jobs*, not three hundred
+               // thousand objects, which is what the cap is about and what 64 MiB can hold.
+               const next = () => {
+                 T.ran += 1;
+                 if (T.ran < 300000) Promise.resolve().then(next);
+                 else T.done = true;
+               };
+               Promise.resolve().then(next);
+               return "built";"#),
+        json!("built"),
+        "the chain is built and the step returns without awaiting it"
+    );
+
+    // Nothing is sent, and nothing else is going on: the only thing that can finish the chain is
+    // the loop coming back for it. A second apart from the step, which is far longer than the
+    // chain needs and far shorter than the test would wait if it never ran.
+    std::thread::sleep(std::time::Duration::from_secs(1));
+
+    assert_eq!(
+        e.ok("return T.done;"),
+        json!(true),
+        "the chain ran to its end with nothing arriving to make it"
+    );
+    assert!(
+        !e.logs
+            .iter()
+            .any(|(level, text)| level == "error" && text.contains("Timeout")),
+        "and did so without running past a deadline: {:?}",
+        e.logs
+    );
+}
