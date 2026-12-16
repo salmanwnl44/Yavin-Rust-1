@@ -956,3 +956,53 @@ module.exports.activate = function (context, yavin) {
         "the second extension was served while the first still had a backlog"
     );
 }
+
+/// HOST-3.2: one extension's promise chain is served in slices, so another keeps its turn.
+///
+/// The companion to the resume itself. Coming back for the rest of a drain is only safe because
+/// each visit is bounded -- a hundred thousand jobs, or the call deadline, whichever comes first.
+/// Were a resume to run a chain to its end instead, it would be the starvation of HOST-3.1 again
+/// by another door: this time the host would be inside one extension's promise work rather than
+/// its message backlog, and every other extension would wait for it exactly as before.
+///
+/// Placed here rather than beside the resume's own test because it takes two extensions in one
+/// host, which is what this file's harness drives and the runtime suite's `Ext` does not.
+#[test]
+fn a_long_chain_of_one_extension_leaves_another_its_turn() {
+    let mut host =
+        Host::start_with(json!({"memoryBytes": 64 * 1024 * 1024, "loadMs": 5000, "callMs": 2000}));
+    host.load("acme.ticker", TICKER);
+    host.load(
+        "acme.chain",
+        r#"
+module.exports.activate = function (context, yavin) {
+  // Millions of jobs, one promise alive at a time. Far more than a single slice, and far more
+  // than the whole test will wait for: the point is what happens while it is still going.
+  let ran = 0;
+  const next = function () {
+    ran += 1;
+    if (ran < 20000000) Promise.resolve().then(next);
+  };
+  Promise.resolve().then(next);
+};
+"#,
+    );
+    activate(&mut host, "acme.ticker");
+    activate(&mut host, "acme.chain");
+
+    // The ticker is still heard while the chain grinds. Ten ticks at 20 ms is a fifth of a
+    // second of the ticker's own time, which the chain would swallow whole if a resume ran it
+    // to the end -- twenty million jobs is minutes of work at the rate a slice runs them.
+    let mut ticks = 0;
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while ticks < 10 && std::time::Instant::now() < deadline {
+        let message = host.until(|m| m["type"] == "log" || m["type"] == "error");
+        if message["type"] == "log" && message["text"].as_str().unwrap_or("").contains("tick") {
+            ticks += 1;
+        }
+    }
+    assert!(
+        ticks >= 10,
+        "the ticker kept its turn while another extension's chain was being served: {ticks} ticks"
+    );
+}
