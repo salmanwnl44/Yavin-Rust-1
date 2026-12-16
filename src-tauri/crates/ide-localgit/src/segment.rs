@@ -71,6 +71,14 @@ pub struct SegmentWriter {
     offset: u64,
     records: Vec<IndexRecord>,
     ids: HashSet<ObjectId>,
+    /// Why this writer can no longer be trusted to describe its own file (LH-4.4).
+    ///
+    /// Set only when a failed entry could not be undone -- the file holds bytes that `offset` and
+    /// `records` do not account for, and nothing here can put them back. `finish` then refuses,
+    /// because the alternative is writing an index and a trailer that describe a file which is
+    /// not the file on disk: a segment that passes its own trailer check and reads as corrupt
+    /// object by object, which is far worse than a transaction that failed.
+    poisoned: Option<String>,
 }
 
 impl SegmentWriter {
@@ -97,6 +105,7 @@ impl SegmentWriter {
             offset: HEADER_LEN,
             records: Vec::new(),
             ids: HashSet::new(),
+            poisoned: None,
         })
     }
 
@@ -166,6 +175,59 @@ impl SegmentWriter {
     /// (a blob already in an earlier segment is indexed again here: the same bytes, harmless).
     /// Returns its id.
     pub fn put_stream(&mut self, len: u64, reader: &mut impl Read) -> Result<ObjectId> {
+        // LH-4.4: an entry that fails partway leaves nothing of itself behind.
+        //
+        // Every error below -- a source shorter or longer than it declared, a read that fails, a
+        // write that fails -- used to return with the header and some payload already in the
+        // file, while `self.offset` had been advanced by the header alone and `records` had
+        // nothing. The next entry was then written at a position the index did not agree with,
+        // and the segment finished successfully while describing objects at the wrong offsets.
+        // One unreadable file in a scan was enough.
+        //
+        // So the entry is written, and put back if it does not complete. Truncating rather than
+        // poisoning on sight is deliberate: one file that cannot be read should not abandon a
+        // whole transaction's worth of work that was written correctly.
+        if let Some(why) = &self.poisoned {
+            return Err(LgError::Io(format!(
+                "the segment writer is poisoned: {why}"
+            )));
+        }
+        let start = self.offset;
+        match self.stream_entry(len, reader) {
+            Ok(id) => Ok(id),
+            Err(why) => {
+                if let Err(undo) = self.rewind_to(start) {
+                    // The bytes are in the file and cannot be removed. Say both things: what went
+                    // wrong, and why nothing further can be written.
+                    let poison = format!("{len} bytes at {start} could not be removed: {undo}");
+                    self.poisoned = Some(poison.clone());
+                    return Err(LgError::Io(format!(
+                        "writing an object failed ({why}), and undoing it failed too ({poison}); \
+                         this segment cannot be completed"
+                    )));
+                }
+                Err(why)
+            }
+        }
+    }
+
+    /// Puts the file and the writer's idea of it back to `start`.
+    ///
+    /// The flush is not optional: `file` is a `BufWriter`, so some of the failed entry may be in
+    /// the buffer rather than the file, and `set_len` would leave exactly that part to be written
+    /// out later -- past the truncation, at the offset the next entry is about to use.
+    fn rewind_to(&mut self, start: u64) -> std::io::Result<()> {
+        fault::failed(FaultPoint::SegmentEntryUndone)?;
+        self.file.flush()?;
+        let file = self.file.get_mut();
+        file.set_len(start)?;
+        file.seek(SeekFrom::Start(start))?;
+        self.offset = start;
+        Ok(())
+    }
+
+    /// The body of `put_stream`: writes one entry, or fails having written part of one.
+    fn stream_entry(&mut self, len: u64, reader: &mut impl Read) -> Result<ObjectId> {
         let offset = self.entry_header(ObjectKind::Blob, len)?;
         let mut hasher = ObjectHasher::new(ObjectKind::Blob, len);
         let mut buffer = vec![0u8; 64 * 1024];
@@ -205,6 +267,16 @@ impl SegmentWriter {
     /// `objects/<name>`. Only after this returns are its objects durable and may anything
     /// refer to them. On an error the temporary file is removed and nothing is published.
     pub fn finish(mut self, objects_dir: &Path, name: &str) -> Result<Vec<IndexRecord>> {
+        // LH-4.4: a poisoned writer does not publish. The index and the trailer are computed from
+        // `records` and `offset`, and a poisoned writer is one where the file no longer matches
+        // them -- so finishing would produce a segment that passes its own trailer check and is
+        // wrong object by object. The temporary file is removed, as on any other failure.
+        if let Some(why) = self.poisoned.take() {
+            let _ = fs::remove_file(&self.temp);
+            return Err(LgError::Io(format!(
+                "this segment cannot be completed: {why}"
+            )));
+        }
         let result = self.write_tail().and_then(|()| {
             let records = read_index(&self.temp)?;
             fs::create_dir_all(objects_dir)?;
