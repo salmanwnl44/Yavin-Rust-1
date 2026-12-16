@@ -77,8 +77,13 @@ struct Panel {
     html: String,
     state: Option<String>,
     scripts: bool,
-    /// Folders inside the copy its files may come from (`/`-separated, relative; `""`: all).
-    roots: Vec<String>,
+    /// Folders inside the copy its files may come from (`/`-separated, relative).
+    ///
+    /// `None` is "no roots given", which serves the whole copy, as VS Code's default is the
+    /// extension's own folder. `Some([])` is an explicitly empty list, which serves nothing:
+    /// those are exactly the two cases `localResourceRoots` distinguishes, and an extension that
+    /// passes `[]` means it (EXT-6.2).
+    roots: Option<Vec<String>>,
     copy: PathBuf,
 }
 
@@ -129,13 +134,16 @@ impl Webviews {
         html: String,
         state: Option<String>,
         scripts: bool,
-        roots: Vec<String>,
+        roots: Option<Vec<String>>,
     ) -> Result<(), String> {
         if !token_ok(token) {
             return Err("InvalidRequest: a webview's token is 32 hexadecimal digits.".into());
         }
         check_parts(Some(&html), state.as_deref())?;
-        if roots.len() > MAX_ROOTS || !roots.iter().all(|r| relative_ok(r)) {
+        if roots
+            .as_ref()
+            .is_some_and(|r| r.len() > MAX_ROOTS || !r.iter().all(|x| relative_ok(x)))
+        {
             return Err(format!(
                 "InvalidRequest: at most {MAX_ROOTS} resource roots, each a folder inside the extension."
             ));
@@ -198,7 +206,10 @@ impl Webviews {
             panel.scripts = scripts;
         }
         if let Some(roots) = roots {
-            panel.roots = roots;
+            // A list given replaces what was there, empty included (EXT-6.2). There is no way to
+            // go back to "no roots given" through `update`, and none is wanted: an extension that
+            // has named its roots once has said which folders it serves from.
+            panel.roots = Some(roots);
         }
         Ok(())
     }
@@ -242,10 +253,38 @@ impl Webviews {
     }
 
     /// Whether `window` still needs its frame guard (true once per webview, until it closes).
+    /// Claims the attaching of `window`'s filter: true for the caller that should do it.
+    ///
+    /// Still claims as it answers, rather than only reporting as EXT-6.2 asks. `attach` hands its
+    /// work to `with_webview`, which runs asynchronously, so two page loads of one window can
+    /// both be past a question that only reports before either closure runs -- and the filter
+    /// would go on twice, with two handlers answering every request. Claiming here is what keeps
+    /// that closed.
+    ///
+    /// What EXT-6.2 is actually about is the other half: a claim used to be permanent, so a
+    /// window whose `attach` failed was marked for good and never tried again -- it served
+    /// nothing for the rest of its life and said nothing about why. A failure now gives the claim
+    /// back through `attach_failed`, and the next webview opened in that window retries.
     pub fn needs_guard(&self, window: &str) -> bool {
         self.guarded
             .lock()
             .map(|mut g| g.insert(window.to_string()))
+            .unwrap_or(false)
+    }
+
+    /// Gives back the claim `needs_guard` took, so the next open retries (EXT-6.2).
+    pub fn attach_failed(&self, window: &str) {
+        if let Ok(mut g) = self.guarded.lock() {
+            g.remove(window);
+        }
+    }
+
+    /// Whether `window`'s filter is on -- for tests, and for the retry ones in particular.
+    #[cfg(test)]
+    pub fn is_guarded(&self, window: &str) -> bool {
+        self.guarded
+            .lock()
+            .map(|g| g.contains(window))
             .unwrap_or(false)
     }
 
@@ -434,7 +473,7 @@ fn page(panel: &Panel, _token: &str) -> Response<Vec<u8>> {
 /// A file of the panel's extension: inside one of its roots, inside its verified copy, a plain
 /// file (no link), at most `MAX_RESOURCE`.
 fn resource(panel: &Panel, path: &str) -> Response<Vec<u8>> {
-    match read_resource(&panel.copy, &panel.roots, path) {
+    match read_resource(&panel.copy, panel.roots.as_deref(), path) {
         Ok((bytes, kind)) => Response::builder()
             .status(StatusCode::OK)
             .header("Content-Type", kind)
@@ -466,21 +505,27 @@ fn decode(path: &str) -> Option<String> {
 
 pub fn read_resource(
     copy: &Path,
-    roots: &[String],
+    roots: Option<&[String]>,
     path: &str,
 ) -> Result<(Vec<u8>, &'static str), StatusCode> {
     let path = decode(path).ok_or(StatusCode::BAD_REQUEST)?;
     if !relative_ok(&path) || path.is_empty() {
         return Err(StatusCode::FORBIDDEN);
     }
-    // No roots at all is the default -- the extension's own copy, as VS Code's default is its
-    // own folder. A root that is named, though, is a folder: the empty string is not one, and
-    // treating it as "everything" made a caller that named a root serve more than it named.
-    let inside_root = roots.is_empty()
-        || roots
+    // No roots *given* is the default -- the extension's own copy, as VS Code's default is its
+    // own folder. An empty list given is not that: it names nowhere, so nothing is served
+    // (EXT-6.2). The two used to be the same value and so the same answer, which meant an
+    // extension that asked for nothing was handed the whole copy.
+    //
+    // A root that is named is a folder: the empty string is not one, and treating it as
+    // "everything" made a caller that named a root serve more than it named.
+    let inside_root = match roots {
+        None => true,
+        Some(roots) => roots
             .iter()
             .filter(|root| !root.is_empty())
-            .any(|root| path == *root || path.starts_with(&format!("{root}/")));
+            .any(|root| path == *root || path.starts_with(&format!("{root}/"))),
+    };
     if !inside_root {
         return Err(StatusCode::FORBIDDEN);
     }
@@ -549,6 +594,16 @@ fn plain(status: StatusCode, text: &str) -> Response<Vec<u8>> {
 /// request for `ORIGIN` is answered by `Webviews::respond` for this webview's label, and every
 /// frame navigation that is not to a live panel's page is cancelled. Installed once per webview.
 #[cfg(windows)]
+/// Attaches the window's navigation guard and resource filter (EXT-31).
+///
+/// The window is recorded as guarded only once the filter is actually on it (EXT-6.2). Both
+/// failure paths below used to return silently, and `needs_guard` had already marked the window
+/// on its way in, so a window whose filter never attached served nothing for the rest of its life
+/// and said nothing about why. Now a failure leaves it unguarded, so the next webview opened in
+/// that window tries again, and records a diagnostic so a person can see that it happened.
+///
+/// `with_webview` runs its closure asynchronously, which is why the outcome is recorded on
+/// `Webviews` from inside the closure rather than returned from here.
 pub fn attach(webview: &tauri::Webview, app: tauri::AppHandle) {
     use std::fmt::Write as _;
     use tauri::Manager;
@@ -567,10 +622,25 @@ pub fn attach(webview: &tauri::Webview, app: tauri::AppHandle) {
     // for the duration of the call; every interface is used only inside that window, and each
     // `Ok(..)` is checked before the value behind it is touched.
     let _ = webview.with_webview(move |platform| unsafe {
+        // Left unguarded on every path that does not reach the end, so the next open retries.
+        let failed = |app: &tauri::AppHandle, label: &str, why: &str| {
+            app.state::<Webviews>().attach_failed(label);
+            app.state::<crate::extension_service::ExtensionService>()
+                .diagnostics()
+                .record(crate::extension_diagnostics::Event {
+                    window: Some(label.to_string()),
+                    detail: Some(why.to_string()),
+                    ..crate::extension_diagnostics::Event::new("WebviewFailed", "webview")
+                });
+        };
         let Ok(core) = platform.controller().CoreWebView2() else {
+            failed(&app, &label, "the window has no WebView2 controller");
             return;
         };
         let env = platform.environment();
+        // Kept back for the outcome: `app` and `label` are both moved into the handler below.
+        let app_for_outcome = app.clone();
+        let label_for_outcome = label.clone();
         // Frames may navigate only to a live panel's page.
         let guard_app = app.clone();
         let guard = NavigationStartingEventHandler::create(Box::new(move |_, args| {
@@ -597,7 +667,12 @@ pub fn attach(webview: &tauri::Webview, app: tauri::AppHandle) {
                 core.AddWebResourceRequestedFilter(&filter, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)
             }
         };
-        if added.is_err() {
+        if let Err(why) = added {
+            failed(
+                &app,
+                &label,
+                &format!("the window would not take the resource filter: {why}"),
+            );
             return;
         }
         let serve = WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
@@ -642,7 +717,15 @@ pub fn attach(webview: &tauri::Webview, app: tauri::AppHandle) {
             Ok(())
         }));
         let mut token = 0i64;
-        let _ = core.add_WebResourceRequested(&serve, &mut token);
+        if let Err(why) = core.add_WebResourceRequested(&serve, &mut token) {
+            failed(
+                &app_for_outcome,
+                &label_for_outcome,
+                &format!("the window would not take the resource handler: {why}"),
+            );
+        }
+        // Nothing to record on the way out: the claim `needs_guard` took stands, and only a
+        // failure above gives it back.
     });
 }
 
@@ -662,7 +745,7 @@ pub fn extensions_webview_open(
     html: String,
     state: Option<String>,
     scripts: bool,
-    roots: Vec<String>,
+    roots: Option<Vec<String>>,
 ) -> Result<String, String> {
     // Only an extension whose code runs -- its verified copy -- shows a webview, and its files
     // come only from that copy.

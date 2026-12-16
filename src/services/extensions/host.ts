@@ -1389,8 +1389,14 @@ export function createExtensionHost(options: ExtensionHostOptions) {
       if (!/^[0-9a-f]{32}$/.test(token))
         fail("InvalidRequest", "A webview's token is 32 hexadecimal digits.");
       const viewType = stringParam(params, "viewType", 200);
-      const roots = Array.isArray(params.roots) ? params.roots : [];
-      if (roots.length > WEBVIEW_ROOTS_LIMIT || !roots.every(webviewRoot))
+      // Absent and empty are two answers, not one (EXT-6.2): no roots named means the whole copy,
+      // an empty list means nowhere. Collapsing absent to `[]` here used to erase that, so the
+      // distinction the shim and native both keep died in the middle.
+      const roots = Array.isArray(params.roots) ? params.roots : undefined;
+      if (
+        params.roots !== undefined &&
+        (roots === undefined || roots.length > WEBVIEW_ROOTS_LIMIT || !roots.every(webviewRoot))
+      )
         fail(
           "InvalidRequest",
           `At most ${WEBVIEW_ROOTS_LIMIT} resource roots, each a folder inside the extension.`,
@@ -1407,7 +1413,7 @@ export function createExtensionHost(options: ExtensionHostOptions) {
           title: webviewTitle(params.title),
           scripts: params.scripts === true,
           retain: params.retain === true,
-          roots: roots as string[],
+          roots: roots as string[] | undefined,
           preserveFocus: params.preserveFocus === true,
         },
         {

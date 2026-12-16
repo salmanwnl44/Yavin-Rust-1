@@ -2162,14 +2162,19 @@
         sayOnce("panels open in Yavin's one editor area: view columns are not kept");
       /** Resource roots inside the copy; a root outside it serves nothing (never the whole copy). */
       const rootsOf = (list) => {
-        if (list === undefined) return [];
+        // Absent is not empty (EXT-6.2). `undefined` means the extension named no roots and gets
+        // its whole copy, as VS Code's default is the extension's own folder; an empty result
+        // means it named roots and none of them were inside the copy, so nothing is served.
+        // Yavin's side takes `undefined` and `[]` as those two answers, which is why there is no
+        // longer a sentinel folder name standing in for the second.
+        if (list === undefined) return undefined;
         const kept = [];
         for (const uri of Array.isArray(list) ? list : []) {
           const rel = insideCopy(uri);
           if (rel === null) sayOnce(`a resource root outside the extension serves nothing (${uri && uri.toString ? uri.toString() : String(uri)})`);
           else kept.push(rel);
         }
-        return kept.length ? kept.slice(0, 16) : [".yavin-none"];
+        return kept.slice(0, 16);
       };
       let roots = rootsOf(o.localResourceRoots);
       let html = "";

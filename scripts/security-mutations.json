@@ -1856,8 +1856,8 @@
       "edits": [
         {
           "file": "src/extension_webviews.rs",
-          "from": "    let inside_root = roots.is_empty()",
-          "to": "    let inside_root = true || roots.is_empty()"
+          "from": "    let inside_root = match roots {",
+          "to": "    let inside_root = true;\n    let _served_anyway = match roots {"
         }
       ],
       "args": ["-p", "yavin-ide", "--lib", "--", "extension_webviews"]
