@@ -16,6 +16,20 @@
 //! - **Failures** are `TerminalError`: a `TerminalErrorCause` and a sentence fit to show, never
 //!   a raw OS or Rust error.
 
+// A panic in a desktop editor takes the window with it, and the user's unsaved work with that.
+// `ide-workspace` has denied these two since WS-2; this is the rest of the tree catching up, and
+// the 28 `unwrap`/`expect` calls that sat in non-test code with nothing watching them (REL-3).
+//
+// Declared here rather than in `[workspace.lints]` for the reason `ide-workspace/src/lib.rs`
+// records -- cargo refuses a `[lints.clippy]` table beside an inherited one -- and for a second:
+// an integration test under `tests/` is its own crate, so a workspace lint would sweep in every
+// fixture helper in it and force an allow on each. This reaches the code that ships.
+//
+// `expect` rather than `allow` at each surviving site, so one that stops needing the suppression
+// is reported instead of carrying it for ever.
+#![deny(clippy::unwrap_used, clippy::expect_used)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
 use base64::Engine;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
