@@ -209,23 +209,45 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      # Pinned by digest, like every other action here, and that pin is also the tool pin: this
-      # action is a container, and the image it builds installs one named cargo-deny release
-      # (0.22.2 at this revision). So a cargo-deny release cannot turn a green gate red overnight,
-      # and taking a new one is a commit that says which.
+      # cargo-deny is installed from its own release, not run through
+      # `EmbarkStudios/cargo-deny-action`. That action is a container built `FROM rust:...`, so
+      # every run of this job pulled a base image from Docker Hub anonymously -- and Docker Hub
+      # rate-limits anonymous pulls by runner IP. It began answering 429 ("too many failed login
+      # attempts for username or IP address") across every pull request at once, including
+      # re-runs, which failed `release-gate` on all of them. A supply-chain gate that a third
+      # party can switch off for everybody is not a gate.
       #
-      # There is deliberately no advisory-database cache. The check runs inside the container,
-      # whose `$HOME` is not the runner's, so a cached `~/.cargo/advisory-dbs` on the runner would
-      # never be read -- a cache step here would be a decoration that looked like an optimisation.
-      # The clone costs a few seconds, and a fresh database every run is the behaviour the daily
-      # schedule exists for anyway.
-      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
-        with:
-          manifest-path: src-tauri/Cargo.toml
-          command: check advisories licenses bans sources
-          # The action's default. Stated because `deny.toml`'s `[graph] all-features` only covers
-          # the graph it builds, and this is what the check itself is given.
-          arguments: --all-features
+      # The version is still pinned, which was the action pin's real purpose: a cargo-deny
+      # release cannot turn a green gate red overnight, and taking a new one is a commit that says
+      # which. It is now pinned the stronger way -- a version *and* the SHA-256 of the exact
+      # artifact, verified before it is unpacked, rather than a digest that stood for it.
+      #
+      # There is deliberately still no advisory-database cache. Now that the check runs on the
+      # runner rather than in a container, one would be read -- but a fresh database every run is
+      # the behaviour the daily schedule exists for, and the clone costs a few seconds.
+      - name: Install cargo-deny
+        env:
+          VERSION: "0.22.2"
+          SHA256: 9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf
+        run: |
+          set -euo pipefail
+          file="cargo-deny-$VERSION-x86_64-unknown-linux-musl.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 -o "$file" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/$VERSION/$file"
+          echo "$SHA256  $file" | sha256sum --check --strict
+          # Into the runner's own temporary folder, not /usr/local/bin: nothing here needs to be
+          # installed system-wide, and this way the step makes no assumption about what the
+          # runner image lets it write to.
+          mkdir -p "$RUNNER_TEMP/cargo-deny"
+          tar -xzf "$file" --strip-components=1 -C "$RUNNER_TEMP/cargo-deny" \
+            "cargo-deny-$VERSION-x86_64-unknown-linux-musl/cargo-deny"
+          # By its full path, because `$GITHUB_PATH` only takes effect in later steps -- and this
+          # is the proof that what was unpacked runs at all.
+          "$RUNNER_TEMP/cargo-deny/cargo-deny" --version
+          echo "$RUNNER_TEMP/cargo-deny" >> "$GITHUB_PATH"
+      # `--all-features` is stated because `deny.toml`'s `[graph] all-features` only covers the
+      # graph it builds, and this is what the check itself is given.
+      - run: cargo-deny --manifest-path src-tauri/Cargo.toml check advisories licenses bans sources --all-features
 
       # REL-9.2: the npm half of the same gate. `--omit=dev` is the whole point -- a dev-only
       # advisory is a real thing to fix but not a reason to stop a release, and gating on one
