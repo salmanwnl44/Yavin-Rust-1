@@ -63,7 +63,7 @@ pub mod transition;
 pub mod workspace;
 
 pub use error::{LgError, Result};
-pub use finding::{Finding, InterruptedUpdate};
+pub use finding::{Finding, InterruptedUpdate, SegmentFault};
 pub use id::{hash_blob_stream, hash_object, ObjectHasher, ObjectId, ObjectKind};
 pub use object::{
     Author, Commit, EntryKind, EntryName, FolderId, LinkKind, Root, Source, Stored, Tree, TreeEntry,

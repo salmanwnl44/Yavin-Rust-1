@@ -24,7 +24,15 @@ export type LocalGitFinding =
   | { kind: "repairedReflogLine"; detail: string }
   | { kind: "droppedReflogLine"; detail: string }
   | { kind: "reflogBehind"; refs: number; reflog: number }
-  | { kind: "unreadableSegment"; segment: string; reason: string; quarantined: string | null }
+  | {
+      kind: "unreadableSegment";
+      segment: string;
+      /// Why it could not be read (LH-4.1). Only `corrupt` is ever moved aside; `unsupported`
+      /// means a newer Yavin wrote it, and `unreadable` means something had it open.
+      cause: "corrupt" | "unsupported" | "unreadable";
+      reason: string;
+      quarantined: string | null;
+    }
   | { kind: "danglingRef"; name: string; id: string }
   | { kind: "corruptObject"; id: string; detail: string }
   | { kind: "missingObject"; id: string; from: string }
