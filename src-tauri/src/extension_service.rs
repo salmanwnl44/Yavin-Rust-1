@@ -568,6 +568,13 @@ pub struct HostCopy {
     /// the host checks again over the bytes it actually reads before any of them is code. None
     /// for a development copy, whose files are meant to change.
     pub files_sha256: Option<String>,
+    /// Whether its manifest declares `capabilities.untrustedWorkspaces` (FEXT-4.3): its author
+    /// says its code is safe to run in a folder nobody has vouched for.
+    ///
+    /// Read **here**, from the manifest in the inventory's own copy, and never from the window:
+    /// it decides whether code runs in an untrusted folder, so the renderer's word on it is
+    /// worth nothing (A2, SEC-4).
+    pub untrusted_workspaces: bool,
 }
 
 /// A profile switch (EXT-13): the profiles now, and which enabled extensions it leaves unable
@@ -3140,6 +3147,12 @@ impl ExtensionService {
             .as_ref()
             .and_then(|value| value.get("main")?.as_str().map(str::to_string))
             .ok_or_else(|| format!("UnsupportedRuntime: {id} has no code (no \"main\")."))?;
+        // FEXT-4.3: its author's declaration that it is safe in an untrusted folder. Strictly
+        // `true`: a missing, misspelt or non-boolean value is not a declaration.
+        let untrusted_workspaces = manifest
+            .as_ref()
+            .and_then(|value| value.get("capabilities")?.get("untrustedWorkspaces"))
+            == Some(&serde_json::Value::Bool(true));
         let runtime = manifest
             .as_ref()
             .and_then(|value| value.get("vsix")?.get("runtime"))
@@ -3199,6 +3212,7 @@ impl ExtensionService {
             requires,
             runtime,
             files_sha256,
+            untrusted_workspaces,
         })
     }
 

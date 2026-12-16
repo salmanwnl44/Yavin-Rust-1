@@ -225,6 +225,7 @@ mod tests {
             runtime: None,
             // None, as for any development copy: its files are meant to change.
             files_sha256: None,
+            untrusted_workspaces: false,
         }
     }
 

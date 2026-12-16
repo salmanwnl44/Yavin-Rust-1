@@ -20,14 +20,15 @@ export type StatusTone = "neutral" | "good" | "busy" | "warning" | "error";
 
 /** Said beside the status (EXT-16): it does not replace what the extension is doing. */
 export interface StatusNotice {
-  kind: "permission" | "update" | "integrity" | "fallback";
+  kind: "permission" | "update" | "integrity" | "fallback" | "limited";
   label:
     | "Permission Needed"
     | "Update Available"
     | "Update Blocked"
     | "Not Checked"
     | "Not Verified"
-    | "Using Previous Version";
+    | "Using Previous Version"
+    | "Limited Mode";
   tone: StatusTone;
   detail: string;
 }
@@ -124,6 +125,17 @@ export function displayStatus(input: StatusInput): DisplayStatus {
       tone: "warning",
       detail: describeReplaced(entry.replaced, entry.manifest.version),
     });
+  // FEXT-4.3: it runs here because it declares that it supports untrusted folders -- limited
+  // mode. Said beside its status and never as its status, because its code is running: calling
+  // that "Untrusted" is what used to be wrong. Only while it is enabled and has code to run.
+  if (runs && entry.enabled && !input.trusted && entry.manifest.untrustedWorkspaces)
+    notices.push({
+      kind: "limited",
+      label: "Limited Mode",
+      tone: "warning",
+      detail:
+        "This folder is not trusted. It runs because it declares that it supports untrusted folders; Yavin still refuses its requests for secrets, programs and contained servers here.",
+    });
   return notices.length ? { ...status, notices } : status;
 }
 
@@ -162,8 +174,11 @@ function coreStatus(input: StatusInput): DisplayStatus {
   if (input.unavailable)
     return { label: "Unavailable", tone: "warning", detail: input.unavailable };
   const runs = !!entry.manifest.main;
-  // No extension code runs in an untrusted folder: the native side refuses to start a host there.
-  if (runs && !input.trusted)
+  // FEXT-4.3: in an untrusted folder, an extension that does not declare
+  // `capabilities.untrustedWorkspaces` does not run at all, and that is its status. One that
+  // does declare it runs, so its ordinary runtime status is shown instead, with limited mode
+  // noted beside it -- saying "Untrusted" of an extension whose code is running would be wrong.
+  if (runs && !input.trusted && !entry.manifest.untrustedWorkspaces)
     return {
       label: "Untrusted",
       tone: "warning",

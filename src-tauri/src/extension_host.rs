@@ -1929,11 +1929,17 @@ fn still_in(bound: Option<&str>, now: Option<&str>) -> Result<(), Denial> {
 }
 
 impl AppAuthority {
-    fn trusted(&self) -> Result<(), Denial> {
+    /// This host still belongs to the workspace Yavin has open. Always required: a host from a
+    /// folder that is no longer open has no business acting, trusted or not.
+    fn in_workspace(&self) -> Result<(), Denial> {
         still_in(
             self.workspace.as_deref(),
             current_workspace(&self.app).as_deref(),
-        )?;
+        )
+    }
+
+    /// Whether the folder itself is trusted.
+    fn folder_trusted(&self) -> Result<(), Denial> {
         require_trust(
             &self.app,
             &self.app.state::<Workspace>(),
@@ -1941,12 +1947,37 @@ impl AppAuthority {
         )
         .map_err(|why| Denial::new("TrustRequired", why))
     }
+
+    /// The gate for everything an extension's code does: in this workspace, and either the
+    /// folder is trusted or this very copy's manifest declares `untrustedWorkspaces`
+    /// (FEXT-4.3). The declaration is read from the inventory's copy of the manifest, never
+    /// from the window.
+    fn may_act(&self, untrusted_workspaces: bool) -> Result<(), Denial> {
+        self.in_workspace()?;
+        if untrusted_workspaces {
+            return Ok(());
+        }
+        self.folder_trusted()
+    }
+
+    /// The gate for everything an extension's code may *not* do in limited mode, whatever it
+    /// declares: reach a secret, run a program, call a contained server. A declaration is its
+    /// author's word that reading this folder's files is safe, which is not the same as being
+    /// handed the user's credentials in it.
+    fn trusted(&self) -> Result<(), Denial> {
+        self.in_workspace()?;
+        self.folder_trusted()
+    }
 }
 
 impl HostAuthority for AppAuthority {
     fn copy_of(&self, id: &str) -> Result<HostCopy, String> {
-        self.trusted().map_err(refused)?;
-        self.app.state::<ExtensionService>().host_copy(id)
+        self.in_workspace().map_err(refused)?;
+        // The copy first, because only its own manifest says whether it may load here at all
+        // (FEXT-4.3) -- and it is the native inventory's manifest, not the window's claim.
+        let copy = self.app.state::<ExtensionService>().host_copy(id)?;
+        self.may_act(copy.untrusted_workspaces).map_err(refused)?;
+        Ok(copy)
     }
     fn note(&self, event: Event) {
         self.app
@@ -1978,7 +2009,9 @@ impl HostAuthority for AppAuthority {
         )
     }
     fn allow(&self, copy: &HostCopy, capability: Option<&str>) -> Result<(), Denial> {
-        self.trusted()?;
+        // Limited mode (FEXT-4.3): a copy that declares `untrustedWorkspaces` may act here, and
+        // its grants still decide what it may do. Everything else needs the folder trusted.
+        self.may_act(copy.untrusted_workspaces)?;
         self.app
             .state::<ExtensionService>()
             .authorize(copy, capability)
@@ -2068,7 +2101,15 @@ pub async fn ext_host_start(
     sessions: State<'_, ExtHostSessions>,
     resources: Option<HostResources>,
 ) -> Result<u32, String> {
-    require_trust(&app, &state, &trust).map_err(|why| format!("TrustRequired: {why}"))?;
+    // Not gated on trust (FEXT-4.3): a host in an untrusted folder is an empty sandbox until
+    // something is loaded into it, and the gate that matters is per extension -- `copy_of`
+    // refuses a load for every copy whose manifest does not declare `untrustedWorkspaces`, and
+    // `allow` refuses its every request. Refusing the host itself made limited mode impossible
+    // while protecting nothing the per-copy gates do not.
+    //
+    // `trust` stays a parameter: the command's permission and its arguments are part of the
+    // conformance test's surface, and the next thing to need it should not have to re-add it.
+    let _ = (&trust, &state);
     let program = host_program(&app)?;
     // Its owner is the window that asked, as Tauri says it (EXT-11); its workspace is
     // Yavin's now.
@@ -2171,13 +2212,25 @@ impl ServiceAuthority {
             Err(Denial::new("TrustRequired", "This folder is not trusted."))
         }
     }
+
+    /// Limited mode (FEXT-4.3), exactly as `AppAuthority::may_act` decides it: a copy whose
+    /// manifest declares `untrustedWorkspaces` may act in an untrusted folder. Kept in step
+    /// with the real authority on purpose -- a test authority that gates differently is a test
+    /// that proves nothing about what ships.
+    fn may_act(&self, untrusted_workspaces: bool) -> Result<(), Denial> {
+        if untrusted_workspaces {
+            return Ok(());
+        }
+        self.trusted()
+    }
 }
 
 #[cfg(test)]
 impl HostAuthority for ServiceAuthority {
     fn copy_of(&self, id: &str) -> Result<HostCopy, String> {
-        self.trusted().map_err(refused)?;
-        self.service.host_copy(id)
+        let copy = self.service.host_copy(id)?;
+        self.may_act(copy.untrusted_workspaces).map_err(refused)?;
+        Ok(copy)
     }
     fn note(&self, event: Event) {
         self.service.diagnostics().record(event);
@@ -2215,7 +2268,7 @@ impl HostAuthority for ServiceAuthority {
         }
     }
     fn allow(&self, copy: &HostCopy, capability: Option<&str>) -> Result<(), Denial> {
-        self.trusted()?;
+        self.may_act(copy.untrusted_workspaces)?;
         self.service.authorize(copy, capability)
     }
     fn revision(&self) -> u64 {
@@ -2240,6 +2293,7 @@ mod tests {
             requires: Vec::new(),
             runtime: None,
             files_sha256,
+            untrusted_workspaces: false,
         }
     }
 

@@ -1181,6 +1181,80 @@ impl Fixture {
     }
 }
 
+/// A package whose manifest declares `capabilities.untrustedWorkspaces` (FEXT-4.3), or not.
+fn install_declaring(
+    fx: &Fixture,
+    service: &ExtensionService,
+    id: &str,
+    capabilities: serde_json::Value,
+) -> String {
+    let (publisher, name) = id.split_once('.').unwrap();
+    let at = fx.dir.join("packages").join(format!("{id}-declaring"));
+    fs::create_dir_all(&at).unwrap();
+    let manifest = serde_json::json!({
+        "publisher": publisher, "name": name, "version": "1.0.0",
+        "engines": {"yavin": "^2.0.0"}, "main": "extension.js",
+        "capabilities": capabilities,
+    })
+    .to_string();
+    let pkg = package(
+        &at,
+        &[
+            (MANIFEST_FILE, manifest.as_bytes()),
+            ("extension.js", b"module.exports.activate = function () {};"),
+        ],
+    );
+    let op = stage_file(service, &pkg, id, "1.0.0").unwrap();
+    service.commit(&op, id).unwrap();
+    op
+}
+
+/// FEXT-4.3: whether an extension's code may run in an untrusted folder is read here, from the
+/// manifest in the inventory's own copy -- never from the window, which could claim anything.
+/// Only `true` is a declaration; a missing, misspelt or non-boolean value is not.
+#[test]
+fn the_untrusted_workspaces_declaration_is_read_from_the_installed_manifest() {
+    let fx = fixture("untrusted-declaration");
+    let service = fx.service();
+
+    let op = install_declaring(
+        &fx,
+        &service,
+        "acme.declares",
+        serde_json::json!({ "untrustedWorkspaces": true }),
+    );
+    service.finish(&op, "acme.declares", true).unwrap();
+    assert!(
+        service
+            .host_copy("acme.declares")
+            .unwrap()
+            .untrusted_workspaces
+    );
+
+    for (id, capabilities) in [
+        (
+            "acme.says-no",
+            serde_json::json!({ "untrustedWorkspaces": false }),
+        ),
+        (
+            "acme.says-yes-ish",
+            serde_json::json!({ "untrustedWorkspaces": "true" }),
+        ),
+        (
+            "acme.misspelt",
+            serde_json::json!({ "untrustedWorkspace": true }),
+        ),
+        ("acme.silent", serde_json::json!({})),
+    ] {
+        let op = install_declaring(&fx, &service, id, capabilities);
+        service.finish(&op, id, true).unwrap();
+        assert!(
+            !service.host_copy(id).unwrap().untrusted_workspaces,
+            "{id} must not count as a declaration"
+        );
+    }
+}
+
 fn install_requesting(
     fx: &Fixture,
     service: &ExtensionService,
