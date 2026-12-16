@@ -373,6 +373,39 @@ impl ExpectedWrites {
 
     /// Credits each change in a batch to the operation that accounts for it, where one does,
     /// by setting `operation`. Changes already credited are left alone.
+    /// Drops changes about a path an operation declared transient -- a save's temporary file.
+    ///
+    /// The temporary file is an implementation detail and nothing watching the workspace should
+    /// ever hear of it. That used to rest entirely on the watcher delivering the replace as a
+    /// rename *pair*: `from(.a.ts.tmp.N)` then `to(a.ts)`, which `burst.finish()` collapses into
+    /// one change about the target. When Windows reported the same save as a creation and a
+    /// deletion of the temporary file instead -- which it intermittently does -- there was no
+    /// pair to collapse, and the temporary file surfaced to every listener (WS-10, #678). It
+    /// failed on CI on branches that had nothing to do with the watcher, which is the worst kind
+    /// of failure: it taught people to re-run the job.
+    ///
+    /// The pairing is still what reports the save as one change about the target. This is only
+    /// about the temporary path never being spoken of, and it asks the operation that owns it
+    /// rather than the shape the OS happened to use. A `Transient` registration says "this path
+    /// exists only while I run": whatever events it produces, and in whatever order, they are
+    /// not news.
+    pub fn swallow_transients(&self, changes: &mut Vec<ResourceChange>) {
+        let Ok(mut operations) = self.operations.lock() else {
+            return;
+        };
+        prune(&mut operations, Instant::now());
+        if operations.is_empty() {
+            return;
+        }
+        changes.retain(|change| {
+            !operations.iter().any(|record| {
+                record.expectations.iter().any(|(at, expectation)| {
+                    matches!(expectation, Expectation::Transient { .. }) && *at == change.path
+                })
+            })
+        });
+    }
+
     pub fn attribute(&self, changes: &mut [ResourceChange]) {
         let working_trees = {
             let Ok(mut operations) = self.operations.lock() else {
@@ -737,6 +770,85 @@ mod tests {
             from: Some(clean(from)),
             operation: None,
         }
+    }
+
+    /// WS-10 (#678): a save's temporary file is swallowed however the OS reported it, and in
+    /// however many bursts.
+    ///
+    /// This rested on the watcher delivering the replace as a rename *pair*, which `finish()`
+    /// collapses into one change about the target; failing that, on the creation and the
+    /// deletion landing in the *same* burst, where they cancel each other out. On a loaded CI
+    /// runner neither held: Windows reported a creation and a deletion rather than a rename, and
+    /// the burst window closed between them, so both survived and every listener heard about
+    /// `.a.ts.tmp.<nonce>`. It failed on branches that had nothing to do with the watcher, which
+    /// is the worst kind of failure -- it teaches people to re-run the job.
+    ///
+    /// The registration spans the whole operation, so it does not care where a burst ended.
+    #[test]
+    fn a_saves_temporary_file_is_swallowed_in_however_many_bursts() {
+        let dir = Path::new("C:/work/sub");
+        let file = dir.join("a.ts");
+        let temporary = dir.join(".a.ts.tmp.1797434300802512000");
+        let writes = ExpectedWrites::default();
+        let operation = writes.begin(OperationKind::Save);
+        operation.expect(clean(&temporary), Expectation::transient(b"saved"));
+        operation.expect(clean(&file), Expectation::content(b"saved"));
+
+        // The exact shape CI reported: a creation of the temporary file in one burst and its
+        // deletion in another, with changes to the folder around them.
+        let mut first = vec![
+            change(ChangeKind::Modified, dir),
+            change(ChangeKind::Created, &temporary),
+        ];
+        writes.swallow_transients(&mut first);
+        assert_eq!(
+            first,
+            [change(ChangeKind::Modified, dir)],
+            "the creation is not news"
+        );
+
+        let mut second = vec![
+            change(ChangeKind::Deleted, &temporary),
+            change(ChangeKind::Modified, &file),
+            change(ChangeKind::Modified, dir),
+        ];
+        writes.swallow_transients(&mut second);
+        assert_eq!(
+            second,
+            [
+                change(ChangeKind::Modified, &file),
+                change(ChangeKind::Modified, dir)
+            ],
+            "nor the deletion, a burst later -- and the save itself still is"
+        );
+    }
+
+    /// And nothing else is swallowed: only the path the operation declared transient.
+    #[test]
+    fn a_file_that_is_not_the_temporary_one_still_surfaces() {
+        let dir = Path::new("C:/work/sub");
+        let temporary = dir.join(".a.ts.tmp.1");
+        let writes = ExpectedWrites::default();
+        let operation = writes.begin(OperationKind::Save);
+        operation.expect(clean(&temporary), Expectation::transient(b"saved"));
+
+        // A different nonce is a different file: someone else's, as far as this operation knows.
+        let other = dir.join(".a.ts.tmp.2");
+        let mut changes = vec![
+            change(ChangeKind::Created, &other),
+            change(ChangeKind::Created, &dir.join("b.ts")),
+        ];
+        writes.swallow_transients(&mut changes);
+        assert_eq!(changes.len(), 2, "{changes:?}");
+
+        // A completed operation still answers for its temporary file, and has to: the events
+        // this exists to swallow arrive *after* the save returns -- that is why the burst that
+        // carried the deletion was a later one. The registration is held for `COMPLETED_TTL`
+        // and pruned with the rest of the record, not dropped at `complete()`.
+        operation.complete();
+        let mut after = vec![change(ChangeKind::Created, &temporary)];
+        writes.swallow_transients(&mut after);
+        assert_eq!(after, [], "a late event about it is still not news");
     }
 
     fn credited(writes: &ExpectedWrites, change: ResourceChange) -> Option<u64> {

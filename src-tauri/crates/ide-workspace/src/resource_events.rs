@@ -658,6 +658,9 @@ where
             }
             let (mut changes, rescan, failures, root_removed) = burst.finish();
             expected.attribute(&mut changes);
+            // After attribution, so a temporary file's events are gone whether or not the
+            // watcher gave us a rename pair to collapse them with (#678).
+            expected.swallow_transients(&mut changes);
             if !changes.is_empty() || !rescan.is_empty() {
                 emit_if_live(
                     &thread_live,
