@@ -509,8 +509,8 @@
       "edits": [
         {
           "file": "src/extension_service.rs",
-          "from": "        if store.available() {\n            store.forget_profile(id)?;\n        }",
-          "to": "        let _ = &store;"
+          "from": "        let deferred = !store.available();\n        if !deferred {\n            store.forget_profile(id)?;\n        }",
+          "to": "        let deferred = false;\n        let _ = &store;"
         }
       ],
       "args": [
@@ -519,6 +519,7 @@
         "--lib",
         "--",
         "ext13",
+        "ext54",
         "extension_secrets",
         "extension_profiles",
         "secrets_are_kept"
@@ -792,6 +793,27 @@
         "a_secret_store_failure",
         "a_sandbox_failure_a_crash",
         "an_open_vsx_version_is_installed"
+      ]
+    },
+    {
+      "id": "EXT-14 M11",
+      "what": "safe mode turned off by editing the inventory",
+      "edits": [
+        {
+          "file": "src/extension_service.rs",
+          "from": "        sealed.insert(\n            SAFE_MODE.to_string(),\n            key.seal_policy(&safe_mode_facts(inventory.safe_mode)),\n        );",
+          "to": "        let _ = &safe_mode_facts;"
+        }
+      ],
+      "args": [
+        "-p",
+        "yavin-ide",
+        "--lib",
+        "--",
+        "ext54",
+        "ext14",
+        "ext17",
+        "ext21"
       ]
     },
     {
@@ -1332,11 +1354,11 @@
     },
     {
       "id": "EXT-21 M9",
-      "what": "versions 3 and 4 no longer read",
+      "what": "versions 3, 4 and 5 no longer read",
       "edits": [
         {
           "file": "src/extension_service.rs",
-          "from": "        2..=4 => Some(Inventory {",
+          "from": "        2..=5 => Some(Inventory {",
           "to": "        2..=2 => Some(Inventory {"
         }
       ],

@@ -115,7 +115,7 @@ const LEGACY_PREVIOUS: &str = ".previous";
 /// `indexSigned` (EXT-20), which a version-3 Yavin cannot read -- EXT-19 took such an inventory
 /// for damage and rebuilt over it. **Persisted values are pinned with the fields**: a new value
 /// of a persisted enum bumps the version too.
-const INVENTORY_VERSION: u32 = 5;
+const INVENTORY_VERSION: u32 = 6;
 /// The oldest inventory version this Yavin reads (and migrates).
 const OLDEST_INVENTORY: u32 = 1;
 const MAX_RECOVERIES: usize = 20;
@@ -272,6 +272,22 @@ pub struct Inventory {
     /// before this was sealed, and in one with no key to seal it with.
     #[serde(default)]
     pub policy: BTreeMap<String, crate::extension_trust::TrustRecord>,
+    /// Profiles whose secrets are still to be deleted (EXT-5.4).
+    ///
+    /// A profile deleted while the credential store was unavailable used to leave its secrets
+    /// behind with nothing recording that it had: the profile was gone, so nothing would ever go
+    /// back for them. An id goes in here instead, and comes out when the store next answers.
+    #[serde(default)]
+    pub secrets_to_forget: BTreeSet<String>,
+    /// Whether safe mode is on (EXT-5.4). Absent in an older inventory: off.
+    ///
+    /// Here rather than in memory alone because it is a policy decision, and this is where the
+    /// other policy decisions live. It was an `AtomicBool` and nothing else, so a restart turned
+    /// it off -- which is the one thing a person who turned it on because an extension was
+    /// breaking their editor would not expect. Sealed under `SAFE_MODE` below, so it cannot be
+    /// turned off by editing the file.
+    #[serde(default)]
+    pub safe_mode: bool,
 }
 
 impl Default for Inventory {
@@ -286,6 +302,8 @@ impl Default for Inventory {
             grants: BTreeMap::new(),
             profiles: Profiles::default(),
             policy: BTreeMap::new(),
+            secrets_to_forget: BTreeSet::new(),
+            safe_mode: false,
         }
     }
 }
@@ -497,6 +515,57 @@ fn trust_facts<'a>(id: &'a str, copy: &'a Copy) -> crate::extension_trust::Trust
 
 /// The facts a policy record of `id` binds (SEC-3): the permissions allowed to the copy they
 /// were allowed for, and whether the extension is switched on.
+/// Whether a staged copy has any code in it (EXT-5.4).
+///
+/// From the manifest's `main` plus the module scan, not from the package format: a VS Code
+/// package with nothing activatable is declarative in practice, and refusing to install a theme
+/// because no key is available would be refusing it for no reason.
+///
+/// Errs towards "it has code" when the folder cannot be read: this decides whether an install is
+/// refused for want of a key, and guessing "declarative" would install the very copy that can
+/// never run.
+fn has_code(folder: &Path) -> bool {
+    let named_main = crate::extensions::read_manifest(folder)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .map(|value| {
+            value
+                .get("main")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|main| !main.trim().is_empty())
+        });
+    match named_main {
+        Some(true) => true,
+        // The manifest read, and names no entry point: the modules decide.
+        Some(false) => match crate::extensions::read_modules(folder) {
+            Ok((modules, _)) => !modules.is_empty(),
+            Err(_) => true,
+        },
+        None => true,
+    }
+}
+
+/// The name safe mode's seal is kept under, in the policy records (EXT-5.4).
+///
+/// Not a possible extension id: ids are `publisher.name`, all of `[a-z0-9-]`, so nothing a user
+/// installs can ever land on this and shadow it.
+pub const SAFE_MODE: &str = "!safe-mode";
+
+/// What is sealed about safe mode: that it is on, or that it is off.
+///
+/// Off is sealed too, deliberately. A record that only existed while safe mode was on could be
+/// deleted to turn it off, which is the thing the seal is here to stop.
+fn safe_mode_facts(on: bool) -> crate::extension_trust::PolicyFacts<'static> {
+    crate::extension_trust::PolicyFacts {
+        id: SAFE_MODE,
+        folder: None,
+        version: None,
+        sha256: None,
+        capabilities: Vec::new(),
+        enabled: on,
+    }
+}
+
 fn policy_facts<'a>(
     id: &'a str,
     grant: Option<&'a Grant>,
@@ -722,6 +791,9 @@ pub struct ExtensionService {
     diagnostics: OnceLock<Diagnostics>,
     /// Safe mode (EXT-14): no extension code loads, whatever is enabled. It only refuses.
     safe_mode: std::sync::atomic::AtomicBool,
+    /// Whether `set_safe_mode` has run in this process (EXT-5.4). From then on the atomic holds
+    /// this run's decision and no load may replace it with what the file said at startup.
+    safe_mode_decided: std::sync::atomic::AtomicBool,
     /// Copies' files digests, by folder, with the fingerprint they were computed for (EXT-15):
     /// computed again only when a file changed.
     digests: Mutex<HashMap<PathBuf, (String, String)>>,
@@ -1195,10 +1267,48 @@ impl ExtensionService {
             let before = loaded.clone();
             let mut inventory = sanitized(loaded);
             self.recover(paths, &mut inventory);
-            // A restored or rebuilt inventory is written at once: the next start reads it.
+            // Secrets owed by profiles that are already gone (EXT-5.4): tried again now that
+            // the store may be answering. What still fails stays on the list for the next start.
+            if !inventory.secrets_to_forget.is_empty() {
+                let store = self.secret_store(paths);
+                if store.available() {
+                    let owed = std::mem::take(&mut inventory.secrets_to_forget);
+                    let mut done = 0usize;
+                    for profile in owed {
+                        if store.forget_profile(&profile).is_ok() {
+                            done += 1;
+                        } else {
+                            inventory.secrets_to_forget.insert(profile);
+                        }
+                    }
+                    if done > 0 {
+                        note(
+                            &mut inventory,
+                            None,
+                            format!(
+                                "The saved secrets of {done} deleted extension profile(s) were \
+                                 removed now that the credential store is available."
+                            ),
+                        );
+                    }
+                }
+            }
             self.check_policies(paths, &mut inventory);
+            // A restored or rebuilt inventory is written at once: the next start reads it.
             if restored || inventory != before {
                 self.save_sealed(paths, &mut inventory)?;
+            }
+            // Safe mode as it was left (EXT-5.4), from the inventory this has just recovered.
+            //
+            // This *replaces* whatever `seed_safe_mode`'s plain read put there, and must: the
+            // plain read believes the file, while this value has been through `check_policies`
+            // and so has had its seal checked. A file edited to turn safe mode off is caught
+            // only here, and only if this is allowed to overwrite the read.
+            //
+            // Not after a change made in this run, though -- `set_safe_mode` is the one source
+            // that outranks the file, and it says so by setting `safe_mode_decided`.
+            if !self.safe_mode_decided.load(Ordering::SeqCst) {
+                self.safe_mode.store(inventory.safe_mode, Ordering::SeqCst);
             }
             let generation = inventory_lock(paths).generation();
             self.hold(&mut inner, inventory, generation);
@@ -2159,6 +2269,25 @@ impl ExtensionService {
         if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(format!("InstallFailed: {op} has no verified package hash."));
         }
+        // Before anything is moved (EXT-5.4): a copy with code that cannot be vouched for must
+        // not be installed at all.
+        //
+        // `seal` returns `None` when no trust key can be had, and `commit` took that and carried
+        // on -- so the install reported success and the copy could never run, refused ever after
+        // with a message telling the user to reinstall it. Reinstalling would do the same thing
+        // again. Said here instead, before the staged folder is published, so there is nothing to
+        // undo and nothing claiming to be installed.
+        //
+        // A declarative copy still installs: no code means nothing to vouch for, and a theme or a
+        // snippet set is useful without a key.
+        if self.trust_key(root).is_err() && has_code(&staged) {
+            return Err(format!(
+                "TrustKeyUnavailable: {id} was not installed because Yavin cannot reach the key \
+                 it uses to vouch for extension code, so this copy could never run. This is \
+                 usually the credential store being unavailable: sign in again, or restart \
+                 Windows, and install it again."
+            ));
+        }
         let before = inner
             .inventory
             .as_ref()
@@ -2528,12 +2657,26 @@ impl ExtensionService {
             let mut probe = view;
             profiles::delete(&mut probe, id)?;
         }
+        // The secrets go with the profile, or the deletion is remembered until they can
+        // (EXT-5.4). `forget_profile` was called only while the store was available, so a profile
+        // deleted with the store down left its secrets behind for ever -- a profile that no
+        // longer exists, with credentials still in the user's credential store, and nothing
+        // anywhere that would ever go back for them.
         let store = self.secret_store(paths);
-        if store.available() {
+        // A store that is there and refuses the delete is a live error: it is returned, the
+        // profile stays, and the user can try again -- nothing is orphaned, because nothing is
+        // deleted. A store that cannot be asked at all is the hole: the deletion went ahead and
+        // the secrets stayed behind with nothing recording that they had. Those are deferred.
+        let deferred = !store.available();
+        if !deferred {
             store.forget_profile(id)?;
         }
         self.write(&mut inner, paths, |inv| {
-            profiles::delete(&mut inv.profiles, id)
+            profiles::delete(&mut inv.profiles, id)?;
+            if deferred {
+                inv.secrets_to_forget.insert(id.to_string());
+            }
+            Ok(())
         })?;
         Ok(inner
             .inventory
@@ -2697,6 +2840,17 @@ impl ExtensionService {
         self.grants_revision.load(Ordering::SeqCst)
     }
 
+    /// Whether safe mode is on.
+    ///
+    /// The atomic is a fast read of what the inventory says, filled in by `lock()` on the first
+    /// load (EXT-5.4). It is only right once that has happened, so every caller asks *after*
+    /// the inventory is in hand -- `host_copy` and `authorize` were changed to, and `secrets`
+    /// already held it.
+    ///
+    /// Reading the file here instead was tried and is wrong twice over: `secrets` calls this
+    /// with the inventory lock held, and a std mutex is not reentrant; and a plain read believes
+    /// a file edited to turn safe mode off, which is exactly what `check_policies` exists to
+    /// catch and can only catch under the lock.
     pub fn safe_mode(&self) -> bool {
         self.safe_mode.load(Ordering::SeqCst)
     }
@@ -2715,11 +2869,40 @@ impl ExtensionService {
         ))
     }
 
-    /// Turns safe mode on or off (for this run of Yavin). On, no extension code loads; what is
-    /// enabled, installed, granted or signed is untouched.
+    /// Turns safe mode on or off, and keeps it that way across a restart (EXT-5.4).
+    ///
+    /// On, no extension code loads; what is enabled, installed, granted or signed is untouched.
+    /// It used to live in an `AtomicBool` and nowhere else, so restarting Yavin turned it off --
+    /// which is the one thing someone who turned it on because an extension was breaking their
+    /// editor would not expect. It is written to the inventory, under the same seal as the
+    /// disabled set and the grants.
+    ///
+    /// The atomic is still the fast read, and it is set whether or not the write succeeds: this
+    /// run must honour the decision even if it cannot be recorded for the next one.
     pub fn set_safe_mode(&self, on: bool) {
-        if self.safe_mode.swap(on, Ordering::SeqCst) != on && on {
+        // Before the swap: from here the atomic holds this run's decision, and no later load
+        // may replace it with what the file said when the service started.
+        self.safe_mode_decided.store(true, Ordering::SeqCst);
+        let changed = self.safe_mode.swap(on, Ordering::SeqCst) != on;
+        if changed && on {
             self.diagnostics().record(Event::new("SafeMode", "host"));
+        }
+        if !changed {
+            return;
+        }
+        let recorded = self.lock().and_then(|(mut inner, paths)| {
+            self.write(&mut inner, paths, |inv| {
+                inv.safe_mode = on;
+                Ok(())
+            })
+            .map(|_| ())
+        });
+        if let Err(why) = recorded {
+            self.diagnostics()
+                .record(Event::new("SafeModeNotRecorded", "host").detail(format!(
+                    "safe mode is {} for this run, but could not be recorded for the next: {why}",
+                    if on { "on" } else { "off" }
+                )));
         }
     }
 
@@ -2856,7 +3039,7 @@ impl ExtensionService {
             .chain(inventory.disabled.iter())
             .cloned()
             .collect();
-        let sealed = ids
+        let mut sealed: BTreeMap<String, crate::extension_trust::TrustRecord> = ids
             .iter()
             .map(|id| {
                 let facts = policy_facts(
@@ -2867,6 +3050,13 @@ impl ExtensionService {
                 (id.clone(), key.seal_policy(&facts))
             })
             .collect();
+        // Safe mode is one decision about the whole application rather than about an extension,
+        // so it is sealed under a name no extension id can take (EXT-5.4): `is_canonical` wants
+        // `publisher.name`, and this has neither.
+        sealed.insert(
+            SAFE_MODE.to_string(),
+            key.seal_policy(&safe_mode_facts(inventory.safe_mode)),
+        );
         inventory.policy = sealed;
     }
 
@@ -2914,6 +3104,54 @@ impl ExtensionService {
             /// There is no record at all, though others have one: one was taken away. Nothing
             /// here can say what was decided, so the extension is switched off as well.
             Gone,
+        }
+        // Safe mode's own record, checked the same way (EXT-5.4). A file edited to turn it off
+        // does not turn it off: the seal says which it was, and the seal is what is believed.
+        match inventory.policy.get(SAFE_MODE) {
+            Some(record) => {
+                let on = inventory.safe_mode;
+                if key.verify_policy(&safe_mode_facts(on), record).is_err() {
+                    if key.verify_policy(&safe_mode_facts(!on), record).is_ok() {
+                        inventory.safe_mode = !on;
+                        note(
+                            inventory,
+                            None,
+                            "Whether safe mode was on does not match what Yavin recorded; it is back as you left it."
+                                .into(),
+                        );
+                    } else {
+                        // Neither reading verifies: this record is not this key's work. That is
+                        // the ordinary state after a key is rotated or replaced, when every
+                        // policy record fails the same way -- so it cannot mean safe mode turns
+                        // itself on, which would leave the editor with no extensions and a
+                        // switch the user never touched.
+                        //
+                        // Off, the default, and said. Turning safe mode off gains a tamperer
+                        // nothing: every extension's own record fails with this one, and those
+                        // do fail closed -- each loses its grant and goes back as it was. Safe
+                        // mode is a convenience for the person using Yavin, not the thing
+                        // keeping unvouched-for code from running.
+                        inventory.safe_mode = false;
+                        note(
+                            inventory,
+                            None,
+                            "Yavin's record of whether safe mode was on cannot be read, so safe mode is off. Each extension's permissions were checked separately."
+                                .into(),
+                        );
+                    }
+                }
+            }
+            // No record while others have one: written before safe mode was sealed, or had its
+            // record taken out. Taking the record out must not be a way to turn safe mode off.
+            None if !inventory.policy.is_empty() && inventory.safe_mode => {
+                note(
+                    inventory,
+                    None,
+                    "Safe mode is on and Yavin has no record of it being turned on; it stays on until you turn it off."
+                        .into(),
+                );
+            }
+            None => {}
         }
         let refused: Vec<(String, Refuse)> = ids
             .into_iter()
@@ -3341,12 +3579,16 @@ impl ExtensionService {
     pub fn host_copy(&self, requested: &str) -> Result<HostCopy, String> {
         let id = canonical_id(requested)
             .ok_or_else(|| format!("UnknownExtension: \"{requested}\" is not an extension id."))?;
+        // The lock first, then the question (EXT-5.4): the first load is what fills the fast
+        // read in from the inventory and what checks its seal, so asking before it would answer
+        // from an atomic nothing had filled in -- and a restart would run the code that safe
+        // mode was turned on to stop.
+        let (mut inner, paths) = self.lock()?;
         if self.safe_mode() {
             return Err(format!(
                 "SafeMode: safe mode is on: {id}'s code does not run until it is turned off."
             ));
         }
-        let (mut inner, paths) = self.lock()?;
         let (listed, _) = self.reconciled(&mut inner, paths)?;
         // The one place a cached answer is not trusted on its own (EXT-3.2). Everywhere else it
         // is a listing; here it decides which bytes are about to run, so the copy this call is
@@ -3496,8 +3738,12 @@ impl ExtensionService {
     /// it and it is granted for that very copy. From the inventory in memory, so a revocation,
     /// a disable or an update holds for the next request.
     pub fn authorize(&self, copy: &HostCopy, capability: Option<&str>) -> Result<(), Denial> {
-        self.refuse_in_safe_mode(&copy.id)?;
+        // The snapshot first (EXT-5.4): it is either published -- which only happens after some
+        // operation has taken the lock and filled the fast read in -- or it takes the lock
+        // itself. Either way safe mode is known by the time it is asked about, where asking
+        // first would have read an atomic nothing had filled in yet.
         let snapshot = self.authorization()?;
+        self.refuse_in_safe_mode(&copy.id)?;
         authorize_in(&snapshot, copy, capability)
     }
 
@@ -4084,6 +4330,11 @@ fn parse_inventory(text: &str, version: u32) -> Option<Inventory> {
     let inventory = serde_json::from_str::<Inventory>(text).ok()?;
     match version {
         INVENTORY_VERSION => Some(inventory),
+        // Version 6 (EXT-5.4) adds `safeMode` and `secretsToForget`. An older inventory has
+        // neither, and the defaults are right for it: safe mode was never written down before, so
+        // it was off at every restart whatever the user chose, and no profile deletion can have
+        // been deferred because nothing deferred them. `check_policies` finds no safe-mode seal
+        // in a version 5 policy map, which with safe mode off is nothing to act on.
         // Version 5 (SEC-3) adds `policy`, which an older inventory has none of: what was
         // allowed before cannot be told from what anything else may have written into the
         // file, so it is not carried over and the extensions ask again (`check_policies`).
@@ -4091,7 +4342,7 @@ fn parse_inventory(text: &str, version: u32) -> Option<Inventory> {
         // older copy has: such a copy is unauthenticated and its code does not run until it
         // is reinstalled. No record is made for it here -- a migration never vouches for
         // files it did not check.
-        2..=4 => Some(Inventory {
+        2..=5 => Some(Inventory {
             version: INVENTORY_VERSION,
             ..inventory
         }),
