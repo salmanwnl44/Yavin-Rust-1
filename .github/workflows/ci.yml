@@ -125,8 +125,12 @@ jobs:
       - run: npm ci --strict-allow-scripts
       # The toolchain and its components come from rust-toolchain.toml.
       - run: rustup toolchain install
-      - run: ./scripts/setup-search.ps1
-        shell: pwsh
+      # The documented command, run here and only here (REL-1.4). Every other job needs the
+      # search binary alone and gets it from the wrapper; this one builds Rust anyway, so the
+      # host it also produces costs an incremental debug build of a crate `cargo test --workspace`
+      # compiles a few lines below. That makes this the job where `npm run setup` not working --
+      # the command the README tells a new clone to run -- fails something.
+      - run: npm run setup
       - run: cargo fmt --all --check
         working-directory: src-tauri
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings

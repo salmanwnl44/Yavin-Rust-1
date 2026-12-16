@@ -131,11 +131,14 @@ export async function openApp(page: Page): Promise<void> {
  * a throw in a startup effect, which is the first thing anyone will want to know and is real
  * evidence -- whereas an empty section reads as a section nobody filled in.
  */
-export function whatThePageSaid(said: readonly string[]): string {
+export function whatThePageSaid(
+  said: readonly string[],
+  doing = "while it was failing to mount (#684)",
+): string {
   if (said.length === 0) {
     return (
-      "The page reported no errors of its own, so nothing threw during startup and no module " +
-      "failed to load. Whatever stopped the app mounting did so quietly (#684)."
+      `The page reported no errors of its own ${doing}, so nothing threw and no module failed ` +
+      "to load. Whatever went wrong did so quietly."
     );
   }
   // Repeats collapse: a render loop can say the same thing hundreds of times and bury the first
@@ -143,7 +146,7 @@ export function whatThePageSaid(said: readonly string[]): string {
   const counted = new Map<string, number>();
   for (const line of said) counted.set(line, (counted.get(line) ?? 0) + 1);
   const lines = [...counted].map(([line, times]) => (times > 1 ? `${line} (×${times})` : line));
-  return `The page said this while it was failing to mount (#684):\n  ${lines.join("\n  ")}`;
+  return `The page said this ${doing}:\n  ${lines.join("\n  ")}`;
 }
 
 /**
