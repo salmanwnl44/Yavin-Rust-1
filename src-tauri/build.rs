@@ -21,9 +21,18 @@ fn main() {
     // A warning rather than a hard failure: `cargo check` on the library alone is a reasonable
     // thing to do without the bundle's payload, and `tauri_build` below fails by itself when the
     // resources are genuinely required. What was missing was the sentence, not the failure.
+    // The host is checked by its binary, not by its folder. `resources/extension-host/` is in
+    // the repository -- it holds a README -- so a check on the folder passed on a clean clone
+    // with no host built at all, which is exactly the case this warning exists for. The folder
+    // existing is what made it look right while it said nothing.
+    let host = if cfg!(windows) {
+        "resources/extension-host/yavin-extension-host.exe"
+    } else {
+        "resources/extension-host/yavin-extension-host"
+    };
     for (path, what) in [
         ("resources/search/rg.exe", "the search tool"),
-        ("resources/extension-host", "the extension host"),
+        (host, "the extension host"),
     ] {
         if !std::path::Path::new(path).exists() {
             println!(
