@@ -14,6 +14,11 @@ sha2 = "0.10"
 ignore = "0.4"
 # Parallel stat and hash over a workspace's directories.
 rayon = "1"
+# The diff itself (LH-5.1): linear space, divide and conquer, and a deadline. Default features
+# off because every one of them is about text -- Unicode segmentation, `TextDiff`, inline
+# word diffs -- and this crate diffs `&[&[u8]]`, which is also what lets it diff text that is
+# not UTF-8 at all.
+similar = { version = "3.3.0", default-features = false, features = ["std"] }
 
 [target.'cfg(windows)'.dependencies]
 # Tells a junction from a directory symbolic link (the reparse tag), without following either.
