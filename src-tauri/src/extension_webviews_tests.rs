@@ -630,7 +630,9 @@ fn served(name: &str) -> (Scratch, Webviews) {
             "<p>x</p>".into(),
             None,
             true,
-            vec![],
+            // `None`, not `vec![]`: an absent root list means the copy's own folder, and an
+            // empty one means nothing at all (EXT-6.2). This helper wants the former.
+            None,
         )
         .unwrap();
     (folder, webviews)
