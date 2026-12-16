@@ -399,6 +399,86 @@ module.exports.activate = function (context, yavin) {
     assert!(hung, "the hung timer was interrupted and said so");
 }
 
+/// HOST-1: several in-budget timer callbacks of one extension do not add up to the watchdog's
+/// allowance, and one slow extension does not stop the others.
+///
+/// The watchdog is armed around the host's call into an extension, and that call used to fire
+/// *every* timer that was due -- while each callback was given a fresh `callMs` deadline of its
+/// own. So the two limits measured different things: nine callbacks of 200 ms were each well
+/// inside a 300 ms deadline and never interrupted, but together they ran 1800 ms under a single
+/// allowance of 1600 ms, and the watchdog ended the host. Every extension in the workspace
+/// stopped because one of them had nine slow timers that were each entirely legal.
+///
+/// The numbers here are the production shape with the clock turned down: `callMs` 300 gives an
+/// allowance of 1600 ms (`2n + 1000`), and nine callbacks of 200 ms exceed it while each stays
+/// a third under its own deadline.
+#[test]
+fn in_budget_timers_of_one_extension_do_not_end_the_host() {
+    let mut host =
+        Host::start_with(json!({"memoryBytes": 16 * 1024 * 1024, "loadMs": 2000, "callMs": 300}));
+    let busy = r#"
+module.exports.activate = function (context, yavin) {
+  for (let i = 0; i < 9; i++) {
+    setTimeout(() => {
+      // 200 ms of synchronous work: inside the 300 ms deadline, so it is never interrupted.
+      const end = Date.now() + 200;
+      while (Date.now() < end) {}
+      yavin.window.showInformationMessage("tick " + i);
+    }, 1);
+  }
+  return "scheduled";
+};
+"#;
+    // A second extension, to show the host did not merely survive but kept serving.
+    let quiet = r#"
+module.exports.activate = function () { return "ready"; };
+module.exports.deactivate = function () { return "still here"; };
+"#;
+    assert_eq!(host.load("acme.busy", busy)["type"], "loaded");
+    assert_eq!(host.load("acme.quiet", quiet)["type"], "loaded");
+    assert_eq!(
+        host.ask("acme.quiet", "q1", "activate", json!({}), json!(null))["result"],
+        "ready"
+    );
+    assert_eq!(
+        host.ask("acme.busy", "b1", "activate", json!({}), json!(null))["result"],
+        "scheduled"
+    );
+
+    // Every callback runs. Nine of them at 200 ms is 1.8 s of work, so the window is generous --
+    // what is being tested is that the host is alive at the end of it, not how fast it got there.
+    let mut ticks = Vec::new();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while std::time::Instant::now() < until && ticks.len() < 9 {
+        let message = host.recv();
+        if message["type"] == "request" {
+            if let Some(text) = message["params"]["message"].as_str() {
+                ticks.push(text.to_owned());
+            }
+            host.to(
+                "acme.busy",
+                json!({"type": "response", "requestId": message["requestId"], "ok": true, "result": null}),
+            );
+        }
+    }
+    assert_eq!(ticks.len(), 9, "every in-budget callback ran: {ticks:?}");
+
+    // The host is still there, and so is the other extension. Before the fix the process had
+    // exited 70 by now and nobody answered either of these.
+    assert_eq!(
+        host.load("acme.late", quiet)["type"],
+        "loaded",
+        "the host still loads extensions"
+    );
+    // `deactivate` is answered by the host itself (it reports what disposing threw), so what
+    // this asserts is that the answer came back at all, and clean.
+    assert_eq!(
+        host.ask("acme.quiet", "q2", "deactivate", json!({}), json!(null))["result"],
+        json!({"disposeErrors": []}),
+        "the other extension still answers: one extension's slow timers are its own problem"
+    );
+}
+
 /// EXT-25: the inventory (`src/services/extensions/vscodeApi.json`) says what the layer is: every
 /// member it lists as provided exists and is not a stand-in; every one it lists as unsupported
 /// fails with UnsupportedApi -- in the real host.

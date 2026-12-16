@@ -171,7 +171,9 @@ fn pump(
                 continue;
             };
             // A start runs the worker's script under the load deadline; anything else, the call's.
-            watchdog.enter(host.limits.load_ms.max(host.limits.call_ms));
+            watchdog.enter(host.limits.load_ms.max(host.limits.call_ms), || {
+                format!("A worker of {id}")
+            });
             let sent = runtime.pump_step(&host.limits, capacity);
             watchdog.leave();
             let Some(sent) = sent else {
@@ -422,7 +424,7 @@ pub fn run(mut input: impl Read + Send + 'static, mut output: impl Write) -> i32
                         if runtime.next_due().is_none_or(|due| due > now) {
                             continue;
                         }
-                        watchdog.enter(host.limits.call_ms);
+                        watchdog.enter(host.limits.call_ms, || format!("A timer of {id}"));
                         let sent = runtime.fire_due(now, &host.limits);
                         watchdog.leave();
                         for mut outgoing in sent {
@@ -536,7 +538,8 @@ pub fn run(mut input: impl Read + Send + 'static, mut output: impl Write) -> i32
                                 }
                                 _ => None,
                             };
-                            watchdog.enter(host.limits.load_ms);
+                            watchdog
+                                .enter(host.limits.load_ms, || format!("Loading {extension_id}"));
                             let created = ExtensionRuntime::load(
                                 &extension_id,
                                 &host.workspace_id,
@@ -579,7 +582,9 @@ pub fn run(mut input: impl Read + Send + 'static, mut output: impl Write) -> i32
                                 );
                                 continue;
                             };
-                            watchdog.enter(host.limits.call_ms);
+                            watchdog.enter(host.limits.call_ms, || {
+                                format!("A call into {extension_id}")
+                            });
                             let sent = runtime.deliver(&message, &host.limits);
                             watchdog.leave();
                             for outgoing in sent {
