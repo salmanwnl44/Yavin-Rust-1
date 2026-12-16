@@ -408,6 +408,68 @@ struct Waiting {
     generation: Option<u64>,
 }
 
+/// One of the three requests Yavin answers out of its own authority rather than passing to the
+/// window (EXT-4.4): its secrets (EXT-13), a C1 filter and a C2 contained-server call (EXT-33).
+///
+/// All three were written out in full, three times over, differing only in which authority call
+/// they made and what the refusal was recorded under. One shape now, so a change to how any of
+/// them is answered cannot reach two of the three and miss the last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Authority {
+    Secret,
+    RunFilter,
+    CallServer,
+}
+
+impl Authority {
+    fn of(method: &str) -> Option<Self> {
+        // `secrets.` is a family (`secrets.get`, `secrets.store`, ...); the other two are exact.
+        if method.starts_with("secrets.") {
+            return Some(Self::Secret);
+        }
+        match method {
+            "process.runFilter" => Some(Self::RunFilter),
+            "process.callServer" => Some(Self::CallServer),
+            _ => None,
+        }
+    }
+    /// The phase a refusal of it is recorded under (EXT-14).
+    fn phase(self) -> &'static str {
+        match self {
+            Self::Secret => "secret",
+            Self::RunFilter | Self::CallServer => "process",
+        }
+    }
+    /// The capability a refusal of it names to the window.
+    fn capability(self) -> &'static str {
+        match self {
+            Self::Secret => crate::extension_permissions::SECRETS,
+            Self::RunFilter | Self::CallServer => crate::extension_permissions::PROCESS,
+        }
+    }
+}
+
+/// A request `screen` has allowed, for a worker to run (EXT-4.4).
+///
+/// Everything the answer needs is in here, so the worker reads nothing the reader thread holds
+/// and the two never contend. The permission decision is *already made*, on the reader thread,
+/// before this exists: what moves is the authority call itself, which goes out to the credential
+/// store or the broker and takes as long as those take.
+#[derive(Clone, Debug, PartialEq)]
+struct AuthorityCall {
+    which: Authority,
+    extension_id: String,
+    method: String,
+    params: Value,
+    /// The loaded copy the call is made as -- taken when the decision was made, so a load that
+    /// replaces it while the call is out does not change whose call this is.
+    copy: HostCopy,
+    /// The request's stamps, for the response to carry back: workspace, generation, request id.
+    workspace_id: Option<Value>,
+    host_generation: Option<Value>,
+    request_id: Option<Value>,
+}
+
 struct Shared {
     authority: Arc<dyn HostAuthority>,
     /// Replaced or stopped (EXT-08): nothing it sends is heard, nothing is sent to it.
@@ -552,6 +614,85 @@ impl Shared {
 
     /// What a request of an extension needs, decided: `Ok` (with the capability it needed, if
     /// any) to pass it to the window.
+    /// Shapes the answer to one of the three authority requests, and what the window is told
+    /// (EXT-4.4).
+    ///
+    /// The one place that shape is written, for both halves of the flow: a refusal decided on
+    /// the reader thread, and an answer a worker got back from the authority. They were the same
+    /// shape written out six times before -- twice for each of three methods -- and the point of
+    /// one copy is that the refused case and the ran case cannot drift apart.
+    fn authority_answer(
+        &self,
+        which: Authority,
+        id: &str,
+        method: &str,
+        stamps: (Option<&Value>, Option<&Value>, Option<&Value>),
+        result: Result<Value, (Denial, Option<String>)>,
+    ) -> (String, Option<Denied>) {
+        let (workspace_id, host_generation, request_id) = stamps;
+        let answer = match &result {
+            Ok(result) => {
+                json!({"type": "response", "extensionId": id, "workspaceId": workspace_id, "hostGeneration": host_generation, "requestId": request_id, "ok": true, "result": result})
+            }
+            Err((denial, _)) => {
+                json!({"type": "response", "extensionId": id, "workspaceId": workspace_id, "hostGeneration": host_generation, "requestId": request_id, "ok": false, "error": {"code": denial.code, "message": denial.message}})
+            }
+        };
+        if let Err((denial, _)) = &result {
+            // Recorded natively (EXT-14): the code and the method, never what it carried.
+            self.note(
+                denial.code,
+                which.phase(),
+                Some(id),
+                Some(format!("method {method}")),
+            );
+        }
+        // A refused one is told like any refused request (never what it carried).
+        let told = match result {
+            Err((denial, capability))
+                if capability.is_some() || denial.code == "PermissionDenied" =>
+            {
+                let denied = Denied {
+                    extension_id: id.to_string(),
+                    method: method.to_string(),
+                    capability: Some(which.capability().to_string()),
+                    code: denial.code.to_string(),
+                    message: denial.message,
+                };
+                self.tell(&denied).then_some(denied)
+            }
+            _ => None,
+        };
+        (answer.to_string(), told)
+    }
+
+    /// Makes an allowed authority call and shapes its answer (EXT-4.4). **Runs on a worker.**
+    ///
+    /// Nothing here touches the reader thread's work: the decision is already made and the copy
+    /// already taken, so this locks only what `note` and `tell` lock, and only if the authority
+    /// refuses. A session that retired while the call was out is checked for by the caller, not
+    /// here -- the call has already been made by then, and the answer is simply not sent.
+    fn run_authority(&self, call: &AuthorityCall) -> (String, Option<Denied>) {
+        let result = match call.which {
+            Authority::Secret => self
+                .authority
+                .secret(&call.copy, &call.method, &call.params),
+            Authority::RunFilter => self.authority.run_filter(&call.copy, &call.params),
+            Authority::CallServer => self.authority.call_server(&call.copy, &call.params),
+        };
+        self.authority_answer(
+            call.which,
+            &call.extension_id,
+            &call.method,
+            (
+                call.workspace_id.as_ref(),
+                call.host_generation.as_ref(),
+                call.request_id.as_ref(),
+            ),
+            result.map_err(|denial| (denial, None)),
+        )
+    }
+
     fn decide(
         &self,
         id: &str,
@@ -743,150 +884,52 @@ impl Shared {
         };
         let method = value.get("method").and_then(Value::as_str).unwrap_or("");
         let params = value.get("params").cloned().unwrap_or(Value::Null);
-        // Its secrets (EXT-13): allowed like any request, then done here -- the window never
-        // sees the request or its answer.
-        if method.starts_with("secrets.") {
-            let result = self.decide(id, method, &params).and_then(|_| {
-                let copy = self.loaded(id).ok_or_else(|| {
+        // The three Yavin answers out of its own authority (EXT-4.4): its secrets (EXT-13), a C1
+        // filter and a C2 contained-server call (EXT-33 E4/E5). Each is allowed like any other
+        // request -- the same `decide`, on this thread, so allow and refuse stay in step with
+        // inventory changes exactly as before -- and then done natively, so the window never
+        // sees the request, holds the process or learns the secret. Identity comes from the
+        // loaded copy, never from the request.
+        if let Some(which) = Authority::of(method) {
+            let decided = self.decide(id, method, &params).and_then(|_| {
+                self.loaded(id).ok_or_else(|| {
                     (
                         Denial::new("NotLoaded", format!("{id} is not loaded in this host.")),
                         None,
                     )
-                })?;
-                self.authority
-                    .secret(&copy, method, &params)
-                    .map_err(|denial| (denial, None))
+                })
             });
-            let answer = match &result {
-                Ok(result) => {
-                    json!({"type": "response", "extensionId": id, "workspaceId": value.get("workspaceId"), "hostGeneration": value.get("hostGeneration"), "requestId": value.get("requestId"), "ok": true, "result": result})
-                }
-                Err((denial, _)) => {
-                    json!({"type": "response", "extensionId": id, "workspaceId": value.get("workspaceId"), "hostGeneration": value.get("hostGeneration"), "requestId": value.get("requestId"), "ok": false, "error": {"code": denial.code, "message": denial.message}})
-                }
-            };
-            if let Err((denial, _)) = &result {
-                self.note(
-                    denial.code,
-                    "secret",
-                    Some(id),
-                    Some(format!("method {method}")),
-                );
-            }
-            // A refused one is told like any refused request (never what it carried).
-            let told = match result {
-                Err((denial, capability))
-                    if capability.is_some() || denial.code == "PermissionDenied" =>
-                {
-                    let denied = Denied {
-                        extension_id: id.to_string(),
-                        method: method.to_string(),
-                        capability: Some(crate::extension_permissions::SECRETS.to_string()),
-                        code: denial.code.to_string(),
-                        message: denial.message,
-                    };
-                    self.tell(&denied).then_some(denied)
-                }
-                _ => None,
-            };
-            return Screened::Refuse(answer.to_string(), told);
-        }
-        // A C1 filter (EXT-33 E4): allowed like any request (the `process` capability), then run
-        // here through the native grant authority and broker -- the window never holds the
-        // process, and identity comes from the loaded copy, not the request.
-        if method == "process.runFilter" {
-            let result = self.decide(id, method, &params).and_then(|_| {
-                let copy = self.loaded(id).ok_or_else(|| {
-                    (
-                        Denial::new("NotLoaded", format!("{id} is not loaded in this host.")),
-                        None,
-                    )
-                })?;
-                self.authority
-                    .run_filter(&copy, &params)
-                    .map_err(|denial| (denial, None))
-            });
-            let answer = match &result {
-                Ok(result) => {
-                    json!({"type": "response", "extensionId": id, "workspaceId": value.get("workspaceId"), "hostGeneration": value.get("hostGeneration"), "requestId": value.get("requestId"), "ok": true, "result": result})
-                }
-                Err((denial, _)) => {
-                    json!({"type": "response", "extensionId": id, "workspaceId": value.get("workspaceId"), "hostGeneration": value.get("hostGeneration"), "requestId": value.get("requestId"), "ok": false, "error": {"code": denial.code, "message": denial.message}})
+            return match decided {
+                // Allowed: the authority call itself is the slow part, and it is not made here.
+                // It goes out to the credential store or to the broker, and while one ran on
+                // this thread no other frame from the host was read -- so one extension waiting
+                // on a secret was every extension in that host waiting with it.
+                Ok(copy) => Screened::Authority(Box::new(AuthorityCall {
+                    which,
+                    extension_id: id.to_string(),
+                    method: method.to_string(),
+                    params,
+                    copy,
+                    workspace_id: value.get("workspaceId").cloned(),
+                    host_generation: value.get("hostGeneration").cloned(),
+                    request_id: value.get("requestId").cloned(),
+                })),
+                // Refused: nothing slow about saying no, so it is said here and now.
+                Err(denial) => {
+                    let (answer, told) = self.authority_answer(
+                        which,
+                        id,
+                        method,
+                        (
+                            value.get("workspaceId"),
+                            value.get("hostGeneration"),
+                            value.get("requestId"),
+                        ),
+                        Err(denial),
+                    );
+                    Screened::Refuse(answer, told)
                 }
             };
-            if let Err((denial, _)) = &result {
-                self.note(
-                    denial.code,
-                    "process",
-                    Some(id),
-                    Some("method process.runFilter".into()),
-                );
-            }
-            let told = match result {
-                Err((denial, capability))
-                    if capability.is_some() || denial.code == "PermissionDenied" =>
-                {
-                    let denied = Denied {
-                        extension_id: id.to_string(),
-                        method: method.to_string(),
-                        capability: Some(crate::extension_permissions::PROCESS.to_string()),
-                        code: denial.code.to_string(),
-                        message: denial.message,
-                    };
-                    self.tell(&denied).then_some(denied)
-                }
-                _ => None,
-            };
-            return Screened::Refuse(answer.to_string(), told);
-        }
-        // A C2 contained-server request (EXT-33 E5): allowed like any request needing the `process`
-        // capability, then routed natively to the C2 authority. The separate C2 grant (consent),
-        // not the capability alone, is the gate; the window never holds the server, and identity is
-        // the loaded copy's -- distinct from the C1 `process.runFilter` path above.
-        if method == "process.callServer" {
-            let result = self.decide(id, method, &params).and_then(|_| {
-                let copy = self.loaded(id).ok_or_else(|| {
-                    (
-                        Denial::new("NotLoaded", format!("{id} is not loaded in this host.")),
-                        None,
-                    )
-                })?;
-                self.authority
-                    .call_server(&copy, &params)
-                    .map_err(|denial| (denial, None))
-            });
-            let answer = match &result {
-                Ok(result) => {
-                    json!({"type": "response", "extensionId": id, "workspaceId": value.get("workspaceId"), "hostGeneration": value.get("hostGeneration"), "requestId": value.get("requestId"), "ok": true, "result": result})
-                }
-                Err((denial, _)) => {
-                    json!({"type": "response", "extensionId": id, "workspaceId": value.get("workspaceId"), "hostGeneration": value.get("hostGeneration"), "requestId": value.get("requestId"), "ok": false, "error": {"code": denial.code, "message": denial.message}})
-                }
-            };
-            if let Err((denial, _)) = &result {
-                self.note(
-                    denial.code,
-                    "process",
-                    Some(id),
-                    Some("method process.callServer".into()),
-                );
-            }
-            let told = match result {
-                Err((denial, capability))
-                    if capability.is_some() || denial.code == "PermissionDenied" =>
-                {
-                    let denied = Denied {
-                        extension_id: id.to_string(),
-                        method: method.to_string(),
-                        capability: Some(crate::extension_permissions::PROCESS.to_string()),
-                        code: denial.code.to_string(),
-                        message: denial.message,
-                    };
-                    self.tell(&denied).then_some(denied)
-                }
-                _ => None,
-            };
-            return Screened::Refuse(answer.to_string(), told);
         }
         let decided = self.decide(id, method, &params).and_then(|capability| {
             // Allowed: it waits for the window, within the bounds (EXT-10, EXT-4.1).
@@ -1068,6 +1111,9 @@ enum Screened {
     /// runtime is told to unload that extension, because its code is running over there and
     /// nothing else is going to stop it.
     Unload(String),
+    /// An allowed authority request for a worker to run and answer (EXT-4.4). Boxed because it
+    /// is much the largest of these and every other screening would otherwise carry its weight.
+    Authority(Box<AuthorityCall>),
 }
 
 #[cfg(test)]
@@ -1079,6 +1125,13 @@ impl Screened {
         match self {
             Screened::Refuse(answer, told) => (answer, told),
             other => panic!("not refused: {other:?}"),
+        }
+    }
+    /// The call a worker would run (EXT-4.4), for the tests that drive `screen` directly.
+    fn authority(self) -> AuthorityCall {
+        match self {
+            Screened::Authority(call) => *call,
+            other => panic!("not an authority call: {other:?}"),
         }
     }
 }
@@ -1174,6 +1227,9 @@ struct Session {
     shared: Arc<Shared>,
     /// Answers to refused requests, written to the host by the session's answering thread.
     answers: std::sync::mpsc::SyncSender<String>,
+    /// The threads that make its authority calls (EXT-4.4), so the reader thread only reads.
+    /// Absent in the tests that drive `screen` directly and never dispatch one.
+    workers: Option<Workers>,
     /// When hosts ended on their own (EXT-10), shared by every session.
     crashes: Crashes,
     /// The window that owns it (EXT-11): its crashes are that window's.
@@ -1190,6 +1246,121 @@ fn ide_plugin_host_watchdog_exit() -> i32 {
 
 /// The most refusals waiting to be answered; more are dropped (a flood is not answered).
 const MAX_ANSWERS: usize = 1024;
+
+/// The threads that make authority calls (EXT-4.4), and how many may be waiting for one.
+///
+/// A fixed few, not one per request: the work is I/O against the credential store and the C2
+/// broker, both of which serialise internally, so more threads buy nothing -- and a thread per
+/// request is a denial of service in itself, which is the thing being fixed here, not a tool to
+/// fix it with. The queue is bounded for the same reason: past it, requests are refused rather
+/// than piled up, because an extension that is owed ten thousand answers is not helped by the
+/// memory holding them.
+const AUTHORITY_WORKERS: usize = 4;
+const MAX_AUTHORITY_QUEUE: usize = 64;
+
+/// The pool that makes a session's authority calls off its reader thread (EXT-4.4).
+struct Workers {
+    /// Calls waiting for a worker.
+    queue: std::sync::mpsc::SyncSender<AuthorityCall>,
+}
+
+impl Workers {
+    fn start(
+        session: u32,
+        shared: Arc<Shared>,
+        answers: std::sync::mpsc::SyncSender<String>,
+        events: Arc<dyn HostEvents>,
+    ) -> Self {
+        let (queue, waiting) = std::sync::mpsc::sync_channel::<AuthorityCall>(MAX_AUTHORITY_QUEUE);
+        let waiting = Arc::new(Mutex::new(waiting));
+        for _ in 0..AUTHORITY_WORKERS {
+            let waiting = waiting.clone();
+            let shared = shared.clone();
+            let answers = answers.clone();
+            let events = events.clone();
+            // Not joined on retirement, deliberately: a worker is only ever slow because the
+            // call it is making is slow, so joining would make closing a window wait on the
+            // credential store -- the very wait this moved the call off the reader thread to
+            // avoid. What retirement needs is that nothing more is *answered*, and the two
+            // checks below give that. The threads themselves end when the session is dropped
+            // and the queue with it, which is when the host's process is let go of.
+            let _ = std::thread::Builder::new()
+                .name(format!("yavin-ext-authority-{session}"))
+                .spawn(move || {
+                    loop {
+                        // Taken under the lock; the call is made outside it, or the pool would
+                        // be one worker wearing four hats.
+                        let call = {
+                            let waiting = held(&waiting);
+                            waiting.recv()
+                        };
+                        let Ok(call) = call else { return };
+                        // Retired before it was picked up: the queue is drained, not served.
+                        if shared.retired() {
+                            continue;
+                        }
+                        let (answer, told) = shared.run_authority(&call);
+                        // And retired while the call was out. The answering thread checks that
+                        // the session is still live as well, so this is the first of two gates,
+                        // not the only one -- but it is the one that stops the window being
+                        // told about a host that is already gone.
+                        if shared.retired() {
+                            continue;
+                        }
+                        let _ = answers.try_send(answer);
+                        if let Some(denied) = told {
+                            events.denied(session, denied);
+                        }
+                    }
+                });
+        }
+        Self { queue }
+    }
+}
+
+impl Session {
+    /// Hands an allowed authority call to a worker (EXT-4.4), or refuses it if they are all
+    /// busy and the queue behind them is full.
+    ///
+    /// Refusing is the right answer to a flood, and a settled one: the extension is told
+    /// `TooManyRequests` and can try again, which is what `MAX_PENDING_PER_EXTENSION` tells it
+    /// when the window is the one being asked too much of. The alternative -- an unbounded queue
+    /// -- answers every request eventually and holds the memory for all of them meanwhile, which
+    /// is how an extension that asks for its secret in a loop takes the host down with it.
+    fn dispatch(&self, call: AuthorityCall) {
+        let Some(workers) = &self.workers else {
+            // No pool (a test that drives `screen` directly): made here, as it used to be.
+            let (answer, told) = self.shared.run_authority(&call);
+            let _ = self.answers.try_send(answer);
+            if let Some(denied) = told {
+                self.events.denied(self.session, denied);
+            }
+            return;
+        };
+        let (which, id, method) = (call.which, call.extension_id.clone(), call.method.clone());
+        let stamps = (
+            call.workspace_id.clone(),
+            call.host_generation.clone(),
+            call.request_id.clone(),
+        );
+        if workers.queue.try_send(call).is_err() {
+            let (answer, _) = self.shared.authority_answer(
+                which,
+                &id,
+                &method,
+                (stamps.0.as_ref(), stamps.1.as_ref(), stamps.2.as_ref()),
+                Err((
+                    Denial::new(
+                        "TooManyRequests",
+                        format!("Yavin is answering as many {method} requests as it will at once."),
+                    ),
+                    None,
+                )),
+            );
+            let _ = self.answers.try_send(answer);
+        }
+    }
+}
 
 impl ServerEvents for Session {
     fn message(&self, message: String) {
@@ -1284,6 +1455,9 @@ impl ServerEvents for Session {
                 });
                 let _ = self.answers.try_send(unload.to_string());
             }
+            // Allowed, and answered by a worker (EXT-4.4). The decision has been made; what is
+            // left is the call itself, and this thread goes back to reading.
+            Screened::Authority(call) => self.dispatch(*call),
         }
     }
     fn log(&self, line: String) {
@@ -1517,6 +1691,12 @@ impl ExtHostSessions {
             Arc::new(Session {
                 session,
                 live: self.live.clone(),
+                workers: Some(Workers::start(
+                    session,
+                    shared.clone(),
+                    answers.clone(),
+                    events.clone(),
+                )),
                 events,
                 logged: AtomicU32::new(0),
                 recent: Mutex::new(std::collections::VecDeque::with_capacity(RECENT_LINES)),
@@ -2349,6 +2529,7 @@ mod tests {
         }
         let seen = Arc::new(Seen::default());
         let session = Session {
+            workers: None,
             session: 7,
             live: Live::default(),
             events: seen.clone(),
@@ -2872,6 +3053,7 @@ mod tests {
         *held(&shared.owner) = Some(("window-a".into(), 9));
         let heard = Arc::new(Heard(Mutex::new(Vec::new())));
         let session = Session {
+            workers: None,
             session: 9,
             live: Live::default(),
             events: heard.clone(),
@@ -3176,6 +3358,7 @@ mod tests {
         let shared = Arc::new(Shared::new(authority.clone()));
         *held(&shared.owner) = Some(("window-a".into(), 9));
         let session = Session {
+            workers: None,
             session: 9,
             live: Live::default(),
             events: Arc::new(Quiet),
@@ -3460,6 +3643,364 @@ mod tests {
         let error = find_host(&[PathBuf::from("Z:/nowhere/yavin-extension-host.exe")]).unwrap_err();
         assert!(error.starts_with("HostUnavailable:"), "{error}");
         assert!(error.contains("Z:/nowhere"), "{error}");
+    }
+
+    // --- EXT-4.4: the reader thread only reads ----------------------------------------------
+
+    /// An authority whose `secret` waits to be let go, so a test can hold one call outstanding
+    /// and watch what the rest of the host does meanwhile.
+    struct SlowSecrets {
+        /// Signalled by each call as it starts, so the test knows one is in the authority.
+        started: std::sync::mpsc::SyncSender<String>,
+        /// Each call waits for one of these before it answers.
+        go: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl HostAuthority for SlowSecrets {
+        fn copy_of(&self, id: &str) -> Result<HostCopy, String> {
+            Ok(a_copy(id))
+        }
+        fn allow(&self, _copy: &HostCopy, _capability: Option<&str>) -> Result<(), Denial> {
+            Ok(())
+        }
+        fn secret(&self, copy: &HostCopy, _method: &str, _params: &Value) -> Result<Value, Denial> {
+            let _ = self.started.try_send(copy.id.clone());
+            let _ = held(&self.go).recv();
+            Ok(json!("the secret"))
+        }
+    }
+
+    fn a_copy(id: &str) -> HostCopy {
+        HostCopy {
+            id: id.to_string(),
+            folder: "C:/extensions/one".into(),
+            main: "extension.js".into(),
+            version: "1.0.0".into(),
+            sha256: None,
+            stored: None,
+            requested: Default::default(),
+            origin: "installed".into(),
+            requires: Vec::new(),
+            runtime: None,
+            files_sha256: None,
+            untrusted_workspaces: false,
+        }
+    }
+
+    /// A session with a real pool and a `SlowSecrets` authority behind it, plus the ends a test
+    /// drives it by: what the host is told, what each call reports as it starts, and the handle
+    /// that lets calls finish.
+    struct Held {
+        session: Session,
+        shared: Arc<Shared>,
+        answers: std::sync::mpsc::Receiver<String>,
+        started: std::sync::mpsc::Receiver<String>,
+        go: std::sync::mpsc::SyncSender<()>,
+    }
+
+    fn held_session(loaded: &[&str]) -> Held {
+        let (started, reports) = std::sync::mpsc::sync_channel(64);
+        let (go, wait) = std::sync::mpsc::sync_channel(0);
+        let shared = Arc::new(Shared::new(Arc::new(SlowSecrets {
+            started,
+            go: Mutex::new(wait),
+        })));
+        for id in loaded {
+            crate::extension_host::held(&shared.loaded).insert(id.to_string(), a_copy(id));
+        }
+        let (answers, written) = std::sync::mpsc::sync_channel(MAX_ANSWERS);
+        struct Quiet;
+        impl HostEvents for Quiet {
+            fn message(&self, _: u32, _: String) {}
+            fn exit(&self, _: u32, _: Option<i32>, _: Option<String>) {}
+        }
+        let events: Arc<dyn HostEvents> = Arc::new(Quiet);
+        Held {
+            session: Session {
+                workers: Some(Workers::start(
+                    1,
+                    shared.clone(),
+                    answers.clone(),
+                    events.clone(),
+                )),
+                session: 1,
+                live: Live::default(),
+                events,
+                logged: AtomicU32::new(0),
+                recent: Mutex::new(std::collections::VecDeque::new()),
+                shared: shared.clone(),
+                answers,
+                crashes: Crashes::default(),
+                window: "main".into(),
+            },
+            shared,
+            answers: written,
+            started: reports,
+            go,
+        }
+    }
+
+    fn secret_request(id: &str, request: &str) -> String {
+        json!({"type": "request", "extensionId": id, "requestId": request, "method": "secrets.get", "params": {"key": "token"}}).to_string()
+    }
+
+    /// EXT-4.4: one extension waiting on its secret is not every extension waiting with it.
+    ///
+    /// The three authority calls ran to completion on the host's stdout reader thread, so while
+    /// one was out -- in the credential store, or in the C2 broker, neither of which answers in
+    /// any bounded time -- *no other frame from that host was read at all*. One extension
+    /// asking for a token stalled every extension in the host behind it.
+    #[test]
+    fn a_slow_secret_of_one_extension_does_not_stall_another() {
+        let held = held_session(&["acme.one", "acme.two"]);
+        let Held {
+            session,
+            shared,
+            answers,
+            started,
+            go,
+        } = held;
+
+        // One thread reads both frames in order, because that is the shape of the fault: the
+        // host has *one* stdout reader, and what is being asserted is that it gets to the
+        // second frame. Driving the two from the test thread instead would hang rather than
+        // fail when the regression comes back -- the test thread would be inside A's call,
+        // waiting for a `go` it is the one that has to send.
+        let session = Arc::new(session);
+        let reader = {
+            let session = session.clone();
+            std::thread::spawn(move || {
+                session.message(secret_request("acme.one", "r1"));
+                session.message(secret_request("acme.two", "r2"));
+            })
+        };
+
+        // A's secret reached the authority, and is still in there.
+        assert_eq!(
+            started.recv_timeout(std::time::Duration::from_secs(5)),
+            Ok("acme.one".to_string()),
+            "the call reached the authority"
+        );
+        assert!(
+            answers
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .is_err(),
+            "and has not answered: the authority is still holding it"
+        );
+
+        // B's, while A's is still outstanding. This is the assertion the issue asks for: before
+        // the fix the reader thread was inside A's call and this frame was not even read.
+        assert_eq!(
+            started.recv_timeout(std::time::Duration::from_secs(5)),
+            Ok("acme.two".to_string()),
+            "B's call was read and made while A's was still in the authority"
+        );
+        reader.join().expect("the reader read both and moved on");
+        let _ = shared;
+
+        // Both finish, and both are answered.
+        let _ = go.send(());
+        let _ = go.send(());
+        let mut answered = Vec::new();
+        for _ in 0..2 {
+            let answer = answers
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("answered");
+            let answer: Value = serde_json::from_str(&answer).unwrap();
+            assert_eq!(answer["ok"], json!(true), "{answer}");
+            assert_eq!(answer["result"], json!("the secret"));
+            answered.push(answer["requestId"].as_str().unwrap().to_string());
+        }
+        answered.sort();
+        assert_eq!(answered, vec!["r1".to_string(), "r2".to_string()]);
+    }
+
+    /// EXT-4.4: past the queue, an extension is refused rather than kept waiting for ever.
+    ///
+    /// The bound is the point: an unbounded queue answers everything eventually and holds the
+    /// memory for all of it meanwhile, which is how an extension asking for its secret in a loop
+    /// takes the host down with it. `TooManyRequests` is a settled answer -- the promise on the
+    /// other side resolves, and the extension can try again -- and it is the same code the
+    /// window's own request cap uses, so an extension has one thing to handle, not two.
+    #[test]
+    fn past_the_queue_an_authority_request_is_refused_and_told_so() {
+        let held = held_session(&["acme.one"]);
+
+        // Fill every worker and then the queue behind them. Each of the first
+        // `AUTHORITY_WORKERS` is in the authority; the next `MAX_AUTHORITY_QUEUE` are waiting.
+        let filled = AUTHORITY_WORKERS + MAX_AUTHORITY_QUEUE;
+        for n in 0..filled {
+            held.session
+                .message(secret_request("acme.one", &format!("q{n}")));
+        }
+        for _ in 0..AUTHORITY_WORKERS {
+            assert!(
+                held.started
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .is_ok(),
+                "every worker is in a call"
+            );
+        }
+
+        // One more. There is no worker free and no room to wait, so it is refused -- now, not
+        // in whatever time the calls ahead of it take.
+        held.session.message(secret_request("acme.one", "over"));
+        let answer = held
+            .answers
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("refused at once, not queued");
+        let answer: Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(answer["ok"], json!(false), "{answer}");
+        assert_eq!(answer["requestId"], json!("over"), "{answer}");
+        assert_eq!(
+            answer["error"]["code"],
+            json!("TooManyRequests"),
+            "{answer}"
+        );
+
+        // Let the held calls go, so the workers are not left waiting on a dropped sender.
+        held.shared.retired.store(true, Ordering::SeqCst);
+        for _ in 0..filled {
+            let _ = held.go.try_send(());
+        }
+    }
+
+    /// EXT-4.4: a session that retired while a call was out answers nothing more.
+    ///
+    /// A worker outliving its host must not write to it: the host is gone, the window has moved
+    /// on, and an answer arriving for an extension of a session that has been replaced is a
+    /// frame nobody is waiting for. Two things stop it -- this check, and the answering thread's
+    /// own look at whether the session is still live.
+    #[test]
+    fn nothing_is_answered_after_the_session_retired() {
+        let held = held_session(&["acme.one"]);
+        held.session.message(secret_request("acme.one", "r1"));
+        assert!(
+            held.started
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .is_ok(),
+            "the call is in the authority"
+        );
+
+        // Retired while it was out, and only then let go.
+        held.shared.retired.store(true, Ordering::SeqCst);
+        let _ = held.go.send(());
+        assert!(
+            held.answers
+                .recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "the answer came back to a host that is gone, and was not written to it"
+        );
+
+        // And a request that arrives after retirement is not even taken: `screen` drops it.
+        held.session.message(secret_request("acme.one", "r2"));
+        assert!(
+            held.started
+                .recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "nothing is sent to the authority for a retired session"
+        );
+    }
+
+    /// EXT-4.4: a refusal still comes straight back, on the reader thread.
+    ///
+    /// Nothing about saying no is slow, so nothing about it is dispatched: the decision and its
+    /// answer are made where they always were. This matters because the ordering of allow and
+    /// refuse against inventory changes is what `decide` on the reader thread guarantees, and
+    /// moving refusals to a worker would have given that up for no gain at all.
+    #[test]
+    fn a_refused_authority_request_is_answered_without_a_worker() {
+        struct NeverAllowed;
+        impl HostAuthority for NeverAllowed {
+            fn copy_of(&self, id: &str) -> Result<HostCopy, String> {
+                Ok(a_copy(id))
+            }
+            fn allow(&self, _copy: &HostCopy, _capability: Option<&str>) -> Result<(), Denial> {
+                Err(Denial::new("PermissionDenied", "no"))
+            }
+            fn secret(
+                &self,
+                _copy: &HostCopy,
+                _method: &str,
+                _params: &Value,
+            ) -> Result<Value, Denial> {
+                panic!("a refused request must never reach the authority's secrets")
+            }
+        }
+        let shared = Arc::new(Shared::new(Arc::new(NeverAllowed)));
+        held(&shared.loaded).insert("acme.one".into(), a_copy("acme.one"));
+
+        let (answer, told) = shared.screen(&secret_request("acme.one", "r1")).refused();
+        let answer: Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(answer["ok"], json!(false), "{answer}");
+        assert_eq!(
+            answer["error"]["code"],
+            json!("PermissionDenied"),
+            "{answer}"
+        );
+        let told = told.expect("the window is told of a refusal");
+        assert_eq!(told.method, "secrets.get");
+        assert_eq!(
+            told.capability.as_deref(),
+            Some(crate::extension_permissions::SECRETS),
+            "named by the method, as it was before the three branches became one"
+        );
+    }
+
+    /// EXT-4.4: all three methods take the one path, and each still names its own capability.
+    ///
+    /// Collapsing three copies into one is only safe if the thing that differed between them
+    /// still differs. This pins that: what is dispatched, and what a refusal of it is recorded
+    /// and told under.
+    #[test]
+    fn each_authority_method_keeps_its_own_capability() {
+        assert_eq!(Authority::of("secrets.get"), Some(Authority::Secret));
+        assert_eq!(Authority::of("secrets.store"), Some(Authority::Secret));
+        assert_eq!(
+            Authority::of("process.runFilter"),
+            Some(Authority::RunFilter)
+        );
+        assert_eq!(
+            Authority::of("process.callServer"),
+            Some(Authority::CallServer)
+        );
+        assert_eq!(
+            Authority::of("documents.read"),
+            None,
+            "not one of the three"
+        );
+        assert_eq!(
+            Authority::Secret.capability(),
+            crate::extension_permissions::SECRETS
+        );
+        assert_eq!(
+            Authority::RunFilter.capability(),
+            crate::extension_permissions::PROCESS
+        );
+        assert_eq!(
+            Authority::CallServer.capability(),
+            crate::extension_permissions::PROCESS
+        );
+        assert_eq!(Authority::Secret.phase(), "secret");
+        assert_eq!(Authority::RunFilter.phase(), "process");
+
+        // And an allowed one is dispatched, carrying the stamps its answer has to come back with.
+        let shared = Arc::new(Shared::new(Arc::new(SlowSecrets {
+            started: std::sync::mpsc::sync_channel(1).0,
+            go: Mutex::new(std::sync::mpsc::sync_channel(1).1),
+        })));
+        held(&shared.loaded).insert("acme.one".into(), a_copy("acme.one"));
+        let call = shared
+            .screen(
+                &json!({"type": "request", "extensionId": "acme.one", "requestId": "r1", "workspaceId": "w", "hostGeneration": 3, "method": "process.callServer", "params": {"profile": "fmt", "op": "format", "input": ""}})
+                    .to_string(),
+            )
+            .authority();
+        assert_eq!(call.which, Authority::CallServer);
+        assert_eq!(call.extension_id, "acme.one");
+        assert_eq!(call.request_id, Some(json!("r1")));
+        assert_eq!(call.workspace_id, Some(json!("w")));
+        assert_eq!(call.host_generation, Some(json!(3)));
     }
 }
 
