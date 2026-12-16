@@ -129,6 +129,10 @@ pub struct DiffEntry {
     /// Why not: `notStored`, `missing`, `changedOnDisk`, `notAFile`.
     pub unavailable: Option<&'static str>,
     pub binary: bool,
+    /// The encoding the content had to be decoded from to be diffed: `utf-16le` or `utf-16be`,
+    /// and `None` for everything else -- which is not "no encoding" but "the bytes were diffed as
+    /// they are", the case for UTF-8 and every single-byte encoding alike (LH-5.3).
+    pub encoding: Option<&'static str>,
     pub line_diff: Option<LineDiff>,
     /// Why there is no line diff where one could be expected: `binary`, `unavailable`,
     /// `tooLarge`, `budget`, `notRequested`, `notAFile`.
@@ -340,8 +344,124 @@ impl TreeLookup for Trees<'_> {
     }
 }
 
+/// What a file's bytes are, as far as diffing them is concerned (LH-5.3).
+///
+/// Three answers, not two, because "can this be diffed?" and "can this be read as UTF-8?" are
+/// different questions and the old code asked only the second. A Latin-1 or Shift-JIS source file
+/// is text that happens not to be UTF-8; calling it binary meant Yavin showed "binary file" for a
+/// file the editor was quite happily displaying, and refused to stage a hunk of it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Shape {
+    /// Diff it as byte lines. UTF-8, Latin-1, Shift-JIS, anything whose lines are bytes between
+    /// newlines -- which is every encoding Yavin is likely to meet except the UTF-16 family.
+    Bytes,
+    /// UTF-16 with a byte-order mark. Diffable, but only after decoding: its lines are separated
+    /// by a two-byte newline, and a byte-oriented `lines()` would split them in the middle of a
+    /// code unit.
+    Utf16 { little_endian: bool },
+    /// Not text. There is no useful line diff and staging a hunk of it would be meaningless.
+    Binary,
+}
+
+/// The byte-order marks this recognises, and what each means.
+const BOM_UTF16_LE: &[u8] = &[0xff, 0xfe];
+const BOM_UTF16_BE: &[u8] = &[0xfe, 0xff];
+
+/// How much of a file is examined. The first 8 KiB, like Git: a file whose first 8 KiB are text
+/// and whose middle is not is rare enough, and reading all of a 50 MiB file to classify it would
+/// cost more than the diff it is deciding about.
+const SNIFF: usize = 8192;
+
+/// The share of examined bytes that may be control characters before the file is called binary.
+///
+/// One third, which is deliberately generous: a text file has almost none (only the newlines and
+/// the occasional tab are excluded from the count already), while a binary one is typically well
+/// over half. Setting it tighter would start calling text binary, and the whole point of this
+/// change is to stop doing that.
+const CONTROL_SHARE: usize = 3;
+
+/// What `bytes` is.
+///
+/// Classified by content, which is what Git does and the only approach that keeps a legacy-encoded
+/// source file usable. A NUL byte is the strong signal -- no text encoding except the UTF-16/32
+/// family emits one -- and a crowd of other control bytes is the weak one, for the formats that
+/// avoid NUL but are not text either.
+pub(crate) fn shape(bytes: &[u8]) -> Shape {
+    // The mark first: UTF-16 is full of NUL bytes for ASCII content, so the NUL test below would
+    // otherwise call every UTF-16 file binary. Only with a mark -- without one, a UTF-16 file and
+    // a binary file are genuinely hard to tell apart, and guessing wrong turns a diff into
+    // nonsense, so it stays binary and the entry says so.
+    if bytes.starts_with(BOM_UTF16_LE) {
+        return Shape::Utf16 {
+            little_endian: true,
+        };
+    }
+    if bytes.starts_with(BOM_UTF16_BE) {
+        return Shape::Utf16 {
+            little_endian: false,
+        };
+    }
+    let head = &bytes[..bytes.len().min(SNIFF)];
+    if head.contains(&0) {
+        return Shape::Binary;
+    }
+    // Tab, newline and carriage return are text. Everything else below 0x20, and DEL, is not.
+    let controls = head
+        .iter()
+        .filter(|b| (**b < 0x20 && !matches!(**b, b'\t' | b'\n' | b'\r')) || **b == 0x7f)
+        .count();
+    if !head.is_empty() && controls * CONTROL_SHARE > head.len() {
+        return Shape::Binary;
+    }
+    Shape::Bytes
+}
+
+/// Whether `bytes` has no useful line diff. Kept as the name the rest of the crate asks by.
 pub(crate) fn is_binary(bytes: &[u8]) -> bool {
-    bytes[..bytes.len().min(8192)].contains(&0) || std::str::from_utf8(bytes).is_err()
+    shape(bytes) == Shape::Binary
+}
+
+/// UTF-16 decoded to UTF-8, mark and all removed, for diffing.
+///
+/// Lossy: an unpaired surrogate becomes U+FFFD rather than failing the whole diff. A file with one
+/// is still a file somebody wants to see the changes in, and the alternative -- calling it binary
+/// because of a single bad code unit -- is the behaviour this change exists to remove.
+pub(crate) fn decode_utf16(bytes: &[u8], little_endian: bool) -> Vec<u8> {
+    // `as_chunks` and not `chunks_exact`: a trailing odd byte is dropped either way (a half code
+    // unit is not a character), and this is the form that gives a fixed-size array per pair.
+    let units: Vec<u16> = bytes[2..]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| {
+            if little_endian {
+                u16::from_le_bytes(*pair)
+            } else {
+                u16::from_be_bytes(*pair)
+            }
+        })
+        .collect();
+    String::from_utf16_lossy(&units).into_bytes()
+}
+
+/// UTF-8 back to UTF-16, with the mark, so a staged hunk is a file of the same encoding it came
+/// from. The inverse of `decode_utf16` for any input that round-trips -- which is everything
+/// except the unpaired surrogates `decode_utf16` has already replaced.
+pub(crate) fn encode_utf16(bytes: &[u8], little_endian: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len() * 2 + 2);
+    out.extend_from_slice(if little_endian {
+        BOM_UTF16_LE
+    } else {
+        BOM_UTF16_BE
+    });
+    for unit in String::from_utf8_lossy(bytes).encode_utf16() {
+        out.extend_from_slice(&if little_endian {
+            unit.to_le_bytes()
+        } else {
+            unit.to_be_bytes()
+        });
+    }
+    out
 }
 
 /// Lines of `bytes`, each with its line ending (so `a\n` and `a` differ, and so do `a\r\n`
@@ -683,6 +803,7 @@ pub fn diff_trees(
                 content_available: true,
                 unavailable: None,
                 binary: false,
+                encoding: None,
                 line_diff: None,
                 line_diff_skipped: None,
             };
@@ -731,7 +852,28 @@ pub fn diff_trees(
             let cost: u64 = texts.iter().map(|t| t.len() as u64).sum();
             bytes_read = bytes_read.saturating_add(cost);
             budget = budget.saturating_sub(cost);
-            entry.binary = texts.iter().any(|bytes| is_binary(bytes));
+            // One classification for both sides, and the stricter answer wins: a file that was
+            // text and is now binary (or the reverse) has no line diff worth showing, and a side
+            // that is UTF-16 while the other is not cannot be diffed line against line either.
+            let shapes: Vec<Shape> = texts.iter().map(|bytes| shape(bytes)).collect();
+            let shape = match shapes.as_slice() {
+                [] => Shape::Bytes,
+                [only] => *only,
+                [a, b] if a == b => *a,
+                // Two sides that disagree: diffing a decoded side against a raw one would produce
+                // a hunk for every line. Honest to call it what the user cannot usefully see.
+                _ => Shape::Binary,
+            };
+            entry.binary = shape == Shape::Binary;
+            entry.encoding = match shape {
+                Shape::Utf16 {
+                    little_endian: true,
+                } => Some("utf-16le"),
+                Shape::Utf16 {
+                    little_endian: false,
+                } => Some("utf-16be"),
+                _ => None,
+            };
             entry.line_diff_skipped = if !entry.content_available {
                 Some(if declared { "tooLarge" } else { "unavailable" })
             } else if entry.binary {
@@ -743,14 +885,28 @@ pub fn diff_trees(
             };
             if entry.line_diff_skipped.is_none() {
                 let empty = Vec::new();
-                let old_bytes = match &old_content {
+                let old_raw = match &old_content {
                     Some(Content::Bytes(bytes)) => bytes.as_slice(),
                     _ => &empty,
                 };
-                let new_bytes = match &new_content {
+                let new_raw = match &new_content {
                     Some(Content::Bytes(bytes)) => bytes.as_slice(),
                     _ => &empty,
                 };
+                // Decoded for UTF-16, as-is for everything else. Never decoded before the
+                // classification above: `lines()` splits on a `\n` byte, and in UTF-16LE that byte
+                // is half of a code unit, so a byte-oriented diff of UTF-16 would cut every line
+                // in two. The decode is the only case where the bytes diffed are not the bytes
+                // read, which is why it happens here and nowhere earlier.
+                let (decoded_old, decoded_new) = match shape {
+                    Shape::Utf16 { little_endian } => (
+                        Some(decode_utf16(old_raw, little_endian)),
+                        Some(decode_utf16(new_raw, little_endian)),
+                    ),
+                    _ => (None, None),
+                };
+                let old_bytes = decoded_old.as_deref().unwrap_or(old_raw);
+                let new_bytes = decoded_new.as_deref().unwrap_or(new_raw);
                 entry.line_diff = Some(line_diff_within(
                     old_bytes,
                     new_bytes,
@@ -1033,10 +1189,76 @@ b
         );
     }
 
+    /// LH-5.3. What used to be `binary_is_a_nul_or_not_utf8`, and the name is the change: a file
+    /// that is not UTF-8 is no longer binary by that fact alone.
     #[test]
-    fn binary_is_a_nul_or_not_utf8() {
-        assert!(is_binary(b"a\0b"));
-        assert!(is_binary(&[0xff, 0xfe, 0x41]));
-        assert!(!is_binary("ünïcode\n".as_bytes()));
+    fn binary_is_decided_by_content_and_not_by_decodability() {
+        // A NUL is still the strong signal.
+        assert_eq!(shape(b"a\0b"), Shape::Binary);
+        assert_eq!(shape("ünïcode\n".as_bytes()), Shape::Bytes);
+        // Latin-1: `é` is 0xe9, which is not valid UTF-8 and is certainly text. This is the
+        // assertion the old test had backwards.
+        assert_eq!(shape(b"caf\xe9 au lait\n"), Shape::Bytes);
+        // Shift-JIS, likewise: two bytes of a double-byte character, neither valid UTF-8.
+        assert_eq!(shape(b"\x93\xfa\x96\x7b\x8c\xea\n"), Shape::Bytes);
+        // A lone 0xff with no 0xfe after it is not a mark and not NUL -- and not binary either,
+        // because one odd byte is not evidence.
+        assert_eq!(shape(&[0xff, 0x41, b'\n']), Shape::Bytes);
+        // The marks.
+        assert_eq!(
+            shape(&[0xff, 0xfe, 0x41, 0x00]),
+            Shape::Utf16 {
+                little_endian: true
+            }
+        );
+        assert_eq!(
+            shape(&[0xfe, 0xff, 0x00, 0x41]),
+            Shape::Utf16 {
+                little_endian: false
+            }
+        );
+        // UTF-16 without a mark stays binary: its NUL bytes are indistinguishable from a binary
+        // file's, and a wrong guess turns a diff into nonsense.
+        assert_eq!(shape(&[0x41, 0x00, 0x42, 0x00]), Shape::Binary);
+        // Mostly control bytes, no NUL: the weak signal. Twelve controls in a 16-byte head is over
+        // a third.
+        let mut crowded = vec![0x01u8; 12];
+        crowded.extend_from_slice(b"text");
+        assert_eq!(shape(&crowded), Shape::Binary);
+        // And just under the share is text.
+        let mut sparse = vec![0x01u8; 5];
+        sparse.extend_from_slice(b"plenty of ordinary text here\n");
+        assert_eq!(shape(&sparse), Shape::Bytes);
+        // Empty is text: there is nothing to diff, and calling it binary would report "binary
+        // file" for a file somebody has just created.
+        assert_eq!(shape(b""), Shape::Bytes);
+        // A NUL past the sniff window is not seen, which is the documented bound and not an
+        // accident: 8 KiB of text then a NUL reads as text.
+        let mut late = vec![b'a'; SNIFF];
+        late.push(0);
+        assert_eq!(shape(&late), Shape::Bytes);
+    }
+
+    /// The decode and its inverse, which is what a staged UTF-16 hunk depends on.
+    #[test]
+    fn utf16_round_trips_through_the_decoder() {
+        for little_endian in [true, false] {
+            let text = "line one\nlíne twö\n日本語\n";
+            let encoded = encode_utf16(text.as_bytes(), little_endian);
+            assert_eq!(
+                shape(&encoded),
+                Shape::Utf16 { little_endian },
+                "the encoder writes a mark the classifier reads back"
+            );
+            assert_eq!(decode_utf16(&encoded, little_endian), text.as_bytes());
+        }
+        // An unpaired surrogate is replaced rather than failing the diff: 0xd800 with nothing
+        // after it. The file is still one somebody wants to see the changes in.
+        let broken = [0xff, 0xfe, 0x00, 0xd8, 0x41, 0x00];
+        let decoded = decode_utf16(&broken, true);
+        assert_eq!(String::from_utf8_lossy(&decoded), "\u{fffd}A");
+        // A trailing odd byte is dropped: half a code unit is not a character.
+        let odd = [0xff, 0xfe, 0x41, 0x00, 0x42];
+        assert_eq!(decode_utf16(&odd, true), b"A");
     }
 }
