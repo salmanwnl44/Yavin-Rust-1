@@ -701,6 +701,20 @@ fn release(inner: &mut Inner, op: &str) {
 pub struct ExtensionService {
     paths: OnceLock<Paths>,
     inner: Mutex<Inner>,
+    /// What `authorize` reads, published out from under the inventory lock (EXT-3.3).
+    ///
+    /// Its own mutex, held for exactly as long as it takes to clone an `Arc`. An install may
+    /// hold `inner` for seconds while it hashes and copies; a capability check must not wait
+    /// for that to be told something that did not change.
+    /// `None` until something has read the inventory: an empty snapshot is not the same answer
+    /// as no snapshot, and must never be given as one. An installed copy is not in an empty
+    /// snapshot's `active`, so answering from it would refuse every extension in a window that
+    /// happens to ask before anything else has looked.
+    /// With the generation it was built from, so "has another window written?" is answerable
+    /// without the inventory lock. The first version compared against `inner.generation` and
+    /// deadlocked against an install holding `inner` -- the test below hung rather than failed,
+    /// which is how that was found.
+    authorized: Mutex<Option<(Option<u64>, std::sync::Arc<AuthSnapshot>)>>,
     /// Where extensions' secrets are kept (EXT-13): the platform's credential store unless a
     /// test says otherwise.
     secret_backend: Mutex<Option<std::sync::Arc<dyn SecretBackend>>>,
@@ -812,8 +826,57 @@ fn read_copy(folder: &Path, id: &str, version: Option<&str>) -> Result<String, S
     Ok(text)
 }
 
-/// `ExtensionService::authorize` against `inv` (the inventory, its lock held by the caller).
-fn authorize_in(inv: &Inventory, copy: &HostCopy, capability: Option<&str>) -> Result<(), Denial> {
+/// What an authorization decision needs, and nothing else (EXT-3.3).
+///
+/// `authorize` is on the hot path -- every capability-bearing request from every extension host
+/// goes through it -- and it used to take the inventory lock to read three fields. That is the
+/// same lock an install holds while it hashes a package and copies it into the store, so a
+/// request could wait out a multi-second install to be told a thing that had not changed since
+/// before the install began.
+///
+/// So the three fields are published separately, behind their own lock, and `authorize` reads
+/// those. The point is not that the read is lock-free; it is that it is not the *inventory's*
+/// lock.
+///
+/// Built from an `Inventory` and never edited, so there is no second place where an
+/// authorization rule could be written down differently: `authorize_in` takes one of these and
+/// is the only function that decides anything, which is what keeps the published copy and the
+/// inventory it came from from drifting apart.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AuthSnapshot {
+    disabled: BTreeSet<String>,
+    /// Each id's active copy, as `(folder, version)` -- the identity `authorize_in` compares a
+    /// running copy against. The rest of a `Record` has no part in a decision.
+    active: BTreeMap<String, (String, String)>,
+    grants: BTreeMap<String, Grant>,
+}
+
+impl AuthSnapshot {
+    /// The decisions `inv` would make, as of now.
+    fn of(inv: &Inventory) -> AuthSnapshot {
+        AuthSnapshot {
+            disabled: inv.disabled.clone(),
+            active: inv
+                .extensions
+                .iter()
+                .map(|(id, record)| {
+                    (
+                        id.clone(),
+                        (record.active.folder.clone(), record.active.version.clone()),
+                    )
+                })
+                .collect(),
+            grants: inv.grants.clone(),
+        }
+    }
+}
+
+/// `ExtensionService::authorize` against a published snapshot of the inventory.
+fn authorize_in(
+    inv: &AuthSnapshot,
+    copy: &HostCopy,
+    capability: Option<&str>,
+) -> Result<(), Denial> {
     let id = &copy.id;
     if inv.disabled.contains(id) {
         return Err(Denial::new(
@@ -821,10 +884,8 @@ fn authorize_in(inv: &Inventory, copy: &HostCopy, capability: Option<&str>) -> R
             format!("{id} is disabled."),
         ));
     }
-    let current = match (&copy.stored, inv.extensions.get(id)) {
-        (Some(stored), Some(record)) => {
-            record.active.folder == *stored && record.active.version == copy.version
-        }
+    let current = match (&copy.stored, inv.active.get(id)) {
+        (Some(stored), Some((folder, version))) => *folder == *stored && *version == copy.version,
         // A development copy: still the one used while nothing is installed over it.
         (None, None) => true,
         _ => false,
@@ -854,10 +915,9 @@ fn authorize_in(inv: &Inventory, copy: &HostCopy, capability: Option<&str>) -> R
                 format!("{id} needs {}, which is disabled.", need.id),
             ));
         }
-        match inv.extensions.get(&need.id) {
-            Some(record) => {
-                let fits = semver::Version::parse(&record.active.version)
-                    .is_ok_and(|v| need.range.matches(&v));
+        match inv.active.get(&need.id) {
+            Some((_, version)) => {
+                let fits = semver::Version::parse(version).is_ok_and(|v| need.range.matches(&v));
                 if !fits {
                     return Err(gone());
                 }
@@ -1101,7 +1161,7 @@ impl ExtensionService {
                 self.save_sealed(paths, &mut inventory)?;
             }
             let generation = inventory_lock(paths).generation();
-            Self::hold(&mut inner, inventory, generation);
+            self.hold(&mut inner, inventory, generation);
         } else if let Some(generation) = inventory_lock(paths).generation() {
             // Another window has written since this one last looked (EXT-1.1): the cached copy
             // is replaced before it is handed out, so a window that has been open all along
@@ -1116,7 +1176,7 @@ impl ExtensionService {
                 // still a whole inventory that was true, and is better than refusing to list
                 // anything. Every write re-reads under the lock regardless.
                 if let Ok(inventory) = self.on_disk(paths) {
-                    Self::hold(&mut inner, inventory, Some(generation));
+                    self.hold(&mut inner, inventory, Some(generation));
                 }
             }
         }
@@ -1616,8 +1676,27 @@ impl ExtensionService {
             Ok((result, next, generation))
         });
         let (result, next, generation) = held.map_err(busy_or_failed)?;
-        Self::hold(inner, next, Some(generation));
+        self.hold(inner, next, Some(generation));
         Ok(result)
+    }
+
+    /// Holds the inventory lock until `let_go` is dropped or sends -- a test seam for EXT-3.3.
+    ///
+    /// A seam because there is no other way to put the system in the state this is about. A real
+    /// install holds this lock for as long as it takes to hash a package and copy it into the
+    /// store, and the point of the published snapshot is that a capability check does not wait
+    /// for that. `crash_at` cannot stand in: it aborts the operation rather than parking it, so
+    /// the lock is released either way and the test would pass with the snapshot removed.
+    #[cfg(test)]
+    pub(crate) fn while_the_inventory_is_held(
+        &self,
+        ready: &std::sync::mpsc::Sender<()>,
+        let_go: &std::sync::mpsc::Receiver<()>,
+    ) {
+        let _held = self.lock().expect("the inventory is available");
+        let _ = ready.send(());
+        // Whatever ends the wait ends the hold: a send, or the other end going away.
+        let _ = let_go.recv();
     }
 
     /// What the cached inventory says is disabled, read through `lock` and nothing else.
@@ -2794,7 +2873,12 @@ impl ExtensionService {
             .as_ref()
             .ok_or_else(|| Denial::new("InventoryUnavailable", "The inventory is not read."))?;
         self.refuse_in_safe_mode(&copy.id)?;
-        authorize_in(inv, copy, Some(crate::extension_permissions::SECRETS))?;
+        // The published snapshot, like `authorize`. The inventory lock stays held across the
+        // credential-store call below, which this function's own doc comment makes part of its
+        // contract -- but it is not what decides the check, so the two cannot disagree about a
+        // revocation depending on which one a caller went through.
+        let snapshot = self.authorization()?;
+        authorize_in(&snapshot, copy, Some(crate::extension_permissions::SECRETS))?;
         let profile = inv.profiles.active.clone();
         // `inner` stays held until the operation is done (see above).
         let refused = |text: String| {
@@ -2946,7 +3030,7 @@ impl ExtensionService {
                 // idempotent, so a crash between the two saves is settled at the next start.
                 self.save_sealed(paths, &mut inventory)?;
             }
-            Self::hold(&mut inner, inventory, None);
+            self.hold(&mut inner, inventory, None);
             mark_set_aside(&paths.root, &found.file, "restored");
         }
         self.grants_revision.fetch_add(1, Ordering::SeqCst);
@@ -3008,7 +3092,7 @@ impl ExtensionService {
             )?;
             self.recover(paths, &mut inventory);
             self.save_sealed(paths, &mut inventory)?;
-            Self::hold(&mut inner, inventory, None);
+            self.hold(&mut inner, inventory, None);
         }
         self.grants_revision.fetch_add(1, Ordering::SeqCst);
         self.list(None)
@@ -3216,20 +3300,56 @@ impl ExtensionService {
         })
     }
 
+    /// What `authorize` decides from, without the inventory lock (EXT-3.3).
+    ///
+    /// The published copy, if anything has read the inventory. If nothing has -- the first
+    /// capability-bearing request of a window can arrive before any listing -- then the
+    /// inventory is read first, which publishes as it goes, and that is the one call here that
+    /// can wait on an install. It happens once per window.
+    fn authorization(&self) -> Result<std::sync::Arc<AuthSnapshot>, Denial> {
+        let unavailable = |why: String| Denial::new("InventoryUnavailable", why);
+        let published = |service: &ExtensionService| {
+            service.authorized.lock().ok().and_then(|held| held.clone())
+        };
+        // Taking the inventory lock is what notices another window's write, and `authorize` no
+        // longer takes it -- so without this a revocation made in another window would go on
+        // being allowed here until something else in this one happened to read. That is not a
+        // race worth having on a capability check, and the existing cross-window test does not
+        // catch it: that test calls `written_elsewhere` twice first, and that takes the lock
+        // itself, so it passes either way. Found by asking, not by a red test.
+        //
+        // The cost is the eight-byte generation read this layer exists to make cheap -- not a
+        // parse of the inventory, and not the install's lock. `None` means "no idea", which is a
+        // write in flight: the snapshot is one decision behind for that moment and the next call
+        // settles it, the same answer every other reader of this counter gives.
+        if let Some((built_from, snapshot)) = published(self) {
+            // Against the generation the snapshot was built from, never against `inner`: an
+            // install holds `inner`, so reading it here would wait for exactly the thing this
+            // whole mechanism exists to avoid waiting for.
+            let moved = self
+                .paths()
+                .ok()
+                .and_then(|paths| inventory_lock(paths).generation())
+                .is_some_and(|on_disk| built_from != Some(on_disk));
+            if !moved {
+                return Ok(snapshot);
+            }
+        }
+        // Dropped before the snapshot is read back, so this never holds two locks at once.
+        drop(self.lock().map_err(unavailable)?);
+        published(self)
+            .map(|(_, snapshot)| snapshot)
+            .ok_or_else(|| unavailable("The inventory is not read.".to_string()))
+    }
+
     /// Whether the code of `copy` (what a host loaded) may still act: the extension is enabled
     /// and `copy` is still the copy Yavin uses -- and, for `capability`, its manifest requests
     /// it and it is granted for that very copy. From the inventory in memory, so a revocation,
     /// a disable or an update holds for the next request.
     pub fn authorize(&self, copy: &HostCopy, capability: Option<&str>) -> Result<(), Denial> {
         self.refuse_in_safe_mode(&copy.id)?;
-        let (inner, _) = self
-            .lock()
-            .map_err(|why| Denial::new("InventoryUnavailable", why))?;
-        let inv = inner
-            .inventory
-            .as_ref()
-            .ok_or_else(|| Denial::new("InventoryUnavailable", "The inventory is not read."))?;
-        authorize_in(inv, copy, capability)
+        let snapshot = self.authorization()?;
+        authorize_in(&snapshot, copy, capability)
     }
 
     /// The disk and the inventory, made to agree; what to list. Root folders the inventory
@@ -3299,7 +3419,20 @@ impl ExtensionService {
     /// different inventory in place without the on-disk counter moving under them, so a cache
     /// keyed on the generation alone would have been served for the wrong inventory -- and the
     /// next person to add such a path would have had to notice. Here there is nothing to notice.
-    fn hold(inner: &mut Inner, inventory: Inventory, generation: Option<u64>) {
+    fn hold(&self, inner: &mut Inner, inventory: Inventory, generation: Option<u64>) {
+        // Published here because this is the only place a cached inventory is set, and it is
+        // reached only after a successful load or a successful save -- so a refused mutation can
+        // never be observed as applied, and no future path can set the cache without publishing.
+        //
+        // Taken before `inner` is given the inventory, so the two cannot be seen disagreeing by a
+        // reader that gets between them: a reader holds neither lock and `authorize` is allowed
+        // to be one decision behind, never ahead.
+        if let Ok(mut published) = self.authorized.lock() {
+            *published = Some((
+                generation,
+                std::sync::Arc::new(AuthSnapshot::of(&inventory)),
+            ));
+        }
         inner.inventory = Some(inventory);
         inner.generation = generation;
         // Belt and braces, and said so rather than implied: no test can show this line matters,

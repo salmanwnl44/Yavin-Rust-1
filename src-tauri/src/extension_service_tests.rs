@@ -5378,3 +5378,109 @@ fn the_copy_about_to_run_is_checked_even_from_a_cached_listing() {
         "and it is recorded, not merely refused for this call"
     );
 }
+
+/// EXT-3.3: a capability check reads a published snapshot, not the inventory lock.
+///
+/// `authorize` is on the hot path -- every capability-bearing request from every extension host
+/// goes through it -- and it used to take the lock an install holds while it hashes a package and
+/// copies it into the store. A request could therefore wait out a multi-second install to be told
+/// something that had not changed since before the install began.
+#[test]
+fn a_capability_check_does_not_wait_for_the_inventory_lock() {
+    let fx = fixture("ext33-not-waiting");
+    let service = std::sync::Arc::new(fx.service());
+    install(&fx, &service, "acme.hello", "1.0.0");
+    let copy = service.host_copy("acme.hello").unwrap();
+    // Read once, so there is something published to read back.
+    assert!(
+        service.authorize(&copy, None).is_ok(),
+        "allowed to begin with"
+    );
+
+    let (ready, held) = std::sync::mpsc::channel();
+    let (let_go, release) = std::sync::mpsc::channel();
+    let holder = {
+        let service = std::sync::Arc::clone(&service);
+        std::thread::spawn(move || service.while_the_inventory_is_held(&ready, &release))
+    };
+    held.recv_timeout(Duration::from_secs(10))
+        .expect("the other thread took the inventory lock");
+
+    // The lock is held for as long as this takes, so a check that waited for it would not
+    // return at all until the send below -- which never happens before the assertion.
+    let began = std::time::Instant::now();
+    let allowed = service.authorize(&copy, None);
+    let took = began.elapsed();
+
+    let _ = let_go.send(());
+    holder.join().expect("the holder finished");
+
+    assert!(allowed.is_ok(), "allowed while the inventory lock is held");
+    assert!(
+        took < Duration::from_secs(5),
+        "the check waited {took:?} for a lock it should not need"
+    );
+}
+
+/// EXT-3.3: and a revocation is refused by the very next check, with nothing in between.
+///
+/// The invariant the snapshot must not cost: `set_grants` returning means the next `authorize`
+/// is already refused. Published inside `hold`, which runs only after a successful save, so a
+/// refused mutation can never be observed as applied either.
+#[test]
+fn a_revocation_is_refused_by_the_very_next_check() {
+    let fx = fixture("ext33-revoked");
+    let service = std::sync::Arc::new(fx.service());
+    install(&fx, &service, "acme.hello", "1.0.0");
+    let copy = service.host_copy("acme.hello").unwrap();
+    service
+        .set_grants("acme.hello", None, &strings(&["documents.read"]))
+        .unwrap();
+    assert!(
+        service.authorize(&copy, Some("documents.read")).is_ok(),
+        "granted to begin with"
+    );
+
+    service.set_grants("acme.hello", None, &[]).unwrap();
+
+    // On another thread, and with nothing between the revocation and the check.
+    let asked = {
+        let service = std::sync::Arc::clone(&service);
+        let copy = copy.clone();
+        std::thread::spawn(move || service.authorize(&copy, Some("documents.read")))
+    }
+    .join()
+    .expect("the check finished");
+    assert!(
+        asked.is_err(),
+        "a revoked capability is refused by the next check, on any thread"
+    );
+}
+
+/// EXT-3.3 and EXT-1.1 together: another window's change reaches `authorize` with nothing in
+/// between.
+///
+/// `a_change_in_one_window_is_noticed_by_another_and_changes_what_it_allows` looks like it covers
+/// this and does not: it calls `written_elsewhere` twice first, and that takes the inventory lock
+/// itself, which is what replaces the cached copy. So it passes whether or not `authorize` can
+/// notice anything on its own. This leaves nothing in between.
+#[test]
+fn a_disable_in_another_window_reaches_a_check_with_nothing_in_between() {
+    let fx = fixture("ext33-other-window");
+    let b = fx.service();
+    install(&fx, &b, "acme.hello", "1.0.0");
+    let copy = b.host_copy("acme.hello").unwrap();
+    assert!(
+        b.authorize(&copy, None).is_ok(),
+        "B allows it to begin with"
+    );
+
+    let a = fx.service();
+    a.set_enabled("acme.hello", false).unwrap();
+
+    // No `written_elsewhere`, no `list`, no read of any kind: the next thing B does is ask.
+    assert!(
+        b.authorize(&copy, None).is_err(),
+        "B stops allowing what the other window disabled, without reading anything first"
+    );
+}
