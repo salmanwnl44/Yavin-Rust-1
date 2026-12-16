@@ -210,6 +210,11 @@ pub struct Repository {
     refs: RefsState,
     /// The highest revision the reflog has used, applied or not: the next update is above it.
     reflog_revision: u64,
+    /// An append failed and could not be undone (LH-2.1), so the log may end in a fragment.
+    /// Every later append in this session refuses rather than writing after it: a second
+    /// append would turn a fragment the recovery tooling can see and cut into a line that
+    /// parses as something nobody did.
+    reflog_damaged: bool,
     findings: Vec<Finding>,
 }
 
@@ -429,6 +434,7 @@ impl Repository {
             odb,
             refs,
             reflog_revision: 0,
+            reflog_damaged: false,
             findings,
         };
         repository.reconcile_reflog(&quarantine)?;
@@ -440,6 +446,25 @@ impl Repository {
             });
         }
         Ok(repository)
+    }
+
+    /// Appends to the reflog, and refuses once an append has been left unfinished (LH-2.1).
+    ///
+    /// Returns the length the log had before this batch, so the caller can cut the batch back
+    /// out if a later step fails.
+    fn append_reflog(&mut self, records: &[ReflogRecord]) -> Result<u64> {
+        if self.reflog_damaged {
+            return Err(LgError::RecoveryRequired(
+                "the history log was left unfinished earlier in this session".into(),
+            ));
+        }
+        match reflog::append(&self.log_path(), records) {
+            Err(error @ LgError::ReflogDamaged { .. }) => {
+                self.reflog_damaged = true;
+                Err(error)
+            }
+            other => other,
+        }
     }
 
     /// Compares the reflog with `refs.json` after a possible crash. An update the reflog has
@@ -510,7 +535,9 @@ impl Repository {
                 .push(Finding::InterruptedRefUpdate { revision, updates });
         }
         if writer && !markers.is_empty() {
-            reflog::append(&log_path, &markers)?;
+            // Through the same gate as every other append, so a store that cannot write its
+            // log says so at open rather than at the first commit.
+            self.append_reflog(&markers)?;
         }
         let applied = read
             .records
@@ -920,7 +947,7 @@ impl Repository {
             next.head = head.clone();
         }
         next.revision = revision;
-        reflog::append(&self.log_path(), &records)?;
+        self.append_reflog(&records)?;
         self.reflog_revision = revision;
         write_durably(&self.dir.join("refs.json"), next.to_json().as_bytes())
             .map_err(LgError::Io)?;

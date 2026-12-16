@@ -1,4 +1,4 @@
-//! Simulated crashes at every durable boundary, for tests.
+//! Simulated crashes at every durable boundary, and simulated I/O errors, for tests.
 //!
 //! A crash is a panic at the armed point: everything after it -- including the clean-up an
 //! ordinary error would run -- does not happen, exactly as when the process dies there. Tests
@@ -36,15 +36,30 @@ pub enum FaultPoint {
     GcCopied,
     /// GC: the old segments are in quarantine; the journal does not say done yet.
     GcRetired,
+    /// The reflog's single `write_all` (LH-2.1). An **error** point, not a crash point: a
+    /// failed write is not a dead process, and the difference is the whole subject -- a
+    /// process that dies leaves the fragment for recovery, while a write that returns an
+    /// error must leave the file as it was.
+    ReflogWrite,
+    /// The reflog's `sync_data`, after a write that reported success (LH-2.1). Also an error
+    /// point. The bytes may be in the page cache and are not durable, so this is treated
+    /// exactly like a failed write.
+    ReflogSync,
+    /// Cutting the reflog back after a failed append (LH-2.1). Also an error point, and the
+    /// only way to reach the state where a fragment is left that nobody can undo.
+    ReflogUndo,
 }
 
 #[cfg(any(test, feature = "fault-injection"))]
 mod armed {
     use super::FaultPoint;
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
 
     thread_local! {
         pub static POINT: Cell<Option<FaultPoint>> = const { Cell::new(None) };
+        // A list, not one point: a test that wants the undo to fail has to arm the write as
+        // well, so two have to be armed at once.
+        pub static FAILING: RefCell<Vec<FaultPoint>> = const { RefCell::new(Vec::new()) };
     }
 }
 
@@ -54,10 +69,48 @@ pub fn arm(point: FaultPoint) {
     armed::POINT.with(|armed| armed.set(Some(point)));
 }
 
-/// Clears any armed point on this thread.
+/// Makes the next pass through `point` on this thread return an I/O error instead of crashing.
+///
+/// A separate arming from [`arm`] because the two are different events and a test has to be
+/// able to say which it means: a crash never returns, an error does, and code that cleans up
+/// after an error must not be reachable after a crash.
+#[cfg(any(test, feature = "fault-injection"))]
+pub fn arm_error(point: FaultPoint) {
+    armed::FAILING.with(|armed| armed.borrow_mut().push(point));
+}
+
+/// Clears any armed point on this thread, crash or error.
 #[cfg(any(test, feature = "fault-injection"))]
 pub fn disarm() {
     armed::POINT.with(|armed| armed.set(None));
+    armed::FAILING.with(|armed| armed.borrow_mut().clear());
+}
+
+/// An error at `point` if one is armed, taken, so it fires once.
+#[cfg(any(test, feature = "fault-injection"))]
+pub(crate) fn failed(point: FaultPoint) -> std::io::Result<()> {
+    let fire = armed::FAILING.with(|armed| {
+        let mut armed = armed.borrow_mut();
+        match armed.iter().position(|one| *one == point) {
+            Some(at) => {
+                armed.remove(at);
+                true
+            }
+            None => false,
+        }
+    });
+    if fire {
+        return Err(std::io::Error::other(format!(
+            "simulated failure at {point:?}"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(test, feature = "fault-injection")))]
+#[inline(always)]
+pub(crate) fn failed(_point: FaultPoint) -> std::io::Result<()> {
+    Ok(())
 }
 
 #[cfg(any(test, feature = "fault-injection"))]

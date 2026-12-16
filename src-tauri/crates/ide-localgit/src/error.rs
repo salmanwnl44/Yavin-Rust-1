@@ -52,6 +52,13 @@ pub enum LgError {
     ReadOnly,
     /// The store needs a decision before it can be used as it is (see the findings).
     RecoveryRequired(String),
+    /// A reflog append failed **and** could not be undone (LH-2.1): the file may end in a
+    /// fragment, and `complete_len` is the length it held before the attempt -- the length
+    /// recovery truncates back to. Nothing else may be appended until it has.
+    ReflogDamaged {
+        complete_len: u64,
+        detail: String,
+    },
     /// A blob that was hashed but deliberately not stored (over the size limit).
     ContentUnavailable(ObjectId),
     /// An object of another kind than the caller asked for.
@@ -123,6 +130,7 @@ impl LgError {
             LgError::WorkspaceMismatch { .. } => "WorkspaceMismatch",
             LgError::ReadOnly => "ReadOnly",
             LgError::RecoveryRequired(_) => "RecoveryRequired",
+            LgError::ReflogDamaged { .. } => "ReflogDamaged",
             LgError::ContentUnavailable(_) => "ContentUnavailable",
             LgError::WrongKind { .. } => "WrongKind",
             LgError::Cancelled => "Cancelled",
@@ -196,6 +204,14 @@ impl fmt::Display for LgError {
                 "Another Yavin window is writing this Local Git history; it is read-only here"
             ),
             LgError::RecoveryRequired(detail) => write!(f, "Local Git needs recovery: {detail}"),
+            LgError::ReflogDamaged {
+                complete_len,
+                detail,
+            } => write!(
+                f,
+                "The Local Git history log could not be written or restored to its \
+                 {complete_len} bytes ({detail}); it needs recovery"
+            ),
             LgError::ContentUnavailable(id) => write!(
                 f,
                 "The content of {id} was not stored (it was over the size limit)"
