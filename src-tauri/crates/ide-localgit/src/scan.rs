@@ -66,6 +66,16 @@ pub const CONFIRM_WINDOW_NS: i128 = 24 * 60 * 60 * 1_000_000_000;
 /// A modification time that could not be read: such an entry is never trusted from the cache.
 const UNKNOWN_TIME: i128 = i128::MIN;
 
+/// Above this, a file that is to be stored is streamed into the segment rather than read whole
+/// (LH-4.4).
+///
+/// A threshold rather than streaming everything, because streaming is not free: it holds the
+/// segment writer's lock for the read as well as the write, and the scanner is the hot path. One
+/// mebibyte leaves the overwhelming majority of a source tree -- which is files of a few
+/// kilobytes -- on the read-whole path, and takes the files whose buffers actually cost something
+/// off it. With `max_blob` at 20 MiB by default, the range this covers is 1 MiB to 20 MiB.
+const STREAM_BLOB_BYTES: u64 = 1024 * 1024;
+
 /// What must not change while a file is read, and what the cache compares.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct FileIdentity {
@@ -200,6 +210,11 @@ pub struct Counters {
     pub reused_directories: AtomicU64,
     pub bytes_hashed: AtomicU64,
     pub files_hashed: AtomicU64,
+    /// Files stored by streaming rather than read whole (LH-4.4). The scan's own record of which
+    /// of the two store paths it took, so a test can say the large-file path ran rather than
+    /// only that the result was right -- both paths produce the right result, which is exactly
+    /// why nothing else distinguishes them.
+    pub blobs_streamed: AtomicU64,
     pub cache_hits: AtomicU64,
     /// Cache hits confirmed from a handle (LH-6.1): what the recent-window heuristic costs.
     pub confirmations: AtomicU64,
@@ -1023,16 +1038,49 @@ impl<'r> Walk<'_, 'r> {
                 Err(error) => return Ok(ReadOutcome::Unreadable(error.to_string())),
             };
             let (id, bytes) = if len <= self.max_blob {
-                let mut bytes = Vec::with_capacity(len as usize);
-                if let Err(error) = (&mut file).take(len + 1).read_to_end(&mut bytes) {
-                    return Ok(ReadOutcome::Unreadable(error.to_string()));
+                match (len > STREAM_BLOB_BYTES).then_some(self.sink).flatten() {
+                    // LH-4.4: big enough to be worth not holding, and there is somewhere to put
+                    // it. Hashed and copied in one pass, 64 KiB at a time, instead of arriving
+                    // whole in a buffer this thread owns -- with `max_blob` at 20 MiB by default
+                    // and one of these per rayon thread, the read-whole path's peak is a multiple
+                    // of 20 MiB for files that are rare in a source tree anyway.
+                    //
+                    // This writes into the segment *before* the identity re-check below, which
+                    // would have been unsafe until this same change made a failed `put_stream`
+                    // undo itself: a file that changes mid-read now leaves nothing behind, and
+                    // the retry streams it again. A file that changes after a *successful* stream
+                    // leaves a correctly hashed object for content that is no longer current,
+                    // which is harmless -- an unreferenced object that compaction reclaims.
+                    //
+                    // The cost is that the writer's lock is held for the read as well as the
+                    // write, where the read-whole path holds it only for the copy. That is the
+                    // trade this threshold exists to bound.
+                    Some(sink) => match lock(sink).put_blob_stream(len, &mut file) {
+                        Ok(id) => {
+                            self.counters.blobs_streamed.fetch_add(1, Ordering::Relaxed);
+                            (id, None)
+                        }
+                        Err(LgError::Io(detail)) => return Ok(ReadOutcome::Unreadable(detail)),
+                        // Fewer or more bytes than its size said: it changed while being read.
+                        Err(_) => {
+                            drop(file);
+                            read_hook::run(abs, attempt);
+                            continue;
+                        }
+                    },
+                    None => {
+                        let mut bytes = Vec::with_capacity(len as usize);
+                        if let Err(error) = (&mut file).take(len + 1).read_to_end(&mut bytes) {
+                            return Ok(ReadOutcome::Unreadable(error.to_string()));
+                        }
+                        if bytes.len() as u64 != len {
+                            drop(file);
+                            read_hook::run(abs, attempt);
+                            continue;
+                        }
+                        (hash_object(ObjectKind::Blob, &bytes), Some(bytes))
+                    }
                 }
-                if bytes.len() as u64 != len {
-                    drop(file);
-                    read_hook::run(abs, attempt);
-                    continue;
-                }
-                (hash_object(ObjectKind::Blob, &bytes), Some(bytes))
             } else {
                 match hash_blob_stream(len, &mut file) {
                     Ok(id) => (id, None),

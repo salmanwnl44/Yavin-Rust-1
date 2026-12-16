@@ -186,6 +186,8 @@ pub struct ScanStats {
     pub directories: u64,
     pub reused_directories: u64,
     pub files_hashed: u64,
+    /// Of `files_hashed`, how many were streamed into the store rather than read whole (LH-4.4).
+    pub blobs_streamed: u64,
     pub bytes_hashed: u64,
     pub cache_hits: u64,
     /// Cache hits confirmed against an open handle (LH-6.1): what the heuristic costs, so a
@@ -1426,6 +1428,7 @@ impl SnapshotEngine {
                     directories: counters.directories.load(Ordering::Relaxed),
                     reused_directories: counters.reused_directories.load(Ordering::Relaxed),
                     files_hashed: counters.files_hashed.load(Ordering::Relaxed),
+                    blobs_streamed: counters.blobs_streamed.load(Ordering::Relaxed),
                     bytes_hashed: counters.bytes_hashed.load(Ordering::Relaxed),
                     cache_hits: counters.cache_hits.load(Ordering::Relaxed),
                     confirmations: counters.confirmations.load(Ordering::Relaxed),

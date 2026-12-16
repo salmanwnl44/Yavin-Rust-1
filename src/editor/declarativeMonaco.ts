@@ -17,7 +17,7 @@ import {
   extensionMayColour,
   isStandIn,
   monacoLanguage,
-  useContributedLanguage,
+  markContributedLanguage,
 } from "./monacoHost";
 import TextMateWorker from "./textmate.worker?worker";
 import {
@@ -248,7 +248,7 @@ export function attachDeclarativeLanguages(
           }),
         );
     }
-    for (const language of languages) useContributedLanguage(language.id, used.has(language.id));
+    for (const language of languages) markContributedLanguage(language.id, used.has(language.id));
     // Every grammar, dropped ones included: `setGrammars` decides which still count against
     // themselves, and it is where an updated copy's strikes are cleared (FEXT-5.2).
     worker.setGrammars(grammars);

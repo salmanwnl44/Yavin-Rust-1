@@ -63,7 +63,10 @@ export const extensionMayColour = (languageId: string): boolean =>
   !(languageId in MONACO_LANGUAGE) || STAND_INS.has(languageId);
 
 /** Uses the extension-contributed Monaco language `languageId` (registered by the caller). */
-export function useContributedLanguage(languageId: string, used: boolean): void {
+// Not `use...`: this is a plain function over a module-level set, not a React hook, and the
+// `use` prefix it carried said otherwise to every reader and to `react-hooks/rules-of-hooks`,
+// which reported it as a hook called in a loop (REL-3). The rule was right about the name.
+export function markContributedLanguage(languageId: string, used: boolean): void {
   if (used && extensionMayColour(languageId)) contributed.add(languageId);
   else contributed.delete(languageId);
 }

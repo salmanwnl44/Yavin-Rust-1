@@ -772,3 +772,208 @@ fn an_ordinary_read_refuses_an_entry_that_runs_past_its_room() {
         "refused by the entry's own bound: {why}"
     );
 }
+
+// LH-3.3: a GC journal that cannot be read stops every entry point, rather than reading as "no
+// collection was interrupted".
+//
+// The two answers used to be the same one: `interrupted` reached its `Option` through
+// `.ok().flatten()`. The worst of the three consequences is `purge`, which removes the quarantine
+// -- and the quarantine holds the only copy of the segments an interrupted collection is rolled
+// back *from*. Purging while one is in flight, because its journal could not be parsed, destroys
+// them.
+
+/// Everything under `dir`, by relative path and byte length, so a test can assert that a refusal
+/// changed nothing at all rather than merely that it returned an error.
+fn listing(dir: &std::path::Path) -> BTreeMap<String, u64> {
+    fn walk(at: &std::path::Path, base: &std::path::Path, out: &mut BTreeMap<String, u64>) {
+        let Ok(entries) = std::fs::read_dir(at) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = path
+                .strip_prefix(base)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            match entry.metadata() {
+                Ok(meta) if meta.is_dir() => walk(&path, base, out),
+                Ok(meta) => {
+                    out.insert(name, meta.len());
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(dir, dir, &mut out);
+    out
+}
+
+/// A store with an interrupted collection in flight, and then its journal damaged: the state in
+/// which every one of these calls used to carry on regardless.
+fn store_with_a_damaged_journal(label: &str, damage: &[u8]) -> (Fixture, std::path::PathBuf) {
+    let f = Fixture::new(label);
+    let mut repo = f.open().unwrap();
+    let one = write_commit(&mut repo, "one", None);
+    advance(&mut repo, one);
+    let two = write_commit(&mut repo, "two", Some(one));
+    advance(&mut repo, two);
+    orphan(&mut repo, "collect me");
+
+    // A real collection, so there is a real quarantine with real segments in it.
+    let plan = gc::plan(&repo, &RetentionPolicy::default(), now()).unwrap();
+    let outcome = gc::run(&mut repo, &plan, now()).unwrap();
+    assert!(
+        outcome.quarantine.is_some(),
+        "the fixture needs a quarantine for the purge to be able to destroy"
+    );
+    drop(repo);
+
+    let journal = f.store().join(gc::GC_JOURNAL);
+    std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
+    std::fs::write(&journal, damage).unwrap();
+    (f, journal)
+}
+
+/// Each of `plan`, `run`, `purge` and `roll_back` refuses, names the journal, and leaves the store
+/// byte for byte as it was.
+fn every_entry_point_refuses(label: &str, damage: &[u8]) {
+    let (f, journal) = store_with_a_damaged_journal(label, damage);
+    let objects = f.store().join("objects");
+    let quarantine = f.store().join("quarantine");
+    let before = (listing(&objects), listing(&quarantine));
+    assert!(
+        !before.1.is_empty(),
+        "the quarantine has to hold something, or `purge` has nothing to destroy"
+    );
+
+    let mut repo = f.open().unwrap();
+
+    // `plan` changes nothing and does not read the journal, so it still answers. That is on
+    // purpose and is the same judgement `integrity` and the open make: a store that needs repair
+    // has to be inspectable, and refusing to say how much space it uses would withhold the answer
+    // somebody is trying to get. `run` is where a plan turns into writes, and `run` refuses.
+    assert!(
+        gc::plan(&repo, &RetentionPolicy::default(), now()).is_ok(),
+        "planning is read-only and keeps working"
+    );
+    // `stats` does read it, and already propagated before this change.
+    assert!(
+        gc::stats(&repo).is_err(),
+        "storage statistics include the last collection, so they cannot be given"
+    );
+
+    // The three that write refuse, each with the wording that names the repair.
+    let plan = gc::plan(&repo, &RetentionPolicy::default(), now()).unwrap();
+    for (what, why) in [
+        ("run", gc::run(&mut repo, &plan, now()).err()),
+        ("roll_back", gc::roll_back(&mut repo).err()),
+        ("purge", gc::purge(&mut repo).err()),
+    ] {
+        let why = why.unwrap_or_else(|| panic!("{what} refuses"));
+        let text = why.to_string();
+        assert!(
+            matches!(why, LgError::RecoveryRequired(_)),
+            "{what} refuses with RecoveryRequired, not {why:?}"
+        );
+        assert!(
+            text.contains("journal cannot be read"),
+            "{what} says what is wrong: {text}"
+        );
+        assert!(
+            text.contains(gc::GC_JOURNAL),
+            "{what} names the file to look at: {text}"
+        );
+        assert!(
+            text.contains("nothing has been changed"),
+            "{what} says the store was left alone: {text}"
+        );
+    }
+
+    drop(repo);
+    assert_eq!(
+        (listing(&objects), listing(&quarantine)),
+        before,
+        "nothing in objects/ or quarantine/ changed"
+    );
+    assert!(journal.exists(), "and the journal itself was not removed");
+}
+
+#[test]
+fn a_truncated_gc_journal_stops_every_entry_point() {
+    // The shape a crash mid-write leaves: valid JSON up to the cut.
+    every_entry_point_refuses("gc-journal-truncated", br#"{"id":7,"stage":"Copy"#);
+}
+
+#[test]
+fn a_gc_journal_that_is_not_json_stops_every_entry_point() {
+    every_entry_point_refuses("gc-journal-garbage", b"\x00\x01 not json at all \xff");
+}
+
+#[test]
+fn an_empty_gc_journal_stops_every_entry_point() {
+    // Zero bytes: what a `write_durably` interrupted before its first write leaves behind, and
+    // the one most likely to be mistaken for "no journal" by a reader that is not careful.
+    every_entry_point_refuses("gc-journal-empty", b"");
+}
+
+/// `roll_back` in particular must not say "there was nothing to roll back", which is a claim its
+/// caller acts on.
+#[test]
+fn roll_back_does_not_report_nothing_to_do_when_it_cannot_tell() {
+    let (f, _) = store_with_a_damaged_journal("gc-journal-rollback", b"not json");
+    let mut repo = f.open().unwrap();
+    let answer = gc::roll_back(&mut repo);
+    assert!(
+        !matches!(answer, Ok(None)),
+        "an unreadable journal is not 'nothing to roll back': {answer:?}"
+    );
+}
+
+/// An *absent* journal is still not a problem: a store that has never collected is the ordinary
+/// case, and the change must not turn it into an error.
+#[test]
+fn a_store_that_never_collected_is_not_a_problem() {
+    let f = Fixture::new("gc-journal-absent");
+    let mut repo = f.open().unwrap();
+    let one = write_commit(&mut repo, "one", None);
+    advance(&mut repo, one);
+    assert!(!f.store().join(gc::GC_JOURNAL).exists());
+
+    assert!(gc::interrupted(&f.store()).unwrap().is_none());
+    assert!(gc::plan(&repo, &RetentionPolicy::default(), now()).is_ok());
+    assert_eq!(
+        gc::roll_back(&mut repo).unwrap(),
+        None,
+        "nothing to roll back"
+    );
+    assert!(gc::purge(&mut repo).is_ok());
+}
+
+/// Integrity is the exception, and deliberately so: its job is to say what is wrong with a store,
+/// so it reports the unreadable journal instead of refusing to answer.
+#[test]
+fn integrity_reports_an_unreadable_journal_rather_than_refusing() {
+    let (f, _) = store_with_a_damaged_journal("gc-journal-integrity", b"not json");
+    let repo = f.open().unwrap();
+    let report = gc::integrity(&repo, true);
+    let text = format!("{report:?}");
+    assert!(
+        text.contains("GC journal"),
+        "the report names the journal: {text}"
+    );
+}
+
+/// And the open reports it too, rather than opening quietly on a store whose journal it cannot
+/// read -- which is the state where the next purge would do the damage.
+#[test]
+fn the_open_reports_an_unreadable_journal() {
+    let (f, _) = store_with_a_damaged_journal("gc-journal-open", b"not json");
+    let repo = f.open().unwrap();
+    let findings = format!("{:?}", repo.findings());
+    assert!(
+        findings.contains("unreadable journal"),
+        "the open records it: {findings}"
+    );
+}

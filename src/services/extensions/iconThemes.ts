@@ -85,7 +85,6 @@ export function resolveInside(from: string, relative: string): string | null {
   if (typeof relative !== "string" || !relative || relative.length > 400) return null;
   if (/^[a-z][a-z0-9+.-]*:/i.test(relative) || relative.startsWith("/") || relative.includes("\\"))
     return null;
-  // eslint-disable-next-line no-control-regex
   if (/[\u0000-\u001f<>"|?*]/.test(relative)) return null;
   const parts = from.split("/").slice(0, -1);
   for (const part of relative.split("/")) {
