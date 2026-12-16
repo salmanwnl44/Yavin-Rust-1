@@ -40,6 +40,10 @@ pub const MAX_DEPENDENCIES: usize = 64;
 /// The most candidate versions the resolver tries before it gives up (`TooComplex`).
 pub const MAX_STEPS: usize = 100_000;
 
+#[expect(
+    clippy::expect_used,
+    reason = "EXTENSION_API is a literal in this file; `the_api_version_parses` proves it parses"
+)]
 pub fn api() -> Version {
     Version::parse(EXTENSION_API).expect("EXTENSION_API is a version")
 }
@@ -59,6 +63,10 @@ impl Range {
         }
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "a Version's own Display output is a valid single-version Range by construction"
+    )]
     pub fn exactly(version: &Version) -> Range {
         Range::parse(&version.to_string()).expect("a version is a range")
     }

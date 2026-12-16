@@ -155,6 +155,12 @@ impl TrustKey {
     }
 
     fn tag(&self, domain: &str, schema: u32, key_id: &str, facts: &[u8]) -> Hmac<Sha256> {
+        // HMAC is defined for a key of any length -- it pads or hashes it to the block size --
+        // so `new_from_slice` has no failing case for this construction.
+        #[expect(
+            clippy::expect_used,
+            reason = "HMAC accepts a key of any length by definition"
+        )]
         let mut mac = Hmac::<Sha256>::new_from_slice(&self.bytes).expect("any key length");
         mac.update(domain.as_bytes());
         mac.update(&[0]);

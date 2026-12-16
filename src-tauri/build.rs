@@ -1,10 +1,29 @@
+// REL-3: a build script is its own target, so the crate root's deny does not reach it, and the
+// `#[expect]` attributes below need the lint on to be fulfilled.
+#![deny(clippy::unwrap_used, clippy::expect_used)]
+
 fn main() {
     // Yavin's version has one source: `version` in tauri.conf.json, what the installer carries
     // (EXT-24). The crate's own version (Cargo.toml) is not the product's, so native code reads
     // the product version from here -- `env!("YAVIN_VERSION")` -- and never CARGO_PKG_VERSION.
     println!("cargo:rerun-if-changed=tauri.conf.json");
+    // A build script has no caller to return an error to, and a build that cannot read or parse
+    // the configuration it is built from must stop rather than guess. The panic is the report:
+    // cargo prints the message and fails the build (REL-3).
+    #[expect(
+        clippy::expect_used,
+        reason = "a build script's only way to fail is to panic; the message is the report"
+    )]
     let conf = std::fs::read_to_string("tauri.conf.json").expect("tauri.conf.json is readable");
+    #[expect(
+        clippy::expect_used,
+        reason = "as above: a build script reports by panicking"
+    )]
     let conf: serde_json::Value = serde_json::from_str(&conf).expect("tauri.conf.json is JSON");
+    #[expect(
+        clippy::expect_used,
+        reason = "as above: a build script reports by panicking"
+    )]
     let version = conf["version"]
         .as_str()
         .expect("tauri.conf.json has a version");
@@ -57,6 +76,10 @@ fn main() {
     // and the capability file governs only Tauri's own core commands.
     println!("cargo:rerun-if-changed=src/commands.rs");
     let manifest = tauri_build::AppManifest::new().commands(COMMANDS);
+    #[expect(
+        clippy::expect_used,
+        reason = "a disagreement between the manifest and the capabilities must fail the build"
+    )]
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest))
         .expect("the app manifest and the capability files agree")
 }

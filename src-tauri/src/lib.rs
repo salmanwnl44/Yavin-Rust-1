@@ -1,3 +1,17 @@
+// A panic in a desktop editor takes the window with it, and the user's unsaved work with that.
+// `ide-workspace` has denied these two since WS-2; this is the rest of the tree catching up, and
+// the 28 `unwrap`/`expect` calls that sat in non-test code with nothing watching them (REL-3).
+//
+// Declared here rather than in `[workspace.lints]` for the reason `ide-workspace/src/lib.rs`
+// records -- cargo refuses a `[lints.clippy]` table beside an inherited one -- and for a second:
+// an integration test under `tests/` is its own crate, so a workspace lint would sweep in every
+// fixture helper in it and force an allow on each. This reaches the code that ships.
+//
+// `expect` rather than `allow` at each surviving site, so one that stops needing the suppression
+// is reported instead of carrying it for ever.
+#![deny(clippy::unwrap_used, clippy::expect_used)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
 use file_tree::WorkspaceManager;
 use ide_workspace::durable::{prune_backups, sweep_stale_temps};
 use ide_workspace::file_tree::{self, FileNode};
@@ -1647,6 +1661,59 @@ mod tests {
             external.reported.lock().unwrap().len(),
             REPORTED_PER_MESSAGE
         );
+    }
+
+    /// REL-3: every crate that ships denies `unwrap_used` and `expect_used` at its root.
+    ///
+    /// This test exists because of a mutation that survived without it. Taking the `#![deny]`
+    /// out of a crate root produces **no** clippy error: both lints are `allow` by default, so
+    /// with the deny gone clippy does not run them, the `#[expect(clippy::expect_used, ..)]`
+    /// attributes left at the justified sites are never evaluated, and nothing reports an
+    /// unfulfilled expectation. The whole policy switches off in silence, and every build stays
+    /// green.
+    ///
+    /// `include_str!` rather than reading a path at run time: the content is embedded when this
+    /// test is compiled, so there is no working directory to get wrong and no file to go missing.
+    #[test]
+    fn every_crate_that_ships_denies_the_panicking_shortcuts() {
+        let roots = [
+            ("yavin-ide", include_str!("lib.rs")),
+            (
+                "ide-localgit",
+                include_str!("../crates/ide-localgit/src/lib.rs"),
+            ),
+            (
+                "ide-workspace",
+                include_str!("../crates/ide-workspace/src/lib.rs"),
+            ),
+            (
+                "ide-terminal-protocol",
+                include_str!("../crates/ide-terminal-protocol/src/lib.rs"),
+            ),
+            (
+                "ide-plugin-host",
+                include_str!("../crates/ide-plugin-host/src/lib.rs"),
+            ),
+            ("yavin-ide (build script)", include_str!("../build.rs")),
+            (
+                "ide-plugin-host (binary)",
+                include_str!("../crates/ide-plugin-host/src/main.rs"),
+            ),
+        ];
+        // Split so that the needle is not a contiguous literal in this file. It is the same
+        // string once `concat!` joins it, but `lib.rs` is one of the files being searched, and
+        // with the needle spelled out in one piece the assertion found *itself* -- this crate
+        // passed with its own `#![deny]` deleted. Found by the mutation, not by review.
+        let needed = concat!("#![", "deny(clippy::unwrap_used, clippy::expect_used)]");
+        for (crate_name, source) in roots {
+            assert!(
+                source.contains(needed),
+                "{crate_name} no longer denies unwrap_used and expect_used at its root. \
+                 Removing it fails nothing: the lints are allow-by-default, so clippy stops \
+                 running them and the `#[expect]` attributes at the justified sites stop being \
+                 checked too. Put it back, or argue for the change here as well."
+            );
+        }
     }
 
     fn records_in(root: &Path) -> usize {

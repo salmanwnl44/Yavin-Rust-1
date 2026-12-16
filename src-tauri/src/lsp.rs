@@ -61,15 +61,20 @@ fn with_choices<T>(
     run: impl FnOnce(&mut Vec<ProjectServerChoice>) -> T,
 ) -> Result<T, String> {
     let mut guard = projects.0.lock().map_err(|e| e.to_string())?;
-    if guard.is_none() {
-        // Unreadable or malformed: no choice is assumed (each project server asks again).
-        let loaded = std::fs::read_to_string(choices_file(app)?)
-            .ok()
-            .and_then(|text| serde_json::from_str::<Vec<ProjectServerChoice>>(&text).ok())
-            .unwrap_or_default();
-        *guard = Some(loaded);
-    }
-    Ok(run(guard.as_mut().expect("loaded")))
+    // The load happens once, and `get_or_insert_with` is what says so: there is no `is_none`
+    // check to keep in step with an `expect("loaded")` after it, because the branch that fills
+    // the slot is the one that hands it back (REL-3).
+    let choices = match guard.as_mut() {
+        Some(loaded) => loaded,
+        None => guard.insert(
+            // Unreadable or malformed: no choice is assumed (each project server asks again).
+            std::fs::read_to_string(choices_file(app)?)
+                .ok()
+                .and_then(|text| serde_json::from_str::<Vec<ProjectServerChoice>>(&text).ok())
+                .unwrap_or_default(),
+        ),
+    };
+    Ok(run(choices))
 }
 
 /// EXT-33 E0.3 (V6): whether `candidate` is within `workspace` by its *own location*, not only

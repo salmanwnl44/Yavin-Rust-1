@@ -2188,7 +2188,13 @@ pub fn localgit_reset(
         return local_git.finish_job(&handle, &job_id, Ok(result));
     }
     before_changing(&local_git, &workspace, &handle, &cancel)?;
-    let plan = result.plan.clone().expect("a hard reset has a plan");
+    // A refusal rather than a panic: this function already returns `Result`, and a reset whose
+    // plan went missing between planning and carrying out is a bug worth reporting from a window
+    // that is still open (REL-3).
+    let plan = result
+        .plan
+        .clone()
+        .ok_or("the reset lost its plan before it ran; plan it again")?;
     let carried = carry_out(&watch, &store, &plan.restore, &progress);
     result.status = carried.status;
     result.conflicts = carried.conflicts;
@@ -2660,7 +2666,10 @@ fn carry_operation(
     mut result: OperationResult,
     progress: &(dyn Fn(&Progress) + Sync),
 ) -> Result<OperationResult, String> {
-    let plan = result.plan.clone().expect("an operation has a plan");
+    let plan = result
+        .plan
+        .clone()
+        .ok_or("the operation lost its plan before it ran; plan it again")?;
     {
         let mut repo = store.repo.lock().map_err(|e| e.to_string())?;
         merge::begin(&mut repo, &plan).map_err(fail)?;
@@ -2668,7 +2677,7 @@ fn carry_operation(
     let restore = plan
         .restore
         .as_ref()
-        .expect("a plan that changes something");
+        .ok_or("the operation's plan changes nothing; there is nothing to carry out")?;
     let carried = carry_out(watch, store, restore, progress);
     result.carried(carried);
     {
@@ -2827,7 +2836,10 @@ fn carry_resolution(
     mut result: OperationResult,
     progress: &(dyn Fn(&Progress) + Sync),
 ) -> Result<OperationResult, String> {
-    let plan = result.resolve.clone().expect("a resolution has a plan");
+    let plan = result
+        .resolve
+        .clone()
+        .ok_or("the resolution lost its plan before it ran; resolve it again")?;
     {
         let mut repo = store.repo.lock().map_err(|e| e.to_string())?;
         merge::record_resolve(&mut repo, &plan).map_err(fail)?;
