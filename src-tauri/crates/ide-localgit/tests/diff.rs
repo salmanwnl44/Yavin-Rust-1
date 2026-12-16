@@ -305,6 +305,12 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
 static ALLOCATOR: Counting = Counting;
 
 /// Runs `work` and returns what it cost at its peak, in bytes above where it started.
+///
+/// The counter is process-wide and the test harness runs tests in parallel, so other tests'
+/// allocations land in this number too. That makes it useful only where the thing being
+/// measured is megabytes and the noise is kilobytes -- which is the case it exists for. A test
+/// wanting an exact figure should assert on `DiffResult::bytes_read` instead, which is counted
+/// by the diff itself and does not care what else is running.
 fn peak_bytes<T>(work: impl FnOnce() -> T) -> (T, i64) {
     let before = LIVE.load(Ordering::Relaxed);
     PEAK.store(before, Ordering::Relaxed);
@@ -509,5 +515,363 @@ fn a_tightened_deadline_reaches_the_diff() {
             .len(),
         1,
         "a zero deadline is one replacement, not eight hunks",
+    );
+}
+
+// --- LH-5.2: the limits are consulted before anything is read ------------------------------
+
+/// The bug: every limit was checked *after* the content was read, so a 5 MiB file was loaded
+/// into memory, measured, and then reported as too large to diff. The sizes were already on the
+/// tree entries and in the segment headers the whole time.
+#[test]
+fn a_file_over_the_size_limit_costs_no_read() {
+    let w = World::new("lh52-too-large");
+    let big: String = (0..8_000).map(|n| format!("line {n}\n")).collect();
+    assert!(big.len() > 64 * 1024, "{} bytes", big.len());
+    std::fs::write(w.p("big.txt"), "small\n").unwrap();
+    let first = w.commit("small");
+    std::fs::write(w.p("big.txt"), &big).unwrap();
+    let second = w.commit("big");
+
+    let options = DiffOptions {
+        max_file_bytes: 64 * 1024,
+        ..Default::default()
+    };
+    let diff = w.diff_with(Some(first), second, &options);
+
+    let big_entry = entry(&diff, "big.txt");
+    assert_eq!(big_entry.line_diff_skipped, Some("tooLarge"));
+    assert!(big_entry.line_diff.is_none());
+    // Exact, and immune to whatever else the harness is running: the diff counts this itself.
+    assert_eq!(diff.bytes_read, 0, "nothing was read");
+}
+
+/// Once the budget is spent the rest of the files are reported as over budget, and the bytes
+/// actually read stay inside it.
+#[test]
+fn the_budget_stops_the_reading_and_the_diff_says_so() {
+    let w = World::new("lh52-budget");
+    let text =
+        |mark: &str| -> String { (0..2_000).map(|n| format!("{mark} line {n}\n")).collect() };
+    let (before, after) = (text("old"), text("new"));
+    let each = before.len() as u64;
+    for n in 0..12 {
+        std::fs::write(w.p(&format!("f{n}.txt")), &before).unwrap();
+    }
+    let first = w.commit("before");
+    for n in 0..12 {
+        std::fs::write(w.p(&format!("f{n}.txt")), &after).unwrap();
+    }
+    let second = w.commit("after");
+
+    // Room for about three files' worth of both sides.
+    let budget = each * 6;
+    let options = DiffOptions {
+        budget_bytes: budget,
+        ..Default::default()
+    };
+    let diff = w.diff_with(Some(first), second, &options);
+
+    assert_eq!(diff.entries.len(), 12);
+    assert_eq!(diff.counts.modified, 12, "every change is still counted");
+    let diffed = diff
+        .entries
+        .iter()
+        .filter(|e| e.line_diff.is_some())
+        .count();
+    let over = diff
+        .entries
+        .iter()
+        .filter(|e| e.line_diff_skipped == Some("budget"))
+        .count();
+    assert!(diffed > 0 && diffed < 12, "{diffed} of 12 were diffed");
+    assert_eq!(diffed + over, 12, "the rest say why: {over} over budget");
+    assert!(
+        diff.bytes_read <= budget,
+        "{} read against a budget of {budget}",
+        diff.bytes_read,
+    );
+    // And it is the real bill, not a zero: both sides of every file that was diffed. Each file
+    // is `each` bytes on both sides, so this is exact.
+    assert_eq!(
+        diff.bytes_read,
+        diffed as u64 * 2 * each,
+        "{diffed} files at {each} bytes a side",
+    );
+}
+
+/// A change set larger than `max_entries` reports the first N and admits there are more --
+/// `counts` still describes all of them, so the panel can say "showing the first N of M".
+#[test]
+fn too_many_changes_are_truncated_and_the_counts_stay_whole() {
+    let w = World::new("lh52-max-entries");
+    for n in 0..30 {
+        std::fs::write(w.p(&format!("f{n}.txt")), "one\n").unwrap();
+    }
+    let first = w.commit("one");
+    for n in 0..30 {
+        std::fs::write(w.p(&format!("f{n}.txt")), "two\n").unwrap();
+    }
+    let second = w.commit("two");
+
+    let whole = w.diff_with(Some(first), second, &DiffOptions::default());
+    assert_eq!(whole.entries.len(), 30);
+    assert!(!whole.truncated);
+
+    let capped = w.diff_with(
+        Some(first),
+        second,
+        &DiffOptions {
+            max_entries: 5,
+            ..Default::default()
+        },
+    );
+    assert_eq!(capped.entries.len(), 5);
+    assert!(capped.truncated, "it says there are more");
+    assert_eq!(capped.counts.modified, 30, "and how many more");
+}
+
+/// The workspace's disk fallback stats first and reads a bounded amount anyway, so a file that
+/// is over the limit -- or that grew past it between the stat and the read -- is reported
+/// rather than loaded.
+#[test]
+fn the_disk_fallback_does_not_read_a_file_over_the_limit() {
+    let w = World::new("lh52-disk-fallback");
+    let path = w.p("a.txt");
+    std::fs::write(&path, "one\n").unwrap();
+    w.commit("one");
+    std::fs::write(&path, "two\n").unwrap();
+
+    let big: String = (0..8_000).map(|n| format!("grown {n}\n")).collect();
+    let cancel = AtomicBool::new(false);
+    let options = DiffOptions {
+        max_file_bytes: 64 * 1024,
+        ..Default::default()
+    };
+    // The file grows after the scan hashed it, so the store has no blob for what is on disk now
+    // and the fallback is what answers.
+    let (_, diff) = w
+        .engine
+        .diff_workspace(
+            &w.repo,
+            &SnapshotRequest::default(),
+            &Control {
+                cancel: &cancel,
+                progress: &|p| {
+                    if p.phase == "overlays" {
+                        std::fs::write(&path, &big).unwrap();
+                    }
+                },
+            },
+            None,
+            &options,
+        )
+        .unwrap();
+
+    let a = entry(&diff, "a.txt");
+    assert!(!a.content_available);
+    assert_eq!(a.unavailable, Some("tooLarge"), "{:?}", a.unavailable);
+    assert_eq!(diff.bytes_read, 0, "the grown file was never read");
+}
+
+/// The size boundary itself: a file of exactly `max_file_bytes` is inside the limit and is
+/// diffed, and one byte more is not. Off by one here is the difference between a limit and a
+/// limit minus one, which nobody would notice until a file sat exactly on it.
+#[test]
+fn a_file_of_exactly_the_limit_still_reads() {
+    let w = World::new("lh52-boundary");
+    // 16 bytes a line, so an exact size is easy to hit.
+    let line = "0123456789abcde\n";
+    let limit = 4_096u64;
+    let exact: String = line.repeat(limit as usize / line.len());
+    assert_eq!(exact.len() as u64, limit);
+    let over = format!("{exact}{line}");
+
+    std::fs::write(w.p("exact.txt"), "small\n").unwrap();
+    std::fs::write(w.p("over.txt"), "small\n").unwrap();
+    let first = w.commit("small");
+    std::fs::write(w.p("exact.txt"), &exact).unwrap();
+    std::fs::write(w.p("over.txt"), &over).unwrap();
+    let second = w.commit("grown");
+
+    let diff = w.diff_with(
+        Some(first),
+        second,
+        &DiffOptions {
+            max_file_bytes: limit,
+            ..Default::default()
+        },
+    );
+    assert!(
+        entry(&diff, "exact.txt").line_diff.is_some(),
+        "exactly the limit is inside it: {:?}",
+        entry(&diff, "exact.txt").line_diff_skipped,
+    );
+    assert_eq!(entry(&diff, "over.txt").line_diff_skipped, Some("tooLarge"));
+}
+
+/// An unsaved document over the limit is reported from *its* size, not from the size of the
+/// file still on disk. The two differ by definition -- that is what unsaved means -- and
+/// reading the overlay to find out would be the bug this flow is about.
+#[test]
+fn an_oversized_unsaved_document_is_judged_by_its_own_size() {
+    let w = World::new("lh52-overlay-size");
+    std::fs::write(w.p("a.txt"), "small on disk\n").unwrap();
+    w.commit("small");
+
+    let big: String = (0..1_000).map(|n| format!("unsaved line {n}\n")).collect();
+    assert!(big.len() > 4_096, "{} bytes", big.len());
+    let cancel = AtomicBool::new(false);
+    let (_, diff) = w
+        .engine
+        .diff_workspace(
+            &w.repo,
+            &SnapshotRequest {
+                overlays: vec![OverlayInput {
+                    path: clean_path_str(w.p("a.txt")),
+                    bytes: Arc::new(big.clone().into_bytes()),
+                    encoding: "utf8".into(),
+                    line_ending: "lf".into(),
+                    version: 2,
+                }],
+                ..Default::default()
+            },
+            &Control {
+                cancel: &cancel,
+                progress: &|_| {},
+            },
+            None,
+            &DiffOptions {
+                max_file_bytes: 4_096,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let a = entry(&diff, "a.txt");
+    assert_eq!(a.line_diff_skipped, Some("tooLarge"), "{:?}", a.unavailable);
+    assert_eq!(diff.bytes_read, 0, "the overlay was never handed over");
+}
+
+/// A side that is not there costs nothing, so an added or deleted file is still diffed. The
+/// gate reads sizes from both sides, and "no side" has to mean zero rather than "unknown, so
+/// assume the worst" -- otherwise every new file in history would be reported as too large.
+#[test]
+fn an_added_or_deleted_file_is_still_diffed() {
+    let w = World::new("lh52-one-sided");
+    std::fs::write(w.p("goes.txt"), "a\nb\n").unwrap();
+    let first = w.commit("one file");
+    std::fs::remove_file(w.p("goes.txt")).unwrap();
+    std::fs::write(w.p("arrives.txt"), "c\nd\n").unwrap();
+    let second = w.commit("swapped");
+
+    let diff = w.diff_with(Some(first), second, &DiffOptions::default());
+    let arrived = entry(&diff, "arrives.txt");
+    assert_eq!(arrived.line_diff_skipped, None, "{:?}", arrived.unavailable);
+    assert_eq!(arrived.line_diff.as_ref().unwrap().hunks.len(), 1);
+    let gone = entry(&diff, "goes.txt");
+    assert_eq!(gone.line_diff_skipped, None, "{:?}", gone.unavailable);
+    assert_eq!(gone.line_diff.as_ref().unwrap().hunks.len(), 1);
+}
+
+/// The disk fallback at the boundary: a file of exactly `max_file_bytes`, in a diff that never
+/// persisted its blob, is read from disk and diffed. This is the path with its own bounded
+/// read, so it has its own boundary.
+#[test]
+fn the_disk_fallback_reads_a_file_of_exactly_the_limit() {
+    let w = World::new("lh52-fallback-boundary");
+    let line = "0123456789abcde\n";
+    let limit = 4_096u64;
+    let exact: String = line.repeat(limit as usize / line.len());
+    assert_eq!(exact.len() as u64, limit);
+
+    std::fs::write(w.p("a.txt"), "small\n").unwrap();
+    let first = w.commit("small");
+    std::fs::write(w.p("a.txt"), &exact).unwrap();
+
+    // `workspace` does not persist, so the store has no blob for what is on disk and the
+    // fallback is what answers -- with the bytes hashing to exactly what the scan recorded.
+    let cancel = AtomicBool::new(false);
+    let (_, diff) = w
+        .engine
+        .diff_workspace(
+            &w.repo,
+            &SnapshotRequest::default(),
+            &Control {
+                cancel: &cancel,
+                progress: &|_| {},
+            },
+            Some(first),
+            &DiffOptions {
+                max_file_bytes: limit,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let a = entry(&diff, "a.txt");
+    assert!(a.content_available, "{:?}", a.unavailable);
+    assert_eq!(a.line_diff_skipped, None);
+    assert!(a.line_diff.is_some());
+    assert_eq!(diff.bytes_read, limit + "small\n".len() as u64);
+}
+
+/// A file the store deliberately did not keep says so, even when it is also over the diff's
+/// size limit. "We never kept this" and "this is too big to diff" are different facts, and the
+/// first is the one that explains why there is nothing to show -- it costs no read to say it,
+/// so the size gate must not answer in its place.
+#[test]
+fn an_unstored_file_over_the_limit_still_says_not_stored() {
+    let w = World::with_limit("lh52-unstored-reason", 1_024);
+    write(&w.p("keep.txt"), "a\n");
+    let a = w.commit("a");
+    // Over the store's blob limit, so it is hashed and not kept -- and over the diff's file
+    // limit as well, which is the combination that used to lose the reason.
+    write(&w.p("huge.log"), "y".repeat(8_192));
+    write(&w.p("keep.txt"), "b\n");
+    let b = w.commit("b");
+
+    let diff = w.diff_with(
+        Some(a),
+        b,
+        &DiffOptions {
+            max_file_bytes: 2_048,
+            ..Default::default()
+        },
+    );
+    let huge = entry(&diff, "huge.log");
+    assert!(!huge.content_available);
+    assert_eq!(huge.unavailable, Some("notStored"), "the reason survives");
+    assert_eq!(huge.line_diff_skipped, Some("tooLarge"), "and the size too");
+    assert!(huge.line_diff.is_none());
+    // The small sibling is still diffed, so the gate did not spill over onto it.
+    assert!(entry(&diff, "keep.txt").line_diff.is_some());
+
+    // And the same against the workspace, which is the side a person actually looks at. Here
+    // the file is still on disk, so a gate that fell back to its size on disk would report
+    // "tooLarge" and lose the reason.
+    let cancel = AtomicBool::new(false);
+    let (_, live) = w
+        .engine
+        .diff_workspace(
+            &w.repo,
+            &SnapshotRequest::default(),
+            &Control {
+                cancel: &cancel,
+                progress: &|_| {},
+            },
+            Some(a),
+            &DiffOptions {
+                max_file_bytes: 2_048,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let huge = entry(&live, "huge.log");
+    assert_eq!(
+        huge.unavailable,
+        Some("notStored"),
+        "{:?}",
+        huge.unavailable
     );
 }

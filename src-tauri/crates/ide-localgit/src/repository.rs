@@ -802,6 +802,12 @@ impl Repository {
     }
 
     /// A blob's bytes, refused over `max_len`.
+    /// An object's payload length, from its segment's entry header -- without reading the
+    /// payload. `None` if the store does not have it (LH-5.2).
+    pub fn object_size(&self, id: &ObjectId) -> Option<u64> {
+        self.odb.info(id).ok().map(|(_, len)| len)
+    }
+
     pub fn read_blob(&self, id: &ObjectId, max_len: u64) -> Result<Vec<u8>> {
         self.expect_kind(id, ObjectKind::Blob)?;
         Ok(self.odb.read(id, max_len)?.1)
