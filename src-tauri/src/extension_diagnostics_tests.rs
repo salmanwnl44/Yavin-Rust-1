@@ -129,6 +129,117 @@ fn redaction_removes_paths_credentials_and_environment() {
     assert!(!redact("bad\u{0}\u{7}control").contains('\u{0}'));
 }
 
+/// EXT-8: a path with a space in it loses all of itself, not its first word.
+///
+/// Redaction worked one whitespace-separated word at a time, so `C:\Users\John Smith\x` became
+/// `<path> Smith\x` -- the rest of the folder name and the path under it stayed, in the stored
+/// record and in the report a person is invited to copy. Profile folders with a space in the user
+/// name are ordinary on Windows, so this was not a corner.
+#[test]
+fn a_path_with_a_space_is_redacted_whole() {
+    for (input, expected) in [
+        // The case the issue is about: a file under a profile folder with a space in its name.
+        (
+            r"cannot read C:\Users\John Smith\project\.env now",
+            "cannot read <path> now",
+        ),
+        // Two spaces, and the forward-slash spelling of the same thing.
+        (
+            "cannot read C:/Users/John Smith/My Projects/x.ts",
+            "cannot read <path>",
+        ),
+        // A UNC share whose folders have spaces.
+        (
+            r"share \\server\Team Share\the file.txt failed",
+            "share <path> failed",
+        ),
+        // A verbatim-prefixed path (`\\?\C:\...`), which starts `\\` like a UNC one.
+        (
+            r"open \\?\C:\Program Files\Yavin\app.exe denied",
+            "open <path> denied",
+        ),
+        // Quoted, with the quotes kept and the path inside gone.
+        (
+            "cannot read \"C:\\Users\\John Smith\\a.txt\" today",
+            "cannot read \"<path>\" today",
+        ),
+        // A POSIX path with spaces.
+        ("/home/john smith/My Files/x.rs is gone", "<path> is gone"),
+        // Two paths in one message are two paths: the prose between them stops the first.
+        (
+            r"copy C:\a b\x.txt and C:\c d\y.txt",
+            "copy <path> and <path>",
+        ),
+        // Prose that merely contains a colon is not a path, and is left alone.
+        (
+            "acme.hello 1.2.0 needs acme.base ^1.0.0",
+            "acme.hello 1.2.0 needs acme.base ^1.0.0",
+        ),
+        // A relative path inside the extension is not absolute, so it is kept (EXT-8 asks for
+        // this explicitly: it names the extension's own file, not the person's folders).
+        ("out/main.js threw", "out/main.js threw"),
+        ("media\\logo.svg is missing", "media\\logo.svg is missing"),
+    ] {
+        assert_eq!(redact(input), expected, "{input}");
+    }
+}
+
+/// EXT-8: a known root tells a run where to stop, so a bare profile folder goes whole.
+///
+/// The shape rules cannot save every case on their own. `C:\Users\John Smith` with no file under
+/// it ends on a plain word -- `Smith` holds no separator, is no file name, and nothing follows it
+/// -- so nothing about its shape tells it from prose. Knowing the folder's name does.
+///
+/// What it becomes is still `<path>`, not a placeholder of its own: see `known_roots` for why
+/// keeping the path below a root would have been a step backwards.
+#[test]
+fn a_known_root_tells_a_run_where_to_stop() {
+    let roots = vec![
+        (
+            r"C:\Users\John Smith\AppData\Local".to_string(),
+            "<localappdata>",
+        ),
+        (r"C:\Users\John Smith".to_string(), "<home>"),
+    ];
+    for (input, expected) in [
+        // The bare folder, which the shape rules alone leave as `<path> Smith`.
+        (
+            r"C:\Users\John Smith could not be read",
+            "<path> could not be read",
+        ),
+        // Reaching further in, across the space, and out the other side.
+        (
+            r"cache in C:\Users\John Smith\AppData\Local\Yavin is gone",
+            "cache in <path> is gone",
+        ),
+        // Either separator, and either case: Windows reports all of these for one folder.
+        (r"c:\users\john smith is full", "<path> is full"),
+        ("C:/Users/John Smith is full", "<path> is full"),
+        // Twice in one line is twice.
+        (
+            r"from C:\Users\John Smith to C:\Users\John Smith",
+            "from <path> to <path>",
+        ),
+        // A message with no path at all is untouched.
+        ("the host did not answer", "the host did not answer"),
+    ] {
+        assert_eq!(redact_with(input, &roots), expected, "{input}");
+    }
+    // A path that ends in a file needs no root to be taken whole.
+    assert_eq!(
+        redact_with(r"C:\Users\John Smith\a.txt", &[]),
+        "<path>",
+        "with no known roots, the shape rules still take a path that ends in a file"
+    );
+    // And the bare folder without one is the case that stays imperfect, stated honestly: nothing
+    // says where it ends, so its last word survives.
+    assert_eq!(
+        redact_with(r"C:\Users\John Smith is full", &[]),
+        "<path> Smith is full",
+        "without a root to recognise it, a bare folder ending in a plain word is not whole"
+    );
+}
+
 #[test]
 fn records_are_bounded_deduplicated_and_rotated() {
     let dir = temp("bounds");
@@ -231,6 +342,44 @@ fn a_window_sees_its_own_and_the_applications_records_only() {
     assert_eq!(noted.source, "window");
     assert_eq!(noted.window.as_deref(), Some("window-a"));
     assert_eq!(noted.detail.as_deref(), Some("at <path>"));
+}
+
+/// EXT-8: a very long detail is cut before it is walked, not after.
+///
+/// `detail` arrives from the window with no cap of its own, and only the *result* was ever cut to
+/// `MAX_DETAIL` -- so every character of it was processed to produce five hundred. Taking paths as
+/// whole runs made that quadratic: the run grows by a word each turn and the root test copied it,
+/// measured at 25 ms for 4 KB, 112 ms for 8 KB and 357 ms for 16 KB, which is tens of minutes of
+/// one thread for a megabyte. The window could ask for that, so it is a way to wedge Yavin and
+/// not merely a slow function.
+///
+/// Two things fix it, and this covers both: the input is cut to `MAX_CONSIDERED` before anything
+/// walks it, and the root test sits behind `&&` after the cheap ones instead of being computed
+/// eagerly every turn.
+///
+/// The bound below is wall-clock, which is not ideal, but the margin is the point rather than the
+/// number: the fixed version does this in under a millisecond, the old one would need about a
+/// thousand times the allowance. A bound that loose cannot be met by accident by quadratic code.
+#[test]
+fn a_very_long_detail_does_not_cost_more_than_a_short_one() {
+    // A megabyte of exactly the shape that was worst: an opening path, then words that each carry
+    // a separator, so the run never stops growing.
+    let mut text = String::from(r"C:\a ");
+    while text.len() < 1_000_000 {
+        text.push_str(r"b\c ");
+    }
+    let started = std::time::Instant::now();
+    let out = redact(&text);
+    let took = started.elapsed();
+    assert!(
+        out.chars().count() <= MAX_DETAIL + 1,
+        "still cut to the cap: {} characters",
+        out.chars().count()
+    );
+    assert!(
+        took < std::time::Duration::from_secs(5),
+        "a megabyte of detail took {took:?}, which is the quadratic walk again"
+    );
 }
 
 #[test]
