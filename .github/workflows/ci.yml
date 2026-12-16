@@ -218,6 +218,26 @@ jobs:
           # the graph it builds, and this is what the check itself is given.
           arguments: --all-features
 
+      # REL-9.2: the npm half of the same gate. `--omit=dev` is the whole point -- a dev-only
+      # advisory is a real thing to fix but not a reason to stop a release, and gating on one
+      # would teach everybody to ignore this job.
+      #
+      # Not a plain `npm audit --omit=dev --audit-level=high`, because npm cannot accept a named
+      # advisory: the only lever it offers is the severity floor, so one unfixable advisory would
+      # mean lowering the floor and silently ceasing to gate everything else at that level.
+      # `scripts/npm-audit-gate.mjs` is `cargo-deny`'s `[advisories] ignore` for npm -- exceptions
+      # are named one at a time, each with a reason and a review date, and an exception past its
+      # date fails as loudly as a new advisory. `scripts/npm-audit-gate.test.mjs` covers it.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      # `npm ci` rather than `npm install`: the gate must report on the tree the lockfile
+      # describes, which is the tree a release is built from, not whatever the registry resolves
+      # to this morning.
+      - run: npm ci
+      - run: node scripts/npm-audit-gate.mjs
+
   registry:
     runs-on: ubuntu-latest
     steps:

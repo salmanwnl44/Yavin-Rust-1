@@ -1,7 +1,46 @@
-# Actions are pinned by commit in the workflows; this keeps the pins current by pull request.
+# Nothing proposes a dependency update on its own, so this file is the only thing that does.
+# Dependabot rather than Renovate: this configuration already existed for the action pins, and a
+# second updater would open a duplicate pull request for every bump.
+#
+# Every ecosystem is grouped: an ungrouped weekly run on a tree this size opens a dozen pull
+# requests that each need their own CI, and a reviewer reads none of them. One pull request a week
+# per ecosystem is a thing somebody actually looks at.
 version: 2
 updates:
+  # Actions are pinned by commit in the workflows; this keeps the pins current by pull request.
+  # REL-3.3 asserts this ecosystem is declared, so it does not get removed by accident.
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+
+  # REL-9.2. The Rust dependencies, where `cargo-deny` in the supply-chain job reports an advisory
+  # but nothing proposes the bump that clears it.
+  - package-ecosystem: cargo
+    directory: /src-tauri
+    schedule:
+      interval: weekly
+    groups:
+      cargo:
+        patterns: ["*"]
+
+  # REL-9.2. The npm dependencies, same reason, with one caveat worth stating up front: an npm
+  # bump's pull request edits `package.json` and `package-lock.json`, and those two files carry
+  # changes that are settled by hand in this repository -- a pinned install allowance and a
+  # five-entry `overrides` block that exists to force transitive versions. So an npm pull request
+  # here is a proposal that waits for a person, not something to merge on green.
+  #
+  # Opening it is still worth doing. The npm advisory gate reports what is wrong; without this,
+  # nothing says what would fix it, and the backlog is invisible until somebody runs `npm audit`
+  # by hand. The known case today is dompurify, which monaco-editor pins exactly -- see ACCEPTED
+  # in scripts/npm-audit-gate.mjs.
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      npm:
+        patterns: ["*"]
