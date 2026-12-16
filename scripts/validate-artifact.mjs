@@ -80,6 +80,41 @@ export function markerProblems(path) {
   return problems;
 }
 
+/** The flavour a shipped build must carry, spelled as the linked bytes spell it. */
+const PRODUCTION_MARKER = "yavin-build-flavor=production";
+
+/**
+ * Whether a binary's bytes claim the production flavour, and the problem if they do not (REL-6.2).
+ *
+ * `markerProblems` above refuses the *test* marker, which is not the same requirement. A binary
+ * with no flavour marker at all -- built from a tree where `build.rs` did not run, or linked in a
+ * way that dropped the static, or simply not this product -- passed every check the validator
+ * made. Refusing what is known to be wrong is not the same as requiring what must be right, and a
+ * release gate has to do the second.
+ *
+ * Narrow and wide, like the marker scan, because a linker writes string literals either way.
+ *
+ * Returns `{ problems, flavour }`; `flavour` is `"production"`, `"test"` or `null`, for the note
+ * the caller prints.
+ */
+export function flavourProblems(path, bytes = readFileSync(path)) {
+  const has = (text) =>
+    bytes.includes(Buffer.from(text, "latin1")) || bytes.includes(Buffer.from(text, "utf16le"));
+  if (has(PRODUCTION_MARKER)) return { problems: [], flavour: "production" };
+  if (has("yavin-build-flavor=test")) return { problems: [], flavour: "test" };
+  return {
+    // No problem is reported about the test flavour here: `markerProblems` already says that, and
+    // saying it twice in different words reads as two faults.
+    flavour: null,
+    problems: [
+      `${basename(path)} carries no build-flavour marker, so it cannot be shown to be a ` +
+        `production build. The marker is the \`#[used]\` static in src-tauri/src/lib.rs, whose ` +
+        `value src-tauri/build.rs derives from the features cargo was given -- a build where ` +
+        `neither ran, or that is not this product, looks exactly like this.`,
+    ],
+  };
+}
+
 /**
  * A Tauri configuration as `tauri build --config <file>` leaves it: the overlay's value wins, key
  * by key, so what is judged is the configuration the build ran with rather than the production one
@@ -301,9 +336,16 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   if (binary) {
     const path = binary === "auto" ? join(releaseDir, MAIN_BINARY) : resolve(binary);
     if (existsSync(path)) {
+      const bytes = readFileSync(path);
       problems.push(...markerProblems(path));
+      // REL-6.2: and it must positively say it is a production build. Only on this path -- an
+      // installer keeps its payload compressed, so neither a hit nor a miss inside one means
+      // anything, exactly as the comment on `markerProblems` says.
+      const { problems: flavour, flavour: found } = flavourProblems(path, bytes);
+      problems.push(...flavour);
       notes.push(
-        `scanned ${basename(path)} (${(statSync(path).size / 1e6).toFixed(1)} MB) for test-build markers.`,
+        `scanned ${basename(path)} (${(statSync(path).size / 1e6).toFixed(1)} MB) for ` +
+          `test-build markers; build flavour ${found ?? "absent"}.`,
       );
     } else problems.push(`the binary ${path} does not exist -- build first.`);
   }
@@ -321,6 +363,18 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
         );
     }
     if (path && existsSync(path)) {
+      // REL-6.2: the explicit path is held to the same name as the located one. `--installer auto`
+      // finds a file *by* the expected name, so it cannot be the wrong file; `--installer <path>`
+      // took whatever it was given, and a release run that was pointed at last month's MSI, or at
+      // another product's, reported its size and SHA-256 without comment.
+      if (installer !== "auto") {
+        const expected = expectedInstallerName(version, productName);
+        if (basename(path) !== expected)
+          problems.push(
+            `the installer ${basename(path)} is not ${expected}: --installer was given a path ` +
+              `that does not match this build's product name and version.`,
+          );
+      }
       const {
         problems: installerProblems,
         size,
