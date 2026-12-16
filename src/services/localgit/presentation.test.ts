@@ -50,6 +50,7 @@ const entry = (over: Partial<LocalGitDiffEntry>): LocalGitDiffEntry => ({
   contentAvailable: true,
   unavailable: null,
   binary: false,
+  encoding: null,
   lineDiff: null,
   lineDiffSkipped: null,
   ...over,

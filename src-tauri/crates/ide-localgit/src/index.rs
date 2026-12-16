@@ -515,22 +515,46 @@ pub fn stage_hunks(
         return Err(LgError::PartialStagingUnsupported(path));
     };
     let old_bytes = old_bytes.map(|(bytes, _)| bytes).unwrap_or_default();
-    if crate::diff::is_binary(&old_bytes) || crate::diff::is_binary(&new_bytes) {
+    // LH-5.3: classified the same way the diff classified it, so a hunk the user was shown is a
+    // hunk that can be staged. Both sides have to agree -- splicing a decoded side into a raw one
+    // would write a file that is half one encoding and half the other.
+    let shape = match (
+        crate::diff::shape(&old_bytes),
+        crate::diff::shape(&new_bytes),
+    ) {
+        (a, b) if a == b => a,
+        // An empty old side is whatever the new side is: there is nothing to disagree with.
+        (crate::diff::Shape::Bytes, b) if old_bytes.is_empty() => b,
+        _ => crate::diff::Shape::Binary,
+    };
+    if shape == crate::diff::Shape::Binary {
         return Err(LgError::PartialStagingUnsupported(path));
     }
-    // LH-5.4: the same deadline the shown diff was given, so this second search finds the same
-    // script and "hunk 1" means the same lines here as it did there. The context matches
-    // `DiffOptions::default().context` for the same reason -- both numbers have to agree with the
-    // diff the user clicked on, not merely be reasonable.
+    // Two things have to be true of this second search, and they come from different changes.
+    //
+    // LH-5.3: the splice is on the bytes the hunks were computed from, and the result is written
+    // back in the file's own encoding. For UTF-16 that means decode, splice, re-encode; for
+    // everything else the bytes are already the right ones and nothing is touched. Splicing UTF-8
+    // text into UTF-16 bytes is how a staged blob ends up neither one encoding nor the other,
+    // which is why the test for it stages a Latin-1 and a UTF-16 file and compares byte for byte.
+    //
+    // LH-5.4: both arms get the deadline and the context the *shown* diff was given, so this
+    // search finds the same script and "hunk 1" means the same lines here as it did there. Not a
+    // literal 3 and not an unbounded search: both numbers have to agree with the diff the user
+    // clicked on, not merely be reasonable on their own.
     let shown = crate::diff::DiffOptions::default();
-    let merged = crate::diff::apply_hunks_within(
-        &old_bytes,
-        &new_bytes,
-        hunks,
-        shown.context,
-        shown.deadline(),
-    )
-    .map_err(|why| LgError::StaleSelection(format!("{path}: {why}")))?;
+    let splice = |old: &[u8], new: &[u8]| {
+        crate::diff::apply_hunks_within(old, new, hunks, shown.context, shown.deadline())
+            .map_err(|why| LgError::StaleSelection(format!("{path}: {why}")))
+    };
+    let merged = match shape {
+        crate::diff::Shape::Utf16 { little_endian } => {
+            let old_text = crate::diff::decode_utf16(&old_bytes, little_endian);
+            let new_text = crate::diff::decode_utf16(&new_bytes, little_endian);
+            crate::diff::encode_utf16(&splice(&old_text, &new_text)?, little_endian)
+        }
+        _ => splice(&old_bytes, &new_bytes)?,
+    };
     let mut txn = repo.begin_write()?;
     let blob = txn.put_blob(&merged)?;
     txn.commit()?;

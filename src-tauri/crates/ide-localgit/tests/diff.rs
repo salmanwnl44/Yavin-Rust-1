@@ -209,6 +209,208 @@ fn binary_files_get_no_line_diff_and_unstored_ones_say_so() {
     assert!(w.p("big.log").exists());
 }
 
+/// LH-5.3: a source file in a legacy single-byte encoding is text, and gets real hunks.
+///
+/// This is the behaviour the old `is_binary` got wrong. `caf\xe9` is Latin-1; it is not valid
+/// UTF-8, so the old test "can this be read as UTF-8?" called the whole file binary and Yavin
+/// showed "binary file" for a file the editor was displaying perfectly well.
+#[test]
+fn a_latin_1_source_file_is_text_and_gets_hunks() {
+    let w = World::new("diff-latin1");
+    // Three lines, the middle one holding bytes no UTF-8 decoder will accept.
+    let old = b"fn main() {\n    // caf\xe9 au lait\n}\n";
+    write(&w.p("src.rs"), old);
+    let a = w.commit("a");
+    let new = b"fn main() {\n    // th\xe9 au citron\n}\n";
+    write(&w.p("src.rs"), new);
+    let b = w.commit("b");
+
+    let diff = w.diff(Some(a), b);
+    let file = entry(&diff, "src.rs");
+    assert!(!file.binary, "a Latin-1 file is not binary");
+    assert_eq!(file.line_diff_skipped, None);
+    assert_eq!(
+        file.encoding, None,
+        "its bytes were diffed as they are, so there is no encoding to report"
+    );
+    let line_diff = file.line_diff.as_ref().unwrap();
+    assert_eq!(line_diff.hunks.len(), 1, "one changed line, one hunk");
+    // The text is decoded lossily for display only -- the diff itself was over bytes, which is
+    // why exactly one line changed rather than the whole file.
+    let shown = text_of(line_diff).join("");
+    assert!(
+        shown.contains("au citron") && shown.contains("au lait"),
+        "both sides of the change are shown: {shown}"
+    );
+    // One line replaced and not the file: the counts are what say so. `old_lines` covers the
+    // hunk's context as well, which for a three-line file is the whole of it, so the claim is
+    // made with the addition and deletion counts instead.
+    assert_eq!(
+        (line_diff.additions, line_diff.deletions),
+        (1, 1),
+        "exactly one line changed; a byte-blind diff would have replaced all three"
+    );
+}
+
+/// UTF-16 with a mark is diffable; without one it stays binary, and says which.
+#[test]
+fn utf16_diffs_with_a_mark_and_is_binary_without_one() {
+    let w = World::new("diff-utf16");
+    let utf16 = |text: &str, le: bool| {
+        let mut out: Vec<u8> = if le {
+            vec![0xff, 0xfe]
+        } else {
+            vec![0xfe, 0xff]
+        };
+        for unit in text.encode_utf16() {
+            out.extend_from_slice(&if le {
+                unit.to_le_bytes()
+            } else {
+                unit.to_be_bytes()
+            });
+        }
+        out
+    };
+    write(&w.p("marked.ps1"), utf16("Write-Host one\ntwo\n", true));
+    write(&w.p("big.ps1"), utf16("Write-Host one\ntwo\n", false));
+    // No mark: the same text, and indistinguishable from a binary file by its bytes alone.
+    write(&w.p("bare.ps1"), &utf16("Write-Host one\ntwo\n", true)[2..]);
+    let a = w.commit("a");
+    write(&w.p("marked.ps1"), utf16("Write-Host ONE\ntwo\n", true));
+    write(&w.p("big.ps1"), utf16("Write-Host ONE\ntwo\n", false));
+    write(&w.p("bare.ps1"), &utf16("Write-Host ONE\ntwo\n", true)[2..]);
+    let b = w.commit("b");
+
+    let diff = w.diff(Some(a), b);
+    for (path, encoding) in [("marked.ps1", "utf-16le"), ("big.ps1", "utf-16be")] {
+        let file = entry(&diff, path);
+        assert!(!file.binary, "{path} has a mark and is text");
+        assert_eq!(file.encoding, Some(encoding), "{path}");
+        let line_diff = file.line_diff.as_ref().unwrap();
+        assert_eq!(line_diff.hunks.len(), 1, "{path}: one changed line");
+        assert_eq!(
+            (line_diff.additions, line_diff.deletions),
+            (1, 1),
+            "{path}: the second line is unchanged, so one line changed, not two"
+        );
+        assert!(
+            text_of(line_diff).join("").contains("Write-Host ONE"),
+            "{path}: the new text is shown"
+        );
+    }
+    let bare = entry(&diff, "bare.ps1");
+    assert!(bare.binary, "UTF-16 without a mark is not guessed at");
+    assert_eq!(bare.line_diff_skipped, Some("binary"));
+    assert_eq!(bare.encoding, None);
+}
+
+/// A UTF-16 file that is added, or deleted, has only one side -- and the other side must not
+/// crash the diff.
+///
+/// The shape is decided by the side that exists, and both sides are then decoded. The absent one
+/// arrives as an empty slice, so stripping a two-byte mark from it without checking it is there
+/// panics: adding a UTF-16 file to the repository would have taken the whole diff down. Found by
+/// review rather than by the tests above, which is why this one exists.
+#[test]
+fn an_added_or_deleted_utf16_file_has_one_side_and_does_not_panic() {
+    let w = World::new("diff-utf16-onesided");
+    let utf16le = |text: &str| {
+        let mut out: Vec<u8> = vec![0xff, 0xfe];
+        for unit in text.encode_utf16() {
+            out.extend_from_slice(&unit.to_le_bytes());
+        }
+        out
+    };
+    write(&w.p("kept.txt"), "unchanged\n");
+    write(&w.p("goes.ps1"), utf16le("Write-Host gone\n"));
+    let a = w.commit("a");
+    std::fs::remove_file(w.p("goes.ps1")).unwrap();
+    write(&w.p("comes.ps1"), utf16le("Write-Host new\nand more\n"));
+    let b = w.commit("b");
+
+    let diff = w.diff(Some(a), b);
+
+    // Added: every line is an addition, and the encoding is reported.
+    let added = entry(&diff, "comes.ps1");
+    assert!(!added.binary, "an added UTF-16 file is text");
+    assert_eq!(added.encoding, Some("utf-16le"));
+    let line_diff = added.line_diff.as_ref().unwrap();
+    assert_eq!(
+        (line_diff.additions, line_diff.deletions),
+        (2, 0),
+        "two lines added, nothing deleted"
+    );
+
+    // Deleted: the mirror image.
+    let gone = entry(&diff, "goes.ps1");
+    assert!(!gone.binary, "a deleted UTF-16 file is text");
+    assert_eq!(gone.encoding, Some("utf-16le"));
+    let line_diff = gone.line_diff.as_ref().unwrap();
+    assert_eq!((line_diff.additions, line_diff.deletions), (0, 1));
+}
+
+/// A file whose two sides are not the same kind of thing has no line diff worth showing.
+///
+/// Diffing a decoded side against a raw one, or text against binary, gives a hunk for every line:
+/// technically a diff, and no use to anybody. The stricter of the two answers wins, which is what
+/// lets the entry say "binary" rather than show that.
+#[test]
+fn a_file_that_changes_kind_between_the_two_sides_is_binary() {
+    let w = World::new("diff-mixed");
+    let utf16le = |text: &str| {
+        let mut out: Vec<u8> = vec![0xff, 0xfe];
+        for unit in text.encode_utf16() {
+            out.extend_from_slice(&unit.to_le_bytes());
+        }
+        out
+    };
+    // Text that becomes binary, binary that becomes text, and UTF-8 that becomes UTF-16.
+    write(&w.p("was_text.dat"), b"one\ntwo\n");
+    write(&w.p("was_binary.dat"), b"one\0two\n");
+    write(&w.p("recoded.ps1"), b"one\ntwo\n");
+    let a = w.commit("a");
+    write(&w.p("was_text.dat"), b"one\0two\n");
+    write(&w.p("was_binary.dat"), b"one\ntwo\n");
+    write(&w.p("recoded.ps1"), utf16le("one\ntwo\n"));
+    let b = w.commit("b");
+
+    let diff = w.diff(Some(a), b);
+    for path in ["was_text.dat", "was_binary.dat", "recoded.ps1"] {
+        let file = entry(&diff, path);
+        assert!(
+            file.binary,
+            "{path}: the two sides disagree, so there is no line diff to show"
+        );
+        assert_eq!(file.line_diff_skipped, Some("binary"), "{path}");
+        assert!(file.line_diff.is_none(), "{path}");
+        assert_eq!(
+            file.encoding, None,
+            "{path}: nothing was decoded, so there is no encoding to name"
+        );
+    }
+}
+
+/// A file that is genuinely binary still is -- the point of LH-5.3 is to stop calling text binary,
+/// not to start calling binary text.
+#[test]
+fn a_nul_byte_and_a_crowd_of_controls_are_both_still_binary() {
+    let w = World::new("diff-still-binary");
+    write(&w.p("nul.bin"), b"text\0more\n");
+    write(&w.p("controls.bin"), vec![0x01u8; 40]);
+    let a = w.commit("a");
+    write(&w.p("nul.bin"), b"text\0other\n");
+    write(&w.p("controls.bin"), vec![0x02u8; 40]);
+    let b = w.commit("b");
+
+    let diff = w.diff(Some(a), b);
+    for path in ["nul.bin", "controls.bin"] {
+        let file = entry(&diff, path);
+        assert!(file.binary, "{path}");
+        assert_eq!(file.line_diff_skipped, Some("binary"), "{path}");
+        assert!(file.line_diff.is_none(), "{path}");
+    }
+}
+
 #[test]
 fn head_to_workspace_includes_unsaved_documents_and_touches_nothing() {
     let w = World::new("diff-workspace");
