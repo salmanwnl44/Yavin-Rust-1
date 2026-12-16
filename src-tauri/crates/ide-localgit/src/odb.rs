@@ -143,6 +143,7 @@ impl ObjectDb {
     /// An object's kind and payload, re-hashed. Refuses objects over `max_len` bytes.
     pub fn read(&self, id: &ObjectId, max_len: u64) -> Result<(ObjectKind, Vec<u8>)> {
         let (loc, path) = self.loc(id)?;
+        crate::fault::failed(crate::fault::FaultPoint::ObjectRead)?;
         segment::read_object(path, loc.offset, id, max_len)
     }
 

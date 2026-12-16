@@ -42,6 +42,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub const GC_JOURNAL: &str = "gc/journal.json";
 const JOURNAL_VERSION: u32 = 1;
@@ -176,12 +177,50 @@ fn roots(
     })
 }
 
-/// Everything reachable from `starts`; what is reachable but absent goes to `missing`.
+/// How many times a read that failed for a transient reason is tried again (LH-3.1).
+const READ_ATTEMPTS: u32 = 3;
+
+/// How long to wait between those attempts. Short: the cases this covers (a segment held open
+/// by a backup, one handle too many) clear in milliseconds or not at all, and a GC plan is not
+/// a place to sit for seconds.
+const READ_BACKOFF: Duration = Duration::from_millis(40);
+
+/// Whether `error` is the kind of read failure that trying again can fix.
+///
+/// An I/O error is: a sharing violation, a denied open, too many open handles. A decode or
+/// hash failure is not -- the bytes are on disk and they are wrong, and reading them a second
+/// time reads the same wrong bytes.
+fn transient(error: &LgError) -> bool {
+    matches!(error, LgError::Io(_))
+}
+
+/// An object's decoded form, retried while the failure is transient.
+fn read_retrying(repo: &Repository, id: &ObjectId) -> Result<Object> {
+    let mut attempt = 0;
+    loop {
+        match repo.object(id) {
+            Ok(object) => return Ok(object),
+            Err(error) if transient(&error) && attempt + 1 < READ_ATTEMPTS => {
+                attempt += 1;
+                std::thread::sleep(READ_BACKOFF);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Everything reachable from `starts`; what is reachable but absent goes to `missing`, and what
+/// is present but cannot be read to `unreadable`.
+///
+/// An unreadable object stops the walk there and nothing below it is marked reachable -- but
+/// that is safe only because a plan carrying an `unreadable` finding is one [`run`] refuses, so
+/// no segment is ever retired on the strength of a walk that could not finish.
 fn walk(
     repo: &Repository,
     starts: impl IntoIterator<Item = (ObjectId, String)>,
     seen: &mut HashSet<ObjectId>,
     missing: &mut Vec<Finding>,
+    unreadable: &mut Vec<Finding>,
 ) {
     let mut stack: Vec<(ObjectId, String)> = starts.into_iter().collect();
     while let Some((id, from)) = stack.pop() {
@@ -196,11 +235,20 @@ fn walk(
             continue;
         }
         let here = id.to_hex();
-        let Ok(object) = (match repo.odb().kind_of(&id) {
+        match repo.odb().kind_of(&id) {
             Some(ObjectKind::Blob) | None => continue,
-            Some(_) => repo.object(&id),
-        }) else {
-            continue;
+            Some(_) => {}
+        }
+        let object = match read_retrying(repo, &id) {
+            Ok(object) => object,
+            Err(error) => {
+                unreadable.push(Finding::UnreadableObject {
+                    id: here,
+                    from,
+                    reason: error.to_string(),
+                });
+                continue;
+            }
         };
         match object {
             Object::Commit(commit) => {
@@ -260,6 +308,9 @@ pub struct GcPlan {
     pub expired_ai_runs: Vec<String>,
     /// Reachable from a ref and absent: corruption -- GC refuses to run.
     pub missing: Vec<Finding>,
+    /// Reachable from a ref and present but unreadable: also corruption, also a refusal, and
+    /// the more dangerous of the two because its children are unknown (LH-3.1).
+    pub unreadable: Vec<Finding>,
     #[serde(skip)]
     rewrite: Vec<String>,
     #[serde(skip)]
@@ -292,6 +343,7 @@ fn plan_with(
     }
     let mut keep = HashSet::new();
     let mut missing = Vec::new();
+    let mut unreadable = Vec::new();
     walk(
         repo,
         roots
@@ -300,8 +352,10 @@ fn plan_with(
             .map(|(id, kind)| (*id, (*kind).to_string())),
         &mut keep,
         &mut missing,
+        &mut unreadable,
     );
-    // History: whatever of it is still there is kept; what is gone is expired history.
+    // History: whatever of it is still there is kept; what is gone is expired history. An
+    // object it cannot *read*, though, is still corruption and still counts.
     let before = keep.len();
     let mut gone = Vec::new();
     walk(
@@ -309,6 +363,7 @@ fn plan_with(
         roots.history.iter().map(|id| (*id, "reflog".to_string())),
         &mut keep,
         &mut gone,
+        &mut unreadable,
     );
     protected.insert("reflog".into(), keep.len() - before);
     keep.retain(|id| repo.contains(id));
@@ -343,6 +398,7 @@ fn plan_with(
         expired_reflog_entries: roots.expired_reflog,
         expired_ai_runs: expired_ai,
         missing,
+        unreadable,
         rewrite,
         copy,
         keep,
@@ -420,6 +476,28 @@ pub struct GcOutcome {
     pub expired_ai_runs: Vec<String>,
 }
 
+/// The first damaged object a plan found, named, or `None` if it found none.
+///
+/// Both lists are checked, not just `missing`: an object that is present but unreadable is the
+/// worse of the two, because the walk could not see what it points at, so everything below it
+/// looks unreachable and would be retired.
+fn damaged_object(plan: &GcPlan) -> Option<String> {
+    let missing = plan.missing.iter().find_map(|finding| match finding {
+        Finding::MissingObject { id, from } => {
+            Some(format!("object {id} (from {from}) is missing"))
+        }
+        _ => None,
+    });
+    missing.or_else(|| {
+        plan.unreadable.iter().find_map(|finding| match finding {
+            Finding::UnreadableObject { id, from, reason } => Some(format!(
+                "object {id} (from {from}) cannot be read: {reason}"
+            )),
+            _ => None,
+        })
+    })
+}
+
 /// Runs a GC planned by `plan` -- only if the store is as the plan saw it, nothing is missing,
 /// and no earlier GC is unresolved. Never deletes: retired segments go to quarantine.
 pub fn run(repo: &mut Repository, plan: &GcPlan, now_ms: u64) -> Result<GcOutcome> {
@@ -432,10 +510,9 @@ pub fn run(repo: &mut Repository, plan: &GcPlan, now_ms: u64) -> Result<GcOutcom
             journal.id, journal.stage
         )));
     }
-    if !plan.missing.is_empty() {
+    if let Some(damaged) = damaged_object(plan) {
         return Err(LgError::RecoveryRequired(format!(
-            "{} object(s) reachable from refs are missing: GC does not run on a damaged store",
-            plan.missing.len()
+            "{damaged}: GC does not run on a damaged store"
         )));
     }
     if repo.refs().revision != plan.revision || repo.reflog()?.len() != plan.reflog_records {
@@ -513,9 +590,11 @@ pub fn run(repo: &mut Repository, plan: &GcPlan, now_ms: u64) -> Result<GcOutcom
         .collect();
     repo.move_segments(&retiring, &objects_dir, &into)?;
     fault::hit(FaultPoint::GcRetired);
-    // Everything reachable must still be there; if not, the segments go back.
-    if let Some(lost) = plan.keep.iter().find(|id| !repo.contains(id)) {
-        let lost = *lost;
+    // Everything reachable must still be there, and still readable: being in the index proves
+    // only that an entry names it, and the copy into the new segment is where a bad write would
+    // show. Decoding every kept commit, root and tree is what catches that; blobs are left out
+    // because their hash is already checked as they are read and they have no children.
+    if let Some(lost) = still_whole(repo, &plan.keep) {
         repo.move_segments(&retiring, &into, &objects_dir)?;
         journal.stage = GcStage::RolledBack;
         write_journal(repo, &journal)?;
@@ -534,6 +613,24 @@ pub fn run(repo: &mut Repository, plan: &GcPlan, now_ms: u64) -> Result<GcOutcom
         quarantine: Some(quarantine),
         expired_ai_runs: plan.expired_ai_runs,
     })
+}
+
+/// The first kept object that is gone or no longer decodes, described, or `None` if every one
+/// of them is whole.
+fn still_whole(repo: &Repository, keep: &HashSet<ObjectId>) -> Option<String> {
+    for id in keep {
+        if !repo.contains(id) {
+            return Some(format!("{id} (it is gone)"));
+        }
+        match repo.odb().kind_of(id) {
+            Some(ObjectKind::Blob) | None => continue,
+            Some(_) => {}
+        }
+        if let Err(error) = read_retrying(repo, id) {
+            return Some(format!("{id} ({error})"));
+        }
+    }
+    None
 }
 
 /// Undoes an interrupted GC: its quarantined segments go back to `objects/` (an object then

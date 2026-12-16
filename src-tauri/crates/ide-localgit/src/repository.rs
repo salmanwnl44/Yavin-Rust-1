@@ -38,7 +38,11 @@ const META_VERSION: u64 = 1;
 /// The default storage limit for one file's content: larger files are hashed, not stored.
 pub const DEFAULT_MAX_BLOB_BYTES: u64 = 20 * 1024 * 1024;
 /// The most bytes an object other than a blob may be: trees, roots and commits are small.
-const MAX_METADATA_OBJECT: u64 = 64 * 1024 * 1024;
+///
+/// Enforced on the way in as well as the way out ([`WriteTxn::put_metadata`]): a directory of
+/// roughly a million entries fails at write time, where the scan can report it and go on,
+/// rather than becoming an object nothing can ever read.
+pub const MAX_METADATA_OBJECT: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ReadOnlyReason {
@@ -215,6 +219,9 @@ pub struct Repository {
     /// append would turn a fragment the recovery tooling can see and cut into a line that
     /// parses as something nobody did.
     reflog_damaged: bool,
+    /// The limit [`WriteTxn::put_metadata`] enforces. Always [`MAX_METADATA_OBJECT`] outside
+    /// tests; see [`Repository::limit_metadata_for_test`].
+    metadata_limit: u64,
     findings: Vec<Finding>,
 }
 
@@ -435,6 +442,7 @@ impl Repository {
             refs,
             reflog_revision: 0,
             reflog_damaged: false,
+            metadata_limit: MAX_METADATA_OBJECT,
             findings,
         };
         repository.reconcile_reflog(&quarantine)?;
@@ -929,11 +937,23 @@ impl Repository {
 
     /// Starts a write transaction: its objects go into one new segment, published by
     /// `WriteTxn::commit` and visible only after it.
+    /// Lowers the metadata limit for the rest of this handle's life, so a test can reach the
+    /// refusal without writing a directory of a quarter of a million files.
+    ///
+    /// Only the limit moves: the refusal, the error it returns and the scan's handling of it
+    /// are the production ones, which is the point.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub fn limit_metadata_for_test(&mut self, bytes: u64) {
+        self.metadata_limit = bytes;
+    }
+
     pub fn begin_write(&mut self) -> Result<WriteTxn<'_>> {
         self.require_writer()?;
+        let metadata_limit = self.metadata_limit;
         Ok(WriteTxn {
             repo: self,
             segment: None,
+            metadata_limit,
         })
     }
 
@@ -1183,6 +1203,10 @@ impl std::io::Write for PrefixWriter {
 pub struct WriteTxn<'a> {
     repo: &'a mut Repository,
     segment: Option<SegmentWriter>,
+    /// The metadata limit this transaction enforces: always [`MAX_METADATA_OBJECT`] in a
+    /// release build. Tests lower it, because the alternative is a directory of a quarter of a
+    /// million real files.
+    metadata_limit: u64,
 }
 
 impl WriteTxn<'_> {
@@ -1218,6 +1242,26 @@ impl WriteTxn<'_> {
         self.segment()?.put(kind, payload)
     }
 
+    /// [`WriteTxn::put`] for a tree, root or commit: the same, refusing one over
+    /// [`MAX_METADATA_OBJECT`]. `detail` names what it is, for the error.
+    fn put_metadata(
+        &mut self,
+        kind: ObjectKind,
+        payload: &[u8],
+        detail: impl FnOnce() -> String,
+    ) -> Result<ObjectId> {
+        let bytes = payload.len() as u64;
+        if bytes > self.metadata_limit {
+            return Err(LgError::ObjectTooLarge {
+                kind: format!("{kind:?}").to_lowercase(),
+                detail: detail(),
+                bytes,
+                limit: self.metadata_limit,
+            });
+        }
+        self.put(kind, payload)
+    }
+
     /// The store this transaction writes to, for reading while it is open.
     pub fn repository(&self) -> &Repository {
         self.repo
@@ -1244,14 +1288,18 @@ impl WriteTxn<'_> {
                 _ => self.require(&entry.id)?,
             }
         }
-        self.put(ObjectKind::Tree, &tree.encode())
+        self.put_metadata(ObjectKind::Tree, &tree.encode(), || {
+            format!("a directory of {} entries", tree.entries().len())
+        })
     }
 
     pub fn put_root(&mut self, root: &Root) -> Result<ObjectId> {
         for tree in root.folders.values() {
             self.require(tree)?;
         }
-        self.put(ObjectKind::Root, &root.encode())
+        self.put_metadata(ObjectKind::Root, &root.encode(), || {
+            format!("a snapshot of {} folder(s)", root.folders.len())
+        })
     }
 
     pub fn put_commit(&mut self, commit: &Commit) -> Result<ObjectId> {
@@ -1263,7 +1311,9 @@ impl WriteTxn<'_> {
             self.require(id)?;
         }
         let bytes = commit.encode()?;
-        self.put(ObjectKind::Commit, &bytes)
+        self.put_metadata(ObjectKind::Commit, &bytes, || {
+            format!("the commit {:?}", commit.message)
+        })
     }
 
     /// Publishes the transaction's objects: synced, then renamed into `objects/`. Refs may

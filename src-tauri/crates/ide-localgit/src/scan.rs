@@ -163,6 +163,14 @@ pub enum Problem {
         path: String,
         detail: String,
     },
+    /// A directory whose tree would be over the store's metadata limit -- roughly a million
+    /// entries in one directory (LH-3.1). Left out, with everything under it.
+    #[serde(rename_all = "camelCase")]
+    TooLarge {
+        folder_id: String,
+        path: String,
+        detail: String,
+    },
     /// A FIFO, socket or device. Left out.
     #[serde(rename_all = "camelCase")]
     Unsupported {
@@ -429,13 +437,27 @@ impl<'r> Walk<'_, 'r> {
         }
     }
 
-    fn remember_tree(&self, tree: Tree) -> Result<ObjectId> {
+    /// Stores `tree` and returns its id, or `None` if it is over the store's metadata limit --
+    /// reported as a [`Problem::TooLarge`] for `rel` and left out, like a name a tree cannot
+    /// hold. One enormous directory does not fail the whole snapshot.
+    fn remember_tree(&self, rel: &str, tree: Tree) -> Result<Option<ObjectId>> {
         let id = tree.id();
         if let Some(sink) = self.sink {
-            lock(sink).put_tree(&tree)?;
+            match lock(sink).put_tree(&tree) {
+                Ok(_) => {}
+                Err(LgError::ObjectTooLarge { detail, .. }) => {
+                    self.problem(Problem::TooLarge {
+                        folder_id: self.folder_id.into(),
+                        path: rel.to_string(),
+                        detail,
+                    });
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            }
         }
         lock(&self.trees).insert(id, tree);
-        Ok(id)
+        Ok(Some(id))
     }
 
     /// Scans the folder root at `abs`.
@@ -638,7 +660,10 @@ impl<'r> Walk<'_, 'r> {
         self.counters
             .reused_directories
             .fetch_add(1, Ordering::Relaxed);
-        Ok(Some(DirOutcome::Tree(self.remember_tree(tree)?)))
+        Ok(Some(match self.remember_tree(rel, tree)? {
+            Some(id) => DirOutcome::Tree(id),
+            None => DirOutcome::Unreadable,
+        }))
     }
 
     fn relist(
@@ -849,7 +874,10 @@ impl<'r> Walk<'_, 'r> {
             }
         }
         let tree = Tree::new(entries)?;
-        Ok(DirOutcome::Tree(self.remember_tree(tree)?))
+        Ok(match self.remember_tree(rel, tree)? {
+            Some(id) => DirOutcome::Tree(id),
+            None => DirOutcome::Unreadable,
+        })
     }
 
     fn file(

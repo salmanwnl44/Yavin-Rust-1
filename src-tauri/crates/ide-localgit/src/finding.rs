@@ -53,6 +53,19 @@ pub enum Finding {
     /// An object reachable from a ref that is not in the store (from a full verify).
     #[serde(rename_all = "camelCase")]
     MissingObject { id: String, from: String },
+    /// An object reachable from a ref whose bytes are present but cannot be read: a decode or
+    /// hash failure, or one over the metadata limit (LH-3.1).
+    ///
+    /// Deliberately not the same thing as [`Finding::MissingObject`]. An object that is absent
+    /// has no children to lose; one that cannot be read may have any number, and treating it
+    /// as a leaf is precisely what loses them. GC refuses to run either way, but a reader of
+    /// the findings should be able to tell the two apart.
+    #[serde(rename_all = "camelCase")]
+    UnreadableObject {
+        id: String,
+        from: String,
+        reason: String,
+    },
     /// Temporary files of an interrupted write were removed (they were never published).
     #[serde(rename_all = "camelCase")]
     StaleTempsRemoved { count: usize },
