@@ -269,8 +269,18 @@ impl Webviews {
     pub fn respond(&self, window: &str, request: &Request<Vec<u8>>) -> Response<Vec<u8>> {
         if request.uri().scheme_str() != Some("https")
             || request.uri().host() != Some("yavin-webview.invalid")
-            || request.method() != tauri::http::Method::GET
         {
+            return plain(StatusCode::NOT_FOUND, "not found");
+        }
+        // A `GET`, or the preflight of one (EXT-6.1). Everything else is still refused, and the
+        // preflight is answered before any of the panel lookup below: it says what the scheme
+        // will allow, which does not depend on there being a panel, and a 404 to a preflight
+        // would be a hard failure for the fetch it precedes rather than a refusal of it.
+        let method = request.method().clone();
+        if method == tauri::http::Method::OPTIONS {
+            return preflight(request);
+        }
+        if method != tauri::http::Method::GET {
             return plain(StatusCode::NOT_FOUND, "not found");
         }
         let path = request.uri().path().to_string();
@@ -433,6 +443,37 @@ fn page(panel: &Panel, _token: &str) -> Response<Vec<u8>> {
 
 /// A file of the panel's extension: inside one of its roots, inside its verified copy, a plain
 /// file (no link), at most `MAX_RESOURCE`.
+/// What a sandboxed frame's `Origin` serialises as, and so what the resource scheme allows
+/// (EXT-6.1).
+///
+/// `null`, not `*`. The frame is `<iframe sandbox="allow-scripts">`, so its origin *is* `null`;
+/// `*` would say yes to that and to every other origin that could reach the scheme as well,
+/// which is a wider answer than the question asked.
+const OPAQUE_ORIGIN: &str = "null";
+
+/// Answers the preflight of a resource fetch (EXT-6.1).
+///
+/// A `crossorigin` font request and a module script preflight, and an unanswered preflight is a
+/// hard failure rather than a refusal -- the fetch never happens and the frame has no way to say
+/// why. 204 with no body: there is nothing to say beyond the headers.
+fn preflight(request: &Request<Vec<u8>>) -> Response<Vec<u8>> {
+    let asked = request
+        .headers()
+        .get("Access-Control-Request-Headers")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    Response::builder()
+        .status(StatusCode::NO_CONTENT)
+        .header("Access-Control-Allow-Origin", OPAQUE_ORIGIN)
+        .header("Vary", "Origin")
+        .header("Access-Control-Allow-Methods", "GET")
+        // Echoed, and nothing added: the frame is told that what it asked for is allowed, not
+        // given a list of what else might be.
+        .header("Access-Control-Allow-Headers", asked)
+        .body(Vec::new())
+        .unwrap_or_else(|_| plain(StatusCode::INTERNAL_SERVER_ERROR, "webview"))
+}
+
 fn resource(panel: &Panel, path: &str) -> Response<Vec<u8>> {
     match read_resource(&panel.copy, &panel.roots, path) {
         Ok((bytes, kind)) => Response::builder()
@@ -440,6 +481,8 @@ fn resource(panel: &Panel, path: &str) -> Response<Vec<u8>> {
             .header("Content-Type", kind)
             .header("Cache-Control", "no-store")
             .header("X-Content-Type-Options", "nosniff")
+            .header("Access-Control-Allow-Origin", OPAQUE_ORIGIN)
+            .header("Vary", "Origin")
             .body(bytes)
             .unwrap_or_else(|_| plain(StatusCode::INTERNAL_SERVER_ERROR, "webview")),
         Err(status) => plain(status, "not found"),

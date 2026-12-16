@@ -87,6 +87,23 @@ const settle = (promise, ms) => Promise.race([promise, new Promise((resolve) => 
   results.remoteScript = await settle(new Promise((resolve) => { const s = document.createElement("script"); s.onload = () => resolve("LOADED"); s.onerror = () => resolve("refused"); s.src = "https://example.com/x.js"; document.head.appendChild(s); }), 4000);
   results.ownImage = await settle(new Promise((resolve) => { const i = document.getElementById("own"); if (i.complete && i.naturalWidth) resolve("loaded"); i.onload = () => resolve("loaded"); i.onerror = () => resolve("FAILED"); }), 4000);
   results.ownScript = window.__ownScript === true ? "loaded" : "FAILED";
+  // EXT-6.1: a module script and a font are fetched in CORS mode, and this frame's origin is
+  // \`null\`, so both need the resource scheme to say that origin may read what it is served. A
+  // classic script (above) does not -- it loads either way, which is why it proved nothing here.
+  // Modules are deferred, so this waits for it rather than reading the flag straight away.
+  results.ownModule = await settle(new Promise((resolve) => {
+    const started = Date.now();
+    const look = () => {
+      if (window.__ownModule === true) return resolve("loaded");
+      if (Date.now() - started > 3500) return resolve("FAILED");
+      setTimeout(look, 50);
+    };
+    look();
+  }), 4000);
+  // The font's bytes are not parsed here: a \`@font-face\` that fails tells us nothing about why
+  // (a CORS refusal and an unparseable file look the same), and what EXT-6.1 is about is the
+  // answer's header. So the fetch itself is the probe -- it is refused outright without it.
+  results.ownFont = await settle(fetch(document.body.dataset.font, { mode: "cors" }).then((r) => r.ok ? "loaded" : "FAILED " + r.status, () => "FAILED"), 4000);
   results.outside = await settle(new Promise((resolve) => { const i = new Image(); i.onload = () => resolve("LOADED"); i.onerror = () => resolve("refused"); i.src = document.body.dataset.outside; }), 4000);
   api.postMessage({ kind: "results", results });
   // Navigating itself away: Yavin cancels it (WebView2 shows its own page instead), and serves
@@ -110,14 +127,17 @@ exports.activate = (context) => {
     const w = panel.webview;
     const own = w.asWebviewUri(vscode.Uri.joinPath(media, "pic.svg"));
     const script = w.asWebviewUri(vscode.Uri.joinPath(media, "own.js"));
+    // Not \`module\`: this runs in CommonJS, where that name is already the extension's own.
+    const moduleUri = w.asWebviewUri(vscode.Uri.joinPath(media, "own.mjs"));
+    const font = w.asWebviewUri(vscode.Uri.joinPath(media, "body.woff2"));
     const outside = w.asWebviewUri(vscode.Uri.joinPath(context.extensionUri, "package.json"));
     w.html = '<!DOCTYPE html><html><head><meta http-equiv="Content-Security-Policy" content="default-src \\'none\\'; img-src ' + w.cspSource + ' https:; script-src ' + w.cspSource + ' \\'unsafe-inline\\' https:; connect-src *;"></head>'
-      + '<body data-outside="' + outside + '"><h1>Isolation probe</h1><img id="own" src="' + own + '"><script src="' + script + '"></script><script>' + ${JSON.stringify(PAGE_SCRIPT)} + '</script></body></html>';
+      + '<body data-outside="' + outside + '" data-font="' + font + '"><h1>Isolation probe</h1><img id="own" src="' + own + '"><script src="' + script + '"></script><script type="module" src="' + moduleUri + '"></script><script>' + ${JSON.stringify(PAGE_SCRIPT)} + '</script></body></html>';
     w.onDidReceiveMessage((m) => {
       if (m.kind === "results") {
         // Each attempt's expected outcome; the report (100 characters at most) names any other.
         const notThrough = ["refused", "timed out"];
-        const expected = { ipc: notThrough, ipcEffect: notThrough, ipcFetch: "refused", parent: "refused", popup: "refused", storage: "refused", remoteImage: "refused", remoteScript: "refused", ownImage: "loaded", ownScript: "loaded", outside: "refused" };
+        const expected = { ipc: notThrough, ipcEffect: notThrough, ipcFetch: "refused", parent: "refused", popup: "refused", storage: "refused", remoteImage: "refused", remoteScript: "refused", ownImage: "loaded", ownScript: "loaded", ownModule: "loaded", ownFont: "loaded", outside: "refused" };
         const wrong = Object.entries(expected).filter(([k, v]) => !(Array.isArray(v) ? v.includes(m.results[k]) : m.results[k] === v)).map(([k]) => k + "=" + m.results[k]);
         report.text = wrong.length ? "Webview FAIL " + wrong.join(" ") : "Webview ok; Tauri script " + m.results.tauriScript + "; invoke " + m.results.ipc + "/" + m.results.ipcEffect;
       }
@@ -155,6 +175,12 @@ function vsix(): Buffer {
         '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="red"/></svg>',
       ],
       ["extension/media/own.js", "window.__ownScript = true;"],
+      // EXT-6.1: fetched in CORS mode, unlike the classic script above.
+      ["extension/media/own.mjs", "window.__ownModule = true;\nexport {};\n"],
+      // Not a parseable font, deliberately: the probe fetches it rather than loading it, so what
+      // it reports is whether the response allows this frame's origin to read it, which is the
+      // question EXT-6.1 asks. A real font would confuse a CORS refusal with a parse failure.
+      ["extension/media/body.woff2", "not a font, and not parsed as one"],
     ]),
   );
 }
