@@ -124,6 +124,61 @@ export function missingResources(tauriConf, tauriDir, platform = process.platfor
 }
 
 /**
+ * REL-9.3: the third-party notices, which have to be present, non-trivial, and no older than
+ * either lockfile.
+ *
+ * The staleness part is the point. `missingResources` already refuses a missing or empty file, but
+ * a notices file is the one bundled resource that can be *present and wrong*: it is generated from
+ * `Cargo.lock` and `package-lock.json`, so a dependency added after it was written leaves a file
+ * that still looks fine and no longer names everything the installer carries. Comparing its
+ * modification time against both lockfiles catches that, and is the reason the file is generated
+ * rather than committed.
+ *
+ * A size floor as well as existence: this file runs to hundreds of kilobytes for this dependency
+ * tree, and anything under a few kilobytes is a generator that failed part way rather than a
+ * licence set that is genuinely small.
+ *
+ * `stat` is injected so the test can state times without touching the clock.
+ */
+export function noticesProblems(tauriDir, appDir, stat = statSync) {
+  const notices = join(tauriDir, "resources", "notices", "THIRD_PARTY_NOTICES.txt");
+  let own;
+  try {
+    own = stat(notices);
+  } catch {
+    return [`the third-party notices are missing (${notices}) -- run node scripts/notices.mjs.`];
+  }
+  const problems = [];
+  if (own.size < MIN_NOTICES_BYTES)
+    problems.push(
+      `the third-party notices are ${own.size} bytes, under the ${MIN_NOTICES_BYTES} expected -- ` +
+        `the generator did not finish. Run node scripts/notices.mjs.`,
+    );
+  for (const lock of [join(tauriDir, "Cargo.lock"), join(appDir, "package-lock.json")]) {
+    let lockStat;
+    try {
+      lockStat = stat(lock);
+    } catch {
+      problems.push(`${lock} does not exist, so the notices cannot be shown to be current.`);
+      continue;
+    }
+    if (lockStat.mtimeMs > own.mtimeMs)
+      problems.push(
+        `${basename(lock)} changed after the third-party notices were generated -- ` +
+          `run node scripts/notices.mjs.`,
+      );
+  }
+  return problems;
+}
+
+/**
+ * The floor for the notices file's size. Yavin's is around 650 KB; 4 KB is low enough that a
+ * genuine shrink in the dependency tree would not trip it and high enough to catch a generator
+ * that wrote only its header.
+ */
+export const MIN_NOTICES_BYTES = 4096;
+
+/**
  * Secret/credential markers that must never reach the shipped frontend or production config. These
  * are leak shapes (a private key block, a registry key from the environment, a bearer/token
  * literal), not a password dictionary -- the aim is to catch an accidental commit, not to audit
@@ -226,8 +281,11 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
     ...productionProblems(tauriConf, readFileSync(join(tauriDir, "Cargo.toml"), "utf8")),
   );
 
-  // 2. Required bundle resources present (missing ones fail the build, not the user).
+  // 2. Required bundle resources present (missing ones fail the build, not the user), and the
+  // third-party notices current for both lockfiles (REL-9.3) -- a resource that can be present and
+  // out of date, which existence alone would not catch.
   problems.push(...missingResources(tauriConf, tauriDir));
+  problems.push(...noticesProblems(tauriDir, app));
 
   // 3. No secret leaked into the shipped frontend (dist/) or the production config.
   const dist = join(app, "dist");

@@ -100,6 +100,7 @@
     "allow-save-file-dialog",
     "allow-search-project",
     "allow-search-captures",
+    "allow-read-notices",
     "allow-cancel-search",
     "allow-write-file-guarded",
     "allow-git-open-repo",

@@ -14,6 +14,8 @@ import {
   locateInstaller,
   markerProblems,
   mergeConfig,
+  noticesProblems,
+  MIN_NOTICES_BYTES,
 } from "./validate-artifact.mjs";
 import { productionProblems } from "./release-version.mjs";
 
@@ -207,4 +209,114 @@ test("the configuration a build actually used is the one that is judged", () => 
   const problems = productionProblems(merged, "").join();
   assert.match(problems, /identifier is com\.yavin\.ide\.e2e/);
   assert.match(problems, /remote debugging port/);
+});
+
+// REL-9.3: the third-party notices. A `stat` is injected rather than files written, because the
+// rule is about modification *times* and a test that waited for the clock would be slow and flaky.
+const stats = (table) => (path) => {
+  const key = Object.keys(table).find((k) => path.replaceAll("\\", "/").endsWith(k));
+  if (!key) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+  return table[key];
+};
+const NOTICES = "resources/notices/THIRD_PARTY_NOTICES.txt";
+
+test("notices newer than both lockfiles pass", () => {
+  assert.deepEqual(
+    noticesProblems(
+      "src-tauri",
+      ".",
+      stats({
+        [NOTICES]: { size: 650_000, mtimeMs: 300 },
+        "src-tauri/Cargo.lock": { size: 1, mtimeMs: 200 },
+        "package-lock.json": { size: 1, mtimeMs: 100 },
+      }),
+    ),
+    [],
+  );
+});
+
+test("a missing notices file is named, with the command that writes it", () => {
+  const problems = noticesProblems("src-tauri", ".", stats({}));
+  assert.equal(problems.length, 1);
+  assert.match(problems[0], /third-party notices are missing/);
+  assert.match(problems[0], /scripts\/notices\.mjs/);
+});
+
+test("a lockfile changed after the notices were generated fails, and says which", () => {
+  const problems = noticesProblems(
+    "src-tauri",
+    ".",
+    stats({
+      [NOTICES]: { size: 650_000, mtimeMs: 100 },
+      "src-tauri/Cargo.lock": { size: 1, mtimeMs: 500 },
+      "package-lock.json": { size: 1, mtimeMs: 50 },
+    }),
+  );
+  assert.equal(problems.length, 1, problems.join("; "));
+  assert.match(problems[0], /Cargo\.lock changed after/);
+  assert.ok(!problems[0].includes("package-lock"), "the untouched lockfile is not blamed");
+});
+
+test("both lockfiles newer than the notices are both reported", () => {
+  const problems = noticesProblems(
+    "src-tauri",
+    ".",
+    stats({
+      [NOTICES]: { size: 650_000, mtimeMs: 10 },
+      "src-tauri/Cargo.lock": { size: 1, mtimeMs: 20 },
+      "package-lock.json": { size: 1, mtimeMs: 30 },
+    }),
+  );
+  assert.equal(problems.length, 2, problems.join("; "));
+});
+
+test("a notices file the same age as a lockfile passes: equal is not stale", () => {
+  // The generator reads the lockfile and writes the notices in the same second, so a strict
+  // comparison here would fail every fresh generation on a filesystem with coarse timestamps.
+  assert.deepEqual(
+    noticesProblems(
+      "src-tauri",
+      ".",
+      stats({
+        [NOTICES]: { size: 650_000, mtimeMs: 100 },
+        "src-tauri/Cargo.lock": { size: 1, mtimeMs: 100 },
+        "package-lock.json": { size: 1, mtimeMs: 100 },
+      }),
+    ),
+    [],
+  );
+});
+
+test("a notices file too small to be real fails on its size, even when it is current", () => {
+  const problems = noticesProblems(
+    "src-tauri",
+    ".",
+    stats({
+      [NOTICES]: { size: MIN_NOTICES_BYTES - 1, mtimeMs: 300 },
+      "src-tauri/Cargo.lock": { size: 1, mtimeMs: 100 },
+      "package-lock.json": { size: 1, mtimeMs: 100 },
+    }),
+  );
+  assert.equal(problems.length, 1);
+  assert.match(problems[0], /under the 4096 expected/);
+});
+
+test("a lockfile that does not exist is a problem, not a pass", () => {
+  const problems = noticesProblems(
+    "src-tauri",
+    ".",
+    stats({ [NOTICES]: { size: 650_000, mtimeMs: 300 } }),
+  );
+  assert.equal(problems.length, 2, problems.join("; "));
+  for (const p of problems) assert.match(p, /cannot be shown to be current/);
+});
+
+test("the notices file is a declared bundle resource, so packaging carries it", () => {
+  const conf = JSON.parse(
+    readFileSync(join(import.meta.dirname, "..", "src-tauri", "tauri.conf.json"), "utf8"),
+  );
+  assert.ok(
+    conf.bundle.resources.includes("resources/notices/THIRD_PARTY_NOTICES.txt"),
+    "the notices are generated and validated but not bundled",
+  );
 });

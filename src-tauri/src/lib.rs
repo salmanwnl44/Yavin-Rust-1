@@ -146,7 +146,7 @@ use terminal::{
 };
 use test_runner::{cancel_test, run_test, TestRuns};
 use trust::{forget_trusted_folder, set_workspace_trust, trusted_folders, workspace_trust, Trust};
-use workbench::{cancel_search, search_captures, search_project, write_file_guarded};
+use workbench::{cancel_search, read_notices, search_captures, search_project, write_file_guarded};
 
 struct Workspace(Mutex<Option<WorkspaceManager>>);
 
@@ -1267,6 +1267,7 @@ pub fn run() {
             search_project,
             search_captures,
             cancel_search,
+            read_notices,
             write_file_guarded,
             git_open_repo,
             git_init_repo,

@@ -3382,6 +3382,24 @@ export default function App() {
   void navState;
   const canGoBack = navHistory.canGoBack();
   const canGoForward = navHistory.canGoForward();
+
+  /**
+   * The third-party notices, read out of the bundle and shown (REL-9.3).
+   *
+   * One function, two ways in: Help > Third-Party Licences and the button on About. Shared rather
+   * than duplicated so the two cannot drift into showing different things.
+   */
+  const showLicences = () =>
+    run(async () => {
+      const notices = await native("read_notices", {});
+      setDialog({
+        title: "Third-party licences",
+        message:
+          "The software Yavin IDE includes, and the terms it is used under. Generated from the " +
+          "project's lockfiles at build time.",
+        document: notices,
+      });
+    });
   const builtInCommands: AppCommand[] = [
     // --- Extensions (IDE-09) ---
     {
@@ -4497,6 +4515,23 @@ export default function App() {
       run: () => void handleOpenFile("welcome"),
     },
     {
+      // REL-9.3: the notices the installer carries, shown in the product.
+      //
+      // A licence that requires its text be distributed is not satisfied by a file nobody can
+      // open, so the file is bundled *and* reachable -- from the Help menu, from the command
+      // palette, and from About, which is where people look for it.
+      //
+      // Read on demand rather than at start-up: it is some 650 KB of text that almost nobody opens
+      // in a session, and holding it in memory for the whole session to save one read would be the
+      // wrong trade.
+      id: "help.licences",
+      menu: "Help",
+      label: "Third-Party Licences",
+      disabled: !desktop,
+      reason: "Available in the desktop app",
+      run: showLicences,
+    },
+    {
       id: "help.about",
       menu: "Help",
       label: "About Yavin",
@@ -4504,6 +4539,10 @@ export default function App() {
         setDialog({
           title: "About Yavin IDE",
           message: `Yavin IDE ${APP_VERSION}\nReact + TypeScript + Vite + Tauri\n\nBrowser preview keeps edits only in memory; open the desktop application to save files.`,
+          // Not a confirmation: About has nothing to confirm, so its one action is the one thing
+          // somebody opens About looking for besides the version.
+          confirmLabel: "Third-Party Licences",
+          submit: showLicences,
         }),
     },
   ];

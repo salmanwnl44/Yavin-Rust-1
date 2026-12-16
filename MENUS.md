@@ -29,7 +29,7 @@ Read `../GEMINI.md` before planning. Scope: the eight existing application menus
 | View      | Command palette, sidebar, bottom panel, AI panel, search, Replace in Files, Markdown preview (in place or to the side), word wrap, minimap, zoom in/out/reset          |
 | Go        | Quick open, go to line, previous/next editor                                                                                                                           |
 | Terminal  | Toggle panel; a single shell runs in the panel, additional terminals visibly unavailable                                                                               |
-| Help      | Keyboard shortcuts (every command with one), welcome, about and current feature limitations                                                                            |
+| Help      | Keyboard shortcuts (every command with one), welcome, third-party licences, about and current feature limitations                                                      |
 
 Each tab has a context menu: close, close others, close to the right, close saved, close all, copy path, reveal in the Explorer view and in the system file manager. The editor's context menu is Monaco's (change all occurrences, cut, copy, paste) ending with Command Palette, as in VS Code. Right-clicking the minimap opens its own menu: minimap on/off, render characters, vertical size (proportional, fill, fit) and slider (mouse over, always), remembered on this computer; View › Minimap turns it back on.
 

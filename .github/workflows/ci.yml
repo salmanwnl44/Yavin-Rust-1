@@ -274,6 +274,18 @@ jobs:
       # writes both variables to $GITHUB_ENV; each package is checked against a hash pinned in
       # it, so a replaced asset fails the job instead of being installed and driven.
       - run: node scripts/fixtures.mjs
+      # REL-9.3: the notices this installer has to carry, generated from the two lockfiles before
+      # anything is packaged -- `bundle.resources` names the file, so a build without it fails at
+      # the bundler, and `validate-artifact.mjs` refuses one older than either lockfile.
+      #
+      # `cargo install` rather than a prebuilt-binary action: this is the job that produces what
+      # users install, and `--locked` from crates.io is one fewer third party in that path than an
+      # installer action would be. These jobs run on a tag, not on every pull request, so the few
+      # minutes it costs are paid per release.
+      - name: cargo-about, for the Rust side of the notices
+        run: cargo install cargo-about --locked --version 0.9.3 --features cli
+      - name: The third-party notices, generated from the lockfiles
+        run: node scripts/notices.mjs
       - name: The end-to-end installer, built, extracted and driven end to end (test identifier)
         run: npm run test:real-host
       # Judged against the configuration that built it, this bundle must be refused: it opens a
@@ -305,6 +317,18 @@ jobs:
       - run: npm ci
       - run: ./scripts/setup-search.ps1
         shell: pwsh
+      # REL-9.3: the notices this installer has to carry, generated from the two lockfiles before
+      # anything is packaged -- `bundle.resources` names the file, so a build without it fails at
+      # the bundler, and `validate-artifact.mjs` refuses one older than either lockfile.
+      #
+      # `cargo install` rather than a prebuilt-binary action: this is the job that produces what
+      # users install, and `--locked` from crates.io is one fewer third party in that path than an
+      # installer action would be. These jobs run on a tag, not on every pull request, so the few
+      # minutes it costs are paid per release.
+      - name: cargo-about, for the Rust side of the notices
+        run: cargo install cargo-about --locked --version 0.9.3 --features cli
+      - name: The third-party notices, generated from the lockfiles
+        run: node scripts/notices.mjs
       - name: Everything a release may carry is in place before packaging
         run: node scripts/validate-artifact.mjs
       - run: npx tauri build --bundles msi
