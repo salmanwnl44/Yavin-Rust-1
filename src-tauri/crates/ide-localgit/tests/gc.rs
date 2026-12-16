@@ -596,3 +596,179 @@ fn a_randomized_history_keeps_exactly_what_its_refs_reach_through_gc_and_reopeni
     gc::purge(&mut repo).unwrap();
     assert!(gc::integrity(&repo, true).ok);
 }
+
+// LH-4.2: the copy path reads every live object of a segment it is rewriting. That read used to
+// pass `u64::MAX` as its limit, so a single corrupt length in a segment being compacted could ask
+// the allocator for an impossible amount -- in the middle of rewriting the store, with nobody
+// watching. These pin that it refuses instead.
+
+/// A blob that is kept and a blob that is not, in one segment, so a collection has to rewrite it
+/// and copy the live one across. Returns the live blob's id.
+fn live_and_dead_together(repo: &mut Repository) -> ObjectId {
+    let folder = FolderId::new(&repo.meta().folders[0].folder_id).unwrap();
+    let workspace = repo.meta().workspace.clone();
+    let mut txn = repo.begin_write().unwrap();
+    // One transaction, so both land in the same segment.
+    let live = txn.put_blob(b"this one is referred to").unwrap();
+    let dead = txn.put_blob(b"this one is not").unwrap();
+    assert_ne!(live, dead);
+    let tree = txn
+        .put_tree(
+            &Tree::new(vec![TreeEntry {
+                name: EntryName::new("kept.txt").unwrap(),
+                kind: EntryKind::File {
+                    executable: false,
+                    stored: Stored::Yes,
+                },
+                id: live,
+            }])
+            .unwrap(),
+        )
+        .unwrap();
+    let root = txn
+        .put_root(&Root {
+            folders: [(folder, tree)].into_iter().collect(),
+        })
+        .unwrap();
+    let commit = txn
+        .put_commit(&Commit {
+            root,
+            disk_root: None,
+            parents: vec![],
+            workspace,
+            author: Author {
+                name: "T".into(),
+                id: "t".into(),
+            },
+            time_ms: 0,
+            tz_offset_min: 0,
+            source: Source::Automatic,
+            meta: BTreeMap::new(),
+            meta_objects: BTreeMap::new(),
+            message: "one live, one dead".into(),
+        })
+        .unwrap();
+    txn.commit().unwrap();
+    advance(repo, commit);
+    live
+}
+
+/// The only segment file in the store, and the record for `id` in it.
+fn record_for(
+    store: &std::path::Path,
+    id: &ObjectId,
+) -> (std::path::PathBuf, segment::IndexRecord) {
+    let objects = store.join("objects");
+    for entry in std::fs::read_dir(&objects).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|e| e != "ylseg") {
+            continue;
+        }
+        if let Some(record) = segment::read_index(&path)
+            .unwrap()
+            .into_iter()
+            .find(|r| &r.id == id)
+        {
+            return (path, record);
+        }
+    }
+    panic!("no segment holds {id}");
+}
+
+#[test]
+fn the_copy_path_refuses_an_impossible_length_instead_of_allocating_for_it() {
+    let f = Fixture::new("gc-bounded-copy");
+    let mut repo = f.open().unwrap();
+    let live = live_and_dead_together(&mut repo);
+
+    let plan = gc::plan(&repo, &refs_only(), now()).unwrap();
+    assert!(
+        plan.live_objects_to_copy > 0,
+        "the fixture has to make the collection rewrite a segment and copy the live objects \
+         across, or this does not exercise the copy path at all"
+    );
+    drop(plan);
+    // The writer lock is held for as long as this handle lives, so the reopen below would get a
+    // read-only one and the collection would fail for that reason instead of the one being tested.
+    drop(repo);
+
+    // A length that runs past this entry into the next one, but stays inside the file.
+    //
+    // Deliberately not 2^63: a length that does not fit the *file* is refused whatever bound the
+    // copy path passes, so it cannot tell the per-entry bound from the fallback. Only a length
+    // that fits the file and not the entry does -- and that is the shape a real corruption takes,
+    // since a flipped low bit in a size field lands inside the file far more often than outside
+    // it. (Reverting this call site to `u64::MAX, None` survived the first version of this test
+    // for exactly that reason.)
+    let (path, record) = record_for(&f.store(), &live);
+    let too_far = record.available + 64;
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        for at in [record.offset + 2, record.offset + 10] {
+            file.seek(SeekFrom::Start(at)).unwrap();
+            file.write_all(&too_far.to_le_bytes()).unwrap();
+        }
+        file.flush().unwrap();
+    }
+    assert!(
+        std::fs::metadata(&path).unwrap().len() > record.offset + 18 + too_far,
+        "the corrupt length has to fit the file, or this tests the fallback bound instead"
+    );
+
+    // Re-open, because the open read the index and the index is what carries the room.
+    let mut repo = f.open().unwrap();
+    assert!(repo.begin_write().is_ok(), "the reopen is a writer");
+    let plan = gc::plan(&repo, &refs_only(), now()).unwrap();
+    let why = format!(
+        "{:?}",
+        gc::run(&mut repo, &plan, now()).expect_err("the copy refuses the corrupt entry")
+    );
+    assert!(
+        why.contains("room for"),
+        "refused by the entry's own bound, which is what distinguishes it from the hash catching \
+         the same corruption one read later: {why}"
+    );
+}
+
+/// The ordinary read path is bounded too, not just the copy path. `odb::read` carries the room on
+/// the location, so `read_blob` -- what the diff, the restore and the staging all go through --
+/// refuses an entry whose declared length runs past it.
+///
+/// This exists because dropping the room at that one call site survived the copy-path test: the
+/// two paths are bounded separately and so have to be pinned separately.
+#[test]
+fn an_ordinary_read_refuses_an_entry_that_runs_past_its_room() {
+    let f = Fixture::new("gc-bounded-read");
+    let mut repo = f.open().unwrap();
+    let live = live_and_dead_together(&mut repo);
+    assert_eq!(
+        repo.read_blob(&live, 1024).unwrap(),
+        b"this one is referred to",
+        "it reads before the corruption"
+    );
+    drop(repo);
+
+    let (path, record) = record_for(&f.store(), &live);
+    let too_far = record.available + 64;
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        for at in [record.offset + 2, record.offset + 10] {
+            file.seek(SeekFrom::Start(at)).unwrap();
+            file.write_all(&too_far.to_le_bytes()).unwrap();
+        }
+        file.flush().unwrap();
+    }
+
+    let repo = f.open().unwrap();
+    let why = format!(
+        "{:?}",
+        repo.read_blob(&live, u64::MAX)
+            .expect_err("a length past the entry's room is refused")
+    );
+    assert!(
+        why.contains("room for"),
+        "refused by the entry's own bound: {why}"
+    );
+}

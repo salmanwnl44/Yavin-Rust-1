@@ -494,6 +494,36 @@ fn content_that_was_not_stored_cannot_be_staged_in_parts() {
     );
 }
 
+/// LH-4.2: staging reads the blob under the same per-file ceiling the diff uses, not `u64::MAX`.
+///
+/// A file over `DiffOptions::max_file_bytes` gets no line diff, so there are no hunks to offer for
+/// it and nothing legitimate reaches here with one. Staging used to read it unbounded anyway --
+/// one corrupt length away from an allocation the process does not survive -- so the ceiling is
+/// both the safer and the more coherent answer: the same limit decides what can be shown in parts
+/// and what can be staged in parts.
+#[test]
+fn a_file_too_large_for_a_line_diff_is_too_large_to_stage_in_parts() {
+    let w = World::new("idx-hunks-over-the-diff-limit");
+    let limit = ide_localgit::diff::DiffOptions::default().max_file_bytes;
+    let text = "x\n".repeat((limit as usize / 2) + 64);
+    assert!(text.len() as u64 > limit, "the fixture has to be over it");
+    write(&w.p("huge.txt"), &text);
+
+    let result = hunk_for(&w, "huge.txt", &[0]);
+    let why = format!("{result:?}");
+    assert!(
+        result.is_err(),
+        "a file the diff will not show in parts is not staged in parts: {why}"
+    );
+    // Specifically the diff's ceiling, named with both numbers -- not the store's own size limit,
+    // which would refuse a file this size for an unrelated reason and make this test pass without
+    // testing anything.
+    assert!(
+        why.contains(&format!("more than the {limit} asked for")),
+        "and it says which limit it was: {why}"
+    );
+}
+
 #[test]
 fn the_index_survives_reopening_and_a_crash_while_it_moves_leaves_it_old_or_new() {
     let w = World::new("idx-persist");

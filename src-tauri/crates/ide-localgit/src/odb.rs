@@ -15,10 +15,18 @@ struct Loc {
     segment: u32,
     offset: u64,
     kind: ObjectKind,
+    /// Payload bytes the segment has room for here, from `IndexRecord::available` (LH-4.2).
+    ///
+    /// Carried on the location rather than looked up per read, because this is the only place
+    /// the segment's layout was ever in hand: it is known when the index is read and the records
+    /// are then dropped. Every read path -- `read`, `info`, `stream`, `read_each` -- gets the
+    /// bound for free by going through here, which is what stops a new one being added without.
+    available: u64,
 }
 
-/// A segment (by number) and the objects to read from it, as (offset, id) in file order.
-type SegmentObjects = (usize, Vec<(u64, ObjectId)>);
+/// A segment (by number) and the objects to read from it, as (offset, id, available) in file
+/// order.
+type SegmentObjects = (usize, Vec<(u64, ObjectId, u64)>);
 
 pub struct ObjectDb {
     objects_dir: PathBuf,
@@ -168,6 +176,7 @@ impl ObjectDb {
                 segment,
                 offset: record.offset,
                 kind: record.kind,
+                available: record.available,
             });
         }
     }
@@ -220,7 +229,7 @@ impl ObjectDb {
     pub fn read(&self, id: &ObjectId, max_len: u64) -> Result<(ObjectKind, Vec<u8>)> {
         let (loc, path) = self.loc(id)?;
         crate::fault::failed(crate::fault::FaultPoint::ObjectRead)?;
-        segment::read_object(path, loc.offset, id, max_len)
+        segment::read_object_bounded(path, loc.offset, id, max_len, Some(loc.available))
     }
 
     /// An object's kind and size, from its entry header only.
@@ -263,13 +272,13 @@ impl ObjectDb {
 
     /// `ids` grouped by the segment they are read from, each group in file order.
     fn by_segment(&self, ids: &[ObjectId]) -> Result<Vec<SegmentObjects>> {
-        let mut groups: HashMap<u32, Vec<(u64, ObjectId)>> = HashMap::new();
+        let mut groups: HashMap<u32, Vec<(u64, ObjectId, u64)>> = HashMap::new();
         for id in ids {
             let loc = self.index.get(id).ok_or(LgError::MissingObject(*id))?;
             groups
                 .entry(loc.segment)
                 .or_default()
-                .push((loc.offset, *id));
+                .push((loc.offset, *id, loc.available));
         }
         let mut out: Vec<SegmentObjects> = groups
             .into_iter()
@@ -292,9 +301,19 @@ impl ObjectDb {
         for (segment, objects) in self.by_segment(ids)? {
             let path = &self.segments[segment];
             let mut file = fs::File::open(path)?;
-            for (offset, id) in objects {
-                let (kind, bytes) =
-                    segment::read_object_in(path, &mut file, offset, &id, u64::MAX)?;
+            for (offset, id, available) in objects {
+                // LH-4.2: the room this entry has, not `u64::MAX`. This is the GC copy path, so
+                // it reads every object of a segment being compacted -- the one place where a
+                // single corrupt length used to be able to ask for an impossible allocation, in
+                // the middle of rewriting the store, with nobody watching.
+                let (kind, bytes) = segment::read_object_in(
+                    path,
+                    &mut file,
+                    offset,
+                    &id,
+                    available,
+                    Some(available),
+                )?;
                 each(&id, kind, bytes)?;
             }
         }
@@ -307,7 +326,7 @@ impl ObjectDb {
         for (segment, objects) in self.by_segment(ids)? {
             let path = &self.segments[segment];
             let mut file = fs::File::open(path)?;
-            for (offset, _) in objects {
+            for (offset, _, _) in objects {
                 total += segment::entry_info_in(path, &mut file, offset)?.1;
             }
         }
