@@ -585,4 +585,160 @@ fn only_a_get_for_the_webview_origin_is_answered() {
             "{method} {uri}"
         );
     }
+    // And the preflight of a GET, which is answered rather than refused (EXT-6.1).
+    assert_eq!(
+        ask(
+            "OPTIONS",
+            format!("{ORIGIN}/{TOKEN}/res/extension/media/app.js")
+        ),
+        StatusCode::NO_CONTENT
+    );
+}
+
+// --- EXT-6.1: the opaque-origin frame can fetch what it is served ----------------------------
+
+/// A panel of the shared fixture, with a font added, ready to be fetched from.
+fn served(name: &str) -> (Scratch, Webviews) {
+    let (folder, page) = copy(name);
+    std::fs::write(page.join("extension/media/body.woff2"), b"\x77\x4f\x46\x32").unwrap();
+    let webviews = Webviews::default();
+    webviews
+        .open(
+            "main",
+            TOKEN,
+            "acme.web",
+            page,
+            "<p>x</p>".into(),
+            None,
+            true,
+            vec![],
+        )
+        .unwrap();
+    (folder, webviews)
+}
+
+/// EXT-6.1: a resource says the opaque origin may read it.
+///
+/// The frame is `<iframe sandbox="allow-scripts">`, so its origin is `null` and every fetch it
+/// makes is cross-origin -- a module script, a `crossorigin` font, an image read into a canvas.
+/// Without the header the bytes are served and then thrown away by the frame, which is the worst
+/// of both: the read happened, and the frame cannot use it or say why.
+#[test]
+fn a_resource_allows_the_frames_opaque_origin() {
+    let (_folder, webviews) = served("ext61-allow");
+    for file in [
+        "extension/media/app.js",
+        "extension/media/logo.svg",
+        "extension/media/body.woff2",
+    ] {
+        let answer = webviews.respond("main", &request(&format!("/{TOKEN}/res/{file}")));
+        assert_eq!(answer.status(), StatusCode::OK, "{file}");
+        assert_eq!(
+            answer
+                .headers()
+                .get("Access-Control-Allow-Origin")
+                .and_then(|value| value.to_str().ok()),
+            // `null`, not `*`: the frame's origin is the only one being allowed.
+            Some("null"),
+            "{file}"
+        );
+        assert_eq!(
+            answer
+                .headers()
+                .get("Vary")
+                .and_then(|value| value.to_str().ok()),
+            Some("Origin"),
+            "{file}"
+        );
+    }
+}
+
+/// EXT-6.1: the preflight of a resource fetch is answered, with no body.
+///
+/// A `crossorigin` font request and a module script with an unusual header preflight first, and
+/// an unanswered preflight is a hard failure rather than a refusal: the fetch never happens.
+#[test]
+fn a_preflight_is_answered_and_echoes_what_was_asked() {
+    let (_folder, webviews) = served("ext61-preflight");
+    let ask = |headers: Option<&str>| {
+        let mut builder = Request::builder()
+            .method("OPTIONS")
+            .uri(format!("{ORIGIN}/{TOKEN}/res/extension/media/body.woff2"));
+        if let Some(headers) = headers {
+            builder = builder.header("Access-Control-Request-Headers", headers);
+        }
+        webviews.respond("main", &builder.body(Vec::new()).unwrap())
+    };
+
+    let answer = ask(Some("content-type"));
+    assert_eq!(answer.status(), StatusCode::NO_CONTENT);
+    assert!(answer.body().is_empty(), "a preflight carries no body");
+    let header = |name: &str| {
+        answer
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+    };
+    assert_eq!(
+        header("Access-Control-Allow-Origin").as_deref(),
+        Some("null")
+    );
+    assert_eq!(header("Vary").as_deref(), Some("Origin"));
+    assert_eq!(
+        header("Access-Control-Allow-Methods").as_deref(),
+        Some("GET")
+    );
+    // Echoed, not widened: the frame is told that what it asked for is allowed.
+    assert_eq!(
+        header("Access-Control-Allow-Headers").as_deref(),
+        Some("content-type")
+    );
+
+    // Nothing asked for, nothing allowed -- and still answered.
+    let plain = ask(None);
+    assert_eq!(plain.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        plain
+            .headers()
+            .get("Access-Control-Allow-Headers")
+            .and_then(|value| value.to_str().ok()),
+        Some("")
+    );
+}
+
+/// EXT-6.1: answering `OPTIONS` did not open the scheme to anything else.
+#[test]
+fn only_a_get_and_its_preflight_are_answered() {
+    let (_folder, webviews) = served("ext61-methods");
+    for method in ["POST", "PUT", "DELETE", "HEAD", "PATCH", "TRACE"] {
+        let request = Request::builder()
+            .method(method)
+            .uri(format!("{ORIGIN}/{TOKEN}/res/extension/media/app.js"))
+            .body(Vec::new())
+            .unwrap();
+        assert_eq!(
+            webviews.respond("main", &request).status(),
+            StatusCode::NOT_FOUND,
+            "{method}"
+        );
+    }
+}
+
+/// EXT-6.1: the panel document is a navigation, not a CORS fetch, and is left alone.
+///
+/// Adding the header there would say the opaque origin may *read* the page cross-origin, which is
+/// a different and wider claim than the one the resource scheme needs to make.
+#[test]
+fn the_panel_document_is_not_given_the_header() {
+    let (_folder, webviews) = served("ext61-page");
+    let answer = webviews.respond("main", &request(&format!("/{TOKEN}/index.html")));
+    assert_eq!(answer.status(), StatusCode::OK);
+    assert!(
+        answer
+            .headers()
+            .get("Access-Control-Allow-Origin")
+            .is_none(),
+        "the page is a navigation, not a fetch"
+    );
 }
