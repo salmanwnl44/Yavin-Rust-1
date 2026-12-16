@@ -296,6 +296,26 @@ test("typing does not rewrite the session", async ({ page }) => {
   const before = await writes();
   await editor.pressSequentially("typing");
   await page.waitForTimeout(600);
-  // Nothing was owed, so a write here is one typing caused.
-  expect(await writes()).toBe(before);
+  // Nothing was owed, so a write here is one typing caused -- and one is correct. Typing moves
+  // the cursor, the cursor is part of the session (`views`), and `snapshotSession` takes it
+  // fresh, so any marker that fires after the typing writes a record carrying the new cursor.
+  //
+  // What must not happen is the session being *rewritten*: more than one write, or a write that
+  // changes anything but the cursor. Demanding no write at all was the wrong invariant, and it
+  // failed whenever a marker landed on the far side of the typing (#696) -- a flake, because
+  // whether one did is a matter of scheduling and not of behaviour.
+  const after = await writes();
+  expect(after).toBeLessThanOrEqual(before + 1);
+  if (after > before) {
+    const [last, previous] = await page.evaluate(() => {
+      const records = (window as unknown as { __sessionRecords: string[] }).__sessionRecords;
+      return [records[records.length - 1], records[records.length - 2]];
+    });
+    const exceptTheCursor = (record: string) => {
+      const state = JSON.parse(record) as Record<string, unknown>;
+      delete state.views;
+      return state;
+    };
+    expect(exceptTheCursor(last)).toEqual(exceptTheCursor(previous));
+  }
 });
