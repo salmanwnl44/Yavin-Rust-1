@@ -292,6 +292,12 @@ impl OutputStream {
             changed: Condvar::new(),
             scanner: Mutex::new(OscScanner::new(host_name())),
         });
+        // The stream was constructed on the line above and no other reference to it exists yet,
+        // so there is nothing for its first subscriber to collide with.
+        #[expect(
+            clippy::expect_used,
+            reason = "the stream was just built here and has no other subscriber to conflict with"
+        )]
         stream
             .subscribe(first.0, first.1, first.2, false)
             .expect("a new stream takes its first subscriber");

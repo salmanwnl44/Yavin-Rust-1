@@ -374,6 +374,13 @@ pub(crate) fn execute(
     let mut temps: BTreeMap<String, PathBuf> = BTreeMap::new();
     for (key, first) in &first_seen {
         let last = final_op[key];
+        // True, and worth saying where: a folder with no root pushes `TargetUnavailable` in the
+        // loop above, and the `if !conflicts.is_empty()` before this one returns `Refused`. So
+        // every `folder_id` still in the plan here has a root.
+        #[expect(
+            clippy::expect_used,
+            reason = "a folder with no root became a TargetUnavailable conflict and returned above"
+        )]
         let root = root_of(&last.folder_id).expect("checked above");
         let path = absolute(&root, &last.path);
         let pre = recorded(&path, &first.expected);
@@ -384,8 +391,17 @@ pub(crate) fn execute(
             OpKind::CreateDirectory => (Expectation::Directory, DiskState::Directory),
             OpKind::CreateLink => (Expectation::Present, DiskState::Present),
             OpKind::WriteFile => {
-                let id = last.blob.expect("a file written has a blob").0;
-                let bytes = match repo.lock().unwrap().read_blob(&id, u64::MAX) {
+                let Some(id) = last.blob.as_ref().map(|b| b.0) else {
+                    return Outcome::Refused(vec![RestoreConflict::HistoricalContentUnavailable {
+                        folder_id: last.folder_id.clone(),
+                        path: last.path.clone(),
+                        reason: "missing",
+                    }]);
+                };
+                let read = locked(repo)
+                    .map_err(|why| why.to_string())
+                    .and_then(|repo| repo.read_blob(&id, u64::MAX).map_err(|e| e.to_string()));
+                let bytes = match read {
                     Ok(bytes) => bytes,
                     Err(error) => {
                         return Outcome::Refused(vec![
@@ -418,6 +434,10 @@ pub(crate) fn execute(
     let applied = std::cell::Cell::new(0usize);
     let result = expecting_operation(watch, OperationKind::Restore, effects, || {
         for op in &plan.operations {
+            #[expect(
+                clippy::expect_used,
+                reason = "as above: the no-root case was refused before this point"
+            )]
             let root = root_of(&op.folder_id).expect("checked above");
             let path = absolute(&root, &op.path);
             let key = format!("{}\0{}", op.folder_id, op.path);
@@ -428,7 +448,17 @@ pub(crate) fn execute(
                 OpKind::CreateDirectory => fs::create_dir(&path),
                 OpKind::WriteFile => write_file(repo, op, &path, &temps[&key]),
                 OpKind::CreateLink => {
-                    let id = op.blob.expect("a link has its target").0;
+                    // `RestoreOp::blob` is an `Option` and nothing checks it is set for a link,
+                    // so this is an unproven invariant rather than a provable one. Reported
+                    // instead of panicked: a plan missing a link's target is a bug in whatever
+                    // built the plan, and a restore that says so leaves the rest of the files
+                    // recoverable (REL-3).
+                    let Some(id) = op.blob.as_ref().map(|b| b.0) else {
+                        return Err(std::io::Error::other(format!(
+                            "the plan has no target recorded for the link {}",
+                            op.path
+                        )));
+                    };
                     read_blob(repo, &id).and_then(|bytes| {
                         let target = String::from_utf8(bytes).map_err(|_| {
                             std::io::Error::new(
@@ -467,9 +497,23 @@ pub(crate) fn execute(
     }
 }
 
+/// The repository behind the lock, or the error a poisoned one is (LH-1).
+///
+/// `localgit.rs` propagates a poisoned lock wherever it takes one (`if let Ok(..)`,
+/// `.map_err(|e| e.to_string())?`); these two sites in restore unwrapped it instead. A poisoned
+/// lock means another thread panicked while holding the repository, and the worst moment to take
+/// the window down over it is in the middle of a restore -- the one operation whose entire
+/// purpose is to put the user's files back. It is reported as an unreadable store, which is what
+/// it is, and the restore refuses rather than dying.
+fn locked(repo: &Mutex<Repository>) -> Result<std::sync::MutexGuard<'_, Repository>, String> {
+    repo.lock().map_err(|_| {
+        "the history store is in an inconsistent state after an earlier failure".into()
+    })
+}
+
 fn read_blob(repo: &Mutex<Repository>, id: &ObjectId) -> std::io::Result<Vec<u8>> {
-    repo.lock()
-        .unwrap()
+    locked(repo)
+        .map_err(std::io::Error::other)?
         .read_blob(id, u64::MAX)
         .map_err(|e| std::io::Error::other(e.to_string()))
 }
@@ -482,7 +526,14 @@ fn write_file(
     path: &Path,
     temp: &Path,
 ) -> std::io::Result<()> {
-    let bytes = read_blob(repo, &op.blob.expect("a file written has a blob").0)?;
+    let Some(blob) = op.blob.as_ref() else {
+        // As above: the type permits it, so the code has to.
+        return Err(std::io::Error::other(format!(
+            "the plan has no content recorded for the file {}",
+            op.path
+        )));
+    };
+    let bytes = read_blob(repo, &blob.0)?;
     let written = (|| {
         let mut file = fs::OpenOptions::new()
             .write(true)

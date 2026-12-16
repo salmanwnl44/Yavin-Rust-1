@@ -218,6 +218,12 @@ pub fn create(
     if base.is_empty() {
         base = "profile".into();
     }
+    // `(2..)` is unbounded and `profiles.list` is finite, so some candidate is always free:
+    // `find` cannot run out of them before it runs out of collisions.
+    #[expect(
+        clippy::expect_used,
+        reason = "an unbounded candidate sequence against a finite map always has a free id"
+    )]
     let id = std::iter::once(base.clone())
         .chain((2..).map(|n| format!("{base}-{n}")))
         .find(|id| !profiles.list.contains_key(id))
@@ -273,6 +279,12 @@ pub fn select(
         return Ok(());
     }
     let old = profiles.active.clone();
+    // True, and the check is four lines up: `if !profiles.list.contains_key(id) { return ... }`
+    // guards this function's whole body, and nothing between the two touches the map.
+    #[expect(
+        clippy::expect_used,
+        reason = "the function returns not_found for an absent id before reaching this line"
+    )]
     let incoming = std::mem::take(&mut profiles.list.get_mut(id).expect("checked").disabled);
     if let Some(left) = profiles.list.get_mut(&old) {
         left.disabled = std::mem::replace(live, incoming);

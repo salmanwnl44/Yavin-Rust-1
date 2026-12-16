@@ -586,7 +586,9 @@ fn package_name(package_id: &str) -> String {
         let (before, after) = (&package_id[..hash], &package_id[hash + 1..]);
         let name = after.split('@').next().unwrap_or(after);
         // `#name@version` or `#name`: the name is after `#`.
-        if !name.is_empty() && !name.chars().next().unwrap().is_ascii_digit() {
+        // `starts_with` takes the pattern rather than the character, so there is no first
+        // character to unwrap and no empty-string guard to keep in step with it (REL-3).
+        if !name.starts_with(|c: char| c.is_ascii_digit()) && !name.is_empty() {
             return name.to_string();
         }
         // `#version` alone: the name is the last path segment before `#`.
@@ -1010,6 +1012,11 @@ pub async fn run_test(
             (authorize_cargo(&args, strategy)?, Some(strategy))
         }
         _ => (
+            // The `Cargo` arm is the one that leaves `prepared` unset, and it is the arm above.
+            #[expect(
+                clippy::expect_used,
+                reason = "only the Cargo arm leaves this unset, and that arm is handled separately"
+            )]
             prepared.expect("every grammar but Cargo authorizes its argv above"),
             None,
         ),

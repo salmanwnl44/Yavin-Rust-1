@@ -33,7 +33,24 @@
 
 export const MAX_PANELS_PER_EXTENSION = 16;
 export const MAX_PANELS = 32;
-export const MAX_MESSAGE = 1024 * 1024;
+/**
+ * The most a webview message may be, in UTF-8 bytes (HOST-2.4).
+ *
+ * A message from a page reaches the extension as a host frame, and a frame carries 1 MiB
+ * (`protocol.rs`'s `MAX_MESSAGE`). This was exactly that, which left nothing for the JSON
+ * envelope or the ids the host stamps on -- so a message just inside it still produced an
+ * oversized frame, the frame was replaced on the way out, and the page's message simply never
+ * arrived. The allowance is the envelope the host wraps a message in.
+ *
+ * This is in bytes and exact, where the shim in `vscode.js` holds itself to a third of the same
+ * budget counted in UTF-16 code units. The two are enforced differently on purpose: `TextEncoder`
+ * is a native call here, so the exact answer is free, while in the extension host counting is per
+ * character and a page-sized string would cost a loop long enough to run the extension past its
+ * call deadline. Both bounds are sound; the shim's is simply the one that can be applied without
+ * walking the string, and being stricter it is the one that binds first in the direction they
+ * share.
+ */
+export const MAX_MESSAGE = 1024 * 1024 - 8 * 1024;
 export const MAX_STATE = 256 * 1024;
 export const MAX_QUEUED = 64;
 export const MAX_RETAINED = 8;
@@ -142,10 +159,21 @@ interface Live {
 export const panelKey = (generation: number, id: string) => `${generation}:${id}`;
 
 /** `value` as JSON text within `max`, or null (not JSON, or too large). */
+/**
+ * `value` as JSON if it is JSON and fits in `max` **bytes**, else null.
+ *
+ * Bytes, not `text.length`, which counts UTF-16 code units: the same for ASCII and a third of
+ * the truth for emoji, so a message of 600 K emoji passed a 1 MiB check and was 2.4 MB on the
+ * wire. `TextEncoder` is a native call here -- unlike in the extension host, where counting is
+ * per character and a cheaper bound has to be used.
+ */
 export function jsonWithin(value: unknown, max: number): string | null {
   try {
     const text = JSON.stringify(value === undefined ? null : value);
-    return typeof text === "string" && text.length <= max ? text : null;
+    if (typeof text !== "string") return null;
+    // `.length` is a lower bound on the bytes, so it rules the big ones out without encoding.
+    if (text.length > max) return null;
+    return new TextEncoder().encode(text).length <= max ? text : null;
   } catch {
     return null;
   }

@@ -104,7 +104,18 @@ pub(crate) fn segment(what: &str, text: &str) -> Result<String, String> {
 /// The URL of `api/<segments>?<query>` in `registry`, built with a URL parser: each segment
 /// (checked by `segment`) percent-encoded as one path segment, each query value encoded.
 pub fn api_url(registry: &Registry, segments: &[String], query: &[(&str, String)]) -> String {
+    // A registry's base is validated when the registry is accepted, not here, so both of these
+    // rest on that. `path_segments_mut` fails only for a cannot-be-a-base URL (`mailto:`, `data:`),
+    // which an https base is not.
+    #[expect(
+        clippy::expect_used,
+        reason = "the base was parsed and scheme-checked when the registry was accepted"
+    )]
     let mut url = url::Url::parse(&registry.base).expect("a registry's base is a checked URL");
+    #[expect(
+        clippy::expect_used,
+        reason = "path_segments_mut fails only for a cannot-be-a-base URL; an https base is not one"
+    )]
     url.path_segments_mut()
         .expect("an https URL has a path")
         .pop_if_empty()

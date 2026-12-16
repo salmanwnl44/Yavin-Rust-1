@@ -801,3 +801,22 @@ fn a_wide_graph_of_many_extensions_resolves_quickly() {
         .all(|(_, v)| *v == Version::parse("1.1.0").unwrap()));
     assert!(started.elapsed() < std::time::Duration::from_secs(2));
 }
+
+/// REL-3: `api()` carries `#[expect(clippy::expect_used)]` on the grounds that `EXTENSION_API`
+/// is a literal in its own file and therefore parses. That is a claim about a constant, and a
+/// claim about a constant is cheap to check and worthless to assume -- a typo in it would turn
+/// every extension's API check into a panic at the first call, which is the worst way to find out.
+#[test]
+fn the_api_version_parses() {
+    let parsed = Version::parse(super::EXTENSION_API);
+    assert!(
+        parsed.is_ok(),
+        "EXTENSION_API is {:?}, which is not a version: `api()` would panic on its first call",
+        super::EXTENSION_API,
+    );
+    // And it is the version `api()` hands out, so the two cannot drift apart.
+    assert_eq!(super::api().to_string(), super::EXTENSION_API);
+    // `exactly` claims a Version's own Display output is always a valid single-version range.
+    // The same reasoning, and the same cost to check.
+    assert!(Range::parse(&super::api().to_string()).is_ok());
+}

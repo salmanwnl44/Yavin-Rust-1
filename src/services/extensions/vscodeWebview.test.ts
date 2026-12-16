@@ -8,7 +8,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ID, vscodeWorld } from "./testing/vscodeHarness.ts";
-import { createWebviewStore, MAX_MESSAGE, MAX_PANELS_PER_EXTENSION } from "./webviews.ts";
+import {
+  createWebviewStore,
+  jsonWithin,
+  MAX_MESSAGE,
+  MAX_PANELS_PER_EXTENSION,
+} from "./webviews.ts";
 
 const OTHER = "acme.other";
 
@@ -106,12 +111,38 @@ test("messages pass both ways, JSON only and bounded; before the page is ready t
         `try { await T.p.webview.postMessage("${big.slice(0, 10)}".repeat(${MAX_MESSAGE / 10 + 1})); return "sent"; } catch (e) { return e.message; }`,
       ),
     ),
-    /at most 1024 KiB/,
+    // The shim's own refusal, which comes first going this way (HOST-2.4). Both limits used to
+    // be exactly the frame the host protocol carries, leaving nothing for the JSON envelope or
+    // the ids the host stamps on -- so a message just inside either one still produced an
+    // oversized frame, and that frame was replaced on the way out.
+    //
+    // The two are enforced differently now, and deliberately: 338 KiB here, a third of the
+    // budget counted in UTF-16 code units, because in the extension host counting bytes is per
+    // character and a page-sized string costs a loop long enough to run the extension past its
+    // call deadline. Yavin's side, below, is exact and in bytes, because `TextEncoder` is native
+    // here. The stricter of the two binds first, which is the right way round.
+    /at most 338 KiB/,
   );
   frame.post("message", big);
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.equal((await w.step("return T.got.length;")) as number, 1, "dropped");
-  assert.match(w.webviewWarnings.join("\n"), /not JSON or was over 1024 KiB/);
+  // Coming the other way it is Yavin that refuses, in bytes: 1016 KiB, the frame less its
+  // envelope. A message from a page reaches the extension *as a host frame*, so this is the
+  // direction the envelope allowance matters in.
+  assert.match(w.webviewWarnings.join("\n"), /not JSON or was over 1016 KiB/);
+
+  // Bytes, not UTF-16 code units: the check read `text.length`, which is the same number only
+  // for ASCII, so 600 K emoji passed a 1 MiB check and were 2.4 MB on the wire.
+  assert.equal(
+    jsonWithin("\u{1f600}".repeat(400 * 1024), MAX_MESSAGE),
+    null,
+    "400 K emoji is 1.6 MB and does not fit",
+  );
+  assert.equal(
+    typeof jsonWithin("y".repeat(600 * 1024), MAX_MESSAGE),
+    "string",
+    "while the same number of ASCII characters does",
+  );
   // Something not of the bootstrap's shape is ignored.
   w.webviews.frameMessage(shown.key, { kind: "message", payload: "no marker" });
   w.webviews.frameMessage(shown.key, "plain string");

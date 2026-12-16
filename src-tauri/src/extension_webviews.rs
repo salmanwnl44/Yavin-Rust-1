@@ -530,6 +530,12 @@ pub fn content_type(path: &str) -> &'static str {
     }
 }
 
+// Every part is already the type the builder validates: a parsed `StatusCode` and two header
+// values that are literals in this function. There is no input here that could make it fail.
+#[expect(
+    clippy::expect_used,
+    reason = "built from a parsed StatusCode and literal headers, with no fallible input"
+)]
 fn plain(status: StatusCode, text: &str) -> Response<Vec<u8>> {
     Response::builder()
         .status(status)
