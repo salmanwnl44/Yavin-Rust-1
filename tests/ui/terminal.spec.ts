@@ -5006,9 +5006,15 @@ test("a VS Code extension adapted by Yavin: one card, what was installed and not
   await expect
     .poll(() =>
       page.evaluate(async () => {
-        const module = "/src/editor/themes.ts";
-        const { editorThemes } = await import(/* @vite-ignore */ module);
-        return editorThemes.list().map((one: { label: string }) => one.label);
+        // Through the test hook, not `import("/src/editor/themes.ts")` (#709): that path is one
+        // only the development server serves, and the suite runs against the build, where the
+        // module lives inside a chunk under a hashed name.
+        const themes = (
+          window as unknown as {
+            __yavinThemes?: { list(): { label: string }[] };
+          }
+        ).__yavinThemes;
+        return themes ? themes.list().map((one) => one.label) : [];
       }),
     )
     .toEqual(["Yavin Dark", "Yavin Light", "Dracula"]);
