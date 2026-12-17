@@ -555,10 +555,27 @@ pub fn dap_stop(sessions: State<'_, DapSessions>, session: u32) -> Result<(), St
 }
 
 /// Ends every adapter: the window is closing, the page reloaded, or the workspace changed.
+/// Ends every adapter, and the programs they debug.
+///
+/// The sessions are taken here and stopped on a worker (WS-11.3). The take is a lock and a
+/// drain, so it always completes; the stopping is a kill and a wait per child, which a caller
+/// under a deadline must be able to abandon. Abandoning is safe because the children are in
+/// kill-on-close job objects (`lsp_process.rs`) -- they die with the application whether or not
+/// anybody waited.
+///
+/// Taking before returning is the part that matters on a folder switch: once they are out of
+/// `live`, the workspace being entered cannot be handed a session belonging to the one left,
+/// however long the stopping takes.
 pub fn stop_all(sessions: &DapSessions) {
-    for process in sessions.live.take_all() {
-        process.stop();
+    let live = sessions.live.take_all();
+    if live.is_empty() {
+        return;
     }
+    std::thread::spawn(move || {
+        for process in live {
+            process.stop();
+        }
+    });
 }
 
 #[tauri::command(async)]
