@@ -1093,7 +1093,83 @@ mod tests {
             (Recorder { outputs }, watch)
         }
 
+        /// Drops whatever the test's own setup produced, and does not return until it has all
+        /// arrived (WS-10.4).
+        ///
+        /// A barrier, because neither a sleep nor a wait for quiet can do this: Windows reports a
+        /// folder's `Modified` for work done *before* the watch attached, and before the first
+        /// event turns up "nothing yet" and "nothing more" look exactly alike. So this writes one
+        /// file and waits for it. The platform queues its creation behind everything the setup
+        /// did, and the watcher reports in order, so once it is seen the setup's events are in --
+        /// and `arrived` waits out the rest of its batch, which is where a sibling folder's
+        /// `Modified` would be. The file is left in place: deleting it would only make another
+        /// event, and no test here enumerates the root.
+        fn drain_setup(&self, dir: &Path) {
+            let barrier = dir.join("setup-barrier");
+            fs::write(&barrier, "").unwrap();
+            self.arrived(&[&[&clean_path_str(&barrier)]], "the setup barrier");
+            self.clear();
+        }
+
+        /// Waits until every group in `wanted` has a path reported, *and* nothing new has been
+        /// recorded for a settle period, then returns every change reported so far.
+        ///
+        /// This is what a phase boundary needs, and `settled` below is not it (WS-10.4). A sleep
+        /// asserts that the previous phase's events have all been delivered; on a loaded two-core
+        /// runner that is false, because Windows can report a folder's `Modified` later than three
+        /// settle periods. `clear` then files it under the *next* phase, and an assertion that
+        /// every change in a phase belongs to one operation sees two. That is how this test failed
+        /// the `rust` job of a pull request whose diff does not touch this crate at all.
+        ///
+        /// So: wait for the events themselves. Each group is satisfied by any one of its paths,
+        /// which is how a phase says "the copy root or the file under it, whichever the platform
+        /// reports". `CEILING` is not a timing assumption -- the normal case returns as soon as
+        /// the events are in -- it only makes a broken watcher fail as a timeout rather than hang.
+        fn arrived(&self, wanted: &[&[&str]], what: &str) -> Vec<ResourceChange> {
+            const CEILING: Duration = Duration::from_secs(30);
+            let deadline = std::time::Instant::now() + CEILING;
+            let mut quiet_since = None;
+            let mut seen = 0;
+            loop {
+                let changes = self.changes();
+                let missing: Vec<&&[&str]> = wanted
+                    .iter()
+                    .filter(|group| {
+                        !group
+                            .iter()
+                            .any(|path| changes.iter().any(|c| c.path == *path))
+                    })
+                    .collect();
+                if changes.len() != seen {
+                    // Still arriving: the batch is not closed yet whatever has turned up.
+                    seen = changes.len();
+                    quiet_since = None;
+                } else if missing.is_empty() {
+                    let since = *quiet_since.get_or_insert_with(std::time::Instant::now);
+                    if since.elapsed() >= SETTLE {
+                        return changes;
+                    }
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{what}: waited {CEILING:?} and these never arrived: {missing:?} (recorded: {changes:?})"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        /// Every change reported so far, without waiting for anything.
+        fn changes(&self) -> Vec<ResourceChange> {
+            self.batches()
+                .into_iter()
+                .flat_map(|batch| batch.changes)
+                .collect()
+        }
+
         /// Waits for the burst to settle and returns every change reported so far.
+        ///
+        /// Only sound where a test asserts that something did *not* arrive, which a condition
+        /// cannot wait for. At a phase boundary use `arrived`.
         fn settled(&self) -> Vec<ResourceChange> {
             std::thread::sleep(SETTLE * 3);
             self.batches()
@@ -1169,9 +1245,14 @@ mod tests {
         fs::create_dir_all(dir.join("components/deep")).unwrap();
         fs::write(dir.join("components/deep/b.ts"), "x").unwrap();
         let (recorder, watch) = Recorder::start(&dir, Arc::default());
+        // Without this the setup's `components` and `components/deep` folders report `Modified`
+        // into the first phase, and the exact-equality assertion below fails. It did, on this
+        // machine, three runs out of three before this line existed (WS-10.4).
+        recorder.drain_setup(&dir);
 
         fs::rename(dir.join("a.ts"), dir.join("b.ts")).unwrap();
-        let changes = recorder.settled();
+        let renamed_to = clean_path_str(dir.join("b.ts"));
+        let changes = recorder.arrived(&[&[&renamed_to]], "the file rename");
         let expected = ResourceChange::renamed(
             clean_path_str(dir.join("a.ts")),
             clean_path_str(dir.join("b.ts")),
@@ -1180,7 +1261,8 @@ mod tests {
 
         recorder.clear();
         fs::rename(dir.join("components"), dir.join("ui")).unwrap();
-        let changes = recorder.settled();
+        let folder_now = clean_path_str(dir.join("ui"));
+        let changes = recorder.arrived(&[&[&folder_now]], "the folder rename");
         let renames: Vec<_> = changes
             .iter()
             .filter(|c| c.kind == ChangeKind::Renamed)
@@ -1336,10 +1418,10 @@ mod tests {
         fs::write(source.join("deep/deeper/b.ts"), "b").unwrap();
         let expected = Arc::new(ExpectedWrites::default());
         let (recorder, watch) = Recorder::start(&dir, Arc::clone(&expected));
-        // Windows may deliver the setup's own changes (its folders' "modified") after the
-        // watch has started: they are not the operation's. Let them arrive and drop them.
-        recorder.settled();
-        recorder.clear();
+        // Windows may deliver the setup's own changes (its folders' "modified") after the watch
+        // has started: they are not the operation's. This is the boundary that matters most --
+        // a stray setup event recorded against the first operation is what fails its assertion.
+        recorder.drain_setup(&dir);
 
         // A file two new folders down, the way `create_file` registers it.
         let file = dir.join("x/y/new.ts");
@@ -1352,7 +1434,8 @@ mod tests {
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(&file, "").unwrap();
         create.complete();
-        let changes = recorder.settled();
+        let created = clean_path_str(&file);
+        let changes = recorder.arrived(&[&[&created]], "the created file");
         assert!(!changes.is_empty());
         assert!(
             changes.iter().all(|c| c.operation == Some(create_id)),
@@ -1372,7 +1455,11 @@ mod tests {
         );
         crate::file_tree::copy_path(&clean_path_str(&source), &clean_path_str(&copy_to)).unwrap();
         copy.complete();
-        let changes = recorder.settled();
+        // Either spelling, which is what the assertion below accepts: the platform reports the
+        // tree's root or the deepest file in it, and both mean the copy arrived.
+        let copy_root = clean_path_str(&copy_to);
+        let copy_deep = clean_path_str(copy_to.join("deep/deeper/b.ts"));
+        let changes = recorder.arrived(&[&[&copy_root, &copy_deep]], "the copied tree");
         assert!(
             has(
                 &changes,
@@ -1388,8 +1475,9 @@ mod tests {
 
         // Another program then writing into the copy is reported as theirs.
         recorder.clear();
+        let edited = clean_path_str(copy_to.join("a.ts"));
         fs::write(copy_to.join("a.ts"), "edited").unwrap();
-        let changes = recorder.settled();
+        let changes = recorder.arrived(&[&[&edited]], "the outside program's write");
         assert!(
             has(&changes, ChangeKind::Modified, &copy_to.join("a.ts")),
             "{changes:?}"
@@ -1409,7 +1497,8 @@ mod tests {
         rename.expect(clean_path_str(&new), Expectation::Present);
         fs::rename(&old, &new).unwrap();
         rename.complete();
-        let changes = recorder.settled();
+        let renamed_to = clean_path_str(&new);
+        let changes = recorder.arrived(&[&[&renamed_to]], "the rename");
         assert!(!changes.is_empty());
         assert!(
             changes.iter().all(|c| c.operation == Some(rename_id)),
@@ -1422,7 +1511,8 @@ mod tests {
         delete.expect(clean_path_str(&doomed), Expectation::Absent);
         fs::remove_dir_all(&doomed).unwrap();
         delete.complete();
-        let changes = recorder.settled();
+        let deleted = clean_path_str(&doomed);
+        let changes = recorder.arrived(&[&[&deleted]], "the deleted folder");
         assert!(has(&changes, ChangeKind::Deleted, &doomed), "{changes:?}");
         assert!(
             changes.iter().all(|c| c.operation == Some(delete_id)),
