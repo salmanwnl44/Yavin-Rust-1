@@ -2221,7 +2221,7 @@ mod tests {
             change(ChangeKind::Created, "b.txt"),
             change(ChangeKind::Created, "stray.txt"),
         ];
-        expected.attribute(&mut changes);
+        expected.attribute_now(&mut changes);
         let credited: Vec<_> = changes.iter().map(|c| c.operation).collect();
         assert_eq!(credited, [Some(id), Some(id), None]);
         let _ = fs::remove_dir_all(&dir);

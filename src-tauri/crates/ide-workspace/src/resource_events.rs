@@ -590,6 +590,57 @@ fn emit_if_live(live: &Mutex<bool>, emit: &dyn Fn(WatchOutput), output: WatchOut
     }
 }
 
+/// Settled bursts waiting for attribution. Small, because the point of the queue is to let the
+/// watcher thread keep receiving while Git is asked about the batch before it -- not to hold a
+/// backlog. Past this the batches collapse into a rescan, which is both cheaper and, for a
+/// workspace changing this fast, more accurate than a list of individual changes.
+const ATTRIBUTION_QUEUE: usize = 8;
+
+/// How long the watcher thread will wait for room in that queue before giving up on detail and
+/// asking for a rescan instead. Long enough to ride out one slow `git status`, short enough that
+/// the thread is back to receiving events well inside the OS buffer's own patience.
+const ATTRIBUTION_HANDOFF: Duration = Duration::from_millis(250);
+
+/// Puts `job` on `queue`, waiting up to `bound` for room. `Err` means it did not go: the queue
+/// stayed full for the whole of `bound`, or the worker is gone.
+///
+/// Written out rather than `SyncSender::send_timeout`, which is still unstable (`std_internals`)
+/// and so not available to a crate on stable. The polling interval only decides how promptly
+/// room is noticed, not how long is waited.
+fn hand_over(
+    queue: &std::sync::mpsc::SyncSender<Attribution>,
+    job: Attribution,
+    bound: Duration,
+) -> Result<(), ()> {
+    use std::sync::mpsc::TrySendError;
+    let deadline = Instant::now() + bound;
+    let mut waiting = job;
+    loop {
+        match queue.try_send(waiting) {
+            Ok(()) => return Ok(()),
+            // The worker is gone: the watch is being dropped, and nothing is waiting for this.
+            Err(TrySendError::Disconnected(_)) => return Err(()),
+            Err(TrySendError::Full(job)) => {
+                if Instant::now() >= deadline {
+                    return Err(());
+                }
+                waiting = job;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+}
+
+/// One settled burst on its way to being emitted: everything `burst.finish()` produced, plus the
+/// working trees [`ExpectedWrites::attribute`] still wants Git asked about.
+struct Attribution {
+    changes: Vec<ResourceChange>,
+    rescan: Vec<String>,
+    working_trees: Vec<(String, u64)>,
+    failure: Option<String>,
+    root_removed: bool,
+}
+
 /// Watches `root` recursively and reports typed batches through `emit`, starting with a
 /// `Watching` status. `root` should be the canonical root the workspace was opened with.
 pub fn start_resource_watcher<F>(
@@ -598,7 +649,9 @@ pub fn start_resource_watcher<F>(
     emit: F,
 ) -> Result<ResourceWatch, String>
 where
-    F: Fn(WatchOutput) + Send + 'static,
+    // `Sync` as well as `Send` (WS-10.2): the collecting thread and the attributing thread both
+    // hold it, through one `Arc`.
+    F: Fn(WatchOutput) + Send + Sync + 'static,
 {
     if !root.is_dir() {
         return Err(format!("Cannot watch {}: not a directory", root.display()));
@@ -623,17 +676,78 @@ where
         }),
     );
 
-    let thread_live = Arc::clone(&live);
     let root = root.to_path_buf();
+
+    // Attribution runs here, not on the watcher thread (WS-10.2): asking Git about a burst of a
+    // few thousand changes is several processes, and every file event in the workspace used to
+    // wait behind them.
+    //
+    // *Every* batch goes through this queue, including the ones needing no Git at all. Routing
+    // only the slow ones would let a later cheap batch overtake an earlier slow one, and a
+    // create arriving after the delete that followed it is worse than either arriving late. One
+    // queue, so the order out is the order in.
+    let (handoff, jobs) = std::sync::mpsc::sync_channel::<Attribution>(ATTRIBUTION_QUEUE);
+    let emit = Arc::new(emit);
+    let worker_emit = Arc::clone(&emit);
+    let worker_live = Arc::clone(&live);
+    let worker_root = root_clean.clone();
+    let worker_expected = Arc::clone(&expected);
     std::thread::spawn(move || {
         let status = |state, message: Option<String>| {
             WatchOutput::Status(WatcherStatus {
                 generation,
-                root: root_clean.clone(),
+                root: worker_root.clone(),
                 state,
                 message,
             })
         };
+        // Ends when the watcher thread drops the sender, which is when the watch is dropped.
+        while let Ok(mut job) = jobs.recv() {
+            ExpectedWrites::attribute_git(&job.working_trees, &mut job.changes);
+            // After attribution, so a temporary file's events are gone whether or not the
+            // watcher gave us a rename pair to collapse them with (#678).
+            worker_expected.swallow_transients(&mut job.changes);
+            if !job.changes.is_empty() || !job.rescan.is_empty() {
+                emit_if_live(
+                    &worker_live,
+                    &*worker_emit,
+                    WatchOutput::Changes(ResourceChangeBatch {
+                        generation,
+                        root: worker_root.clone(),
+                        changes: job.changes,
+                        rescan: job.rescan,
+                    }),
+                );
+            }
+            // Emitted from here, after the batch it belongs with, for the same reason the
+            // batches share one queue: a failure that overtook the changes it explains would
+            // read as being about the ones after it.
+            if job.root_removed {
+                eprintln!("Watched folder was removed: {worker_root}");
+                emit_if_live(
+                    &worker_live,
+                    &*worker_emit,
+                    status(
+                        WatcherState::Failed,
+                        Some("The watched folder was removed.".into()),
+                    ),
+                );
+            } else if let Some(message) = job.failure {
+                eprintln!("Watching {worker_root} failed: {message}");
+                emit_if_live(
+                    &worker_live,
+                    &*worker_emit,
+                    status(WatcherState::Failed, Some(message)),
+                );
+            }
+        }
+    });
+
+    std::thread::spawn(move || {
+        // Set when a batch could not be handed over: the next one that can carries a rescan of
+        // the root, so the detail that was dropped is replaced by an instruction to re-read
+        // rather than by silence.
+        let mut dropped_detail = false;
         while let Ok(first) = receiver.recv() {
             let mut burst = Burst::new(root_clean.clone());
             for raw in normalize(first, &root) {
@@ -656,40 +770,28 @@ where
                     Err(RecvTimeoutError::Disconnected) => return,
                 }
             }
-            let (mut changes, rescan, failures, root_removed) = burst.finish();
-            expected.attribute(&mut changes);
-            // After attribution, so a temporary file's events are gone whether or not the
-            // watcher gave us a rename pair to collapse them with (#678).
-            expected.swallow_transients(&mut changes);
-            if !changes.is_empty() || !rescan.is_empty() {
-                emit_if_live(
-                    &thread_live,
-                    &emit,
-                    WatchOutput::Changes(ResourceChangeBatch {
-                        generation,
-                        root: root_clean.clone(),
-                        changes,
-                        rescan,
-                    }),
-                );
+            let (mut changes, mut rescan, failures, root_removed) = burst.finish();
+            // The cheap half: a lock and a comparison. The processes happen on the worker.
+            let working_trees = expected.attribute(&mut changes);
+            if std::mem::take(&mut dropped_detail) {
+                // A batch before this one could not be handed over. Its changes are gone, so
+                // this one asks for the whole root to be re-read; whatever was in it is covered
+                // by that, and the rescan the explorer already knows how to do.
+                rescan = vec![root_clean.clone()];
             }
-            if root_removed {
-                eprintln!("Watched folder was removed: {root_clean}");
-                emit_if_live(
-                    &thread_live,
-                    &emit,
-                    status(
-                        WatcherState::Failed,
-                        Some("The watched folder was removed.".into()),
-                    ),
-                );
-            } else if let Some(message) = failures.last() {
-                eprintln!("Watching {root_clean} failed: {message}");
-                emit_if_live(
-                    &thread_live,
-                    &emit,
-                    status(WatcherState::Failed, Some(message.clone())),
-                );
+            let job = Attribution {
+                changes,
+                rescan,
+                working_trees,
+                failure: failures.last().cloned(),
+                root_removed,
+            };
+            // The one place this thread waits, and it waits for a quarter of a second rather
+            // than for Git. Past that the detail is given up instead of the thread -- a watcher
+            // that stops receiving loses events the OS cannot hold for ever, and a rescan says
+            // "look again" where silence says "nothing happened".
+            if hand_over(&handoff, job, ATTRIBUTION_HANDOFF).is_err() {
+                dropped_detail = true;
             }
         }
     });
@@ -710,6 +812,60 @@ mod tests {
     use std::path::PathBuf;
 
     const ROOT: &str = "/w";
+
+    /// A job with nothing in it, for the tests that are about the queue rather than the contents.
+    fn empty_job() -> Attribution {
+        Attribution {
+            changes: Vec::new(),
+            rescan: Vec::new(),
+            working_trees: Vec::new(),
+            failure: None,
+            root_removed: false,
+        }
+    }
+
+    /// WS-10.2: the handoff waits for room, and then stops waiting.
+    ///
+    /// Both halves matter. Not waiting at all would make a single slow `git status` cost the
+    /// detail of whatever arrived during it; waiting indefinitely would put the watcher thread
+    /// back behind Git, which is the thing being fixed -- and a watcher that stops receiving
+    /// loses events the OS will not hold for ever.
+    #[test]
+    fn a_batch_waits_for_room_in_the_queue_and_gives_up_rather_than_waiting_for_ever() {
+        let (queue, held) = std::sync::mpsc::sync_channel::<Attribution>(2);
+
+        // Room: it goes straight in.
+        let quick = Instant::now();
+        assert!(hand_over(&queue, empty_job(), Duration::from_secs(5)).is_ok());
+        assert!(hand_over(&queue, empty_job(), Duration::from_secs(5)).is_ok());
+        assert!(
+            quick.elapsed() < Duration::from_millis(500),
+            "a queue with room is not waited on"
+        );
+
+        // Full, and nothing is reading: it waits its bound and then declines.
+        let bound = Duration::from_millis(120);
+        let waited = Instant::now();
+        assert!(hand_over(&queue, empty_job(), bound).is_err());
+        let took = waited.elapsed();
+        assert!(took >= bound, "gave up after {took:?}, before its bound");
+        // Generously, because this is a sleep loop on a machine running other tests: what is
+        // being checked is that it is bounded at all, not that it is punctual.
+        assert!(took < bound * 20, "waited {took:?}, far past its bound");
+
+        // Room again, because something read: the next batch goes in.
+        drop(held.recv().expect("a job was queued"));
+        assert!(hand_over(&queue, empty_job(), bound).is_ok());
+
+        // The worker gone is not something to wait for.
+        drop(held);
+        let gone = Instant::now();
+        assert!(hand_over(&queue, empty_job(), Duration::from_secs(30)).is_err());
+        assert!(
+            gone.elapsed() < Duration::from_millis(500),
+            "a dropped queue is answered at once, not waited out"
+        );
+    }
 
     /// A change as the tests compare it: kind, path, and the old path of a rename.
     type Summary = (ChangeKind, String, Option<String>);

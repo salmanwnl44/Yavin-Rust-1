@@ -45,6 +45,10 @@ const MAX_EXPECTATIONS_PER_OPERATION: usize = 64;
 /// changes it was checking reported as external).
 const GIT_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// However large the batch, one `git status` never gets longer than this. A burst big enough to
+/// need more is one where a rescan is the better answer anyway.
+const GIT_CHECK_CEILING: Duration = Duration::from_secs(120);
+
 /// What kind of action an operation is. Kept for diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OperationKind {
@@ -406,10 +410,19 @@ impl ExpectedWrites {
         });
     }
 
-    pub fn attribute(&self, changes: &mut [ResourceChange]) {
+    /// Credits what can be credited from memory, and answers with the working trees whose
+    /// changes still need Git asked about them.
+    ///
+    /// Split from the Git half (WS-10.2) because this half is a lock and a comparison while that
+    /// half is processes: a burst of a few thousand changes used to run several `git status`
+    /// invocations on the watcher thread, between receiving one burst and being able to receive
+    /// the next. Every file event in the workspace waited behind them. The caller decides where
+    /// the returned work runs; [`Self::attribute_now`] is the form that runs it here.
+    #[must_use = "the working trees still need `attribute_git`, or nothing is credited to Git"]
+    pub fn attribute(&self, changes: &mut [ResourceChange]) -> Vec<(String, u64)> {
         let working_trees = {
             let Ok(mut operations) = self.operations.lock() else {
-                return;
+                return Vec::new();
             };
             prune(&mut operations, Instant::now());
             for change in changes.iter_mut().filter(|c| c.operation.is_none()) {
@@ -428,11 +441,24 @@ impl ExpectedWrites {
                 })
                 .collect::<Vec<_>>()
         };
-        // Git is asked outside the lock: it is a process, and file operations must not wait
-        // for it to begin.
+        working_trees
+    }
+
+    /// Asks Git about the trees [`Self::attribute`] named, and credits what it says is clean.
+    ///
+    /// Never holds the operations lock: these are processes, and file operations must not wait
+    /// for one to begin. Takes no `&self` for the same reason -- there is nothing of the
+    /// bookkeeping left to consult, which is what makes this safe to run on another thread.
+    pub fn attribute_git(working_trees: &[(String, u64)], changes: &mut [ResourceChange]) {
         for (root, id) in working_trees {
-            credit_git(&root, id, changes);
+            credit_git(root, *id, changes);
         }
+    }
+
+    /// Both halves, here and now. For a caller with nothing else to do while Git answers.
+    pub fn attribute_now(&self, changes: &mut [ResourceChange]) {
+        let working_trees = self.attribute(changes);
+        Self::attribute_git(&working_trees, changes);
     }
 
     #[cfg(test)]
@@ -566,8 +592,43 @@ fn credit_git(root: &str, id: u64, changes: &mut [ResourceChange]) {
     }
 }
 
-/// Paths per `git status`: keeps each command line far below Windows' 32,767-character limit.
-const PATHS_PER_GIT_CHECK: usize = 100;
+/// Characters of pathspec per `git status`. Windows' command line is capped at 32,767 for the
+/// whole thing, so this leaves well over half of it for `git`'s own path, [`HARDENING`], the
+/// driver overrides and the fixed arguments.
+///
+/// A budget rather than a count, because a count is only safe for the path lengths it was chosen
+/// for. The hundred this replaces was fine for the short names a test uses and over the limit
+/// for a hundred paths averaging 320 characters, which a deep `node_modules` tree reaches
+/// without trying. It is also what makes a burst cost few processes rather than many: a
+/// 4,096-change burst at ordinary path lengths was ~41 `git status` runs and is now ~5.
+///
+/// (`--pathspec-from-file=-` would have made it exactly one, and `git status` is the one command
+/// in the family that does not accept it -- `add`, `commit`, `restore` and `checkout` all do.
+/// Checked against Git 2.56.1: `error: unknown option 'pathspec-from-file=-'`.)
+const PATHSPEC_BUDGET: usize = 24_000;
+
+/// `paths` split into runs that each fit [`PATHSPEC_BUDGET`].
+///
+/// A single path longer than the budget goes in a chunk of its own rather than being dropped:
+/// one over-long command line that Git itself will reject is a better failure than silently not
+/// asking about a file, which would report it clean.
+fn pathspec_chunks(paths: &[String]) -> Vec<&[String]> {
+    let mut chunks = Vec::new();
+    let (mut start, mut width) = (0usize, 0usize);
+    for (index, path) in paths.iter().enumerate() {
+        // The separator the command line needs between this path and the one before it.
+        let cost = path.len() + 1;
+        if index > start && width + cost > PATHSPEC_BUDGET {
+            chunks.push(&paths[start..index]);
+            (start, width) = (index, 0);
+        }
+        width += cost;
+    }
+    if start < paths.len() {
+        chunks.push(&paths[start..]);
+    }
+    chunks
+}
 
 /// EXT-33 E0.3 (V2): the Git driver overrides for `root`, so Yavin's background `git_dirty`
 /// runs under the same hardening as the user-facing Git (`git.rs`). Listing the driver names
@@ -612,46 +673,65 @@ fn dirty_driver_overrides(root: &str) -> Option<Vec<String>> {
 fn git_dirty(root: &str, relative: &[String]) -> Option<HashSet<String>> {
     let drivers = dirty_driver_overrides(root)?;
     let mut dirty = HashSet::new();
-    for chunk in relative.chunks(PATHS_PER_GIT_CHECK) {
-        let mut command = Command::new("git");
-        command
-            .current_dir(root)
-            .args(HARDENING)
-            .args(&drivers)
-            .args([
-                "--no-pager",
-                "--literal-pathspecs",
-                "status",
-                "--porcelain=v1",
-                "-z",
-                "--ignored=matching",
-                "--untracked-files=all",
-                "--no-renames",
-                "--",
-            ])
-            .args(chunk)
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("LC_ALL", "C");
-        let output = capture_within(
-            command,
-            None,
-            Arc::new(AtomicBool::new(false)),
-            GIT_CHECK_TIMEOUT,
-        )
-        .ok()?;
-        if output.code != 0 || output.truncated {
-            return None;
-        }
-        dirty.extend(
-            output
-                .stdout
-                .split('\0')
-                .filter(|entry| entry.len() > 3)
-                .map(|entry| entry[3..].trim_end_matches('/').to_string()),
-        );
+    for chunk in pathspec_chunks(relative) {
+        dirty.extend(git_status_of(root, &drivers, chunk)?);
     }
     Some(dirty)
+}
+
+/// The paths `git status` lists as dirty out of `paths`, or `None` if it could not be asked.
+fn git_status_of(root: &str, drivers: &[String], paths: &[String]) -> Option<HashSet<String>> {
+    if paths.is_empty() {
+        return Some(HashSet::new());
+    }
+    let mut command = Command::new("git");
+    command
+        .current_dir(root)
+        .args(HARDENING)
+        .args(drivers)
+        .args([
+            "--no-pager",
+            "--literal-pathspecs",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--ignored=matching",
+            "--untracked-files=all",
+            "--no-renames",
+            "--",
+        ])
+        .args(paths)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C");
+    // Scaled with the batch: ten seconds is right for a hundred paths and is not right for ten
+    // thousand, and a deadline that depends on how much the user happened to change is a
+    // deadline that fires on the largest changes and no others. Still bounded, so a hung Git
+    // cannot hold the worker for ever.
+    let bound = GIT_CHECK_TIMEOUT
+        + Duration::from_millis(
+            u64::try_from(paths.len())
+                .unwrap_or(u64::MAX)
+                .saturating_mul(2),
+        );
+    let output = capture_within(
+        command,
+        None,
+        Arc::new(AtomicBool::new(false)),
+        bound.min(GIT_CHECK_CEILING),
+    )
+    .ok()?;
+    if output.code != 0 || output.truncated {
+        return None;
+    }
+    Some(
+        output
+            .stdout
+            .split('\0')
+            .filter(|entry| entry.len() > 3)
+            .map(|entry| entry[3..].trim_end_matches('/').to_string())
+            .collect(),
+    )
 }
 
 #[cfg(test)]
@@ -853,7 +933,7 @@ mod tests {
 
     fn credited(writes: &ExpectedWrites, change: ResourceChange) -> Option<u64> {
         let mut changes = [change];
-        writes.attribute(&mut changes);
+        writes.attribute_now(&mut changes);
         changes[0].operation
     }
 
@@ -1509,6 +1589,180 @@ mod tests {
         fs::remove_dir_all(&sub).ok();
     }
 
+    /// WS-10.2: the chunks are sized by how long the paths are, not by how many there are.
+    ///
+    /// The hundred this replaced was chosen for short names. A hundred paths averaging 320
+    /// characters is over 32,000, past what Windows accepts for a whole command line -- so the
+    /// old constant was not only costing processes, it had a length at which it broke.
+    #[test]
+    fn a_chunk_of_pathspecs_is_bounded_by_its_length_and_never_by_a_count() {
+        let short: Vec<String> = (0..4_096).map(|n| format!("src/f{n}.ts")).collect();
+        let chunks = pathspec_chunks(&short);
+        // Every path is present, once, in order: chunking is a split and nothing else.
+        assert_eq!(
+            chunks.concat(),
+            short,
+            "the chunks are the list, in order and complete"
+        );
+        for chunk in &chunks {
+            let width: usize = chunk.iter().map(|path| path.len() + 1).sum();
+            assert!(width <= PATHSPEC_BUDGET, "{width} over budget");
+        }
+        // The point of the change: a burst that cost ~41 processes costs a handful.
+        assert!(
+            chunks.len() <= 5,
+            "4,096 ordinary paths in at most five commands, got {}",
+            chunks.len()
+        );
+
+        // Long paths, where a fixed count of a hundred would have built a command line over the
+        // limit: the budget splits them finer instead.
+        let long: Vec<String> = (0..100)
+            .map(|n| format!("{}/f{n}.ts", "node_modules/a-package/dist".repeat(10)))
+            .collect();
+        for chunk in pathspec_chunks(&long) {
+            let width: usize = chunk.iter().map(|path| path.len() + 1).sum();
+            assert!(
+                width <= PATHSPEC_BUDGET,
+                "{width} over budget for long paths"
+            );
+        }
+        assert!(
+            pathspec_chunks(&long).len() > 1,
+            "a hundred long paths do not go in one command"
+        );
+
+        // One path longer than the whole budget is still asked about, in a chunk of its own: a
+        // command line Git rejects is a better failure than quietly reporting the file clean.
+        let huge = vec!["x".repeat(PATHSPEC_BUDGET * 2)];
+        assert_eq!(pathspec_chunks(&huge).len(), 1);
+        assert_eq!(pathspec_chunks(&huge)[0], huge);
+        assert!(pathspec_chunks(&[]).is_empty());
+    }
+
+    /// WS-10.2: and however the paths are split, the verdict is the same.
+    ///
+    /// 250 paths over a mixture of clean, changed, untracked, ignored and absent -- the count
+    /// matters less than each kind landing in the same bucket whether it shared a command with
+    /// the others or not.
+    #[test]
+    fn splitting_the_paths_across_commands_does_not_change_what_git_says_about_them() {
+        let dir = repository("chunk-parity");
+        let root = clean(&dir);
+        let drivers = dirty_driver_overrides(&root).expect("the driver names can be read");
+
+        let mut paths: Vec<String> = Vec::new();
+        for n in 0..250u32 {
+            let name = format!("f{n}.txt");
+            match n % 5 {
+                // Committed and then left alone (0) or changed afterwards (1).
+                0 | 1 => {
+                    fs::write(dir.join(&name), "committed\n").unwrap();
+                    paths.push(name);
+                }
+                // Never added: untracked.
+                2 => {
+                    fs::write(dir.join(&name), "untracked\n").unwrap();
+                    paths.push(name);
+                }
+                // Ignored, under the `out/` rule the fixture already carries.
+                3 => {
+                    fs::create_dir_all(dir.join("out")).unwrap();
+                    let name = format!("out/{name}");
+                    fs::write(dir.join(&name), "ignored\n").unwrap();
+                    paths.push(name);
+                }
+                // Named but never created: Git has nothing to say about it either way.
+                _ => paths.push(name),
+            }
+        }
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", "the fixture"]);
+        for n in (1..250u32).step_by(5) {
+            fs::write(dir.join(format!("f{n}.txt")), "changed since\n").unwrap();
+        }
+
+        // All in one command, as the budget now allows for names this short.
+        let together = git_status_of(&root, &drivers, &paths).expect("one command ran");
+        assert_eq!(
+            pathspec_chunks(&paths).len(),
+            1,
+            "250 short paths are one command now"
+        );
+
+        // And split small enough to need several, as a deep tree would force.
+        let mut apart = HashSet::new();
+        for chunk in paths.chunks(40) {
+            apart.extend(git_status_of(&root, &drivers, chunk).expect("a chunk ran"));
+        }
+
+        assert_eq!(together, apart, "one command against seven");
+
+        // And it found something: two empty sets would satisfy the line above while saying
+        // nothing about whether the paths arrived at all. Named exactly, because the shape of
+        // this answer is the shape `credit_git` is written against.
+        //
+        // The fifty changed files, each listed; and `out` once, not the fifty ignored files
+        // under it -- Git lists an ignored folder as a whole, which is why `credit_git` treats a
+        // listed folder above a path as covering it.
+        let mut expected: HashSet<String> = (1..250u32)
+            .step_by(5)
+            .map(|n| format!("f{n}.txt"))
+            .collect();
+        expected.insert("out".to_string());
+        assert_eq!(together, expected);
+    }
+
+    /// WS-10.2: the half that runs where file events are received does not run Git.
+    ///
+    /// This is the whole point of the split. Before it, a burst of a few thousand changes under
+    /// a registered `GitClean` ran several `git status` invocations before the watcher thread
+    /// could receive its next event; every file change in the workspace waited behind them.
+    ///
+    /// Asserted through the type, not the clock. `attribute` hands the working tree back and
+    /// leaves every change uncredited, which it can only do by not having asked -- Git is the
+    /// one thing that can say whether those paths are clean. A timing assertion would instead
+    /// pass on any machine where Git happened to be fast.
+    #[test]
+    fn the_half_that_runs_on_the_watcher_thread_asks_git_nothing() {
+        let dir = repository("ws102-split");
+        let root = clean(&dir);
+        let writes = ExpectedWrites::default();
+        let op = writes.begin(OperationKind::Git);
+        let id = op.id();
+        op.expect(root.clone(), Expectation::GitClean);
+        op.complete();
+
+        let mut changes: Vec<ResourceChange> = (0..4_096)
+            .map(|n| change(ChangeKind::Modified, &dir.join(format!("f{n}.txt"))))
+            .collect();
+
+        // The cheap half. It reports the tree still needing Git, and credits nothing from it.
+        let working_trees = writes.attribute(&mut changes);
+        assert_eq!(
+            working_trees,
+            [(root.clone(), id)],
+            "the tree is handed on, not resolved"
+        );
+        assert!(
+            changes.iter().all(|change| change.operation.is_none()),
+            "nothing is credited to the Git operation until Git has been asked"
+        );
+
+        // And the half that was moved does the crediting, given the same list.
+        fs::write(dir.join("f0.txt"), "changed\n").unwrap();
+        ExpectedWrites::attribute_git(&working_trees, &mut changes);
+        assert_eq!(
+            changes[0].operation, None,
+            "a file Git reports as dirty is not the operation's"
+        );
+        assert_eq!(
+            changes[1].operation,
+            Some(id),
+            "and one it reports as clean is"
+        );
+    }
+
     #[test]
     fn what_a_git_operation_checked_out_is_its_and_what_else_changed_is_not() {
         let dir = repository("git");
@@ -1531,7 +1785,7 @@ mod tests {
             change(ChangeKind::Created, &dir.join("stray.txt")),
             change(ChangeKind::Created, &dir.join("out/build.o")),
         ];
-        writes.attribute(&mut changes);
+        writes.attribute_now(&mut changes);
         let credits: Vec<_> = changes.iter().map(|c| c.operation).collect();
         assert_eq!(
             credits,
@@ -1542,7 +1796,7 @@ mod tests {
         // A tracked file another program changes after the switch is not Git's either.
         fs::write(dir.join("a.txt"), "edited elsewhere\n").unwrap();
         let mut changes = vec![change(ChangeKind::Modified, &dir.join("a.txt"))];
-        writes.attribute(&mut changes);
+        writes.attribute_now(&mut changes);
         assert_eq!(changes[0].operation, None);
 
         // Switching back deletes what only `other` had: those deletions are Git's.
@@ -1556,7 +1810,7 @@ mod tests {
             change(ChangeKind::Deleted, &dir.join("added/b.txt")),
             change(ChangeKind::Modified, &dir.join("a.txt")),
         ];
-        writes.attribute(&mut changes);
+        writes.attribute_now(&mut changes);
         assert_eq!(changes[0].operation, Some(id));
         assert_eq!(changes[1].operation, Some(id));
         fs::remove_dir_all(&dir).ok();
@@ -1571,7 +1825,7 @@ mod tests {
         op.expect(clean(&dir.join("added")), Expectation::GitClean);
         op.complete();
         let mut changes = vec![change(ChangeKind::Modified, &dir.join("a.txt"))];
-        writes.attribute(&mut changes);
+        writes.attribute_now(&mut changes);
         assert_eq!(changes[0].operation, None);
         fs::remove_dir_all(&dir).ok();
     }
@@ -1585,7 +1839,7 @@ mod tests {
         op.expect(clean(&dir), Expectation::GitClean);
         op.complete();
         let mut changes = vec![change(ChangeKind::Modified, &dir.join("a.txt"))];
-        writes.attribute(&mut changes);
+        writes.attribute_now(&mut changes);
         assert_eq!(changes[0].operation, None);
         fs::remove_dir_all(&dir).ok();
     }
