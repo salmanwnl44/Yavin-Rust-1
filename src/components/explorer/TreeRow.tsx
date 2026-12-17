@@ -2,6 +2,41 @@ import React from "react";
 import type { FileNode } from "../../types";
 import { ChevronIcon, FileIcon } from "../ui/FileIcons";
 
+/**
+ * What a link row says about itself (WS-7.2), or `null` for an ordinary entry.
+ *
+ * A link used to be indistinguishable from what it points at, and a link out of the workspace
+ * was not in the tree at all. Each case gets a badge and a sentence saying what it means, so
+ * "this cannot be opened" is answered on the row rather than by a failure after clicking.
+ */
+export function linkNote(node: FileNode): { badge: string; detail: string } | null {
+  if (node.kind !== "link") return null;
+  const target = node.linkTarget;
+  if (!target) return { badge: "link", detail: `${node.name} is a link.` };
+  if (target.kind === "missing")
+    return {
+      badge: "broken link",
+      detail: `${node.name} is a link whose target no longer exists.`,
+    };
+  if (!target.insideWorkspace)
+    return {
+      badge: "link (outside)",
+      detail: `${node.name} is a link to a ${target.kind} outside this folder. It is shown so you know it is here, and is not opened or expanded from the workspace.`,
+    };
+  return {
+    badge: "link",
+    detail: `${node.name} is a link to a ${target.kind} in this folder.`,
+  };
+}
+
+/** Whether this row can be expanded: a folder, but never one the workspace will not follow. */
+export function expandable(node: FileNode): boolean {
+  if (!node.is_dir) return false;
+  const target = node.linkTarget;
+  if (!target) return true;
+  return target.kind === "directory" && target.insideWorkspace;
+}
+
 /** Every row in the tree is exactly this tall, which is what makes windowing possible. */
 export const ROW_HEIGHT = 26;
 const INDENT = 14;
@@ -128,6 +163,8 @@ export const TreeRow = React.memo(function TreeRow({
   api: RowApi;
 }) {
   const style = status ? badgeStyles[status] : undefined;
+  const link = linkNote(node);
+  const canExpand = expandable(node);
 
   return (
     <div
@@ -138,7 +175,8 @@ export const TreeRow = React.memo(function TreeRow({
       aria-label={node.name}
       aria-level={depth + 1}
       aria-selected={selected}
-      aria-expanded={node.is_dir ? expanded : undefined}
+      aria-expanded={canExpand ? expanded : undefined}
+      {...(link ? { title: link.detail } : {})}
       draggable={renameValue === undefined && !isRoot}
       onDragStart={(event) => api.dragStart(event, node)}
       onDragOver={(event) => api.dragOver(event, node)}
@@ -166,13 +204,13 @@ export const TreeRow = React.memo(function TreeRow({
     >
       <span
         onClick={(event) => {
-          if (!node.is_dir) return;
+          if (!canExpand) return;
           event.stopPropagation();
           api.toggle(node);
         }}
         className="flex size-3.5 items-center justify-center shrink-0"
       >
-        {node.is_dir && <ChevronIcon isExpanded={expanded} />}
+        {canExpand && <ChevronIcon isExpanded={expanded} />}
       </span>
 
       <FileIcon name={node.name} isDir={node.is_dir} isExpanded={expanded} />
@@ -203,6 +241,19 @@ export const TreeRow = React.memo(function TreeRow({
           className={INPUT_CLASS}
         />
       )}
+
+      {link ? (
+        <span
+          aria-label={link.detail}
+          className={`shrink-0 rounded px-1 text-[8.5px] font-mono border ${
+            link.badge === "broken link"
+              ? "border-rose-500/40 text-rose-300/80"
+              : "border-zinc-600 text-zinc-400"
+          }`}
+        >
+          {link.badge}
+        </span>
+      ) : null}
 
       {style ? (
         <span

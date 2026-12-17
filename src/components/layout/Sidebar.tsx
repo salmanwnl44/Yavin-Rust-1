@@ -28,7 +28,14 @@ import {
   type MenuActions,
 } from "../explorer/menu";
 import { cleanPath, containingDir } from "../explorer/paths";
-import { CreateRow, ROW_HEIGHT, StatusRow, TreeRow, type RowApi } from "../explorer/TreeRow";
+import {
+  CreateRow,
+  expandable,
+  ROW_HEIGHT,
+  StatusRow,
+  TreeRow,
+  type RowApi,
+} from "../explorer/TreeRow";
 
 export { cleanPath, getRelativePath } from "../explorer/paths";
 
@@ -189,7 +196,7 @@ export function Sidebar(props: SidebarProps) {
         rows.push({ kind: "create", key: "@create", depth });
     };
     const push = (node: ProjectedNode, depth: number, isRoot: boolean) => {
-      const isExpanded = node.is_dir && expanded.has(node.id);
+      const isExpanded = expandable(node) && expanded.has(node.id);
       const row: NodeRow = {
         kind: "node",
         key: node.key,
@@ -464,7 +471,11 @@ export function Sidebar(props: SidebarProps) {
     });
 
   const openNode = (node: ProjectedNode) => {
-    if (node.is_dir) toggleExpand(node.id);
+    // WS-7.2: a link the workspace will not follow is neither expanded nor opened. It behaves
+    // like a folder for sorting and icons, so `is_dir` alone would try to expand a thing with
+    // nothing to list; and reading *through* it is exactly what the listing refuses to do.
+    if (expandable(node)) toggleExpand(node.id);
+    else if (node.is_dir) return;
     else if (can("open", node)) props.onOpenFile(node.path, node.name);
   };
 
@@ -685,12 +696,12 @@ export function Sidebar(props: SidebarProps) {
         return focusAt(nodeRows.length - 1, event.shiftKey);
       case "ArrowRight":
         stop();
-        if (node.is_dir && !expanded.has(id)) expand(id);
-        else if (node.is_dir) focusAt(index + 1);
+        if (expandable(node) && !expanded.has(id)) expand(id);
+        else if (expandable(node)) focusAt(index + 1);
         return;
       case "ArrowLeft": {
         stop();
-        if (node.is_dir && expanded.has(id)) return toggleExpand(id);
+        if (expandable(node) && expanded.has(id)) return toggleExpand(id);
         const parent = provider.getNode(id)?.parentId;
         if (parent && navIndex.has(parent)) moveFocus(parent);
         return;

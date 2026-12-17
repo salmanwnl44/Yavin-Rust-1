@@ -47,6 +47,11 @@ function fakeFs(paths: string[] = []) {
   paths.forEach(add);
   const failures = new Map<string, string>();
   const gates = new Map<string, Promise<void>>();
+  /** WS-7.2: what the native listing says about a path that is a link. */
+  const links = new Map<
+    string,
+    { kind: "file" | "directory" | "missing"; insideWorkspace: boolean }
+  >();
   const listed: string[] = [];
   const childrenOf = (dir: string) => [...(under.get(dir) ?? [])].sort();
   // The disk is read when the listing starts; a gate delays only the answer -- a slow
@@ -66,6 +71,9 @@ function fakeFs(paths: string[] = []) {
         path: child,
         is_dir: dirs.has(child),
         size: files.get(child),
+        ...(links.has(child)
+          ? { kind: "link" as const, linkTarget: links.get(child)! }
+          : { kind: dirs.has(child) ? ("directory" as const) : ("file" as const) }),
       })),
     };
     if (gate) await gate;
@@ -77,6 +85,7 @@ function fakeFs(paths: string[] = []) {
     io: { list },
     listed,
     failures,
+    links,
     add,
     remove(path: string) {
       for (const dir of [...dirs])
@@ -710,4 +719,84 @@ test("moving the selection does not hand out a new expanded set -- the tree is n
   assert.equal(store.ids("expanded"), expanded, "the same object");
   store.setExpanded((previous) => new Set([...previous, id("/w/a.ts")]));
   assert.notEqual(store.ids("expanded"), expanded, "until it really changes");
+});
+
+test("WS-7.2 a link reaches the view as a link, while staying a folder to the provider", async () => {
+  // The decision this pins: link-ness is a *separate field* on the resource node, not another
+  // value of `kind`. `kind` is what the provider routes on -- workspace, folder, file -- and a
+  // directory link is a folder for every one of those purposes. Collapsing the two would have
+  // made a directory link stop being a container.
+  const { fs, provider, id } = setup(["/w/alias/", "/w/alias/within.ts", "/w/plain.ts"]);
+  fs.links.set("/w/alias", { kind: "directory", insideWorkspace: true });
+  await provider.loadChildren(id("/w"));
+
+  const node = provider.getNode(id("/w/alias"))!;
+  assert.equal("kind" in node ? node.kind : null, "directory", "a container to the provider");
+  assert.deepEqual("link" in node ? node.link : null, {
+    kind: "directory",
+    insideWorkspace: true,
+  });
+  // So it can still be listed, which a node of some new non-container kind could not be.
+  await provider.loadChildren(id("/w/alias"));
+  assert.deepEqual(
+    provider.getChildren(id("/w/alias")).map((child) => ("name" in child ? child.name : "?")),
+    ["within.ts"],
+  );
+
+  // And in the shape the view reads, `kind` is what the entry *is*.
+  const projected = provider.projection()!;
+  const alias = projected.children!.find((child) => child.name === "alias")!;
+  assert.equal(alias.kind, "link");
+  assert.equal(alias.is_dir, true, "still behaves like a folder, so sorting and icons hold");
+  assert.deepEqual(alias.linkTarget, { kind: "directory", insideWorkspace: true });
+
+  // Nothing that is not a link claims to be one.
+  const plain = projected.children!.find((child) => child.name === "plain.ts")!;
+  assert.equal(plain.kind, "file");
+  assert.equal(plain.linkTarget, undefined);
+});
+
+test("WS-7.2 a link whose target changed is a changed node, not a memoized one", async () => {
+  // The tree memoizes a row on the node object, so a projection handed back unchanged would
+  // keep the badge it had. A link that goes dangling, or one replaced by a real folder, has to
+  // come back as a new object or the row would keep saying the old thing.
+  const { fs, provider, id } = setup(["/w/alias/", "/w/other.ts"]);
+  fs.links.set("/w/alias", { kind: "directory", insideWorkspace: true });
+  await provider.loadChildren(id("/w"));
+  const before = provider.projection()!;
+  const aliasBefore = before.children!.find((child) => child.name === "alias")!;
+  const otherBefore = before.children!.find((child) => child.name === "other.ts")!;
+  assert.deepEqual(aliasBefore.linkTarget, { kind: "directory", insideWorkspace: true });
+
+  // Its target has gone.
+  fs.links.set("/w/alias", { kind: "missing", insideWorkspace: true });
+  await provider.refresh([id("/w")]);
+
+  const after = provider.projection()!;
+  const aliasAfter = after.children!.find((child) => child.name === "alias")!;
+  assert.notEqual(aliasAfter, aliasBefore, "the row must re-render");
+  assert.deepEqual(aliasAfter.linkTarget, { kind: "missing", insideWorkspace: true });
+  // Its untouched neighbour is still the same object, so the invalidation is not blanket.
+  assert.equal(
+    after.children!.find((child) => child.name === "other.ts"),
+    otherBefore,
+  );
+});
+
+test("WS-7.2 a link that stops being a link loses the badge it had", async () => {
+  // The other direction, which a check written only for "a link appeared" would miss: the row
+  // must stop claiming to be a link when it is replaced by a real folder of the same name.
+  const { fs, provider, id } = setup(["/w/alias/"]);
+  fs.links.set("/w/alias", { kind: "directory", insideWorkspace: false });
+  await provider.loadChildren(id("/w"));
+  const before = provider.projection()!.children!.find((child) => child.name === "alias")!;
+  assert.equal(before.kind, "link");
+
+  fs.links.delete("/w/alias");
+  await provider.refresh([id("/w")]);
+
+  const after = provider.projection()!.children!.find((child) => child.name === "alias")!;
+  assert.notEqual(after, before);
+  assert.equal(after.kind, "directory");
+  assert.equal(after.linkTarget, undefined);
 });

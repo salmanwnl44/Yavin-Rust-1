@@ -35,16 +35,70 @@ pub fn clean_path_str<P: AsRef<Path>>(path: P) -> String {
     trimmed.to_string()
 }
 
+/// What an entry actually is, as opposed to what following it would lead to (WS-7.2).
+///
+/// `FileNode.is_dir` answers "does this behave like a folder", which for a directory link is
+/// yes -- so sorting and icons keep working. This answers "what is it", which is what decides
+/// whether to draw a link badge and whether following it is even allowed.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum EntryKind {
+    File,
+    Directory,
+    Link,
+}
+
+/// What a link points at (WS-7.2).
+///
+/// `kind` comes from `metadata()`, which follows the link, so a junction reports `Directory`
+/// rather than the near-zero-byte file `symlink_metadata` describes. `Missing` is a dangling
+/// link, which is a thing to show rather than an error.
+///
+/// Not to be confused with [`crate::links::LinkTarget`], which is the link's *target text* and
+/// is what recreating a link needs (WS-7.1). This one is what *describing* a link to the
+/// Explorer needs, and deliberately carries no path: the UI has no use for one, and a target
+/// outside the workspace is a path this side should not be handing out.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkTarget {
+    pub kind: TargetKind,
+    /// Whether following it stays inside the workspace. A link that leaves it is **listed but
+    /// not traversable**: hiding it answered "where did my folder go" with silence, and
+    /// following it would widen what the workspace reads.
+    pub inside_workspace: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum TargetKind {
+    File,
+    Directory,
+    Missing,
+}
+
 /// Recursive representation of a file or directory in the workspace.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FileNode {
     pub name: String,
     pub path: String,
+    /// Whether this *behaves* like a directory -- true for a directory link, so existing sort
+    /// and icon code keeps working. `kind` carries what it really is (WS-7.2).
     pub is_dir: bool,
     pub size: u64,
     pub modified: Option<u64>,
     pub readonly: bool,
     pub children: Option<Vec<FileNode>>,
+    #[serde(default = "default_kind")]
+    pub kind: EntryKind,
+    /// Present only for a link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_target: Option<LinkTarget>,
+}
+
+/// A `FileNode` deserialised from an older shape (a persisted session, say) is an ordinary file
+/// until something says otherwise -- the conservative answer, since it grants nothing.
+fn default_kind() -> EntryKind {
+    EntryKind::File
 }
 
 /// Centralized manager for workspace security, path boundaries, and operations.
@@ -170,7 +224,7 @@ impl WorkspaceManager {
         max_depth: usize,
     ) -> Result<FileNode, String> {
         let validated = self.validate_path(path)?;
-        list_directory_inner(&validated, 0, max_depth, &self.root)
+        list_directory_inner(&validated, 0, max_depth, &self.root, &[])
     }
 
     /// Reads a file from disk with size and binary classification guards.
@@ -844,14 +898,48 @@ fn is_case_only_rename(from: &Path, to: &Path) -> bool {
             .unwrap_or(false)
 }
 
+/// `entered` carries the canonical directories already on this branch of the walk (WS-7.2).
+///
+/// Without it a directory link that points at one of its own ancestors -- `a/b -> a` -- walks
+/// `a/b/b/b/...` until the depth limit, which is a real tree the user sees as a lie. Canonical
+/// paths, because the whole point is that two different spellings are the same directory.
 fn list_directory_inner(
     path: &Path,
     current_depth: usize,
     max_depth: usize,
     workspace_root: &Path,
+    entered: &[PathBuf],
 ) -> Result<FileNode, String> {
     let metadata = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-    let is_dir = metadata.is_dir();
+    // WS-7.2: `symlink_metadata` describes the link itself, so a junction looks like a
+    // near-zero-byte file. `metadata()` follows it, which is what says whether it behaves like a
+    // folder -- and a dangling link simply has no answer, which is a state and not an error.
+    let link = metadata.is_symlink();
+    let followed = if link { fs::metadata(path).ok() } else { None };
+    let link_target = link.then(|| LinkTarget {
+        kind: match followed.as_ref() {
+            Some(target) if target.is_dir() => TargetKind::Directory,
+            Some(_) => TargetKind::File,
+            None => TargetKind::Missing,
+        },
+        // `canonicalize` is the only honest answer here -- it resolves the whole chain, so a
+        // link to a link to somewhere outside is still outside. A link that cannot be resolved
+        // at all is dangling, and a dangling link leads nowhere, so it leaves nothing.
+        inside_workspace: path
+            .canonicalize()
+            .map(|resolved| resolved.starts_with(workspace_root))
+            .unwrap_or(true),
+    });
+    let kind = match (link, metadata.is_dir()) {
+        (true, _) => EntryKind::Link,
+        (false, true) => EntryKind::Directory,
+        (false, false) => EntryKind::File,
+    };
+    // A directory link behaves like a folder, so sorting and icons keep treating it as one.
+    let is_dir = match followed.as_ref() {
+        Some(target) => target.is_dir(),
+        None => metadata.is_dir(),
+    };
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -867,8 +955,22 @@ fn list_directory_inner(
     let readonly = metadata.permissions().readonly();
     let normalized_path = clean_path_str(path);
 
+    // A link out of the workspace is listed, never followed, and a cycle stops here. Both are
+    // "there is something to show but nothing to load", which is what `None` children already
+    // mean for an unexpanded folder (WS-7.2).
+    let escapes = link_target.is_some_and(|target| !target.inside_workspace);
+    let canonical = path.canonicalize().ok();
+    let revisited = canonical
+        .as_ref()
+        .is_some_and(|resolved| entered.iter().any(|seen| seen == resolved));
+    let entered: Vec<PathBuf> = match (&canonical, is_dir) {
+        (Some(resolved), true) => entered.iter().cloned().chain([resolved.clone()]).collect(),
+        _ => entered.to_vec(),
+    };
+    let entered = entered.as_slice();
+
     // `None` for a directory means "not loaded yet"; an empty directory is `Some(vec![])`.
-    let children = if !is_dir || current_depth >= max_depth {
+    let children = if !is_dir || current_depth >= max_depth || escapes || revisited {
         None
     } else {
         match fs::read_dir(path) {
@@ -886,13 +988,12 @@ fn list_directory_inner(
                     if entry_name == ".git" {
                         continue;
                     }
-                    if entry.file_type().map(|t| t.is_symlink()).unwrap_or(false) {
-                        if let Ok(target) = entry_path.canonicalize() {
-                            if !target.starts_with(workspace_root) {
-                                continue;
-                            }
-                        }
-                    }
+                    // WS-7.2: a link that leaves the workspace used to be dropped from the
+                    // listing entirely, with nothing said -- so a folder the user put there
+                    // simply was not in the tree. It is listed now, marked
+                    // `inside_workspace: false`, and still never expanded or read through:
+                    // showing it answers "where did my folder go", while following it would
+                    // widen what the workspace reads.
 
                     // Large generated folders are listed but only loaded when expanded.
                     let depth = if entry_name == "node_modules" || entry_name == "target" {
@@ -901,7 +1002,7 @@ fn list_directory_inner(
                         current_depth + 1
                     };
                     if let Ok(child_node) =
-                        list_directory_inner(&entry_path, depth, max_depth, workspace_root)
+                        list_directory_inner(&entry_path, depth, max_depth, workspace_root, entered)
                     {
                         entries.push(child_node);
                     }
@@ -925,6 +1026,8 @@ fn list_directory_inner(
         modified,
         readonly,
         children,
+        kind,
+        link_target,
     })
 }
 
@@ -1778,6 +1881,177 @@ mod tests {
         {
             std::os::unix::fs::symlink(target, link).is_ok()
         }
+    }
+
+    /// The entry named `name` in `node`'s children, which must have been loaded.
+    fn child<'a>(node: &'a FileNode, name: &str) -> &'a FileNode {
+        node.children
+            .as_ref()
+            .unwrap_or_else(|| panic!("{} has no loaded children", node.name))
+            .iter()
+            .find(|entry| entry.name == name)
+            .unwrap_or_else(|| {
+                panic!(
+                    "no {name} in {:?}",
+                    node.children
+                        .as_ref()
+                        .unwrap()
+                        .iter()
+                        .map(|e| &e.name)
+                        .collect::<Vec<_>>()
+                )
+            })
+    }
+
+    #[test]
+    fn a_directory_link_is_a_link_that_behaves_like_a_folder() {
+        // WS-7.2: `symlink_metadata` describes the link, so a junction was listed as a
+        // near-zero-byte file that could not be expanded -- and clicking it ran `read_file`,
+        // which canonicalises to a directory and fails at `File::open`.
+        let tmp = unique_temp_dir("ws72_dir_link");
+        let root: &Path = &tmp;
+        fs::create_dir_all(root.join("real/inner")).unwrap();
+        fs::write(root.join("real/inner/a.txt"), b"hello").unwrap();
+        if !try_directory_link(&root.join("alias"), &root.join("real")) {
+            eprintln!("skipped: this platform refuses a directory link");
+            return;
+        }
+
+        let manager = WorkspaceManager::new(root).unwrap();
+        let listing = manager.list_directory(clean_path_str(root), 3).unwrap();
+        let alias = child(&listing, "alias");
+
+        assert_eq!(alias.kind, EntryKind::Link, "it is a link");
+        assert!(
+            alias.is_dir,
+            "and it behaves like a folder, so sorting and icons still work"
+        );
+        assert_eq!(
+            alias.link_target,
+            Some(LinkTarget {
+                kind: TargetKind::Directory,
+                inside_workspace: true
+            }),
+        );
+        // And it expands: the target is inside the workspace, so following it reads nothing the
+        // workspace does not already cover.
+        assert_eq!(child(child(alias, "inner"), "a.txt").size, 5);
+    }
+
+    #[test]
+    fn a_link_out_of_the_workspace_is_listed_and_not_followed() {
+        // It used to be dropped from the listing with nothing said, so a folder the user put
+        // there simply was not in the tree.
+        let outside = unique_temp_dir("ws72_outside");
+        let outside_root: &Path = &outside;
+        fs::create_dir_all(outside_root.join("secrets")).unwrap();
+        fs::write(outside_root.join("secrets/key.txt"), b"shh").unwrap();
+
+        let tmp = unique_temp_dir("ws72_escape");
+        let root: &Path = &tmp;
+        if !try_directory_link(&root.join("elsewhere"), &outside_root.join("secrets")) {
+            eprintln!("skipped: this platform refuses a directory link");
+            return;
+        }
+
+        let manager = WorkspaceManager::new(root).unwrap();
+        let listing = manager.list_directory(clean_path_str(root), 3).unwrap();
+        let escape = child(&listing, "elsewhere");
+
+        assert_eq!(escape.kind, EntryKind::Link);
+        assert_eq!(
+            escape.link_target,
+            Some(LinkTarget {
+                kind: TargetKind::Directory,
+                inside_workspace: false
+            }),
+        );
+        // **Listed, but nothing from the other side is.** `None` children is what an unexpanded
+        // folder already means, so the UI greys it rather than offering to open something the
+        // workspace will not read.
+        assert!(
+            escape.children.is_none(),
+            "nothing outside the workspace was listed: {:?}",
+            escape.children
+        );
+    }
+
+    #[test]
+    fn a_dangling_link_says_so_rather_than_failing_the_listing() {
+        // A *directory* link whose target is then removed, not a file link: Windows refuses
+        // `symlink_file` without Developer Mode or elevation, so a file-link version of this test
+        // skipped silently on the machine it most needs to run on. A junction needs no privilege
+        // and reaches the same `Missing` branch.
+        let tmp = unique_temp_dir("ws72_dangling");
+        let root: &Path = &tmp;
+        fs::create_dir(root.join("gone")).unwrap();
+        if !try_directory_link(&root.join("points-at-gone"), &root.join("gone")) {
+            eprintln!("skipped: this platform refuses a directory link");
+            return;
+        }
+        fs::remove_dir(root.join("gone")).unwrap();
+
+        let manager = WorkspaceManager::new(root).unwrap();
+        let listing = manager.list_directory(clean_path_str(root), 2).unwrap();
+        let dangling = child(&listing, "points-at-gone");
+
+        assert_eq!(dangling.kind, EntryKind::Link);
+        assert_eq!(
+            dangling.link_target.map(|target| target.kind),
+            Some(TargetKind::Missing),
+        );
+        // The whole listing still succeeded, which is the point: one broken link does not make
+        // the folder unreadable.
+        assert!(listing.children.is_some());
+    }
+
+    #[test]
+    fn a_link_that_points_at_its_own_ancestor_does_not_walk_forever() {
+        // `a/b -> a` walks `a/b/b/b/...` to the depth limit without cycle detection -- a real
+        // tree the user sees, describing a nesting that does not exist.
+        let tmp = unique_temp_dir("ws72_cycle");
+        let root: &Path = &tmp;
+        fs::create_dir_all(root.join("a")).unwrap();
+        fs::write(root.join("a/leaf.txt"), b"x").unwrap();
+        if !try_directory_link(&root.join("a/b"), &root.join("a")) {
+            eprintln!("skipped: this platform refuses a directory link");
+            return;
+        }
+
+        let manager = WorkspaceManager::new(root).unwrap();
+        // A depth that would show the repeat several times over if nothing stopped it.
+        let listing = manager.list_directory(clean_path_str(root), 8).unwrap();
+        let a = child(&listing, "a");
+        let b = child(a, "b");
+
+        assert_eq!(b.kind, EntryKind::Link);
+        assert!(b.is_dir, "it is a directory link");
+        // Entered once already on this branch, so there is nothing further to load.
+        assert!(
+            b.children.is_none(),
+            "a revisited directory loads nothing: {:?}",
+            b.children.as_ref().map(|c| c.len())
+        );
+    }
+
+    #[test]
+    fn an_ordinary_file_and_folder_are_not_links() {
+        // The other half: nothing that is not a link may claim to be one, or every row would
+        // wear a badge.
+        let tmp = unique_temp_dir("ws72_plain");
+        let root: &Path = &tmp;
+        fs::create_dir_all(root.join("folder")).unwrap();
+        fs::write(root.join("file.txt"), b"x").unwrap();
+
+        let manager = WorkspaceManager::new(root).unwrap();
+        let listing = manager.list_directory(clean_path_str(root), 2).unwrap();
+
+        assert_eq!(child(&listing, "folder").kind, EntryKind::Directory);
+        assert_eq!(child(&listing, "folder").link_target, None);
+        assert_eq!(child(&listing, "file.txt").kind, EntryKind::File);
+        assert_eq!(child(&listing, "file.txt").link_target, None);
+        // And the root itself, which is listed by a different path through the same function.
+        assert_eq!(listing.kind, EntryKind::Directory);
     }
 
     /// Whatever the filesystem left behind beside `destination`: the staging trees a copy builds
