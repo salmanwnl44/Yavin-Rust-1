@@ -5,7 +5,7 @@ import type { MarkdownLink } from "./services/markdownLinks";
 import type { MarkdownPreviewHandle } from "./components/layout/MarkdownPreview";
 import type { DialogRequest } from "./components/ui/AppDialog";
 import type { EditorHandle, EditorState, EditorAction } from "./editor/editorTypes";
-import { TEST_HOOKS } from "./editor/testHooks";
+import { TEST_HOOKS } from "./editor/testHooks.ts";
 import { createEditorViews } from "./services/editorViews";
 import { createNavigationHistory, type NavLocation } from "./services/navigationHistory";
 import { matchesShortcut, shortcutLabel } from "./services/commands";

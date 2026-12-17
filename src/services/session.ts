@@ -1,5 +1,5 @@
 import { native } from "./native.ts";
-import { TEST_HOOKS } from "../editor/testHooks";
+import { TEST_HOOKS } from "../editor/testHooks.ts";
 import { folderKey } from "./paths.ts";
 import {
   createSessionCoordinator,

@@ -4,7 +4,7 @@
  * `editor.theme` setting offers this list; a chosen theme that is no longer here (its extension
  * disabled or uninstalled) resolves to Yavin Dark, and the choice is kept for when it returns.
  */
-import { TEST_HOOKS } from "./testHooks";
+import { TEST_HOOKS } from "./testHooks.ts";
 
 export interface EditorTheme {
   id: string;
