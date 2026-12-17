@@ -443,6 +443,28 @@ export class Repository {
   }
 
   /**
+   * Takes a conflicted path out of the index without touching the working tree (GIT-11.3).
+   *
+   * `git rm --cached`, which replaces the unmerged stages 1/2/3 with no entry at all -- the
+   * resolution for a conflict whose answer is "this file is deleted". Then the same verification
+   * `resolveFile` does, so a caller never reports a resolution that did not take.
+   *
+   * `--cached` and never a bare `rm`: the working-tree half of "delete this file" goes through
+   * `delete_path`, which sends it to the Recycle Bin, so the delete is one act the user can take
+   * back. A bare `git rm` would remove the file with no undo and is not allow-listed.
+   */
+  async removeFromIndex(absolutePath: string): Promise<void> {
+    await this.run(["rm", "--cached", "--", relativeToRoot(this.root, absolutePath)]);
+    const remaining = await this.unmergedStages(absolutePath);
+    if (remaining.length > 0)
+      throw new Error(
+        `Still conflicted: the index keeps unmerged ${
+          remaining.length === 1 ? "stage" : "stages"
+        } ${remaining.join(", ")} for this file.`,
+      );
+  }
+
+  /**
    * `originalAbsolutePath` is where a staged rename came from. A rename is two index changes --
    * the new path added, the old one deleted -- and unstaging only the new path left the
    * deletion staged, to go into the next commit unseen (GIT-7).

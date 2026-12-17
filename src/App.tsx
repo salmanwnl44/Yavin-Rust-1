@@ -2938,6 +2938,21 @@ export default function App() {
         if (errors.length) throw new Error(errors.join(" "));
       },
       stageResolved: () => repo.resolveFile(path),
+      // GIT-11.3: the two acts a file-level conflict needs. `git add` for "keep this file",
+      // `git rm --cached` for the deletions -- and, for "delete this file", the working-tree
+      // half through `delete_path` to the Recycle Bin, so the delete can be taken back.
+      keepFile: () => repo.resolveFile(path),
+      removeFromIndex: async (fromDisk) => {
+        await repo.removeFromIndex(path);
+        if (fromDisk) {
+          // The document goes with it, or a tab would hold the only copy of a file that is no
+          // longer there (ED-4).
+          await native("delete_path", { path, recursive: false, permanent: false });
+          documents.removed(path);
+          explorer.removed(path);
+        }
+        bumpGitRevision();
+      },
     });
     setDiff(null);
     setConflictSession(session);

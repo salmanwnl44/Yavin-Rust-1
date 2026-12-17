@@ -16,11 +16,13 @@
 import {
   applyResolutions,
   classifyConflict,
+  fileLevelChoices,
   parseConflicts,
   resolutionProgress,
   type Choice,
   type ConflictClassification,
   type ConflictRegion,
+  type FileLevelChoice,
   type ParsedConflicts,
 } from "./conflict.ts";
 
@@ -62,6 +64,21 @@ export interface ConflictSessionDeps {
   readonly apply: (text: string) => Promise<void>;
   /** Stage the resolved file and verify no unmerged index stage remains (`Repository.resolveFile`). */
   readonly stageResolved: () => Promise<void>;
+  /**
+   * Stages the working-tree file as it is -- `git add -- <path>` (GIT-11.3).
+   *
+   * Injected like every other operation, so the session stays free of Git and filesystem access.
+   */
+  readonly keepFile: () => Promise<void>;
+  /**
+   * Takes the file out of the index -- `git rm --cached -- <path>` -- and, when `fromDisk`, also
+   * removes it from the working tree (GIT-11.3).
+   *
+   * `--cached` and never a bare `rm`: the allow-list is unchanged by this flow, and the
+   * working-tree half goes through the existing `delete_path` so a delete is one act the user can
+   * take back.
+   */
+  readonly removeFromIndex: (fromDisk: boolean) => Promise<void>;
 }
 
 export interface ConflictSession {
@@ -73,6 +90,13 @@ export interface ConflictSession {
   canAccept(choice: Choice): boolean;
   /** Validate, write the Result, stage, and verify the index. Resolves true on success. */
   complete(): Promise<boolean>;
+  /**
+   * Resolves a conflict that has no regions to merge, by one of `fileLevelChoices` (GIT-11.3).
+   *
+   * Resolves true on success. Refuses a choice the classification does not offer, so the row's
+   * buttons and the editor's cannot ask for something the table does not allow.
+   */
+  resolveFileLevel(choice: FileLevelChoice): Promise<boolean>;
   dispose(): void;
 }
 
@@ -116,7 +140,11 @@ export function createConflictSession(deps: ConflictSessionDeps): ConflictSessio
       choices,
       resultText,
       progress,
-      ready: progress.total > 0 && progress.unresolved === 0,
+      // A file-level conflict is ready from the start: there is nothing to resolve region by
+      // region, only a choice to make (GIT-11.3). Before this, `ready` needed at least one
+      // region, so `complete()` was unreachable for a both-deleted conflict and Continue stayed
+      // disabled for the whole merge.
+      ready: fileLevel ? true : progress.total > 0 && progress.unresolved === 0,
       error,
     };
     emit();
@@ -125,6 +153,8 @@ export function createConflictSession(deps: ConflictSessionDeps): ConflictSessio
   const classification = state.classification;
   const wantsSide = (side: "current" | "incoming" | "base"): boolean =>
     classification ? classification.sides[side] : true;
+  /** Whether this conflict is resolved by a choice about the whole file (GIT-11.3). */
+  const fileLevel = classification?.fileLevel === true;
 
   // Load the result text and the available sides; a newer load supersedes this one.
   const load = async () => {
@@ -186,6 +216,66 @@ export function createConflictSession(deps: ConflictSessionDeps): ConflictSessio
         }
         await deps.apply(state.resultText);
         await deps.stageResolved();
+        if (disposed || mine !== token) return true;
+        recompute("done", null);
+        return true;
+      } catch (error) {
+        if (!disposed && mine === token)
+          recompute("error", error instanceof Error ? error.message : String(error));
+        return false;
+      }
+    },
+    async resolveFileLevel(choice) {
+      const type = state.classification?.type;
+      const allowed = type ? fileLevelChoices(type, original.regions.length > 0) : [];
+      if (!allowed.includes(choice)) {
+        recompute("error", `This conflict cannot be resolved by "${choice}".`);
+        return false;
+      }
+      const mine = ++token;
+      recompute("completing", null);
+      try {
+        // The staleness re-check applies to the choices that write the working tree: a file whose
+        // bytes changed since the editor opened is one the user has not seen. `confirm-deletion`
+        // skips it -- both sides deleted the file, so there is nothing on disk to have changed,
+        // and reading it would fail rather than detect anything.
+        if (choice !== "confirm-deletion") {
+          const live = await deps.liveResult().catch(() => null);
+          // `null` means the file is not there to read, which for a delete-side conflict is the
+          // expected state rather than a change: only a file that *is* readable is compared.
+          if (live !== null && live !== originalText) {
+            if (!disposed && mine === token)
+              recompute(
+                "error",
+                "The file changed since the conflict editor opened. Reopen it to review the new state.",
+              );
+            return false;
+          }
+        }
+        switch (choice) {
+          // Both sides deleted it: agreeing takes it out of the index, and there is no file.
+          case "confirm-deletion":
+            await deps.removeFromIndex(false);
+            break;
+          // The file on disk is the answer: stage it as it is.
+          case "keep-file":
+            await deps.keepFile();
+            break;
+          // The deletion is the answer: out of the index and off the disk.
+          case "delete-file":
+            await deps.removeFromIndex(true);
+            break;
+          // Two whole sides and no way to merge them in place: one is taken whole, through the
+          // same write-then-stage path the panel's Ours and Theirs use.
+          case "keep-ours":
+          case "keep-theirs": {
+            const side = choice === "keep-ours" ? "current" : "incoming";
+            const text = await deps.loadSide(side);
+            await deps.apply(text);
+            await deps.stageResolved();
+            break;
+          }
+        }
         if (disposed || mine !== token) return true;
         recompute("done", null);
         return true;

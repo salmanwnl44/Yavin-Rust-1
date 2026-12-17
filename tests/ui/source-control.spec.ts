@@ -1989,3 +1989,97 @@ test("GIT-11.2 declining the delete-all confirmation changes nothing", async ({ 
   await expect(dialog).toHaveCount(0);
   expect(await deletedPaths(page)).toEqual([]);
 });
+
+test("GIT-11.3 a both-deleted row offers Confirm deletion and neither side", async ({ page }) => {
+  // Both sides deleted it, so there is no stage 2 and no stage 3: Ours and Theirs could only
+  // fail. Before this they were shown anyway and nothing could clear the conflict at all.
+  const region = await panel(page, { state: "merge", status: "DD gone.ts\0" });
+  await expect(region.getByRole("button", { name: /Open diff for .*gone\.ts/ })).toBeVisible();
+  await expect(region.getByRole("button", { name: /Accept current change/ })).toHaveCount(0);
+  await expect(region.getByRole("button", { name: /Accept incoming change/ })).toHaveCount(0);
+
+  const confirm = region.getByRole("button", { name: /Confirm deletion for/ });
+  await expect(confirm).toBeVisible();
+  // The row says what it does to the index, since "Confirm deletion" alone does not.
+  await expect(confirm).toHaveAttribute("title", /index/);
+  await expect(region.getByRole("button", { name: /Keep this file for/ })).toHaveCount(0);
+  await expect(region.getByRole("button", { name: /Delete this file for/ })).toHaveCount(0);
+});
+
+test("GIT-11.3 a deleted-by-them row offers Keep and Delete, and only the side that exists", async ({
+  page,
+}) => {
+  // UD: we kept it, they deleted it. Stage 2 exists and stage 3 does not.
+  const region = await panel(page, { state: "merge", status: "UD theirs-gone.ts\0" });
+  await expect(region.getByRole("button", { name: /Accept current change/ })).toBeVisible();
+  await expect(region.getByRole("button", { name: /Accept incoming change/ })).toHaveCount(0);
+  await expect(region.getByRole("button", { name: /Keep this file for/ })).toBeVisible();
+  await expect(region.getByRole("button", { name: /Delete this file for/ })).toBeVisible();
+  await expect(region.getByRole("button", { name: /Confirm deletion for/ })).toHaveCount(0);
+});
+
+test("GIT-11.3 a deleted-by-us row offers the incoming side and not ours", async ({ page }) => {
+  // DU, the mirror image: stage 3 exists and stage 2 does not.
+  const region = await panel(page, { state: "merge", status: "DU ours-gone.ts\0" });
+  await expect(region.getByRole("button", { name: /Accept current change/ })).toHaveCount(0);
+  await expect(region.getByRole("button", { name: /Accept incoming change/ })).toBeVisible();
+  await expect(region.getByRole("button", { name: /Keep this file for/ })).toBeVisible();
+});
+
+test("GIT-11.3 a both-modified row still offers both sides and no file-level action", async ({
+  page,
+}) => {
+  // The case with a real merge to do: gating must not have narrowed it.
+  const region = await panel(page, { state: "merge", status: "UU conflict.ts\0" });
+  await expect(region.getByRole("button", { name: /Accept current change/ })).toBeVisible();
+  await expect(region.getByRole("button", { name: /Accept incoming change/ })).toBeVisible();
+  await expect(region.getByRole("button", { name: /Confirm deletion for/ })).toHaveCount(0);
+  await expect(region.getByRole("button", { name: /Keep this file for/ })).toHaveCount(0);
+  await expect(region.getByRole("button", { name: /Delete this file for/ })).toHaveCount(0);
+});
+
+test("GIT-11.3 confirming a both-deleted conflict clears it and unblocks Continue", async ({
+  page,
+}) => {
+  // This is what the issue is for: before, a both-deleted conflict could not be cleared from
+  // anywhere, so Continue stayed disabled and the merge could only be aborted.
+  const region = await panel(page, { state: "merge", status: "DD gone.ts\0" });
+  const banner = region.getByRole("alert").filter({ hasText: "in progress" });
+  await expect(banner.getByRole("button", { name: "Continue" })).toBeDisabled();
+
+  await region.getByRole("button", { name: /Confirm deletion for/ }).click();
+
+  // `git rm --cached`, and never a bare `rm`: the allow-list is unchanged by this flow.
+  await expect
+    .poll(() =>
+      page.evaluate(() =>
+        (window as unknown as { __calls: { args: { args?: string[] } }[] }).__calls.some(
+          (call) => call.args.args?.[0] === "rm" && call.args.args?.includes("--cached") === true,
+        ),
+      ),
+    )
+    .toBe(true);
+  await expect
+    .poll(() =>
+      page.evaluate(() =>
+        (window as unknown as { __calls: { args: { args?: string[] } }[] }).__calls.some(
+          (call) => call.args.args?.[0] === "rm" && !call.args.args?.includes("--cached"),
+        ),
+      ),
+    )
+    .toBe(false);
+
+  // With nothing unmerged left, the merge can be finished.
+  await update(page, { status: "" });
+  await expect(banner.getByRole("button", { name: "Continue" })).toBeEnabled();
+});
+
+test("GIT-11.3 deleting the file in a conflict sends it to the Recycle Bin", async ({ page }) => {
+  // The working-tree half goes through `delete_path`, not `git rm`, so agreeing to a deletion in
+  // a merge is still one act the user can take back (GIT-11.2).
+  const region = await panel(page, { state: "merge", status: "UD theirs-gone.ts\0" });
+  await region.getByRole("button", { name: /Delete this file for/ }).click();
+  await expect
+    .poll(() => deletedPaths(page))
+    .toEqual([{ path: "/work/theirs-gone.ts", permanent: false }]);
+});
