@@ -3268,10 +3268,15 @@ export default function App() {
     // dirty flag is passed and `DIRTY_BLOCKED` decides which of the three kinds it
     // actually blocks -- only `discard-hunk` rewrites the file on disk, and it must be
     // blocked or a stale editor buffer's next save silently undoes the discard.
+    // The bytes the diff on screen was computed from (GIT-12.4). Absent only for a diff with no
+    // hunk actions, which cannot reach here -- the empty pair then compares against whatever Git
+    // reports now and refuses, which is the safe direction.
+    const expected = diff.blobIds ?? { index: "", worktree: "" };
     const ok = await guardedAffecting(entry, `${action}-hunk`, hasUnsavedChanges, async () => {
-      if (action === "stage") await repo.stageHunks(targetText, [hunkIndex]);
-      else if (action === "unstage") await repo.unstageHunks(targetText, [hunkIndex]);
-      else await repo.discardHunks(targetText, [hunkIndex]);
+      if (action === "stage") await repo.stageHunks(targetPath, targetText, [hunkIndex], expected);
+      else if (action === "unstage")
+        await repo.unstageHunks(targetPath, targetText, [hunkIndex], expected);
+      else await repo.discardHunks(targetPath, targetText, [hunkIndex], expected);
       return "Hunk updated.";
     });
     if (ok) {
@@ -3289,7 +3294,10 @@ export default function App() {
     // provably stale too and must not keep showing it as if nothing happened.
     try {
       const refreshed = await repo.diff(targetPath, targetKind === "staged", targetOriginalPath);
-      setDiff(refreshed.trim() ? { ...diff, text: refreshed } : null);
+      // The ids move with the text: a diff refreshed after an action describes different bytes,
+      // and keeping the old ids would refuse the user's next click on a diff that is current.
+      const blobIds = await repo.blobIds(targetPath);
+      setDiff(refreshed.trim() ? { ...diff, text: refreshed, blobIds } : null);
     } catch (error) {
       entry.store.setNotice(String(error));
     }

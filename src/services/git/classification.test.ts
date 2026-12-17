@@ -26,6 +26,10 @@ const CLASSIFIED: Record<string, Scope> = {
   diff: "read",
   blame: "read", // WS9: `blame --porcelain` for inline annotations
   "ls-files": "read", // WS10: `ls-files -u` to verify a conflict resolution's index stages
+  // GIT-12.4: `hash-object` without `-w` writes nothing -- it only prints the id of the bytes in
+  // a file, which is how a hunk action tells a stale diff from a current one. A read, so it may
+  // run beside anything; taking a write lock to name bytes would serialise every diff click.
+  "hash-object": "read",
   show: "read",
   log: "read",
   "for-each-ref": "read",

@@ -392,6 +392,52 @@ export class Repository {
   }
 
   /**
+   * The blob ids Git holds for a path, in the index and in the working tree (GIT-12.4).
+   *
+   * These name the exact bytes a hunk action would apply against, which is what tells a stale
+   * diff from a current one. `git apply`'s own context matching catches a different class -- the
+   * content moved -- and cannot catch this one, where the content is byte-identical to what the
+   * patch expects but the diff on screen is not the current diff.
+   *
+   * Blob ids rather than a timestamp or a hash computed here: Git already names these bytes, and
+   * asking it is two cheap reads. `hash-object` without `-w` writes nothing.
+   *
+   * An absent side is the empty string: a path that is untracked has no index entry, and one that
+   * has been deleted from the working tree has nothing to hash. Both are real states a diff can
+   * be stale *into*, so they compare as values rather than throwing.
+   */
+  async blobIds(absolutePath: string): Promise<{ index: string; worktree: string }> {
+    const relative = relativeToRoot(this.root, absolutePath);
+    const [staged, working] = await Promise.all([
+      this.run(["ls-files", "-s", "--", relative]).catch(() => ""),
+      this.run(["hash-object", "--", relative]).catch(() => ""),
+    ]);
+    // `<mode> <blob> <stage>\t<path>`; stage 0 is the ordinary, non-conflicted entry.
+    const match = /^\d+ ([0-9a-f]+) 0\t/.exec(staged.trim());
+    return { index: match ? match[1] : "", worktree: working.trim() };
+  }
+
+  /**
+   * Refuses a hunk action whose diff is no longer the current one (GIT-12.4).
+   *
+   * Only the sides the action reads are compared, because only those can make it wrong:
+   * staging and discarding read the working tree (and write or read the index), while unstaging
+   * reads the index alone. Comparing a side an action never touches would refuse work that is
+   * perfectly safe -- editing a file does not invalidate unstaging something already staged.
+   */
+  private async refuseIfStale(
+    absolutePath: string,
+    expected: { index: string; worktree: string },
+    sides: readonly ("index" | "worktree")[],
+  ): Promise<void> {
+    const actual = await this.blobIds(absolutePath);
+    if (sides.every((side) => actual[side] === expected[side])) return;
+    throw new Error(
+      "This change is out of date \u2014 the file changed since this diff was shown. Reopen the diff and try again.",
+    );
+  }
+
+  /**
    * Stages only the given hunks (indexes into `diffText`'s hunks) into the index.
    *
    * Read one file at a time and numbered right through the patch, the same as the diff
@@ -399,20 +445,43 @@ export class Repository {
    * when Git decides a rename is too dissimilar to pair up it prints a deletion and an
    * addition instead, and then the hunk clicked is in the file the view thinks it is.
    */
-  stageHunks(diffText: string, hunkIndexes: number[]): Promise<string> {
+  async stageHunks(
+    absolutePath: string,
+    diffText: string,
+    hunkIndexes: number[],
+    expected: { index: string; worktree: string },
+  ): Promise<string> {
     const patch = buildFilePatch(parseFileDiffs(diffText), new Set(hunkIndexes));
+    // Re-read immediately before applying, not when the diff was produced: the window between
+    // the two is exactly where the file can change, and this closes it as far as it can be
+    // closed without a lock Git does not offer.
+    await this.refuseIfStale(absolutePath, expected, ["index", "worktree"]);
     return this.applyPatch(patch, { cached: true, reverse: false });
   }
 
   /** Unstages only the given hunks, indexed into an already-*staged* diff. */
-  unstageHunks(stagedDiffText: string, hunkIndexes: number[]): Promise<string> {
+  async unstageHunks(
+    absolutePath: string,
+    stagedDiffText: string,
+    hunkIndexes: number[],
+    expected: { index: string; worktree: string },
+  ): Promise<string> {
     const patch = buildFilePatch(parseFileDiffs(stagedDiffText), new Set(hunkIndexes));
+    // The index only: a staged diff is a diff of HEAD against the index, and what is in the
+    // working tree has no bearing on whether unstaging part of it is the right act.
+    await this.refuseIfStale(absolutePath, expected, ["index"]);
     return this.applyPatch(patch, { cached: true, reverse: true });
   }
 
   /** Reverts only the given hunks, indexed into an *unstaged* diff, in the working tree. */
-  discardHunks(diffText: string, hunkIndexes: number[]): Promise<string> {
+  async discardHunks(
+    absolutePath: string,
+    diffText: string,
+    hunkIndexes: number[],
+    expected: { index: string; worktree: string },
+  ): Promise<string> {
     const patch = buildFilePatch(parseFileDiffs(diffText), new Set(hunkIndexes));
+    await this.refuseIfStale(absolutePath, expected, ["index", "worktree"]);
     return this.applyPatch(patch, { cached: false, reverse: true });
   }
 

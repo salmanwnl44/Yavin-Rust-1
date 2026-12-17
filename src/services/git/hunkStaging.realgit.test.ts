@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { forEachAutocrlf } from "./testing/realGit.ts";
 import type { RealRepo } from "./testing/realGit.ts";
@@ -57,7 +57,7 @@ forEachAutocrlf(
     assert.equal(parsed.hunks.length, 2, "top and bottom edits should be two separate hunks");
 
     // Stage only the first hunk (the top-of-file change).
-    await r.repository.stageHunks(diff, [0]);
+    await r.repository.stageHunks(abs, diff, [0], await r.repository.blobIds(abs));
 
     // The file is now partially staged: index modified AND worktree modified.
     const entry = entryFor(await r.repository.status(), r.root, "f.txt");
@@ -90,7 +90,7 @@ forEachAutocrlf(
     assert.equal(parsed.hunks.length, 2);
 
     // Unstage only the bottom hunk.
-    await r.repository.unstageHunks(staged, [1]);
+    await r.repository.unstageHunks(abs, staged, [1], await r.repository.blobIds(abs));
 
     const entry = entryFor(await r.repository.status(), r.root, "f.txt");
     assert.equal(entry!.index, "M");
@@ -109,7 +109,7 @@ forEachAutocrlf("discarding one hunk reverts only that region in the working tre
 
   const diff = await r.repository.diff(abs, false);
   // Discard the bottom hunk only; the top change must survive.
-  await r.repository.discardHunks(diff, [1]);
+  await r.repository.discardHunks(abs, diff, [1], await r.repository.blobIds(abs));
 
   const after = await r.repository.diff(abs, false);
   assert.match(after, /L01-top-changed/, "the kept hunk must remain");
@@ -133,14 +133,17 @@ forEachAutocrlf(
     r.git("commit", "-qm", "seed");
     editTopAndBottom(r, abs);
 
-    // Capture the diff, then change the working file underneath so the reverse patch's
-    // context no longer matches.
+    // Capture the diff and the ids together, as the UI does, then change the working file
+    // underneath. GIT-12.4's check now refuses this before `git apply` is asked -- the message
+    // below is the earlier refusal, and the test asserting `apply`'s own refusal still exists
+    // below this one.
     const stale = await r.repository.diff(abs, false);
+    const staleIds = await r.repository.blobIds(abs);
     writeFileSync(abs, r.text("completely different content\n"));
 
     await assert.rejects(
-      r.repository.discardHunks(stale, [0]),
-      /no longer matches the file|patch does not apply/i,
+      r.repository.discardHunks(abs, stale, [0], staleIds),
+      /out of date|no longer matches the file|patch does not apply/i,
     );
   },
 );
@@ -159,7 +162,7 @@ forEachAutocrlf(
 
     const diff = await r.repository.diff(abs, false);
     assert.match(diff, /^--- f\.txt$/m, "the configuration under test must take effect");
-    await r.repository.stageHunks(diff, [0]);
+    await r.repository.stageHunks(abs, diff, [0], await r.repository.blobIds(abs));
 
     const staged = await r.repository.diff(abs, true);
     assert.match(staged, /L01-top-changed/);
@@ -181,8 +184,116 @@ forEachAutocrlf(
 
     const diff = await r.repository.diff(abs, false);
     assert.match(diff, /^--- i\/f\.txt$/m, "the configuration under test must take effect");
-    await r.repository.stageHunks(diff, [0]);
+    await r.repository.stageHunks(abs, diff, [0], await r.repository.blobIds(abs));
 
     assert.match(await r.repository.diff(abs, true), /L01-top-changed/);
+  },
+);
+
+forEachAutocrlf(
+  "GIT-12.4 a hunk action is refused when its diff is stale but the context still matches",
+  async (r) => {
+    // **The case `git apply` cannot catch.** Appending a line far from the clicked hunk leaves
+    // that hunk's context lines byte-identical, so the patch applies cleanly -- against a file
+    // the user never saw. Before this, the action went through and staged a hunk computed from
+    // bytes that no longer existed.
+    const abs = join(r.root, "f.txt");
+    writeFileSync(abs, r.text(Array.from({ length: 40 }, (_v, i) => `L${i}\n`).join("")));
+    r.git("add", "-A");
+    r.git("commit", "-qm", "seed");
+    writeFileSync(
+      abs,
+      r.text(
+        Array.from({ length: 40 }, (_v, i) => (i === 0 ? "L0-changed\n" : `L${i}\n`)).join(""),
+      ),
+    );
+
+    const diff = await r.repository.diff(abs, false);
+    const expected = await r.repository.blobIds(abs);
+    assert.ok(expected.worktree, "the working tree has bytes to name");
+
+    // Far from the hunk at the top: its three context lines are untouched.
+    writeFileSync(
+      abs,
+      r.text(
+        Array.from({ length: 40 }, (_v, i) => (i === 0 ? "L0-changed\n" : `L${i}\n`)).join("") +
+          "appended far away\n",
+      ),
+    );
+
+    await assert.rejects(
+      r.repository.stageHunks(abs, diff, [0], expected),
+      /out of date/,
+      "a stale diff must be refused even when its context still matches",
+    );
+    // And the index is untouched: refused, not half-applied.
+    const entry = entryFor(await r.repository.status(), r.root, "f.txt");
+    assert.equal(entry!.index, " ", "nothing was staged");
+
+    // Proof the refusal is about staleness and not about the patch: with the ids re-read, the
+    // very same patch text applies. So the guard is not simply rejecting this patch shape.
+    await r.repository.stageHunks(abs, diff, [0], await r.repository.blobIds(abs));
+    assert.equal(entryFor(await r.repository.status(), r.root, "f.txt")!.index, "M");
+  },
+);
+
+forEachAutocrlf("GIT-12.4 unstaging is judged on the index alone", async (r) => {
+  // Editing the working tree does not invalidate unstaging something already staged: the staged
+  // diff is HEAD against the index, and the working tree has no part in it. Comparing a side the
+  // action never reads would refuse work that is perfectly safe.
+  const abs = join(r.root, "f.txt");
+  writeFileSync(abs, r.text("one\ntwo\nthree\n"));
+  r.git("add", "-A");
+  r.git("commit", "-qm", "seed");
+  writeFileSync(abs, r.text("one-changed\ntwo\nthree\n"));
+  r.git("add", "-A");
+
+  const staged = await r.repository.diff(abs, true);
+  const expected = await r.repository.blobIds(abs);
+
+  // The working tree moves on; the index does not.
+  writeFileSync(abs, r.text("one-changed\ntwo\nthree\nfour\n"));
+
+  await r.repository.unstageHunks(abs, staged, [0], expected);
+  assert.equal(
+    entryFor(await r.repository.status(), r.root, "f.txt")!.index,
+    " ",
+    "the unstage went through despite the working tree having changed",
+  );
+
+  // But an index that *has* moved does refuse, which is the side unstaging reads.
+  writeFileSync(abs, r.text("something else entirely\n"));
+  r.git("add", "-A");
+  await assert.rejects(r.repository.unstageHunks(abs, staged, [0], expected), /out of date/);
+});
+
+forEachAutocrlf(
+  "GIT-12.4 the blob ids are the ones Git holds, and absence is a value",
+  async (r) => {
+    const abs = join(r.root, "f.txt");
+    writeFileSync(abs, r.text("one\n"));
+
+    // Untracked: no index entry, but the working tree can still be hashed.
+    const untracked = await r.repository.blobIds(abs);
+    assert.equal(untracked.index, "", "an untracked path has no index blob");
+    assert.match(untracked.worktree, /^[0-9a-f]{40,64}$/, "and its bytes still have an id");
+
+    r.git("add", "-A");
+    r.git("commit", "-qm", "seed");
+    const committed = await r.repository.blobIds(abs);
+    assert.equal(
+      committed.index,
+      committed.worktree,
+      "unmodified: the index and the working tree name the same bytes",
+    );
+    // The id is Git's own, not something computed here.
+    assert.equal(committed.index, r.git("rev-parse", "HEAD:f.txt").trim());
+
+    // Deleted from the working tree but still in the index: the other asymmetry, and a state a
+    // diff can go stale *into* rather than an error.
+    rmSync(abs);
+    const deleted = await r.repository.blobIds(abs);
+    assert.equal(deleted.worktree, "", "nothing to hash");
+    assert.equal(deleted.index, committed.index, "the index still holds it");
   },
 );
