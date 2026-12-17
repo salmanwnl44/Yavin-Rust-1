@@ -396,15 +396,15 @@ interface Commands {
    * a partial notice as though it were the whole one.
    */
   read_notices: { args: Record<string, never>; result: string };
-  git_open_repo: { args: { path: string }; result: { repoId: string; root: string } };
-  git_init_repo: { args: { path: string }; result: { repoId: string; root: string } };
+  git_open_repo: { args: { path: string }; result: OpenedRepository };
+  git_init_repo: { args: { path: string }; result: OpenedRepository };
   git_clone_repo: {
     /**
      * `cloneId` is the window's own id for this clone (GIT-03): the repository does not exist
      * yet, so it is what the clone's progress events carry and what `git_cancel_repo` stops.
      */
     args: { parent: string; url: string; folder: string; cloneId: string };
-    result: { repoId: string; root: string };
+    result: OpenedRepository;
   };
   git_close_repo: { args: { repoId: string }; result: void };
   git_probe_worktree: { args: { repoId: string }; result: "ready" | "missing" | "invalid" };
@@ -1043,9 +1043,25 @@ export const onLocalGitProgress = (handler: (progress: LocalGitProgress) => void
 /** The payload `git_watch_repo`'s Rust-side watcher emits -- see the Git State &
  * Synchronization plan's Section H/Z. `worktreeRoot` is only present for the two
  * per-worktree kinds; the three repository-shared kinds apply to every worktree. */
+/**
+ * A repository as the native side just opened it.
+ *
+ * `repositoryId` is the canonicalised common directory (GIT-12.1): two worktrees of one repository
+ * report the same value, so the registry can group them without deriving an identity from path
+ * text -- which cannot be done correctly on Windows, where a drive letter's case, a short name and
+ * a UNC spelling all name the same directory.
+ *
+ * `repoId` is this *worktree's* handle, which is a different thing and stays per-worktree.
+ */
+export interface OpenedRepository {
+  repoId: string;
+  root: string;
+  repositoryId: string;
+}
+
 export interface GitChangeEvent {
   repositoryId: string;
-  kind: "head" | "operation-state" | "refs" | "remotes" | "stash";
+  kind: "head" | "operation-state" | "refs" | "remotes" | "stash" | "worktrees";
   worktreeRoot?: string;
 }
 

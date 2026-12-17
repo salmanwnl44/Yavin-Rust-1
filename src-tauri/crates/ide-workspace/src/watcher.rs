@@ -110,6 +110,12 @@ pub enum GitChangeKind {
     Remotes,
     /// `refs/stash` or its reflog -- a stash was pushed, applied, popped, or dropped.
     Stash,
+    /// `worktrees/**` -- a linked worktree was added, removed, or pruned (GIT-12.1).
+    ///
+    /// Non-recursive, so this is the appearance or disappearance of a worktree's own
+    /// directory. Anything *inside* one of them that matters is already classified
+    /// per-worktree above, and those checks run first for that reason.
+    Worktrees,
 }
 
 fn is_operation_state_path(path: &Path, gitdir: &Path) -> bool {
@@ -141,6 +147,12 @@ fn classify_git_path(
     }
     if path == common_dir.join("refs/stash") || path == common_dir.join("logs/refs/stash") {
         return Some(GitChangeKind::Stash);
+    }
+    // Last, and deliberately: a linked worktree's gitdir *is* a path under `worktrees/`, so the
+    // per-worktree loop above has to have had its say first. `<common>/worktrees/feature/HEAD` is
+    // that worktree's HEAD, not "the set of worktrees changed".
+    if path.starts_with(common_dir.join("worktrees")) {
+        return Some(GitChangeKind::Worktrees);
     }
     None
 }
@@ -227,6 +239,13 @@ fn register_watches(
         ),
         (
             common_dir.join("logs/refs"),
+            RecursiveMode::NonRecursive,
+            false,
+        ),
+        // Optional, and usually absent: a repository with no linked worktrees has no
+        // `worktrees/` directory at all, which is the normal case rather than a fault.
+        (
+            common_dir.join("worktrees"),
             RecursiveMode::NonRecursive,
             false,
         ),
@@ -437,6 +456,43 @@ mod tests {
         assert_eq!(
             classify_git_path(&common.join("config"), common, &worktrees),
             None
+        );
+
+        // GIT-12.1: the set of worktrees changed. A worktree's own directory appearing or
+        // disappearing is this, and nothing finer -- `git worktree add` and `prune` are what
+        // write here.
+        assert_eq!(
+            classify_git_path(&common.join("worktrees/other"), common, &worktrees),
+            Some(GitChangeKind::Worktrees)
+        );
+        assert_eq!(
+            classify_git_path(&common.join("worktrees"), common, &worktrees),
+            Some(GitChangeKind::Worktrees)
+        );
+
+        // **Ordering, which is the part that can break silently.** A tracked linked worktree's
+        // own gitdir *is* a path under `worktrees/`, so the per-worktree checks have to run
+        // first. If they stopped doing so, a commit in a linked worktree would be reported as
+        // "the worktree list changed" and that worktree's status would never refresh -- a window
+        // that quietly stops noticing commits, which looks exactly like one where nothing
+        // happened. These two are the same assertions as the first and third above, repeated
+        // here for what they prove about the new arm rather than about Head itself.
+        assert_eq!(
+            classify_git_path(&linked.join("HEAD"), common, &worktrees),
+            Some(GitChangeKind::Head(linked.to_path_buf())),
+            "a linked worktree's HEAD is its HEAD, not a change to the worktree list"
+        );
+        assert_eq!(
+            classify_git_path(&linked.join("MERGE_HEAD"), common, &worktrees),
+            Some(GitChangeKind::OperationState(linked.to_path_buf())),
+            "and so is its operation state"
+        );
+        // An *untracked* worktree's gitdir, by contrast, has no per-worktree arm to match, so it
+        // falls through to Worktrees -- which is right: a worktree Yavin does not track appearing
+        // under `worktrees/` is exactly the event that should make it re-read the list.
+        assert_eq!(
+            classify_git_path(&common.join("worktrees/untracked/HEAD"), common, &worktrees),
+            Some(GitChangeKind::Worktrees)
         );
     }
 

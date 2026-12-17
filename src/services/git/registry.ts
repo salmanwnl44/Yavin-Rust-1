@@ -1,6 +1,6 @@
 import { Repository } from "./repository.ts";
 import { RepoStore } from "./store.ts";
-import { attachWorktree, normalizeCommonDir } from "./identity.ts";
+import { attachWorktree } from "./identity.ts";
 import { parsePersistedState } from "./persistence.ts";
 import type { PersistedGitState } from "./persistence.ts";
 import { parseWorktreeList } from "./parsers/worktree.ts";
@@ -446,8 +446,10 @@ export class GitRegistry {
         return already.worktree;
       }
 
-      const rawCommonDir = await repository.commonGitDir().catch(() => "");
-      const repositoryId = normalizeCommonDir(repository.root, rawCommonDir);
+      // The identity comes from the native open (GIT-12.1), not from a second `git rev-parse` and
+      // a path-text normalisation here. One correct answer, computed once, where `canonicalize`
+      // is available -- see `RepoInfo.repositoryId`.
+      const repositoryId = repository.repositoryId;
 
       const worktree: RepoEntry = {
         repoId: repository.repoId,

@@ -411,12 +411,13 @@ export function SourceControlPanel({
   }, [activeRepo, revision]);
 
   // Re-fetches the active repository's knownWorktrees (which worktree/lock/prune
-  // metadata `git worktree list --porcelain` reports) on focus regain -- the one
-  // existing signal for "the user may have done something outside Yavin," and the
-  // only thing that otherwise keeps that list from ever refreshing after a
-  // repository is first opened (see the Git State & Synchronization plan's
-  // Section U). Piggybacks on `window`'s own focus event rather than adding a new
-  // watch target; full live worktree add/remove detection stays out of scope.
+  // metadata `git worktree list --porcelain` reports) on focus regain.
+  //
+  // **This is now the backstop, not the only signal.** The `.git` watcher watches
+  // `<common>/worktrees` and reports a `worktrees` change live (GIT-12.1), so an add or
+  // prune while the window is open no longer waits for a focus. This stays because it
+  // costs one `worktree list` and covers the case the watcher cannot: a worktree added
+  // while this window was closed, or while its watcher had failed to start.
   useEffect(() => {
     if (!activeRepo) return;
     const repositoryId = gitRegistry.repositoryFor(activeRepo.repoId)?.repositoryId;

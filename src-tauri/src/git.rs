@@ -289,6 +289,12 @@ fn operation_scope(subcommand: &str, rest: &[String]) -> Scope {
 pub struct RepoInfo {
     pub repo_id: String,
     pub root: String,
+    /// The repository this worktree belongs to: its canonicalised common directory (GIT-12.1).
+    ///
+    /// Two worktrees of one repository return the same value here, so the frontend can group them
+    /// without recomputing the identity from path text -- which it cannot do correctly on Windows,
+    /// where a drive letter's case, a short name and a UNC spelling are all the same directory.
+    pub repository_id: String,
 }
 
 fn repo_of(state: &Repos, repo_id: &str) -> Result<Arc<Repo>, String> {
@@ -522,10 +528,19 @@ fn register_repo(repos: &Repos, toplevel: PathBuf) -> Result<RepoInfo, String> {
         // Already open: the caller gets the handle that exists, and holds it too.
         open.holds.fetch_add(1, Ordering::Relaxed);
     }
+    // Read the identity back from the handle rather than recomputing it, so a repository that was
+    // already open reports the same value the first caller got even if the common-dir lookup has
+    // started failing since -- the handle is the one source of truth for what this worktree
+    // belongs to, and the fallback above is already baked into it.
+    let repository_id = guard
+        .get(&repo_id)
+        .map(|open| open.repository_id.clone())
+        .unwrap_or_else(|| repo_id.clone());
     drop(guard);
     Ok(RepoInfo {
         repo_id,
         root: clean_path_str(&toplevel),
+        repository_id,
     })
 }
 
@@ -920,6 +935,8 @@ async fn watch_repo(
             watcher::GitChangeKind::Refs => ("refs", None),
             watcher::GitChangeKind::Remotes => ("remotes", None),
             watcher::GitChangeKind::Stash => ("stash", None),
+            // No worktree path: the set of worktrees changed, not one of them (GIT-12.1).
+            watcher::GitChangeKind::Worktrees => ("worktrees", None),
         };
         on_event(GitChangeEvent {
             repository_id: event_repository_id.clone(),
@@ -1091,15 +1108,16 @@ const STATUS: &[FlagRule] = &[
     flag("-uall"),
     flag("--untracked-files=no"),
 ];
-// Deliberately not `--show-toplevel` or `--absolute-git-dir`. Yavin does run both, but never
-// from TypeScript: discovering a work tree's top level and a worktree's git dir is Rust's own
-// bookkeeping, which calls `run` directly and is not validated by this list at all. Listing
-// them granted a flag no builder sends (`argvParity.test.ts`).
-const REV_PARSE: &[FlagRule] = &[
-    flag("--verify"),
-    flag("--git-common-dir"),
-    flag("--is-shallow-repository"),
-];
+// Deliberately not `--show-toplevel`, `--absolute-git-dir` or `--git-common-dir`. Yavin runs all
+// three, but never from TypeScript: discovering a work tree's top level, a worktree's git dir and
+// a repository's common dir is Rust's own bookkeeping, which calls `run` directly and is not
+// validated by this list at all. Listing them granted a flag no builder sends
+// (`argvParity.test.ts`).
+//
+// `--git-common-dir` left this list with GIT-12.1: the frontend used to ask for it and normalise
+// the answer as text to identify a repository, and now reads `RepoInfo.repository_id`, which
+// `discover_common_dir` has already canonicalised.
+const REV_PARSE: &[FlagRule] = &[flag("--verify"), flag("--is-shallow-repository")];
 const CAT_FILE: &[FlagRule] = &[flag("--filters")];
 const DIFF: &[FlagRule] = &[
     flag("--no-ext-diff"),
@@ -2345,6 +2363,67 @@ mod tests {
             linked_toplevel.unwrap(),
             "a linked worktree's own toplevel must differ from the main worktree's"
         );
+    }
+
+    #[test]
+    fn two_worktrees_of_one_repository_register_under_one_repository_id() {
+        // GIT-12.1: the identity the frontend groups by now comes from here, so this is the
+        // assertion that it actually groups. `register_repo` is what `git_open_repo` calls once
+        // the path has been resolved, and is the part that can be exercised without Tauri state.
+        let (dir, git) = fixture();
+        let linked = temp_dir();
+        assert!(git(&[
+            "worktree",
+            "add",
+            linked.to_str().unwrap(),
+            "-b",
+            "feature",
+        ]));
+
+        let repos = Repos(Mutex::new(HashMap::new()));
+        let main = register_repo(&repos, dir.to_path_buf());
+        let feature = register_repo(&repos, linked.to_path_buf());
+
+        let _ = fs::remove_dir_all(&linked);
+        let _ = fs::remove_dir_all(&dir);
+
+        let main = main.unwrap();
+        let feature = feature.unwrap();
+        assert_eq!(
+            main.repository_id, feature.repository_id,
+            "two worktrees of one repository must report one repository identity"
+        );
+        // And their own handles stay distinct -- grouping them is not merging them.
+        assert_ne!(
+            main.repo_id, feature.repo_id,
+            "each worktree keeps its own handle"
+        );
+        // The identity is a canonical path, not whatever Git printed: `--git-common-dir` from the
+        // main worktree is the relative `.git`, which would not match the linked worktree's
+        // absolute form if it were passed through as text. That is the bug this closes.
+        assert!(
+            Path::new(&main.repository_id).is_absolute(),
+            "the identity must be absolute, not Git's relative `.git`: {}",
+            main.repository_id
+        );
+    }
+
+    #[test]
+    fn reopening_a_worktree_reports_the_identity_it_already_has() {
+        // The identity is read back from the handle, so a second open of the same worktree cannot
+        // report a different repository from the first -- which it could if each call recomputed
+        // it and the lookup had started failing in between.
+        let (dir, git) = fixture();
+        assert!(git(&["status", "--porcelain"]));
+
+        let repos = Repos(Mutex::new(HashMap::new()));
+        let first = register_repo(&repos, dir.to_path_buf()).unwrap();
+        let second = register_repo(&repos, dir.to_path_buf()).unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(first.repository_id, second.repository_id);
+        assert_eq!(first.repo_id, second.repo_id);
     }
 
     #[test]
@@ -4225,7 +4304,9 @@ mod tests {
                 "--",
                 ".",
             ],
-            &["rev-parse", "--git-common-dir"],
+            // `rev-parse --git-common-dir` is gone from here with GIT-12.1: Rust still runs it,
+            // through `discover_common_dir`, but `run` is not validated by this list -- and no
+            // builder in TypeScript sends it any more, which `argvParity.test.ts` enforces.
             &["rev-parse", "--is-shallow-repository"],
             &["rev-parse", "--verify", "HEAD"],
             &["worktree", "list", "--porcelain"],

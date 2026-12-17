@@ -364,6 +364,12 @@ export const WATCHER_INVALIDATES: Readonly<
   // remote-tracking list -- `"branches"` is the field that fetches `remoteBranches`.
   remotes: { fields: ["branch", "branches"], graphReset: true },
   stash: { fields: ["entries", "stashes"], graphReset: false },
+  // A linked worktree was added, removed or pruned (GIT-12.1). **No snapshot field goes stale**,
+  // and that empty list is the point: `knownWorktrees` lives on the `RepositoryEntry`, not on any
+  // `RepoSnapshot`, so there is nothing here to invalidate. Refreshing a field would make `git
+  // worktree add` -- which touches no ref and changes no status -- cost a `status` per worktree.
+  // `applyGitChangeEvent` handles this kind by refreshing that list instead.
+  worktrees: { fields: [], graphReset: false },
 };
 
 const PER_WORKTREE_KINDS: ReadonlySet<GitChangeEvent["kind"]> = new Set([
@@ -392,12 +398,16 @@ const PER_WORKTREE_KINDS: ReadonlySet<GitChangeEvent["kind"]> = new Set([
  * whole, graph reset included (see `ECHO_WINDOW_MS`): that operation's own refresh
  * and `guardedAffecting`'s propagation above have already applied everything the
  * event could tell us. `now` is a parameter purely so the window can be tested
- * without waiting it out.
+ * without waiting it out, and `refreshWorktrees` is one for the same reason -- it
+ * is the registry's own method in production, and injecting it keeps this function
+ * decidable from a test holding nothing but a duck-typed `RepositoryEntry`.
  */
 export function applyGitChangeEvent(
   repository: RepositoryEntry,
   event: GitChangeEvent,
   now: number = Date.now(),
+  refreshWorktrees: (repositoryId: string) => void = (id) =>
+    void currentGit().refreshKnownWorktrees(id),
 ): void {
   const spec = WATCHER_INVALIDATES[event.kind];
   // `filter`, not `find`: a per-worktree event naming a worktree this registry no longer
@@ -407,6 +417,13 @@ export function applyGitChangeEvent(
     : repository.worktrees;
 
   if (targets.some((worktree) => isOwnEcho(worktree, now))) return;
+  // The set of worktrees changed rather than anything in one of them: refresh that list, which is
+  // one `worktree list --porcelain`, and nothing else. The echo check above still applies -- an
+  // add that Yavin itself just performed has already refreshed the list.
+  if (event.kind === "worktrees") {
+    refreshWorktrees(repository.repositoryId);
+    return;
+  }
   for (const worktree of targets) void worktree.store.refresh(spec.fields, { silent: true });
   if (spec.graphReset) resetSharedGraphLoader(repository.repositoryId);
 }

@@ -5,6 +5,15 @@ import { recordGitEnd, recordGitStart } from "./outputLog.ts";
 export interface RepoInfo {
   repoId: string;
   root: string;
+  /**
+   * The repository this worktree belongs to: its canonicalised common directory (GIT-12.1).
+   *
+   * Computed natively, where `discover_common_dir` already resolves the relative form Git prints
+   * and canonicalises the result. Deriving it from path text here instead cannot be correct on
+   * Windows, where a drive letter's case, an 8.3 short name and a UNC spelling all name the same
+   * directory -- and two implementations of path canonicalisation is how they drift apart.
+   */
+  repositoryId: string;
 }
 
 /** An operation Git is halfway through, as reported by `git_repo_state`. */

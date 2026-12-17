@@ -88,7 +88,11 @@ async function panel(page: Page, scenario: Scenario) {
             const path = args.path as string;
             const found = s.repos[path];
             if (!found) throw "This folder is not a Git repository.";
-            return { repoId: path, root: path };
+            // GIT-12.1: the identity comes back from the open, as the native side computes it.
+            // `commonDir` is this fixture's way of saying which repository a worktree belongs to,
+            // so it is the right source here -- and a worktree without one is its own repository,
+            // exactly as the native fallback makes it.
+            return { repoId: path, root: path, repositoryId: found.commonDir ?? path };
           }
           if (command === "git_init_repo") {
             if (s.initError) throw s.initError;
@@ -100,7 +104,8 @@ async function panel(page: Page, scenario: Scenario) {
               branches: "",
               remotes: "",
             };
-            return { repoId: path, root: path };
+            // Its own repository, with no siblings yet: identity is its own `.git` (GIT-12.1).
+            return { repoId: path, root: path, repositoryId: `${path}/.git` };
           }
           if (command === "git_repo_state") return "";
           if (command === "git_exec") {
@@ -113,8 +118,6 @@ async function panel(page: Page, scenario: Scenario) {
               );
             if (argv[0] === "for-each-ref") return ok(found.branches ?? "");
             if (argv[0] === "remote") return ok(found.remotes ?? "");
-            if (argv[0] === "rev-parse" && argv.includes("--git-common-dir"))
-              return ok(found.commonDir ?? "");
             if (argv[0] === "worktree" && argv[1] === "list") return ok(found.worktreeList ?? "");
             return ok("");
           }
@@ -951,4 +954,80 @@ test("switching A → B → A → B → C → A, and ten more times, leaves only
     `workspace switch: close ${timing.closeMs.toFixed(1)} ms, open ${timing.openMs.toFixed(1)} ms`,
   );
   expect(timing.closeMs + timing.openMs).toBeLessThan(1000);
+});
+
+test("GIT-12.1 a 'worktrees' event re-reads the worktree list without refreshing any status", async ({
+  page,
+}) => {
+  // `git worktree add` run from a terminal writes `<common>/worktrees/<name>` and nothing else:
+  // no ref moves and no file changes. Before this the window learned about it only on focus
+  // regain, so a worktree added while Yavin had focus stayed invisible until the user clicked
+  // away and back.
+  const worktreeList = [
+    "worktree /work",
+    "HEAD abc123",
+    "branch refs/heads/main",
+    "",
+    "worktree /work-feature",
+    "HEAD abc123",
+    "branch refs/heads/feature",
+    "",
+  ].join("\n");
+  const region = await panel(page, {
+    workspace: "/work",
+    repos: { "/work": { ...repo("main"), commonDir: "/work/.git", worktreeList } },
+  });
+  await expect(region.getByLabel("Commit message")).toBeVisible();
+
+  const callsOf = (first: string) =>
+    page.evaluate(
+      (argv0) =>
+        (
+          window as unknown as {
+            __calls: { command: string; args: { repoId?: string; args?: string[] } }[];
+          }
+        ).__calls.filter((c) => c.command === "git_exec" && c.args.args?.[0] === argv0).length,
+      first,
+    );
+  const listBefore = await callsOf("worktree");
+  const statusBefore = await callsOf("status");
+
+  await emit(page, "git-changed", { repositoryId: "/work/.git", kind: "worktrees" });
+
+  // The list is re-read.
+  await expect.poll(() => callsOf("worktree")).toBeGreaterThan(listBefore);
+  // And nothing else is: a `status` here would mean every worktree pays for an event that
+  // changed no file. This is the assertion that the empty `fields` list in WATCHER_INVALIDATES
+  // is real behaviour and not just a table entry.
+  expect(await callsOf("status")).toBe(statusBefore);
+});
+
+test("GIT-12.1 a worktree added outside Yavin appears in the switcher without a focus change", async ({
+  page,
+}) => {
+  // What the user sees, rather than which Git commands ran. The first list has one worktree; the
+  // event arrives and the second list has two, so the switcher gains the sibling.
+  const region = await panel(page, {
+    workspace: "/work",
+    repos: {
+      "/work": {
+        ...repo("main"),
+        commonDir: "/work/.git",
+        worktreeList: ["worktree /work", "HEAD abc123", "branch refs/heads/main", ""].join("\n"),
+      },
+    },
+  });
+  await expect(region.getByLabel("Commit message")).toBeVisible();
+  await expect(region.getByText("1 more worktree")).toHaveCount(0);
+
+  // The repository now has a sibling, as `git worktree add` in a terminal would leave it. The
+  // stub reads `__scenario` on every call, so changing it is how "the world changed" is spelled.
+  await page.evaluate((list) => {
+    (
+      window as unknown as { __scenario: { repos: Record<string, { worktreeList?: string }> } }
+    ).__scenario.repos["/work"].worktreeList = list;
+  }, ["worktree /work", "HEAD abc123", "branch refs/heads/main", "", "worktree /work-feature", "HEAD abc123", "branch refs/heads/feature", ""].join("\n"));
+  await emit(page, "git-changed", { repositoryId: "/work/.git", kind: "worktrees" });
+
+  await expect(region.getByText("1 more worktree")).toBeVisible();
 });

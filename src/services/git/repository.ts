@@ -101,20 +101,26 @@ function relativeToRoot(root: string, absolutePath: string): string {
 export class Repository {
   readonly repoId: string;
   readonly root: string;
+  /** The repository this worktree belongs to -- see `RepoInfo.repositoryId` (GIT-12.1). */
+  readonly repositoryId: string;
 
   // Not a parameter-property shorthand: Node's `--experimental-strip-types` test
   // runner (see package.json's "test" script) only erases type annotations, it does
   // not transform `constructor(private x: T)` into a field assignment.
-  constructor(repoId: string, root: string) {
+  constructor(repoId: string, root: string, repositoryId: string = root) {
     this.repoId = repoId;
     this.root = root;
+    // Defaulting to this worktree's own root means "its own repository", which is exactly what
+    // the native side falls back to when the common-dir lookup fails. It is never a *guess* at
+    // an identity derived from path text.
+    this.repositoryId = repositoryId;
   }
 
   static async open(path: string): Promise<Repository> {
     const info: RepoInfo = await openRepo(path).catch((error) => {
       throw new Error(describeGitError(error));
     });
-    return new Repository(info.repoId, info.root);
+    return new Repository(info.repoId, info.root, info.repositoryId);
   }
 
   close(): Promise<void> {
@@ -205,16 +211,6 @@ export class Repository {
 
   branchInfo(): Promise<string> {
     return this.run(["status", "--porcelain=v2", "--branch", "--untracked-files=no", "--", "."]);
-  }
-
-  /**
-   * The repository's shared Git directory (`rev-parse --git-common-dir`) -- unlike
-   * `root`, this is identical from every worktree of the same repository, which is
-   * what `GitRegistry` groups worktrees of one repository together by (see
-   * `identity.ts`'s `attachWorktree`).
-   */
-  commonGitDir(): Promise<string> {
-    return this.run(["rev-parse", "--git-common-dir"]);
   }
 
   /** Whether this repository's history has been truncated by a shallow clone --
