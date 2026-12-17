@@ -63,7 +63,9 @@ test("a panel is a tab of its own, its page registered natively under a fresh to
   assert.match(opened.token, /^[0-9a-f]{32}$/);
   assert.equal(opened.extensionId, ID);
   assert.equal(opened.scripts, true);
-  assert.deepEqual(opened.roots, [], "no roots given: the extension's whole copy");
+  // Absent, not `[]`: that is how "no roots given, so the extension's whole copy" is spelled now
+  // (EXT-6.2). `[]` reaching native means the opposite -- nowhere.
+  assert.equal(opened.roots, undefined, "no roots given: the extension's whole copy");
   assert.equal(shown.url, `https://yavin-webview.invalid/${opened.token}/index.html`);
   // Its HTML and title go to the window; its HTML loads the page again.
   await w.step(`T.p.webview.html = "<h1>hello</h1>"; T.p.title = "Renamed";`);
@@ -359,10 +361,25 @@ test("asWebviewUri serves the extension's own files only; roots outside it serve
     `T.only = vscode.window.createWebviewPanel("probe.o", "O", 1, { localResourceRoots: [vscode.Uri.file("D:/elsewhere")] });`,
   );
   await waitFor(() => w.webviewNative.opened.length === 2, "the second panel");
-  assert.deepEqual(w.webviewNative.opened[1].roots, [".yavin-none"]);
+  // An empty list, and no longer a sentinel folder name standing in for one (EXT-6.2): native
+  // reads absent and empty as the two answers they are, so the shim can give the real one.
+  assert.deepEqual(w.webviewNative.opened[1].roots, []);
   assert.match(
     (w.logs.get(ID) ?? []).join("\n"),
     /resource root outside the extension serves nothing/,
+  );
+});
+
+test("a panel that names no roots sends none, not an empty list", async (t) => {
+  // The other half of EXT-6.2, from this side: absent has to stay absent all the way to native,
+  // because `[]` now means "nowhere" there and would serve the panel nothing at all.
+  const w = await ready();
+  t.after(() => w.manager.dispose());
+  await panel(w);
+  assert.equal(
+    w.webviewNative.opened[0].roots,
+    undefined,
+    "no localResourceRoots given, so none sent",
   );
 });
 

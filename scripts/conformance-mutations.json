@@ -634,8 +634,8 @@
       "edits": [
         {
           "file": "src-tauri/crates/ide-plugin-host/src/vscode.js",
-          "from": "        for (let i = 0; i < entries.length; i += 200)",
-          "to": "        for (let i = 0; i < entries.length; i += 5000)"
+          "from": "          if (part.length && (part.length >= 200 || bytes + size > UNIT_BUDGET)) {",
+          "to": "          if (false) {"
         }
       ],
       "cargo": ["-p", "ide-plugin-host", "--test", "core_api", "--", "diagnostics"]
@@ -838,8 +838,8 @@
       "edits": [
         {
           "file": "src-tauri/crates/ide-plugin-host/src/vscode.js",
-          "from": "        return kept.length ? kept.slice(0, 16) : [\".yavin-none\"];",
-          "to": "        return kept.length ? kept.slice(0, 16) : [];"
+          "from": "        return kept.slice(0, 16);",
+          "to": "        return kept.length ? kept.slice(0, 16) : undefined;"
         }
       ],
       "node": ["src/services/extensions/vscodeWebview.test.ts"]

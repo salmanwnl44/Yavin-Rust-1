@@ -247,7 +247,12 @@ interface Commands {
       html: string;
       state: string | null;
       scripts: boolean;
-      roots: string[];
+      /**
+       * Absent: the extension named no resource roots, so its whole copy is served, as VS Code's
+       * default is the extension's own folder. `[]`: it named roots and none were inside the
+       * copy, so nothing is served (EXT-6.2). Native takes the two as `Option<Vec<String>>`.
+       */
+      roots?: string[];
     };
     result: string;
   };

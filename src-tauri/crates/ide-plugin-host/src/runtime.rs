@@ -122,6 +122,13 @@ pub struct ExtensionRuntime {
     /// queue from `refused` so each is answered with the reason that is actually true of it.
     too_large: Rc<RefCell<VecDeque<String>>>,
     timers: Rc<RefCell<BTreeMap<u32, Timer>>>,
+    /// Whether the last drain stopped with jobs still pending (HOST-3.2).
+    ///
+    /// Set when the drain ends at its hundred-thousand-job cap or at the call deadline, so the
+    /// loop knows to come back for the rest. A cached flag rather than asking the engine in
+    /// `next_due`: that is called for every runtime on every turn of the loop, and this only
+    /// changes when a drain runs.
+    more_jobs: Cell<bool>,
     /// Promises rejected with no handler yet (EXT-28), and why: said after the entry's jobs.
     rejected: Rejected,
     /// Its workers (EXT-32, `worker.rs`): what it asked of them, and those running.
@@ -511,13 +518,14 @@ impl ExtensionRuntime {
             refused,
             too_large,
             timers,
+            more_jobs: Cell::new(false),
             rejected,
             requests,
             workers: BTreeMap::new(),
             notices: VecDeque::new(),
             turn: 0,
         };
-        let sent = runtime.drain(limits);
+        let sent = runtime.drain(limits, false);
         Ok((runtime, sent))
     }
 
@@ -534,7 +542,7 @@ impl ExtensionRuntime {
                 Err(e) => Some(thrown(&ctx, e)),
             }
         });
-        let mut sent = self.drain(limits);
+        let mut sent = self.drain(limits, false);
         if let Some(reason) = failed {
             // The entry itself failed (a timeout, out of memory): a waiting request is answered.
             if let Some(request_id) = message
@@ -554,6 +562,14 @@ impl ExtensionRuntime {
     /// its workers' next timer, if one waits.
     pub fn next_due(&self) -> Option<Instant> {
         if self.has_worker_work() {
+            return Some(Instant::now());
+        }
+        // Jobs left over from a truncated drain are due now (HOST-3.2): the loop gives itself a
+        // zero timeout, takes the timeout branch and resumes the drain there. Without this a
+        // chain of promises longer than the cap stopped dead and stayed stopped until something
+        // unrelated arrived -- a chain of 250,000 `.then` links simply never finished, and the
+        // extension waiting on it waited on the next message from Yavin, whenever that was.
+        if self.more_jobs.get() {
             return Some(Instant::now());
         }
         let own = self.timers.borrow().values().map(|t| t.due).min();
@@ -709,6 +725,25 @@ impl ExtensionRuntime {
 
     /// Fires its timers due by `now` (earliest first), each an entry of its own: an interval is
     /// due again a period later, a timeout is gone. Returns what it sent.
+    /// Picks a truncated drain back up (HOST-3.2).
+    ///
+    /// Only the jobs: no callback is entered, nothing new is delivered. The drain sets its own
+    /// deadline the way an entry does, so a chain that would run longer than `callMs` is
+    /// interrupted each turn rather than run to the end inside one -- the cap and the deadline
+    /// become slice boundaries, which is what they should always have been.
+    pub fn resume(&mut self, limits: &HostLimits) -> Vec<Value> {
+        self.deadline
+            .set(Some(Instant::now() + Duration::from_millis(limits.call_ms)));
+        let sent = self.drain(limits, true);
+        self.deadline.set(None);
+        sent
+    }
+
+    /// Whether a drain of its is owed the rest of its jobs (HOST-3.2).
+    pub fn has_jobs_left(&self) -> bool {
+        self.more_jobs.get()
+    }
+
     pub fn fire_due(&mut self, now: Instant, limits: &HostLimits) -> Vec<Value> {
         // The earliest due timer, and only that one (HOST-1).
         //
@@ -752,11 +787,21 @@ impl ExtensionRuntime {
     }
 
     /// Runs pending promise jobs within the current deadline, then takes the outbox.
-    fn drain(&mut self, limits: &HostLimits) -> Vec<Value> {
+    /// `resumed` says this is the remainder of an earlier drain (HOST-3.2), not an entry's own.
+    ///
+    /// It changes one thing: what happens when the deadline bites. An *entry* that runs past it
+    /// has a callback wedged, and the extension is told so. A *resume* that runs past it has
+    /// nothing wrong with it at all -- it is a long chain being served a slice at a time, which
+    /// is exactly what the slice is for -- so it simply stops, and the rest comes back on the
+    /// next turn. Reporting a timeout there would hand the extension an error for every slice of
+    /// its own work.
+    fn drain(&mut self, limits: &HostLimits, resumed: bool) -> Vec<Value> {
         if self.deadline.get().is_none() {
             self.deadline
                 .set(Some(Instant::now() + Duration::from_millis(limits.call_ms)));
         }
+        // Always describes the most recent drain (HOST-3.2).
+        self.more_jobs.set(false);
         let mut jobs = 0;
         while self.runtime.is_job_pending() && jobs < 100_000 {
             jobs += 1;
@@ -769,12 +814,18 @@ impl ExtensionRuntime {
                         .get()
                         .is_some_and(|until| Instant::now() > until)
                     {
-                        self.outbox.borrow_mut().push(json!({"type": "error", "error": error("Timeout", "The extension ran past its time limit.")}));
+                        if !resumed {
+                            self.outbox.borrow_mut().push(json!({"type": "error", "error": error("Timeout", "The extension ran past its time limit.")}));
+                        }
                         break;
                     }
                 }
             }
         }
+        // Why the loop ended, for the loop outside to act on (HOST-3.2). The cap is kept: it is
+        // what stops one promise chain holding the thread, and the bug was that nothing resumed,
+        // not that the cap exists. Asked once, here, where it is already known.
+        self.more_jobs.set(self.runtime.is_job_pending());
         // What is still rejected with no handler, once the jobs have run, is said (as Node.js
         // says it); the promises are let go.
         let unhandled: Vec<String> = std::mem::take(&mut *self.rejected.borrow_mut())

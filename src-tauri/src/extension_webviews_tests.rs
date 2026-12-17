@@ -194,7 +194,7 @@ fn a_panel_is_bound_once_to_its_window_and_extension_and_bounded() {
             html,
             state,
             true,
-            vec![],
+            None,
         )
     };
     open("main", TOKEN, "<p>1</p>".into(), None).unwrap();
@@ -231,7 +231,7 @@ fn a_panel_is_bound_once_to_its_window_and_extension_and_bounded() {
             String::new(),
             None,
             true,
-            vec!["../x".into()],
+            Some(vec!["../x".into()]),
         )
         .unwrap_err();
     assert!(error.contains("resource roots"), "{error}");
@@ -324,7 +324,7 @@ fn a_page_is_served_only_to_its_window_with_its_policy() {
             "<html><head></head><body>hi</body></html>".into(),
             None,
             true,
-            vec![],
+            None,
         )
         .unwrap();
     let page = webviews.respond("main", &request(&format!("/{TOKEN}/index.html")));
@@ -361,7 +361,7 @@ fn files_come_only_from_inside_the_copy_and_its_roots() {
             String::new(),
             None,
             true,
-            vec!["extension/media".into()],
+            Some(vec!["extension/media".into()]),
         )
         .unwrap();
     let get = |path: &str| webviews.respond("main", &request(&format!("/{TOKEN}/res/{path}")));
@@ -408,7 +408,7 @@ fn files_come_only_from_inside_the_copy_and_its_roots() {
         String::new(),
         None,
         true,
-        vec![],
+        None,
     )
     .unwrap();
     let get = |path: &str| all.respond("main", &request(&format!("/{OTHER}/res/{path}")));
@@ -443,7 +443,7 @@ fn a_link_inside_the_copy_that_leads_out_of_it_is_not_followed() {
     if !made {
         return;
     }
-    let result = read_resource(&c, &[], "extension/out/x.txt");
+    let result = read_resource(&c, None, "extension/out/x.txt");
     assert_eq!(result.err(), Some(StatusCode::FORBIDDEN));
 }
 
@@ -461,25 +461,44 @@ fn a_named_root_bounds_what_is_served() {
     // Named: inside it is served, outside it is not.
     let roots = vec!["extension/media".to_string()];
     assert_eq!(
-        read_resource(&c, &roots, "extension/media/in.txt").map(|(bytes, _)| bytes),
+        read_resource(&c, Some(&roots), "extension/media/in.txt").map(|(bytes, _)| bytes),
         Ok(b"served".to_vec())
     );
     assert_eq!(
-        read_resource(&c, &roots, "extension/secret/out.txt").err(),
+        read_resource(&c, Some(&roots), "extension/secret/out.txt").err(),
         Some(StatusCode::FORBIDDEN)
     );
 
     // The empty string is not a root: naming it serves no more than naming nothing with it.
     let with_empty = vec![String::new(), "extension/media".to_string()];
     assert_eq!(
-        read_resource(&c, &with_empty, "extension/secret/out.txt").err(),
+        read_resource(&c, Some(&with_empty), "extension/secret/out.txt").err(),
         Some(StatusCode::FORBIDDEN),
         "an empty root is not every root"
     );
-    assert!(read_resource(&c, &with_empty, "extension/media/in.txt").is_ok());
+    assert!(read_resource(&c, Some(&with_empty), "extension/media/in.txt").is_ok());
 
-    // And with no roots at all, the copy is the root.
-    assert!(read_resource(&c, &[], "extension/secret/out.txt").is_ok());
+    // And with no roots given at all, the copy is the root.
+    assert!(read_resource(&c, None, "extension/secret/out.txt").is_ok());
+
+    // An empty list given, though, names nowhere, so nothing is served -- not even a file at the
+    // copy root, which "no roots" would have served (EXT-6.2). The two used to be one value.
+    let none_at_all: Vec<String> = vec![];
+    assert_eq!(
+        read_resource(&c, Some(&none_at_all), "extension/secret/out.txt").err(),
+        Some(StatusCode::FORBIDDEN),
+        "an empty list of roots is nowhere, not everywhere"
+    );
+    assert_eq!(
+        read_resource(&c, Some(&none_at_all), "extension/media/in.txt").err(),
+        Some(StatusCode::FORBIDDEN)
+    );
+    // And a list of nothing but the empty string is the same: it names no folder either.
+    let only_empty = vec![String::new()];
+    assert_eq!(
+        read_resource(&c, Some(&only_empty), "extension/media/in.txt").err(),
+        Some(StatusCode::FORBIDDEN)
+    );
 }
 
 #[test]
@@ -495,7 +514,7 @@ fn a_frame_may_navigate_only_to_a_live_panels_page() {
             String::new(),
             None,
             true,
-            vec![],
+            None,
         )
         .unwrap();
     for ok in [
@@ -552,7 +571,7 @@ fn only_a_get_for_the_webview_origin_is_answered() {
             "<p>x</p>".into(),
             None,
             true,
-            vec![],
+            None,
         )
         .unwrap();
     let ask = |method: &str, uri: String| {
@@ -611,7 +630,9 @@ fn served(name: &str) -> (Scratch, Webviews) {
             "<p>x</p>".into(),
             None,
             true,
-            vec![],
+            // `None`, not `vec![]`: an absent root list means the copy's own folder, and an
+            // empty one means nothing at all (EXT-6.2). This helper wants the former.
+            None,
         )
         .unwrap();
     (folder, webviews)
@@ -741,4 +762,101 @@ fn the_panel_document_is_not_given_the_header() {
             .is_none(),
         "the page is a navigation, not a fetch"
     );
+}
+
+// --- EXT-6.2: a window whose filter did not attach tries again -------------------------------
+
+/// EXT-6.2: a window whose `attach` failed is asked again on the next open.
+///
+/// `needs_guard` claims the attaching, which is what stops two page loads of one window both
+/// putting the filter on -- `attach` hands its work to `with_webview`, which runs asynchronously,
+/// so a question that only reported would let both through. But the claim used to be permanent.
+/// A window whose `attach` failed was marked for good, every later open was told the filter was
+/// already there, and the window served nothing for the rest of its life while saying nothing
+/// about why.
+///
+/// The failure is injected through `attach_failed`, which is the path every failure inside
+/// `attach` now takes, rather than through WebView2: what is being tested is the retry, and that
+/// is the same on every platform.
+#[test]
+fn a_window_whose_attach_failed_is_asked_again() {
+    let webviews = Webviews::default();
+
+    // The first open claims the attaching.
+    assert!(webviews.needs_guard("main"), "the first open attaches");
+    assert!(webviews.is_guarded("main"));
+    // A second, while that one is still in flight, does not -- or the filter would go on twice
+    // and two handlers would answer every request.
+    assert!(
+        !webviews.needs_guard("main"),
+        "a second open does not attach over the first"
+    );
+
+    // Then it fails, and gives the claim back.
+    webviews.attach_failed("main");
+    assert!(!webviews.is_guarded("main"));
+    assert!(
+        webviews.needs_guard("main"),
+        "the next open after a failure tries again"
+    );
+
+    // And once one succeeds -- no `attach_failed` -- it is not asked again.
+    assert!(
+        !webviews.needs_guard("main"),
+        "a window that attached is left alone"
+    );
+    // Another window is its own question.
+    assert!(webviews.needs_guard("other"));
+}
+
+/// EXT-6.2: a panel that named no roots serves its copy; one that named an empty list serves
+/// nothing.
+///
+/// `Panel.roots` used to be a `Vec`, so "no roots given" and "an empty list given" were the same
+/// value and got the same answer: the whole copy. They are the two cases `localResourceRoots`
+/// distinguishes, and an extension that passes `[]` means it.
+#[test]
+fn an_empty_root_list_serves_nothing_and_no_list_serves_the_copy() {
+    let (folder, page) = copy("ext62-roots");
+    let webviews = Webviews::default();
+    let open = |token: &str, roots: Option<Vec<String>>| {
+        webviews
+            .open(
+                "main",
+                token,
+                "acme.web",
+                page.clone(),
+                "<p>x</p>".into(),
+                None,
+                true,
+                roots,
+            )
+            .unwrap()
+    };
+    const EMPTY: &str = "cccccccccccccccccccccccccccccccc";
+    open(TOKEN, None);
+    open(EMPTY, Some(vec![]));
+
+    let get = |token: &str, file: &str| {
+        webviews
+            .respond("main", &request(&format!("/{token}/res/{file}")))
+            .status()
+    };
+    // No list: the copy is the root, as VS Code's default is the extension's own folder.
+    assert_eq!(get(TOKEN, "extension/media/app.js"), StatusCode::OK);
+    assert_eq!(get(TOKEN, "extension/package.json"), StatusCode::OK);
+    // An empty list: nowhere, including the copy root that "no list" serves.
+    assert_eq!(get(EMPTY, "extension/media/app.js"), StatusCode::FORBIDDEN);
+    assert_eq!(get(EMPTY, "extension/package.json"), StatusCode::FORBIDDEN);
+
+    // And `update` with an empty list takes a panel from everywhere to nowhere.
+    webviews
+        .update("main", TOKEN, None, None, None, Some(vec![]))
+        .unwrap();
+    assert_eq!(
+        get(TOKEN, "extension/media/app.js"),
+        StatusCode::FORBIDDEN,
+        "an empty list through update means it too"
+    );
+    drop(folder);
 }
