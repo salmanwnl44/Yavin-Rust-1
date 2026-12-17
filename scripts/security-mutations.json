@@ -2377,8 +2377,8 @@
       "edits": [
         {
           "file": "crates/ide-workspace/src/operations.rs",
-          "from": "            .args(HARDENING)\n            .args(&drivers)\n            .args([\n                \"--no-pager\",",
-          "to": "            .args(HARDENING)\n            .args([\n                \"--no-pager\",",
+          "from": "        .args(HARDENING)\n        .args(drivers)\n        .args([\n            \"--no-pager\",",
+          "to": "        .args(HARDENING)\n        .args([\n            \"--no-pager\",",
           "what": "the background index check keeps the repository's own filter/diff drivers live (V2)"
         }
       ],
@@ -2414,8 +2414,8 @@
       "edits": [
         {
           "file": "crates/ide-workspace/src/operations.rs",
-          "from": "        command\n            .current_dir(root)\n            .args(HARDENING)\n            .args(&drivers)\n            .args([\n                \"--no-pager\",",
-          "to": "        command\n            .current_dir(root)\n            .args(&drivers)\n            .args([\n                \"--no-pager\","
+          "from": "    command\n        .current_dir(root)\n        .args(HARDENING)\n        .args(drivers)\n        .args([\n            \"--no-pager\",",
+          "to": "    command\n        .current_dir(root)\n        .args(drivers)\n        .args([\n            \"--no-pager\","
         }
       ],
       "args": [
