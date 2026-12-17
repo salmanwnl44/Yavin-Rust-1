@@ -437,6 +437,40 @@ jobs:
           path: src-tauri/target/release/bundle/msi/*.msi
           retention-days: 14
 
+  # REL-5: the packaging checks that need no packaging, on every pull request.
+  #
+  # `validate-artifact.mjs` ran only inside `installer`, which is tag-only, so nothing judged the
+  # production configuration or the shipped frontend until a release was already being cut. The
+  # expensive half of packaging -- the bundle, the notices, the signed installer -- stays on the
+  # tag, where it belongs; what moves here is the part that only needs a frontend build:
+  #
+  #   - the production configuration is a production one (no test identifier, no `test-registry`)
+  #   - the version is a valid installer version
+  #   - no secret reached `dist/` or `tauri.conf.json`
+  #   - **no test hook reached the release bundle**
+  #
+  # That last one is not hypothetical. #716 shipped all seven hooks in a release build, because
+  # Vite replaces only the exact text `import.meta.env.DEV` and an `?.` written into it stopped
+  # the replacement; it was caught by building and grepping by hand, which is not a thing that
+  # happens on every change. This job is that check, every time.
+  #
+  # `npm run build` is the whole cost, measured at about 35 s (#720) on an ordinary machine.
+  packaging:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci --strict-allow-scripts
+      # Plainly, with no VITE_TEST_HOOKS: what this validates has to be what a release would ship.
+      - run: npm run build
+      - name: The production configuration and the built frontend
+        run: node scripts/validate-artifact.mjs --unpackaged
+
   release-gate:
     if: always()
     needs:
@@ -448,6 +482,7 @@ jobs:
         rust-unix,
         registry,
         supply-chain,
+        packaging,
         mutations-changed,
         mutations,
         e2e-installer,
@@ -469,6 +504,7 @@ jobs:
             const required = process.env.EVENT === "schedule"
               ? ["registry", "supply-chain"]
               : ["version", "typescript", "ui", "rust", "rust-unix", "registry", "supply-chain",
+                 "packaging",
                  // The scoped mutation run, on pull requests only -- it is the only event that
                  // has a base branch to diff against (REL-5).
                  ...(pr ? ["mutations-changed"] : []),
