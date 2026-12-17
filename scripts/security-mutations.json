@@ -805,16 +805,7 @@
           "to": "        let _ = &safe_mode_facts;"
         }
       ],
-      "args": [
-        "-p",
-        "yavin-ide",
-        "--lib",
-        "--",
-        "ext54",
-        "ext14",
-        "ext17",
-        "ext21"
-      ]
+      "args": ["-p", "yavin-ide", "--lib", "--", "ext54", "ext14", "ext17", "ext21"]
     },
     {
       "id": "EXT-14 M10",
