@@ -25,7 +25,13 @@ export const hasUnstagedPart = (e: GitEntry) => !e.conflict && (e.untracked || e
  * is resolved by taking a side, never discarded.
  */
 export const isDiscardable = (e: GitEntry) =>
-  !e.conflict && !e.untracked && (e.worktree === "M" || e.worktree === "D" || e.worktree === "T");
+  // GIT-12.3: a discard has to name the file, and this one's name cannot be expressed as a
+  // pathspec. Excluded here rather than at each call site so Discard All's count, its question
+  // and its per-row button all agree about what is being discarded.
+  !e.unsupportedName &&
+  !e.conflict &&
+  !e.untracked &&
+  (e.worktree === "M" || e.worktree === "D" || e.worktree === "T");
 
 export type ChangeGroup = "conflicts" | "staged" | "unstaged" | "all";
 

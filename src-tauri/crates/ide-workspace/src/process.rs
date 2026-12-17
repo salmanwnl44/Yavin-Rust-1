@@ -21,6 +21,19 @@ pub struct ToolOutput {
     /// The tool ended but something it started still held its output open, so reading stopped
     /// after `DRAIN_AFTER_EXIT`: what that process wrote later is not here.
     pub output_incomplete: bool,
+    /// Standard output was not valid UTF-8, so `stdout` above is a lossy rendering of it and
+    /// every byte that could not be decoded has become U+FFFD (GIT-12.3).
+    ///
+    /// Recorded because once the bytes have become a `String` this is the only honest signal
+    /// left: U+FFFD on its own cannot be told from a file genuinely named with that character.
+    /// It says nothing about *which* path is affected -- a flag over the whole of stdout is all
+    /// that can be known here, and carrying raw bytes instead would change every tool in the app
+    /// for a case only Git has.
+    ///
+    /// It is a refusal signal and not a step towards support: Yavin's native argv is
+    /// `Vec<String>`, so a pathspec that is not valid UTF-8 cannot be expressed at all, and no
+    /// amount of recovering the bytes here would let one be sent back.
+    pub stdout_not_utf8: bool,
 }
 
 /// How long output is still read after the tool itself has ended. Its own output is in the pipe
@@ -434,6 +447,7 @@ fn run(
         // -- and therefore the entire Source Control panel -- fail with a message that never
         // said which file. One unreadable name rendered with replacement characters is a far
         // smaller failure than no Git UI at all.
+        stdout_not_utf8: std::str::from_utf8(&bytes).is_err(),
         stdout: String::from_utf8_lossy(&bytes).into_owned(),
         stderr: String::from_utf8_lossy(&errors).into_owned(),
         code: status.code().unwrap_or(-1),
@@ -1057,5 +1071,95 @@ mod tests {
         .join();
         assert!(panicked.is_err());
         let _creating = creating_a_process();
+    }
+    /// GIT-12.3: output that is not valid text says so, and still hands back the lossy rendering.
+    ///
+    /// The flag exists because once the bytes have become a `String` nothing else can tell a
+    /// file genuinely named with U+FFFD from one whose name was undecodable -- and only the
+    /// former can be acted on. `type` is used rather than `echo` because a batch `echo` cannot
+    /// emit arbitrary bytes, and the bytes are the subject.
+    #[cfg(windows)]
+    #[test]
+    fn output_that_is_not_valid_text_is_reported_as_such_and_still_returned() {
+        let directory = std::env::temp_dir().join("yavin-git123-notutf8");
+        std::fs::create_dir_all(&directory).unwrap();
+        let file = directory.join("name.bin");
+        // A lone 0x80 continuation byte: valid Latin-1, never valid UTF-8. The shape a path has
+        // after a latin-1 checkout, which is where this turns up in practice.
+        std::fs::write(&file, b"before \x80 after\r\n").unwrap();
+
+        let mut command = Command::new("cmd");
+        command.args(["/C", "type", file.to_str().unwrap()]);
+        let output = capture_with(
+            command,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            Some(Duration::from_secs(60)),
+            Caps::default(),
+        )
+        .expect("an undecodable byte is not a failure to run");
+
+        assert!(output.stdout_not_utf8, "{:?}", output.stdout);
+        // Lossy, not empty and not an error: the Source Control panel still renders.
+        assert!(output.stdout.contains('\u{FFFD}'), "{:?}", output.stdout);
+        assert!(output.stdout.contains("before "), "{:?}", output.stdout);
+        assert!(output.stdout.contains(" after"), "{:?}", output.stdout);
+        assert_eq!(output.code, 0);
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
+    /// GIT-12.3: and valid text does not set it -- including text that really does contain the
+    /// replacement character, which is the case the flag exists to tell apart.
+    #[cfg(windows)]
+    #[test]
+    fn valid_text_is_not_reported_as_invalid_even_when_it_holds_a_replacement_character() {
+        let directory = std::env::temp_dir().join("yavin-git123-utf8");
+        std::fs::create_dir_all(&directory).unwrap();
+        let file = directory.join("name.txt");
+        // U+FFFD, properly encoded. A file may legitimately be named this way.
+        std::fs::write(&file, "a \u{FFFD} name\r\n".as_bytes()).unwrap();
+
+        let mut command = Command::new("cmd");
+        command.args(["/C", "type", file.to_str().unwrap()]);
+        let output = capture_with(
+            command,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            Some(Duration::from_secs(60)),
+            Caps::default(),
+        )
+        .expect("valid text runs");
+
+        assert!(
+            !output.stdout_not_utf8,
+            "a correctly encoded U+FFFD is not an encoding failure: {:?}",
+            output.stdout
+        );
+        assert!(output.stdout.contains('\u{FFFD}'), "{:?}", output.stdout);
+        std::fs::remove_dir_all(&directory).ok();
+    }
+    /// GIT-12.3: the flag reaches the renderer under the name the TypeScript side reads.
+    ///
+    /// `git_exec` returns `ToolOutput` as it stands, so there is no conversion step to test --
+    /// which is exactly why this is worth pinning. A later `#[serde(rename_all)]` or a `skip`
+    /// on the field would compile, pass every other test, and silently leave the Source Control
+    /// panel unable to tell an unreadable name from a real one.
+    #[test]
+    fn the_encoding_flag_is_serialized_under_the_name_the_renderer_reads() {
+        let output = ToolOutput {
+            stdout: "x".into(),
+            stderr: String::new(),
+            code: 0,
+            truncated: false,
+            stderr_truncated: false,
+            output_incomplete: false,
+            stdout_not_utf8: true,
+        };
+        let json = serde_json::to_value(&output).unwrap();
+        assert_eq!(
+            json.get("stdout_not_utf8"),
+            Some(&serde_json::Value::Bool(true)),
+            "`ToolOutput.stdout_not_utf8` in src/services/native.ts reads this exact key: {json}"
+        );
     }
 }

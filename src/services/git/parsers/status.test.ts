@@ -88,3 +88,42 @@ test("a changed mark, a new file and a lost folder all compare unequal", () => {
   assert.equal(sameDecorations(base, extraFile), false, "a file was added");
   assert.equal(sameDecorations(base, noFolder), false, "a marked folder went away");
 });
+
+/**
+ * GIT-12.3: a path Git could not spell in text is marked, and the marking needs both halves.
+ *
+ * The replacement character alone is not evidence -- a file may legitimately be named with one,
+ * and such a file is perfectly actionable. The flag alone is not evidence either: one undecodable
+ * byte anywhere in the output says nothing about any particular path. Only together do they mean
+ * "this name is not the name on disk", which is what makes the row unusable.
+ */
+test("GIT-12.3: an undecodable path is flagged only when the output itself was not valid text", () => {
+  const output = " M src/good.ts\0 M src/b\uFFFDd.ts\0?? plain.txt\0";
+
+  const flagged = parseGitEntries(output, "c:/work", true);
+  const byPath = new Map(flagged.map((e) => [e.path, e]));
+  assert.equal(byPath.get("c:/work/src/b\uFFFDd.ts")?.unsupportedName, true);
+  assert.equal(byPath.get("c:/work/src/good.ts")?.unsupportedName, undefined, "its neighbours");
+  assert.equal(byPath.get("c:/work/plain.txt")?.unsupportedName, undefined, "are untouched");
+
+  // Byte-identical text, flag clear: every one of those names is a real name.
+  for (const entry of parseGitEntries(output, "c:/work", false))
+    assert.equal(entry.unsupportedName, undefined, `${entry.path} was flagged without the flag`);
+
+  // And the default is the same as "not known to be invalid", for callers holding only text.
+  for (const entry of parseGitEntries(output, "c:/work"))
+    assert.equal(entry.unsupportedName, undefined, `${entry.path} was flagged by default`);
+});
+
+/** GIT-12.3: a rename is unusable if *either* of its names is, since both go in the pathspec. */
+test("GIT-12.3: a rename whose old name is undecodable is flagged too", () => {
+  const entries = parseGitEntries("R  src/new.ts\0src/o\uFFFDd.ts\0", "c:/work", true);
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].path, "c:/work/src/new.ts", "the new name is readable");
+  assert.equal(entries[0].originalPath, "c:/work/src/o\uFFFDd.ts");
+  assert.equal(
+    entries[0].unsupportedName,
+    true,
+    "but the old one is not, and the pathspec needs both",
+  );
+});

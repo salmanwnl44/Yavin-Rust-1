@@ -18,16 +18,28 @@ function fakeRepository(
     calls.push(name);
     return overrides[name] ? overrides[name]!() : Promise.resolve(defaultValue);
   };
-  return {
+  const repository = {
     root: "/work",
     status: method("status", ""),
+    /**
+     * GIT-12.3: what `RepoStore` actually calls. Derived from this double's own `status` --
+     * read at call time, so a test that replaces `status` afterwards is still honoured -- and
+     * reporting valid text, which is what every test here means by not saying otherwise. Added
+     * in the factory rather than in each of the twenty-odd `status` stubs below, none of which
+     * has anything to say about encoding.
+     */
+    statusWithEncoding: async () => ({
+      text: await repository.status(),
+      notUtf8: false,
+    }),
     branchInfo: method("branchInfo", "# branch.head main\n"),
     branches: method("branches", [] as string[]),
     refs: method("refs", { local: [] as string[], remote: [] as string[] }),
     remotes: method("remotes", [] as string[]),
     stashList: method("stashList", ""),
     state: method("state", ""),
-  } as unknown as Repository;
+  } as unknown as Repository & { status: () => Promise<string> };
+  return repository;
 }
 
 test("two overlapping refresh() calls for the same field share one Git process instead of two", async () => {

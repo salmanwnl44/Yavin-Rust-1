@@ -32,7 +32,12 @@ import {
 } from "../../services/git/changeGroups";
 import type { ChangeGroup } from "../../services/git/changeGroups";
 import { hasConflictMarkers } from "../../services/git/conflict";
-import { bulkStageSummary, bulkUnstageable, planBulkStage } from "../../services/git/bulkStage";
+import {
+  bulkStageSummary,
+  bulkUnstageable,
+  bulkUnsupported,
+  planBulkStage,
+} from "../../services/git/bulkStage";
 import { buildChangeMenu, gitignoreLine, withIgnored } from "../../services/git/changeMenu";
 import { InlineGraphSection } from "../git/InlineGraphSection";
 import { StashesSection } from "../git/StashesSection";
@@ -117,6 +122,16 @@ const rootContains = (root: string, path: string): boolean => containsPath(root,
  * replaced by a real file -- is the one where that copy holds work worth keeping, and it does.
  */
 const needsRecoveryCopy = (entry: GitEntry) => entry.worktree !== "D";
+
+/**
+ * GIT-12.3: shown beside a file whose name Git could not spell in text, and used as the title of
+ * every control the flag disables.
+ *
+ * Deliberately says what Yavin cannot do rather than what the user should do, because there is
+ * nothing they can do from here: the name cannot be sent back as a pathspec, so renaming the file
+ * outside Yavin is the only way out and that is not this panel's advice to give.
+ */
+const UNSUPPORTED_NAME = "Yavin cannot act on this file: its name is not valid text";
 
 /**
  * Rows drawn per group before "Show more". Every row is ~22 DOM nodes and measured
@@ -676,9 +691,12 @@ export function SourceControlPanel({
       );
       return;
     }
-    const scope = untouched
-      ? `${others} (untracked, staged-only or in conflict) will not be touched. `
-      : "";
+    // GIT-12.3: an unreadable name is listed as its own reason. Folding it into "untracked,
+    // staged-only or in conflict" would be false, and the user would have no way to tell which
+    // of their files was skipped or why.
+    const unnameable = bulkUnsupported(targetEntries).length;
+    const reasons = `untracked, staged-only or in conflict${unnameable ? ", or named in bytes that are not valid text" : ""}`;
+    const scope = untouched ? `${others} (${reasons}) will not be touched. ` : "";
     // Only the files that still have bytes on disk get a copy, so the question promises an
     // undo for exactly those and none for a deletion being put back.
     const copies = chosen.filter(needsRecoveryCopy).length;
@@ -770,10 +788,18 @@ export function SourceControlPanel({
       for (const entry of plain)
         await activeRepo.store.repository.unstage(entry.path, entry.originalPath);
       await callbacks.current.onChanged();
-      const skipped = targetEntries.length - plain.length;
+      // GIT-12.3: counted apart from the conflicted ones. Both are "left as they are", but only
+      // one of them is something the user can then do anything about, so saying "conflicted" for
+      // a file whose name is unreadable would send them looking for markers that are not there.
+      const unnameable = bulkUnsupported(targetEntries).length;
+      const skipped = targetEntries.length - plain.length - unnameable;
       return `Unstaged ${plain.length} file${plain.length === 1 ? "" : "s"}.${
         skipped
           ? ` ${skipped} conflicted file${skipped === 1 ? " was" : "s were"} left as ${skipped === 1 ? "it is" : "they are"}.`
+          : ""
+      }${
+        unnameable
+          ? ` ${unnameable} file${unnameable === 1 ? "" : "s"} could not be unstaged, because ${unnameable === 1 ? "its name is" : "their names are"} not valid text.`
           : ""
       }`;
     });
@@ -970,7 +996,12 @@ export function SourceControlPanel({
         : group === "all"
           ? toggleStage(entry)
           : stageOne(entry);
-    const canDiscard = group !== "staged" && isDiscardable(entry);
+    // GIT-12.3: the name shown is not the name on disk -- Git's bytes for it were not valid text
+    // -- so no action can name the file. Every control is disabled rather than hidden, and the
+    // row is still listed: a change the user cannot see at all is worse than one they cannot act
+    // on, because `git status` is not clean and nothing would say why.
+    const unusable = entry.unsupportedName === true;
+    const canDiscard = group !== "staged" && isDiscardable(entry) && !unusable;
 
     return (
       <div
@@ -978,20 +1009,32 @@ export function SourceControlPanel({
         role="button"
         tabIndex={0}
         data-change-row
+        data-unsupported-name={unusable ? "true" : undefined}
+        aria-disabled={unusable || undefined}
         aria-label={
-          group === "staged" ? `Open staged diff for ${entry.path}` : `Open diff for ${entry.path}`
+          unusable
+            ? `${entry.path} cannot be acted on: its name is not valid text`
+            : group === "staged"
+              ? `Open staged diff for ${entry.path}`
+              : `Open diff for ${entry.path}`
         }
         style={{ paddingLeft: `${10 + depth * 14}px` }}
         className={`group/row flex h-[22px] cursor-pointer items-center gap-1.5 pr-2 outline-none transition-colors hover:bg-surface-hover focus-visible:bg-surface-hover focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-accent/60 ${
           isActiveDiff ? "bg-accent/15" : ""
         }`}
-        onClick={() => void showDiff(entry, stagedDiff)}
+        onClick={() => {
+          if (!unusable) void showDiff(entry, stagedDiff);
+        }}
         onContextMenu={(event) => {
           event.preventDefault();
+          if (unusable) return;
           setRowMenu({ x: event.clientX, y: event.clientY, entry, group });
         }}
         onKeyDown={(event) => {
           if (event.target !== event.currentTarget) return;
+          // Arrow keys still move, so the row can be reached and read; nothing that would act
+          // on the file does anything.
+          if (unusable && event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
           if (event.key === "Enter") {
             event.preventDefault();
             void showDiff(entry, stagedDiff);
@@ -1015,9 +1058,11 @@ export function SourceControlPanel({
           role="checkbox"
           aria-checked={checked ? true : mixed ? "mixed" : false}
           aria-label={group === "staged" ? `Unstage ${entry.path}` : `Stage ${entry.path}`}
-          title={checked ? `Unstage ${fileName}` : `Stage ${fileName}`}
+          title={
+            unusable ? UNSUPPORTED_NAME : checked ? `Unstage ${fileName}` : `Stage ${fileName}`
+          }
           tabIndex={-1}
-          disabled={busy || loading}
+          disabled={busy || loading || unusable}
           onClick={(event) => {
             event.stopPropagation();
             toggle();
@@ -1047,6 +1092,11 @@ export function SourceControlPanel({
             {fileName}
           </span>
           {dirPath && <span className="ml-1.5 truncate text-[10.5px] text-ink-3">{dirPath}</span>}
+          {unusable && (
+            <span className="ml-1.5 shrink-0 text-[10.5px] text-yellow" title={UNSUPPORTED_NAME}>
+              {UNSUPPORTED_NAME}
+            </span>
+          )}
         </div>
 
         <div
@@ -1054,8 +1104,8 @@ export function SourceControlPanel({
           onClick={(event) => event.stopPropagation()}
         >
           <button
-            disabled={busy}
-            title="Open Diff"
+            disabled={busy || unusable}
+            title={unusable ? UNSUPPORTED_NAME : "Open Diff"}
             aria-label="Open Diff"
             tabIndex={-1}
             onClick={() => void showDiff(entry, stagedDiff)}
@@ -1065,7 +1115,8 @@ export function SourceControlPanel({
           </button>
           {onOpenFile && letter !== "D" && (
             <button
-              title="Open File"
+              disabled={unusable}
+              title={unusable ? UNSUPPORTED_NAME : "Open File"}
               aria-label={`Open file ${entry.path}`}
               tabIndex={-1}
               onClick={() => onOpenFile(entry.path)}
@@ -1076,8 +1127,8 @@ export function SourceControlPanel({
           )}
           {group === "all" && partial && (
             <button
-              disabled={busy}
-              title="Open staged changes"
+              disabled={busy || unusable}
+              title={unusable ? UNSUPPORTED_NAME : "Open staged changes"}
               aria-label={`Open staged diff for ${entry.path}`}
               tabIndex={-1}
               onClick={() => void showDiff(entry, true)}
@@ -1104,7 +1155,7 @@ export function SourceControlPanel({
           )}
           {/* Resolving a conflict by taking one side whole -- the common case that otherwise
               means hand-editing conflict markers. Both are undoable, like Discard. */}
-          {entry.conflict && (
+          {entry.conflict && !unusable && (
             <>
               {onResolveConflict && (
                 <button
