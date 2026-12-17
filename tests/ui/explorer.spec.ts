@@ -7,12 +7,32 @@ const deep = "/work/a/b/c/d/e/f/g";
 
 async function explorer(page: Page, status = "") {
   await page.addInitScript((gitStatus) => {
-    const entries: Record<string, { dir: boolean; content?: string; locked?: boolean }> = {
+    type Link = { kind: "file" | "directory" | "missing"; insideWorkspace: boolean };
+    const entries: Record<
+      string,
+      { dir: boolean; content?: string; locked?: boolean; link?: Link }
+    > = {
       "/work": { dir: true },
       "/work/locked": { dir: true, locked: true },
       "/work/conflict.ts": { dir: false, content: "conflict" },
       "/work/file.ts": { dir: false, content: "original" },
       "/work/new.ts": { dir: false, content: "renamed" },
+      // WS-7.2: the four link states the Explorer has to tell apart. A directory link inside the
+      // workspace behaves like a folder; one that leaves it is listed but never followed; a
+      // dangling link is shown as broken; a file link is just a file with a badge.
+      //
+      // Named to sort *after* every entry above, in both the folder and the file group: the
+      // range-selection and type-to-find tests below assert on the rows between two names, and a
+      // fixture entry landing inside one of those ranges breaks a test about something else.
+      "/work/zlink-inside": { dir: true, link: { kind: "directory", insideWorkspace: true } },
+      "/work/zlink-inside/within.ts": { dir: false, content: "within" },
+      "/work/zlink-outside": { dir: true, link: { kind: "directory", insideWorkspace: false } },
+      "/work/zlink-broken": { dir: false, link: { kind: "missing", insideWorkspace: true } },
+      "/work/zlink-file": {
+        dir: false,
+        content: "aliased",
+        link: { kind: "file", insideWorkspace: true },
+      },
     };
     for (const [index, path] of [
       "/work/a",
@@ -35,6 +55,10 @@ async function explorer(page: Page, status = "") {
       name: path.slice(path.lastIndexOf("/") + 1),
       is_dir: entries[path].dir,
       children: null as unknown,
+      // As the native listing reports it (WS-7.2): `kind` is what the entry *is*, while `is_dir`
+      // stays what it *behaves like*, so a directory link has both.
+      kind: entries[path].link ? "link" : entries[path].dir ? "directory" : "file",
+      ...(entries[path].link ? { linkTarget: entries[path].link } : {}),
     });
     Object.assign(window, {
       __calls: calls,
@@ -50,6 +74,8 @@ async function explorer(page: Page, status = "") {
           if (command === "list_workspace_files") {
             const entry = entries[args.path];
             if (!entry?.dir) throw `Cannot read ${args.path}`;
+            if (entry.link && !entry.link.insideWorkspace)
+              throw `Cannot read ${args.path}: it is outside this folder`;
             if (entry.locked) throw `Cannot read ${args.path}: permission denied`;
             concurrency.now++;
             concurrency.peak = Math.max(concurrency.peak, concurrency.now);
@@ -452,4 +478,78 @@ test("refreshing re-lists every loaded folder at once, not one after another", a
   // And the tree is still right afterwards.
   await expect(page.getByLabel("file.ts", { exact: true })).toBeVisible();
   await expect(page.getByLabel("b", { exact: true })).toBeVisible();
+});
+
+test("WS-7.2 a directory link inside the workspace is badged and still expands", async ({
+  page,
+}) => {
+  // It used to be listed as an unexpandable near-zero-byte file, and clicking it ran `read_file`,
+  // which canonicalises to a directory and fails at `File::open`.
+  await explorer(page);
+  const row = page.getByRole("treeitem", { name: "zlink-inside" });
+  await expect(row).toBeVisible();
+
+  // A badge saying what it is, and a row-level explanation rather than a failure after clicking.
+  await expect(row).toHaveAttribute("title", /is a link to a directory in this folder/);
+  await expect(row.getByText("link", { exact: true })).toBeVisible();
+  // Expandable, because following it reads nothing the workspace does not already cover.
+  await expect(row).toHaveAttribute("aria-expanded", "false");
+
+  await row.click();
+  await expect(page.getByRole("treeitem", { name: "within.ts" })).toBeVisible();
+  await expect(row).toHaveAttribute("aria-expanded", "true");
+});
+
+test("WS-7.2 a link out of the workspace is listed, explained, and never expanded", async ({
+  page,
+}) => {
+  // The fault: it was dropped from the listing with nothing said, so a folder the user put there
+  // simply was not in the tree.
+  await explorer(page);
+  const row = page.getByRole("treeitem", { name: "zlink-outside" });
+  await expect(row).toBeVisible();
+
+  await expect(row).toHaveAttribute("title", /outside this folder/);
+  await expect(row).toHaveAttribute("title", /not opened or expanded/);
+  await expect(row.getByText("link (outside)")).toBeVisible();
+
+  // No expand affordance at all -- not a chevron that fails, and not an expanded state.
+  await expect(row).not.toHaveAttribute("aria-expanded", /.*/);
+  await row.click();
+  // Clicking it lists nothing and opens nothing: it is shown, not followed.
+  await expect(row).not.toHaveAttribute("aria-expanded", /.*/);
+  expect(
+    (await calls(page, "list_workspace_files"))
+      .map((call) => call.args.path)
+      .filter((path) => path === "/work/zlink-outside"),
+    "the workspace never tried to read through it",
+  ).toEqual([]);
+});
+
+test("WS-7.2 a dangling link is shown as broken", async ({ page }) => {
+  await explorer(page);
+  const row = page.getByRole("treeitem", { name: "zlink-broken" });
+  await expect(row).toBeVisible();
+  await expect(row.getByText("broken link")).toBeVisible();
+  await expect(row).toHaveAttribute("title", /target no longer exists/);
+});
+
+test("WS-7.2 an ordinary file and folder carry no link badge", async ({ page }) => {
+  // The other half: nothing that is not a link may claim to be one, or every row wears a badge.
+  await explorer(page);
+  const badge = (name: string) =>
+    page.getByRole("treeitem", { name, exact: true }).getByText("link", { exact: true });
+  await expect(badge("file.ts")).toHaveCount(0);
+  await expect(badge("locked")).toHaveCount(0);
+  // No row-level explanation either: the title is only there to say something about a link.
+  await expect(page.getByRole("treeitem", { name: "file.ts", exact: true })).not.toHaveAttribute(
+    "title",
+    /.*/,
+  );
+  // And a file link does get a badge, so the two absences above are meaningful.
+  await expect(badge("zlink-file")).toBeVisible();
+  await expect(page.getByRole("treeitem", { name: "zlink-file", exact: true })).toHaveAttribute(
+    "title",
+    /is a link to a file in this folder/,
+  );
 });
