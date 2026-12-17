@@ -47,8 +47,20 @@ pub struct Registry {
     pub(crate) base: String,
     pub(crate) origin: String,
     pub(crate) file_origins: Vec<String>,
-    /// The longest one request may take, start to end.
+    /// How long one attempt at a body may take before it is cut and resumed (EXT-10.4).
+    ///
+    /// What replaced a single stopwatch over the whole request. A global 120 s meant a link
+    /// slower than about 270 KiB/s could never install the largest allowed package (32 MiB), no
+    /// matter how healthy the connection -- the download was refused for being slow, which is not
+    /// a thing that is wrong with it.
+    ///
+    /// An attempt that delivered bytes is resumed freely; one that delivered none counts against
+    /// `MAX_RESUMES`. So this is a window in which progress must happen, not a budget for the
+    /// whole file.
     pub(crate) timeout: Duration,
+    /// The longest every attempt together may take, however well they are going: a backstop for
+    /// progress that is real but hopeless, not a budget.
+    pub(crate) ceiling: Duration,
 }
 
 fn invalid(message: impl Into<String>) -> String {
@@ -206,7 +218,10 @@ fn registry_with(base: &str, loopback: bool) -> Result<Registry, String> {
         base: format!("{origin}{path}"),
         origin,
         file_origins: Vec::new(),
-        timeout: Duration::from_secs(120),
+        timeout: Duration::from_secs(60),
+        // Generous on purpose: 32 MiB over a link slow enough to take this long is still a link
+        // that works, and it is progress, not this, that decides whether it may carry on.
+        ceiling: Duration::from_secs(30 * 60),
     })
 }
 
@@ -346,6 +361,13 @@ pub fn content_type_ok(kind: Kind, content_type: Option<&str>) -> bool {
     }
 }
 
+/// The agent, bounded where the bounds belong (EXT-10.4).
+///
+/// `timeout_global` used to cover connect, headers and the whole body together, so the body's
+/// size decided whether a healthy connection was allowed to finish. Now: connecting and getting
+/// the headers are bounded tightly, because neither depends on how big the body is, and the body
+/// gets the ceiling. The idle bound is not here -- ureq has no per-read timeout -- so `fetch_url`
+/// keeps it itself, between reads.
 fn agent(timeout: Duration) -> ureq::Agent {
     let tls = ureq::tls::TlsConfig::builder()
         .provider(ureq::tls::TlsProvider::NativeTls)
@@ -356,7 +378,17 @@ fn agent(timeout: Duration) -> ureq::Agent {
         .max_redirects(0)
         .http_status_as_error(false)
         .timeout_connect(Some(Duration::from_secs(10)))
-        .timeout_global(Some(timeout))
+        // Headers do not get bigger with the body, so this stays tight: a server that accepts a
+        // connection and then says nothing is caught here rather than by anything later.
+        //
+        // Derived from the registry's own window rather than fixed. A fixed 30 s here ignored a
+        // caller that configured something shorter -- `openvsx`'s own timeout test sets 500 ms
+        // and expects the call to end -- and the shorter of the two is right either way: a server
+        // that will not send headers inside the window has not made progress.
+        .timeout_recv_response(Some(timeout.min(Duration::from_secs(30))))
+        // One attempt at the body. Running out is not the end of the download -- it is resumed,
+        // and whether it may be depends on whether this attempt brought anything.
+        .timeout_recv_body(Some(timeout))
         .user_agent(concat!("Yavin/", env!("YAVIN_VERSION")))
         .build()
         .into()
@@ -384,10 +416,55 @@ pub fn fetch_url(
     max: u64,
     sink: &mut dyn FnMut(&[u8]) -> Result<(), String>,
 ) -> Result<u64, String> {
+    // No resume: the index, its signature and icons are small, and a retry of a small file is
+    // cheaper than a range request (EXT-10.4). `restart` is never reached because `from` is 0.
+    fetch_from(registry, url, path, kind, max, 0, sink, &mut || {
+        Err("MarketplaceUnavailable: the download cannot be resumed.".to_string())
+    })
+}
+
+/// How many times a dropped download is picked up again before it is given up on (EXT-10.4).
+///
+/// A server that drops every connection must fail rather than loop. Low on purpose: a connection
+/// that cannot survive three attempts is not going to deliver 32 MiB.
+const MAX_RESUMES: u32 = 3;
+
+/// `fetch_url`, able to pick a dropped download up where it stopped (EXT-10.4).
+///
+/// `from` is how many bytes `sink` has already been given -- 0 for a fresh download. On a drop
+/// mid-body the request is made again with `Range`, and the sink carries on, so the caller's file
+/// and its running hash never learn that anything happened. Where the server ignores the range
+/// and answers 200, `restart` is called: the caller truncates its file and resets its hash, and
+/// the body is taken from the top.
+#[allow(clippy::too_many_arguments)]
+pub fn fetch_from(
+    registry: &Registry,
+    url: &str,
+    path: &str,
+    kind: Kind,
+    max: u64,
+    from: u64,
+    sink: &mut dyn FnMut(&[u8]) -> Result<(), String>,
+    restart: &mut dyn FnMut() -> Result<(), String>,
+) -> Result<u64, String> {
     let agent = agent(registry.timeout);
     let mut url = url.to_string();
-    for _ in 0..=MAX_REDIRECTS {
-        let mut response = agent.get(&url).call().map_err(|e| {
+    // What the sink already holds, which is where a resumed request asks to continue from.
+    let mut have = from;
+    let mut resumes = 0u32;
+    let started = std::time::Instant::now();
+    let mut redirects = 0u32;
+    loop {
+        if redirects > MAX_REDIRECTS as u32 {
+            return Err(format!(
+                "UnexpectedRedirect: {path} redirected more than {MAX_REDIRECTS} times."
+            ));
+        }
+        let mut request = agent.get(&url);
+        if have > 0 {
+            request = request.header("Range", &format!("bytes={have}-"));
+        }
+        let mut response = request.call().map_err(|e| {
             format!("MarketplaceUnavailable: the marketplace could not be reached ({e}).")
         })?;
         let status = response.status().as_u16();
@@ -399,6 +476,7 @@ pub fn fetch_url(
                 .ok_or_else(|| format!("UnexpectedRedirect: {url} redirected nowhere."))?
                 .to_string();
             url = redirect(registry, &url, &location)?;
+            redirects += 1;
             continue;
         }
         if status == 404 {
@@ -431,29 +509,84 @@ pub fn fetch_url(
                 content_type.as_deref().unwrap_or("an unknown type")
             ));
         }
+        // Whether the server actually honoured the range it was asked for. A 200 to a `Range`
+        // request means it is sending the whole file again from the top, which is allowed of it --
+        // so the caller throws away what it had rather than ending up with the start twice.
+        if have > 0 {
+            let honoured = status == 206
+                && response
+                    .headers()
+                    .get("content-range")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|value| {
+                        value
+                            .trim()
+                            .strip_prefix("bytes ")
+                            .and_then(|rest| rest.split('-').next())
+                            .and_then(|first| first.trim().parse::<u64>().ok())
+                            == Some(have)
+                    });
+            if !honoured {
+                restart()?;
+                have = 0;
+            }
+        }
         let mut reader = response.body_mut().as_reader();
         let mut buffer = vec![0u8; 64 * 1024];
-        let mut total = 0u64;
+        let before = have;
+        let mut dropped = None;
         loop {
-            let count = reader
-                .read(&mut buffer)
-                .map_err(|e| format!("MarketplaceUnavailable: the download failed ({e})."))?;
-            if count == 0 {
-                break;
+            match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => {
+                    have += count as u64;
+                    if have > max {
+                        return Err(format!(
+                            "TooLarge: {path} is larger than {max} bytes; it was not downloaded."
+                        ));
+                    }
+                    sink(&buffer[..count])?;
+                }
+                Err(e) => {
+                    // Kept, not returned: a drop part-way through is what resuming is for, and
+                    // the idle bound expiring arrives here as an error too.
+                    dropped = Some(e.to_string());
+                    break;
+                }
             }
-            total += count as u64;
-            if total > max {
-                return Err(format!(
-                    "TooLarge: {path} is larger than {max} bytes; it was not downloaded."
-                ));
-            }
-            sink(&buffer[..count])?;
         }
-        return Ok(total);
+        let Some(why) = dropped else {
+            return Ok(have);
+        };
+        // The bound that replaced the stopwatch, and the whole point of EXT-10.4: an attempt that
+        // delivered bytes is resumed without counting against the limit, and one that delivered
+        // none counts. So a slow link finishes -- each window brings more of the file, and the
+        // next window starts fresh -- while a server that has stopped sending runs out of
+        // attempts. Bounded by progress, not by elapsed time.
+        //
+        // A per-read idle timeout would be the direct way to say this, and ureq has none: the
+        // reader blocks, so a check between reads cannot fire. `timeout_recv_body` bounds each
+        // attempt instead, which is the same bound measured per window rather than per read.
+        if have > before {
+            resumes = 0;
+        } else {
+            resumes += 1;
+        }
+        if resumes > MAX_RESUMES {
+            return Err(format!(
+                "MarketplaceUnavailable: the download of {path} stopped making progress after \
+                 {MAX_RESUMES} attempts ({why})."
+            ));
+        }
+        // And a ceiling over all the attempts together, so progress that is real but hopeless --
+        // a few bytes a window, for ever -- still ends.
+        if started.elapsed() > registry.ceiling {
+            return Err(format!(
+                "MarketplaceUnavailable: the download of {path} took longer than {} s.",
+                registry.ceiling.as_secs()
+            ));
+        }
     }
-    Err(format!(
-        "UnexpectedRedirect: {path} redirected more than {MAX_REDIRECTS} times."
-    ))
 }
 
 // --- Commands --------------------------------------------------------------------------------
@@ -818,14 +951,38 @@ fn stage_package(
                         LIMITS.package
                     ));
                 }
-                let mut file =
-                    fs::File::create(&archive).map_err(|e| format!("InstallFailed: {e}"))?;
-                let mut hasher = Sha256::new();
-                let read = fetch(&registry, &path, Kind::Package, size, &mut |chunk| {
-                    hasher.update(chunk);
-                    file.write_all(chunk)
-                        .map_err(|e| format!("InstallFailed: {e}"))
-                })?;
+                // Resumable (EXT-10.4): a dropped connection is picked up with `Range` rather
+                // than starting 32 MiB again. The file and the hash are shared between the sink
+                // and the restart hook, so the hash covers the whole file across a resume -- and
+                // where the server ignores the range, both are wound back together.
+                let state = std::cell::RefCell::new((
+                    fs::File::create(&archive).map_err(|e| format!("InstallFailed: {e}"))?,
+                    Sha256::new(),
+                ));
+                let url = url_in(&registry, &path)?;
+                let read = fetch_from(
+                    &registry,
+                    &url,
+                    &path,
+                    Kind::Package,
+                    size,
+                    0,
+                    &mut |chunk| {
+                        let (file, hasher) = &mut *state.borrow_mut();
+                        hasher.update(chunk);
+                        file.write_all(chunk)
+                            .map_err(|e| format!("InstallFailed: {e}"))
+                    },
+                    &mut || {
+                        let (file, hasher) = &mut *state.borrow_mut();
+                        // Back to empty, together: a hash of the start twice is not the file's.
+                        std::io::Seek::rewind(file).map_err(|e| format!("InstallFailed: {e}"))?;
+                        file.set_len(0).map_err(|e| format!("InstallFailed: {e}"))?;
+                        *hasher = Sha256::new();
+                        Ok(())
+                    },
+                )?;
+                let (file, hasher) = state.into_inner();
                 drop(file);
                 let actual = extension_package::hex(&hasher.finalize());
                 if read != size {
@@ -1486,7 +1643,11 @@ pub(crate) mod tests {
 mod hardening_tests {
     use super::*;
     use crate::extension_package::tests::temp;
-    use crate::marketplace::tests::serve;
+    use crate::extension_package::LIMITS;
+    use crate::marketplace::tests::{serve, sha};
+    use sha2::Sha256;
+    use std::io::BufRead;
+    use std::net::TcpListener;
 
     #[test]
     fn hostile_urls_and_registry_bases_are_refused() {
@@ -1670,6 +1831,184 @@ mod hardening_tests {
         assert!(get("loop.json").unwrap_err().contains("more than 3 times"));
     }
 
+    /// A server for the resume tests: it reads `Range`, and can cut a body short.
+    ///
+    /// `serve` above throws the request headers away and always writes a whole body, so it cannot
+    /// show any of this. `plan` is consulted per request and says how many bytes of the remainder
+    /// to send and whether to honour the range; sending fewer than the remainder and then closing
+    /// is what a dropped connection looks like to the client.
+    fn serve_ranges(
+        body: Vec<u8>,
+        plan: impl Fn(u64, usize) -> (usize, bool) + Send + 'static,
+    ) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut nth = 0usize;
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = std::io::BufReader::new(&stream);
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_err() {
+                    continue;
+                }
+                // The header this whole test is about.
+                let mut from = 0u64;
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap_or(0) == 0 || header == "\r\n" {
+                        break;
+                    }
+                    let lower = header.to_ascii_lowercase();
+                    if let Some(value) = lower.strip_prefix("range:") {
+                        if let Some(rest) = value.trim().strip_prefix("bytes=") {
+                            from = rest
+                                .split('-')
+                                .next()
+                                .and_then(|n| n.trim().parse::<u64>().ok())
+                                .unwrap_or(0);
+                        }
+                    }
+                }
+                drop(reader);
+                let (send, honour) = plan(from, nth);
+                nth += 1;
+                let at = if honour { from as usize } else { 0 };
+                let rest = &body[at.min(body.len())..];
+                let send = send.min(rest.len());
+                let (status, extra) = if honour && from > 0 {
+                    (
+                        206,
+                        format!(
+                            "Content-Range: bytes {from}-{}/{}\r\n",
+                            body.len() as u64 - 1,
+                            body.len()
+                        ),
+                    )
+                } else {
+                    (200, String::new())
+                };
+                // The length is the whole remainder even when less is sent: that is the point.
+                let head = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n",
+                    rest.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&rest[..send]);
+                let _ = stream.flush();
+                // Closed here, short of what was promised: a dropped connection.
+            }
+        });
+        format!("http://127.0.0.1:{port}/registry/")
+    }
+
+    /// Collects a download the way the install path does: a running hash over everything the
+    /// sink is given, wound back together with the bytes if the server ignores a range.
+    fn collect(registry: &Registry, path: &str) -> Result<(Vec<u8>, String), String> {
+        let state = std::cell::RefCell::new((Vec::<u8>::new(), Sha256::new()));
+        let url = url_in(registry, path)?;
+        fetch_from(
+            registry,
+            &url,
+            path,
+            Kind::Package,
+            LIMITS.package,
+            0,
+            &mut |chunk| {
+                let (bytes, hasher) = &mut *state.borrow_mut();
+                hasher.update(chunk);
+                bytes.extend_from_slice(chunk);
+                Ok(())
+            },
+            &mut || {
+                let (bytes, hasher) = &mut *state.borrow_mut();
+                bytes.clear();
+                *hasher = Sha256::new();
+                Ok(())
+            },
+        )?;
+        let (bytes, hasher) = state.into_inner();
+        let digest = extension_package::hex(&hasher.finalize());
+        Ok((bytes, digest))
+    }
+
+    /// EXT-10.4: a dropped download is picked up where it stopped, and the hash still covers the
+    /// whole file.
+    ///
+    /// The running hash is the part that is easy to get wrong: it is carried across the resume,
+    /// so it has to see each byte exactly once however many connections delivered them.
+    #[test]
+    fn a_dropped_download_resumes_and_still_hashes_the_whole_file() {
+        let body: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let whole = sha(&body);
+        // Each connection delivers 64 KiB and then closes, short of what it promised.
+        let base = serve_ranges(body.clone(), |_, _| (64 * 1024, true));
+        let registry = registry(&base).unwrap();
+        let (got, digest) = collect(&registry, "package.yvx").expect("resumed to the end");
+        assert_eq!(got.len(), body.len(), "every byte arrived, once");
+        assert_eq!(got, body, "and in the right order");
+        assert_eq!(digest, whole, "the hash covers the whole file");
+    }
+
+    /// EXT-10.4: a server that ignores the range and answers 200 restarts cleanly.
+    ///
+    /// It is allowed to do that, and the client must not end up with the start of the file twice.
+    #[test]
+    fn a_server_that_ignores_the_range_restarts_and_the_hash_is_still_right() {
+        let body: Vec<u8> = (0..150_000u32).map(|i| (i % 97) as u8).collect();
+        let whole = sha(&body);
+        let base = serve_ranges(body.clone(), |from, nth| {
+            match (from, nth) {
+                // First connection: deliver a chunk, then drop.
+                (0, _) => (50_000, true),
+                // Second: ignore the range and send the whole thing from the top.
+                (_, 1) => (usize::MAX, false),
+                _ => (usize::MAX, true),
+            }
+        });
+        let registry = registry(&base).unwrap();
+        let (got, digest) = collect(&registry, "package.yvx").expect("restarted to the end");
+        assert_eq!(got, body, "the start is not there twice");
+        assert_eq!(digest, whole);
+    }
+
+    /// EXT-10.4: a server that never makes progress fails, rather than looping for ever.
+    #[test]
+    fn a_download_that_never_progresses_fails_after_the_resume_limit() {
+        let body: Vec<u8> = (0..100_000u32).map(|i| (i % 13) as u8).collect();
+        // Every connection promises the body and sends nothing at all.
+        let base = serve_ranges(body, |_, _| (0, true));
+        let registry = registry(&base).unwrap();
+        let error = collect(&registry, "package.yvx").unwrap_err();
+        assert!(
+            error.contains("stopped making progress"),
+            "it gives up, saying why: {error}"
+        );
+        assert!(
+            error.contains(&MAX_RESUMES.to_string()),
+            "and how many attempts it made: {error}"
+        );
+    }
+
+    /// EXT-10.4: a download that keeps arriving is not refused for taking a long time.
+    ///
+    /// The defect this whole change is for. A single 120 s stopwatch over the request meant a
+    /// link slower than about 270 KiB/s could never install the largest allowed package, however
+    /// healthy it was. Here every attempt is cut short and resumed -- which is what a slow link
+    /// looks like to this code -- and the download still finishes, because resumes that bring
+    /// bytes do not count against the limit. With a fixed cap it would stop after three.
+    #[test]
+    fn a_slow_but_arriving_download_is_not_refused_for_being_slow() {
+        let body: Vec<u8> = (0..300_000u32).map(|i| (i % 211) as u8).collect();
+        let whole = sha(&body);
+        // Far more cuts than `MAX_RESUMES`: 20 KiB a connection, 15 connections.
+        let base = serve_ranges(body.clone(), |_, _| (20 * 1024, true));
+        let registry = registry(&base).unwrap();
+        let (got, digest) = collect(&registry, "package.yvx")
+            .expect("progress is what decides, not the number of attempts");
+        assert_eq!(got, body);
+        assert_eq!(digest, whole);
+    }
     /// EXT-10.1: the signature is asked for only when there is an anchor to check it against.
     ///
     /// It used to be fetched first, before anything looked at whether an anchor existed. For a
