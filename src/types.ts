@@ -11,6 +11,20 @@ export interface FileNode {
   children?: FileNode[] | null;
   /** For a directory whose listing failed (and so has no children): why. */
   loadError?: string;
+  /**
+   * What the entry actually is (WS-7.2). `is_dir` answers "does this behave like a folder",
+   * which for a directory link is yes; this answers "what is it".
+   *
+   * Optional because a `FileNode` can also come from a persisted session written before this
+   * existed. Absent means an ordinary file or folder, which grants nothing.
+   */
+  kind?: "file" | "directory" | "link";
+  /** Present only when `kind` is `"link"`. */
+  linkTarget?: {
+    kind: "file" | "directory" | "missing";
+    /** False for a link out of the workspace: listed, greyed, and never followed. */
+    insideWorkspace: boolean;
+  };
 }
 
 export interface RecentFile {

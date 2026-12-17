@@ -46,6 +46,18 @@ interface ResourceNodeBase {
   readonly size?: number;
   readonly modified?: number | null;
   readonly readonly?: boolean;
+  /**
+   * Set only when the entry is a link (WS-7.2), carrying what the native listing said about it.
+   *
+   * Deliberately **not** another value of `kind`: `kind` answers "workspace, folder, or file",
+   * which is what the provider routes on, and a directory link is a folder for every one of
+   * those purposes. Whether it is reached through a link is a separate fact about the same
+   * node, so it is a separate field.
+   */
+  readonly link?: {
+    readonly kind: "file" | "directory" | "missing";
+    readonly insideWorkspace: boolean;
+  };
 }
 /** A workspace root: a folder at the top of the Explorer, one per root in a multi-root window. */
 export interface ExplorerWorkspaceNode extends ResourceNodeBase {
@@ -239,6 +251,7 @@ export function createFileSystemExplorerProvider(io: ExplorerIO) {
       size: listed.size,
       modified: listed.modified,
       readonly: listed.readonly,
+      ...(listed.kind === "link" && listed.linkTarget ? { link: listed.linkTarget } : {}),
     };
     if (parentId === null) return { ...base, kind: "workspace", parentId: null };
     return listed.is_dir ? { ...base, kind: "directory" } : { ...base, kind: "file" };
@@ -250,7 +263,11 @@ export function createFileSystemExplorerProvider(io: ExplorerIO) {
     a.name === b.name &&
     a.size === b.size &&
     a.modified === b.modified &&
-    a.readonly === b.readonly;
+    a.readonly === b.readonly &&
+    // WS-7.2: a link replaced by a real folder of the same name, or one whose target has gone
+    // missing, is a changed node. Without this the row would keep the badge it had.
+    a.link?.kind === b.link?.kind &&
+    a.link?.insideWorkspace === b.link?.insideWorkspace;
 
   const isContainer = (entry: Entry) => entry.node.kind !== "file";
 
@@ -514,6 +531,12 @@ export function createFileSystemExplorerProvider(io: ExplorerIO) {
       readonly: node.readonly,
       children: node.kind === "file" ? undefined : children,
       ...(loadError ? { loadError } : {}),
+      // WS-7.2: back to the `FileNode` shape the view reads, where `kind` is what the entry *is*.
+      // Always set, not only for a link: a projection that says nothing for an ordinary row
+      // leaves the view inferring from `is_dir`, which is the ambiguity this field exists to
+      // remove -- and makes the staleness check below meaningful in both directions.
+      kind: node.link ? "link" : node.kind === "file" ? "file" : "directory",
+      ...(node.link ? { linkTarget: node.link } : {}),
     };
     const same =
       cached &&
@@ -525,7 +548,12 @@ export function createFileSystemExplorerProvider(io: ExplorerIO) {
       cached.node.size === projected.size &&
       cached.node.modified === projected.modified &&
       cached.node.readonly === projected.readonly &&
-      cached.node.loadError === projected.loadError;
+      cached.node.loadError === projected.loadError &&
+      // WS-7.2: and the same link state, or a row that stopped being a link would keep its badge
+      // because the cached projection was handed back unchanged.
+      cached.node.kind === projected.kind &&
+      cached.node.linkTarget?.kind === projected.linkTarget?.kind &&
+      cached.node.linkTarget?.insideWorkspace === projected.linkTarget?.insideWorkspace;
     const result = same ? cached.node : projected;
     projections.set(id, { version: entry.version, node: result });
     return result;
