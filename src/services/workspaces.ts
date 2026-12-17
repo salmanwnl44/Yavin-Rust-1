@@ -36,6 +36,7 @@ import { createDeclarativeContributions } from "./extensions/declarative.ts";
 import { createExtensionStorage, nativeStateBackend } from "./extensions/storage.ts";
 import { createExtensionHostManager, type ExtensionHostManager } from "./extensions/manager.ts";
 import { createNativeHostTransport } from "./extensions/transport.ts";
+import { attachInventoryFeed } from "./extensions/inventoryFeed.ts";
 import { HOST_RESOURCE_SETTING_LIST, hostResources } from "./extensions/hostResources.ts";
 import { profileStore } from "./extensions/profiles.ts";
 import { nativeDiagnostics } from "./extensions/diagnostics.ts";
@@ -218,11 +219,36 @@ settings.subscribe(null, (change) => {
  * with the registry before they go, not only the one in front.
  */
 const extensionReconcilers = new Set<() => Promise<unknown>>();
+/**
+ * Every live manager's `refreshInventory` (FEXT-3.3), for the same reason as the set above: a
+ * window can hold more than one workspace context, and an inventory another window wrote is news
+ * to all of them, not only the one in front.
+ */
+const extensionInventoryRefreshers = new Set<() => Promise<unknown>>();
 /** Keeps a host's `reconcile` where the installer can reach it, for as long as it lives. */
 const registerReconcile = (manager: ExtensionHostManager): ExtensionHostManager => {
   extensionReconcilers.add(manager.reconcile);
+  extensionInventoryRefreshers.add(manager.refreshInventory);
   return manager;
 };
+
+/**
+ * What this window does when another window installs, removes, enables or disables an extension
+ * (FEXT-3.3). One line of wiring; the module does the rest, so this file holds no event handling.
+ *
+ * Started here, at module scope, because the subscription's life is the window's: there is no
+ * earlier moment to start it and nothing before the window closes that should end it. The stop is
+ * exported rather than dropped so a test, or a future teardown, has it.
+ *
+ * Only under Tauri. There is no window to listen to in the browser build or under `node --test`,
+ * and without this guard every one of them would report a subscription it could not make.
+ */
+export const stopWindowInventoryFeed: () => void = isTauri()
+  ? attachInventoryFeed({
+      refreshInventory: () =>
+        Promise.allSettled([...extensionInventoryRefreshers].map((one) => one())),
+    })
+  : () => {};
 export const extensionInstaller = createExtensionInstaller({
   service: marketplace,
   registry: extensionRegistry,
