@@ -1,6 +1,11 @@
 import { useMemo, useState, useSyncExternalStore } from "react";
-import type { ConflictSession } from "../../services/git/conflictSession";
-import type { Choice, ConflictRegion } from "../../services/git/conflict";
+import type { ConflictSession, ConflictSessionState } from "../../services/git/conflictSession";
+import {
+  fileLevelChoices,
+  FILE_LEVEL_LABELS,
+  type Choice,
+  type ConflictRegion,
+} from "../../services/git/conflict";
 
 /**
  * The dedicated three-way merge-conflict editor (WS10). A full-area view (opened from the Source
@@ -49,6 +54,64 @@ const preview = (lines: readonly string[]): string => {
   const text = lines.join("\n").trim();
   return text.length > 160 ? `${text.slice(0, 160)}…` : text || "(empty)";
 };
+
+/**
+ * What to do about a conflict with no in-file regions to merge (GIT-11.3).
+ *
+ * This pane used to end in "No in-file conflict regions. Use Open in Editor, then stage the file
+ * as resolved." -- advice that did not work: for a both-deleted conflict there is no file to open
+ * and `git add` has nothing to stage, so the conflict could not be cleared at all and Continue
+ * stayed disabled for the whole merge.
+ *
+ * The buttons come from `fileLevelChoices`, so this pane, the panel's row and the session all
+ * agree about what is on offer. Each carries one line about what it does to the index, because
+ * "Keep this file" and "Confirm deletion" are not self-explanatory about *which* file state ends
+ * up staged.
+ */
+function FileLevelActions({
+  session,
+  state,
+}: {
+  session: ConflictSession;
+  state: ConflictSessionState;
+}) {
+  const type = state.classification?.type;
+  const choices = type ? fileLevelChoices(type, false) : [];
+  const busy = state.status === "completing";
+
+  if (!choices.length)
+    return (
+      <p className="p-3 text-[12px] text-zinc-500">
+        {state.status === "done"
+          ? "Resolved."
+          : "No in-file conflict regions, and no file-level action applies to this conflict. Use Open in Editor, then stage the file as resolved."}
+      </p>
+    );
+
+  return (
+    <div className="flex flex-col gap-2 p-3" data-file-level-actions>
+      <p className="text-[12px] text-zinc-400">
+        {state.classification?.label}. There is nothing to merge inside the file, so the conflict is
+        resolved by choosing what the merge should keep.
+      </p>
+      {choices.map((choice) => {
+        const { label, detail } = FILE_LEVEL_LABELS[choice];
+        return (
+          <button
+            key={choice}
+            type="button"
+            disabled={busy || state.status === "done"}
+            onClick={() => void session.resolveFileLevel(choice)}
+            className="rounded border border-zinc-700 px-2 py-1.5 text-left hover:bg-zinc-800 disabled:opacity-50"
+          >
+            <span className="block text-[12px] text-zinc-100">{label}</span>
+            <span className="block text-[11px] text-zinc-500">{detail}</span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
 
 function RegionCard({
   region,
@@ -233,9 +296,7 @@ export function ConflictEditor({
           {/* The regions and their resolution actions. */}
           <div className="min-h-0 basis-1/2 overflow-auto">
             {state.regions.length === 0 ? (
-              <p className="p-3 text-[12px] text-zinc-500">
-                No in-file conflict regions. Use Open in Editor, then stage the file as resolved.
-              </p>
+              <FileLevelActions session={session} state={state} />
             ) : (
               state.regions.map((region) => (
                 <RegionCard

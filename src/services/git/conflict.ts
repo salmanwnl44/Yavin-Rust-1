@@ -75,6 +75,75 @@ export function classifyConflict(code: string): ConflictClassification | null {
   return { type, sides, fileLevel: contentSides < 2, label: LABELS[type] };
 }
 
+/**
+ * What can be done about a conflict that has no in-file regions to merge (GIT-11.3).
+ *
+ * One table, so the row's buttons, the editor's buttons and the session's `resolveFileLevel`
+ * cannot offer or accept different things. Before this, the editor's regions pane ended in "No
+ * in-file conflict regions..." and there was nothing to press: a both-deleted conflict could not
+ * be cleared at all, which left Continue permanently disabled for the merge.
+ *
+ * - `both-deleted` (DD): both sides deleted it, so there is nothing to keep and nothing to
+ *   choose. The only act is to agree -- `git rm --cached`, which takes it out of the index.
+ * - `deleted-by-them` (UD) and `deleted-by-us` (DU): one side kept it and one removed it, so
+ *   either answer is a real choice.
+ * - `added-by-us` (AU) and `added-by-them` (UA): one side added it and the other has nothing, so
+ *   the question is the same -- keep what was added, or let the deletion stand.
+ * - `both-added` (AA) **with no marker regions**: both sides added content, so neither is "the"
+ *   file; the sides are picked whole, through the same `conflictSide`/apply path the panel's
+ *   Ours and Theirs already use. With regions it is not file-level at all and merges normally.
+ * - `both-modified` (UU): never file-level. Returning none for it is the assertion that this
+ *   table does not quietly widen into the case that has a real merge to do.
+ */
+export type FileLevelChoice =
+  "confirm-deletion" | "keep-file" | "delete-file" | "keep-ours" | "keep-theirs";
+
+export function fileLevelChoices(
+  type: ConflictType,
+  /** Whether the working-tree file still holds conflict markers; only `both-added` cares. */
+  hasRegions = false,
+): readonly FileLevelChoice[] {
+  switch (type) {
+    case "both-deleted":
+      return ["confirm-deletion"];
+    case "deleted-by-them":
+    case "deleted-by-us":
+    case "added-by-us":
+    case "added-by-them":
+      return ["keep-file", "delete-file"];
+    // A binary both-added -- or any both-added Git left without markers -- has two whole sides
+    // and no way to merge them in place, so they are taken whole.
+    case "both-added":
+      return hasRegions ? [] : ["keep-ours", "keep-theirs"];
+    case "both-modified":
+      return [];
+  }
+}
+
+/** What each file-level choice is called, and what it does to the index, in the user's terms. */
+export const FILE_LEVEL_LABELS: Record<FileLevelChoice, { label: string; detail: string }> = {
+  "confirm-deletion": {
+    label: "Confirm deletion",
+    detail: "Both sides deleted this file. Agreeing removes it from the index and the conflict.",
+  },
+  "keep-file": {
+    label: "Keep this file",
+    detail: "Stages the file as it is on disk, so the merge keeps it.",
+  },
+  "delete-file": {
+    label: "Delete this file",
+    detail: "Removes it from the index and from disk, so the merge leaves it deleted.",
+  },
+  "keep-ours": {
+    label: "Keep ours",
+    detail: "Takes this branch's version whole and stages it as the resolution.",
+  },
+  "keep-theirs": {
+    label: "Keep theirs",
+    detail: "Takes the incoming version whole and stages it as the resolution.",
+  },
+};
+
 // --- conflict-marker parsing -------------------------------------------------------------------
 
 export interface ConflictRegion {

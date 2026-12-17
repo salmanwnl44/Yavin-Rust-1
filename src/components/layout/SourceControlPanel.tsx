@@ -32,6 +32,12 @@ import {
   opensStagedDiff,
 } from "../../services/git/changeGroups";
 import type { ChangeGroup } from "../../services/git/changeGroups";
+import {
+  classifyConflict,
+  fileLevelChoices,
+  FILE_LEVEL_LABELS,
+  type FileLevelChoice,
+} from "../../services/git/conflict";
 import { hasConflictMarkers } from "../../services/git/conflict";
 import {
   bulkStageSummary,
@@ -760,6 +766,76 @@ export function SourceControlPanel({
   };
 
   /**
+   * Which content sides this conflict has, from its status code (GIT-11.3).
+   *
+   * The issue asks for `Repository.unmergedStages(path)`. That would be one `git ls-files -u` per
+   * conflicted row, on every render, to learn what the status code already says: `classifyConflict`
+   * derives the same stages from the same Git output the panel is already holding. So this is the
+   * cheap form of the same question, and `unmergedStages` stays what it was written for --
+   * *verifying* a resolution after the fact, which is a different question asked once.
+   */
+  const conflictSides = (entry: GitEntry) =>
+    classifyConflict(entry.index + entry.worktree)?.sides ?? {
+      base: false,
+      current: true,
+      incoming: true,
+    };
+
+  /**
+   * The file-level acts to offer on the row itself (GIT-11.3).
+   *
+   * From the same `fileLevelChoices` table the conflict editor uses, so the row and the editor
+   * cannot offer different things. `keep-ours`/`keep-theirs` are dropped because the row's own
+   * Ours and Theirs buttons already are them, through `acceptConflictSide`.
+   */
+  const rowFileLevelChoices = (entry: GitEntry) => {
+    const type = classifyConflict(entry.index + entry.worktree)?.type;
+    if (!type) return [];
+    return fileLevelChoices(type).filter(
+      (choice) => choice !== "keep-ours" && choice !== "keep-theirs",
+    );
+  };
+
+  /**
+   * Performs a file-level resolution from the row (GIT-11.3).
+   *
+   * The same two Git commands the session uses -- `Repository.resolveFile` (`git add` plus the
+   * index check) and `Repository.removeFromIndex` (`git rm --cached` plus the same check) -- so
+   * the act cannot differ by where it was started from. Through `guarded("stage", ...)`, like
+   * `acceptConflictSide`, since it is a resolution and not a discard.
+   */
+  const resolveFileLevelHere = async (entry: GitEntry, choice: FileLevelChoice) => {
+    if (!activeRepo) return;
+    await guarded("stage", async () => {
+      const repo = activeRepo.store.repository;
+      switch (choice) {
+        case "confirm-deletion":
+          await repo.removeFromIndex(entry.path);
+          break;
+        case "keep-file":
+          await repo.resolveFile(entry.path);
+          break;
+        case "delete-file":
+          await repo.removeFromIndex(entry.path);
+          // To the Recycle Bin, as every other delete in this panel is (GIT-11.2), so agreeing to
+          // a deletion in a merge is still one act the user can take back.
+          await native("delete_path", { path: entry.path, recursive: false, permanent: false });
+          break;
+        // Offered by the row's own Ours/Theirs buttons instead; `rowFileLevelChoices` drops them.
+        case "keep-ours":
+        case "keep-theirs":
+          throw new Error("Use the Ours and Theirs buttons for this conflict.");
+      }
+      await callbacks.current.onChanged();
+      return choice === "confirm-deletion"
+        ? "Agreed the file is deleted, and cleared the conflict."
+        : choice === "keep-file"
+          ? "Kept the file and staged it as resolved."
+          : "Deleted the file and cleared the conflict.";
+    });
+  };
+
+  /**
    * Resolves a conflicted file by taking one side whole, then staging it as resolved --
    * what "Accept Current/Incoming Change" does in a VS Code-family merge editor.
    *
@@ -1284,26 +1360,50 @@ export function SourceControlPanel({
                   Resolve…
                 </button>
               )}
-              <button
-                disabled={busy || loading}
-                aria-label={`Accept current change for ${entry.path}`}
-                title={`Resolve ${fileName} by keeping this branch's version`}
-                tabIndex={-1}
-                onClick={() => void acceptConflictSide(entry, "ours")}
-                className="rounded px-1 text-[10px] text-ink-3 hover:bg-border-strong hover:text-ink"
-              >
-                Ours
-              </button>
-              <button
-                disabled={busy || loading}
-                aria-label={`Accept incoming change for ${entry.path}`}
-                title={`Resolve ${fileName} by taking the incoming version`}
-                tabIndex={-1}
-                onClick={() => void acceptConflictSide(entry, "theirs")}
-                className="rounded px-1 text-[10px] text-ink-3 hover:bg-border-strong hover:text-ink"
-              >
-                Theirs
-              </button>
+              {/* GIT-11.3: only the sides this conflict actually has. Ours is stage 2 and Theirs
+                  is stage 3; a `UD` has no stage 3 and a `DD` has neither, so offering both
+                  unconditionally meant two buttons that could only fail. */}
+              {conflictSides(entry).current && (
+                <button
+                  disabled={busy || loading}
+                  aria-label={`Accept current change for ${entry.path}`}
+                  title={`Resolve ${fileName} by keeping this branch's version`}
+                  tabIndex={-1}
+                  onClick={() => void acceptConflictSide(entry, "ours")}
+                  className="rounded px-1 text-[10px] text-ink-3 hover:bg-border-strong hover:text-ink"
+                >
+                  Ours
+                </button>
+              )}
+              {conflictSides(entry).incoming && (
+                <button
+                  disabled={busy || loading}
+                  aria-label={`Accept incoming change for ${entry.path}`}
+                  title={`Resolve ${fileName} by taking the incoming version`}
+                  tabIndex={-1}
+                  onClick={() => void acceptConflictSide(entry, "theirs")}
+                  className="rounded px-1 text-[10px] text-ink-3 hover:bg-border-strong hover:text-ink"
+                >
+                  Theirs
+                </button>
+              )}
+              {/* And the acts that clear a conflict with nothing to merge, inline -- which is
+                  what lets a both-deleted conflict be cleared without opening the editor, and so
+                  what unblocks Continue. `keep-ours`/`keep-theirs` are left out here: the Ours
+                  and Theirs buttons above already are them. */}
+              {rowFileLevelChoices(entry).map((choice) => (
+                <button
+                  key={choice}
+                  disabled={busy || loading}
+                  aria-label={`${FILE_LEVEL_LABELS[choice].label} for ${entry.path}`}
+                  title={FILE_LEVEL_LABELS[choice].detail}
+                  tabIndex={-1}
+                  onClick={() => void resolveFileLevelHere(entry, choice)}
+                  className="rounded px-1 text-[10px] text-ink-3 hover:bg-border-strong hover:text-ink"
+                >
+                  {FILE_LEVEL_LABELS[choice].label}
+                </button>
+              ))}
             </>
           )}
         </div>

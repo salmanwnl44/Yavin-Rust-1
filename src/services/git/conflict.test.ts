@@ -5,8 +5,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  FILE_LEVEL_LABELS,
   applyResolutions,
   classifyConflict,
+  fileLevelChoices,
   hasConflictMarkers,
   parseConflicts,
   regionSideLines,
@@ -238,4 +240,95 @@ test("GIT-2 an unresolved region of a CRLF file is put back with its line ending
     applyResolutions(parseConflicts(lf), new Map()),
     lf.replace("||||||| base", "|||||||"),
   );
+});
+
+test("GIT-11.3 every unmerged state has exactly the file-level actions that make sense for it", () => {
+  // All seven, so the table cannot quietly gain or lose a case.
+  assert.deepEqual(fileLevelChoices("both-deleted"), ["confirm-deletion"]);
+  assert.deepEqual(fileLevelChoices("deleted-by-them"), ["keep-file", "delete-file"]);
+  assert.deepEqual(fileLevelChoices("deleted-by-us"), ["keep-file", "delete-file"]);
+  assert.deepEqual(fileLevelChoices("added-by-us"), ["keep-file", "delete-file"]);
+  assert.deepEqual(fileLevelChoices("added-by-them"), ["keep-file", "delete-file"]);
+  assert.deepEqual(fileLevelChoices("both-added"), ["keep-ours", "keep-theirs"]);
+
+  // Never file-level: a both-modified conflict has two content sides and real regions to merge,
+  // and this returning nothing for it is the assertion that the table does not widen into the
+  // case that has actual work to do.
+  assert.deepEqual(fileLevelChoices("both-modified"), []);
+  // Nor does a both-added that *does* have markers -- Git wrote regions, so they are merged.
+  assert.deepEqual(fileLevelChoices("both-added", true), []);
+  // And every other type ignores the regions flag: whether a deletion is agreed to has nothing
+  // to do with what is in a file that may not exist.
+  for (const type of [
+    "both-deleted",
+    "deleted-by-them",
+    "deleted-by-us",
+    "added-by-us",
+    "added-by-them",
+  ] as const)
+    assert.deepEqual(fileLevelChoices(type, true), fileLevelChoices(type, false), type);
+});
+
+test("GIT-11.3 anything the classification calls file-level has something to do about it", () => {
+  // The invariant that matters: `fileLevel` is what makes the session ready with no regions, so a
+  // type that is file-level with nothing on offer would report itself resolvable and then have no
+  // way to be resolved -- the dead end this issue is about.
+  for (const code of ["UU", "AA", "DD", "AU", "UA", "DU", "UD"]) {
+    const classification = classifyConflict(code)!;
+    if (classification.fileLevel)
+      assert.ok(
+        fileLevelChoices(classification.type).length > 0,
+        `${code} (${classification.type}) is file-level with nothing to do about it`,
+      );
+  }
+
+  // The converse does *not* hold, and that is deliberate. `both-added` has two content sides, so
+  // it is not file-level in the classification's sense -- but when Git wrote no markers (a binary
+  // both-added) neither side can be merged into the other and the file is picked whole. So it is
+  // the one type with choices and `fileLevel: false`.
+  const bothAdded = classifyConflict("AA")!;
+  assert.equal(bothAdded.fileLevel, false, "two content sides: not file-level");
+  assert.deepEqual(fileLevelChoices(bothAdded.type, false), ["keep-ours", "keep-theirs"]);
+  assert.deepEqual(fileLevelChoices(bothAdded.type, true), [], "with markers it merges normally");
+  // And it is the *only* such type, so the exception cannot spread unnoticed.
+  const exceptions = (["UU", "AA", "DD", "AU", "UA", "DU", "UD"] as const)
+    .map((code) => classifyConflict(code)!)
+    .filter((c) => !c.fileLevel && fileLevelChoices(c.type).length > 0)
+    .map((c) => c.type);
+  assert.deepEqual(exceptions, ["both-added"]);
+});
+
+test("GIT-11.3 each file-level action is labelled and says what it does to the index", () => {
+  const every = new Set(
+    (["UU", "AA", "DD", "AU", "UA", "DU", "UD"] as const).flatMap((code) =>
+      fileLevelChoices(classifyConflict(code)!.type),
+    ),
+  );
+  // Every choice any type offers has an entry, and no entry is for a choice nothing offers.
+  assert.deepEqual([...every].sort(), Object.keys(FILE_LEVEL_LABELS).sort());
+  for (const [choice, { label, detail }] of Object.entries(FILE_LEVEL_LABELS)) {
+    assert.ok(label.length > 0 && detail.length > 0, choice);
+    // The detail is there because "Keep this file" does not say which file state gets staged.
+    assert.match(detail, /index|disk|stage/i, `${choice}: ${detail}`);
+  }
+});
+
+test("GIT-11.3 the sides a conflict has are the stages Git holds for it", () => {
+  // What the panel gates Ours and Theirs on: Ours is stage 2 (current) and Theirs is stage 3
+  // (incoming). Offering both unconditionally gave two buttons that could only fail.
+  const sides = (code: string) => classifyConflict(code)!.sides;
+  assert.deepEqual(sides("UU"), { base: true, current: true, incoming: true });
+  // Both sides deleted it: neither side has content, so neither button belongs.
+  assert.deepEqual(sides("DD"), { base: true, current: false, incoming: false });
+  // They deleted it, we kept it: Ours only.
+  assert.equal(sides("UD").current, true);
+  assert.equal(sides("UD").incoming, false);
+  // We deleted it, they kept it: Theirs only.
+  assert.equal(sides("DU").current, false);
+  assert.equal(sides("DU").incoming, true);
+  // Added on one side only: that side only.
+  assert.equal(sides("AU").current, true);
+  assert.equal(sides("AU").incoming, false);
+  assert.equal(sides("UA").current, false);
+  assert.equal(sides("UA").incoming, true);
 });
