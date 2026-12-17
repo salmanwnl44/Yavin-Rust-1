@@ -3117,6 +3117,123 @@ fn ext14_safe_mode_refuses_code_and_changes_nothing_else() {
     assert!(service.authorize(&copy, Some("documents.read")).is_ok());
 }
 
+/// EXT-5.4: safe mode is still on after a restart, and still off after one.
+///
+/// It was an `AtomicBool` and nothing else, so restarting turned it off -- the one thing someone
+/// who turned it on because an extension was breaking their editor would not expect.
+///
+/// Fails with the fix reverted: the second `host_copy` succeeds, because the restart lost it.
+#[test]
+fn ext54_safe_mode_outlives_a_restart() {
+    let fx = fixture("ext54-safe-persists");
+    let service = fx.service();
+    install(&fx, &service, "acme.one", "1.0.0");
+    let copy = service.host_copy("acme.one").unwrap();
+    service.set_safe_mode(true);
+    assert!(inventory(&fx).safe_mode, "written down, not just in memory");
+    drop(service);
+
+    // A new service over the same folder is a restart.
+    let service = fx.service();
+    let refused = service.host_copy("acme.one").unwrap_err();
+    assert!(refused.starts_with("SafeMode"), "{refused}");
+
+    // And off is remembered too, so turning it off is not undone by the next start either.
+    service.set_safe_mode(false);
+    assert!(!inventory(&fx).safe_mode);
+    drop(service);
+    let service = fx.service();
+    assert_eq!(service.host_copy("acme.one").unwrap(), copy);
+}
+
+/// EXT-5.4: safe mode is sealed, so editing the file does not turn it off.
+///
+/// Fails with the fix reverted in either direction: without the seal the edited file is believed
+/// and the copy runs; with the seal but no record written, there is nothing to check it against.
+#[test]
+fn ext54_safe_mode_is_not_turned_off_by_editing_the_file() {
+    let fx = fixture("ext54-safe-sealed");
+    let service = fx.service();
+    install(&fx, &service, "acme.one", "1.0.0");
+    service.set_safe_mode(true);
+    drop(service);
+
+    // The file says off; the seal says on.
+    let at = fx.root.join(INVENTORY);
+    let mut edited: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&at).unwrap()).unwrap();
+    edited["safeMode"] = serde_json::Value::Bool(false);
+    fs::write(&at, serde_json::to_string(&edited).unwrap()).unwrap();
+
+    let service = fx.service();
+    let refused = service.host_copy("acme.one").unwrap_err();
+    assert!(refused.starts_with("SafeMode"), "{refused}");
+    assert!(inventory(&fx).safe_mode, "put back as it was");
+    assert!(
+        recovered(&fx, "does not match what Yavin recorded"),
+        "and said: {:?}",
+        inventory(&fx).recoveries
+    );
+}
+
+/// EXT-5.4: a profile deleted while the credential store cannot be asked has its secrets
+/// forgotten once the store answers again.
+///
+/// The deletion used to call `forget_profile` only while the store was available, so a profile
+/// deleted with the store down left its secrets in the user's credential store for ever: the
+/// profile was gone, so nothing would ever go back for them.
+///
+/// Fails with the fix reverted: the secret is still in the backend after the restart, because
+/// nothing recorded that it was owed.
+#[test]
+fn ext54_secrets_of_a_profile_deleted_without_a_store_are_forgotten_later() {
+    let fx = fixture("ext54-deferred-secrets");
+    let backend = std::sync::Arc::new(crate::extension_secrets::tests::MemoryBackend::default());
+    let service = fx.service();
+    service.use_secret_backend(backend.clone());
+    let copy = secret_keeper(&fx, &service, "acme.one");
+    service.create_profile("Work").unwrap();
+    service.select_profile("work").unwrap();
+    secret(
+        &service,
+        &copy,
+        None,
+        "secrets.store",
+        serde_json::json!({"key": "token", "value": "kept-in-the-store"}),
+    )
+    .unwrap();
+    let before = backend.0.lock().unwrap().len();
+    assert!(before > 0, "something is in the store to begin with");
+
+    // The store cannot be asked at all, and the profile is deleted anyway.
+    service.select_profile("default").unwrap();
+    service.use_secret_backend(std::sync::Arc::new(crate::extension_secrets::Unavailable));
+    service.delete_profile("work").unwrap();
+    assert!(
+        inventory(&fx).secrets_to_forget.contains("work"),
+        "the deletion is owed, and recorded as owed"
+    );
+    assert_eq!(
+        backend.0.lock().unwrap().len(),
+        before,
+        "nothing was deleted while the store could not be asked"
+    );
+
+    // The store answers again at the next start.
+    drop(service);
+    let service = fx.service();
+    service.use_secret_backend(backend.clone());
+    service.profiles().unwrap();
+    assert!(
+        backend.0.lock().unwrap().len() < before,
+        "the secret was forgotten once the store answered"
+    );
+    assert!(
+        inventory(&fx).secrets_to_forget.is_empty(),
+        "and nothing is still owed"
+    );
+}
+
 // --- EXT-15: installed bytes, sources and reconstructed copies ----------------------------------
 
 #[test]
@@ -3918,14 +4035,14 @@ fn ext17_the_persisted_schema_is_pinned_to_its_version() {
         crate::extension_trust::RECORD_SCHEMA
     ));
     assert_eq!(
-        INVENTORY_VERSION, 5,
+        INVENTORY_VERSION, 6,
         "a new version: pin its fields and values with it"
     );
     let text = keys.into_iter().collect::<Vec<_>>().join(
         "
 ",
     );
-    let pinned = include_str!("extension_inventory_v5.fields.txt").replace(
+    let pinned = include_str!("extension_inventory_v6.fields.txt").replace(
         "
 ", "
 ",
@@ -4472,22 +4589,63 @@ fn ext19_a_lost_or_damaged_key_fails_closed_and_a_reinstall_recovers() {
     }
 }
 
-/// With no protected store for the key, installs still work -- declarative contributions
-/// included -- but no extension code runs, and the reason is said.
+/// With no protected store for the key, a copy with code is not installed at all, a declarative
+/// one still is, and a copy installed before the store failed says why it will not run.
+///
+/// EXT-5.4 changed the first of those. It used to install, and then refuse to run ever after
+/// with `TrustStateInvalid` telling the user to reinstall -- which did the same thing again. The
+/// install is refused instead, before anything is published, so nothing claims to be installed
+/// that cannot run.
+///
+/// The `TrustStateInvalid` path itself is still reached, by every route that leaves a copy no
+/// one vouched for while a key does exist (migration, adoption, rebuild), and is covered by
+/// `ext19_every_unvouched_copy_needs_a_reinstall` below.
 #[test]
 fn ext19_without_a_key_store_no_code_runs() {
     let fx = fixture("ext19-no-store");
     let service = fx.service();
     service.use_trust_keys(std::sync::Arc::new(crate::extension_trust::Unavailable));
-    install(&fx, &service, "acme.hello", "1.0.0");
+    let op = stage_file(
+        &service,
+        &fx.package("acme.hello", "1.0.0"),
+        "acme.hello",
+        "1.0.0",
+    )
+    .unwrap();
+    let refused = service.commit(&op, "acme.hello").unwrap_err();
     assert!(
-        inventory(&fx).extensions["acme.hello"]
-            .active
-            .trust
-            .is_none(),
-        "nothing vouched for"
+        refused.starts_with("TrustKeyUnavailable") && refused.contains("could never run"),
+        "{refused}"
     );
-    assert!(refusal(&service, "acme.hello").starts_with("TrustStateInvalid"));
+    assert!(
+        !inventory(&fx).extensions.contains_key("acme.hello"),
+        "nothing was installed"
+    );
+    assert!(
+        !fx.root.join("extensions").join("acme.hello").exists(),
+        "and nothing was published either"
+    );
+
+    // A declarative copy has no code to vouch for, so it installs and the key is beside the
+    // point: refusing a theme because the credential store is down would refuse it for nothing.
+    let at = fx.dir.join("packages").join("acme.theme-1.0.0");
+    fs::create_dir_all(&at).unwrap();
+    let declarative = package(
+        &at,
+        &[(
+            MANIFEST_FILE,
+            br#"{"publisher":"acme","name":"theme","version":"1.0.0","engines":{"yavin":"^2.0.0"}}"#
+                as &[u8],
+        )],
+    );
+    let op = stage_file(&service, &declarative, "acme.theme", "1.0.0").unwrap();
+    service.commit(&op, "acme.theme").unwrap();
+    service.finish(&op, "acme.theme", true).unwrap();
+    assert!(
+        inventory(&fx).extensions.contains_key("acme.theme"),
+        "a declarative copy installs without a key"
+    );
+
     // Installed with a key, then the store fails: unavailable, said so.
     let fx = fixture("ext19-store-fails");
     let service = fx.service();
