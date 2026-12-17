@@ -1,15 +1,12 @@
 import { expect, test } from "@playwright/test";
 import type { Page } from "@playwright/test";
-import { readFileSync } from "node:fs";
-
-import { WARMUP_RECORD, type Warmup } from "./global-setup";
 
 /**
- * How long the app may take to become interactive on a *warm* server, over and above a test's own
- * budget.
+ * How long the app may take to become interactive, over and above a test's own budget.
  *
- * This is the ordinary case and the number that matters: `globalSetup` has already paid for the
- * module graph, so what is left is the app mounting, not Vite compiling.
+ * There is one budget now. The suite runs against the built bundle (#709), which loads in three
+ * requests with no module graph to compile on demand, so what this covers is the app mounting and
+ * nothing else -- the distinction two budgets existed to draw (#639) has no second case left.
  *
  * It was ten seconds when the warm-up landed, on the reasoning that a page not mounted in ten
  * seconds is a page that is not mounting. CI disproved that within a day: a run with 550 tests
@@ -28,32 +25,14 @@ import { WARMUP_RECORD, type Warmup } from "./global-setup";
 export const STARTUP = 25_000;
 
 /**
- * How long the *first* page of a run may take, when the warm-up could not pay for it.
+ * The slack `openApp` adds to the calling test's own timeout.
  *
- * Two budgets rather than one, because `STARTUP` used to conflate two different things: the time
- * to compile a cold module graph, and the time for an app to mount once it is compiled. One
- * number for both means either a cold start loses the race on a busy runner, or every real mount
- * failure waits out the cold-start budget before it says so. Both happened (#639).
+ * Separate from `STARTUP`, and larger, on purpose. This is only slack on the test's clock -- it
+ * costs nothing unless a test actually runs that long -- whereas `STARTUP` is the budget that
+ * decides how quickly a real mount failure is reported. Collapsing them would make the second
+ * number serve the first's job again, which is the mistake #639 was.
  */
-export const COLD_STARTUP = 60_000;
-
-/** Whether any test in this worker has already opened the app. */
-let opened = false;
-
-/** What `globalSetup` recorded, read once per worker. */
-let warmup: Warmup | undefined;
-function warmupRecord(): Warmup | undefined {
-  if (warmup === undefined) {
-    try {
-      warmup = JSON.parse(readFileSync(WARMUP_RECORD, "utf8")) as Warmup;
-    } catch {
-      // No record: the suite was run without the global setup, which is a thing a developer does
-      // when running one spec by hand. Not an error, and not something to report as one.
-      warmup = { warm: false, ms: 0, why: "no warm-up record was written" };
-    }
-  }
-  return warmup;
-}
+export const EXTRA_TIME = 60_000;
 
 /**
  * Opens the app and waits for it to be interactive, before a test touches anything.
@@ -89,20 +68,9 @@ export async function openApp(page: Page): Promise<void> {
     if (message.type() === "error") said.push(`console error: ${message.text()}`);
   });
 
-  // The first open in a worker gets the cold budget only when the warm-up did not land. If it
-  // did, the module graph is already compiled and this page has no more excuse than any other.
-  const record = warmupRecord();
-  const cold = !opened && !record?.warm;
-  const budget = cold ? COLD_STARTUP : STARTUP;
-  opened = true;
-
-  // The *added* budget is always the cold one, and deliberately does not depend on the branch
-  // above. This number is only slack on the test's own clock -- it costs nothing unless a test
-  // actually runs that long -- and making it conditional would mean a test could not say what its
-  // own timeout is, which `app-start.spec.ts` asserts. What the branch decides is the
-  // `toBeVisible` budget below, which is the number that governs how fast a real mount failure
-  // is reported.
-  test.setTimeout(test.info().timeout + COLD_STARTUP);
+  // Every open gets the same budget: there is no cold case left to tell apart (#720). The slack
+  // added to the test's own clock stays separate from it, and larger -- see `EXTRA_TIME`.
+  test.setTimeout(test.info().timeout + EXTRA_TIME);
   const navigated = Date.now();
   await page.goto("/");
   const ms = Date.now() - navigated;
@@ -113,8 +81,8 @@ export async function openApp(page: Page): Promise<void> {
   try {
     await expect(
       page.getByRole("complementary", { name: "Activity Bar" }),
-      explain({ record, cold, budget, ms }),
-    ).toBeVisible({ timeout: budget });
+      explain({ ms }),
+    ).toBeVisible({ timeout: STARTUP });
   } catch (failure) {
     const because = failure instanceof Error ? failure.message : String(failure);
     throw new Error(`${because}\n\n${whatThePageSaid(said)}`);
@@ -150,30 +118,24 @@ export function whatThePageSaid(
 }
 
 /**
- * The failure message, which has to distinguish an app that did not mount from a server that was
- * still compiling.
+ * The failure message: how long the app was given, and how much of it the navigation took.
  *
- * Exported so `cold-start.spec.ts` can assert that it does.
+ * Exported so `startup.spec.ts` can assert that it says both.
  *
- * `the app did not become interactive` was true of both and told you which neither time. The
- * three pull requests in #639 each spent a review cycle on that ambiguity: the test named in the
- * failure had nothing to do with the change, and nothing in the output said so.
+ * `the app did not become interactive` on its own said nothing about which half was slow, and the
+ * three pull requests in #639 each spent a review cycle on that: the test named in the failure
+ * had nothing to do with the change, and nothing in the output said so.
+ *
+ * It used to report whether the development server had been warmed, which was the other half of
+ * the answer while the suite ran against `vite dev`. It does not run against one now (#709), so
+ * there is no server to be cold and nothing to compile on request: a slow navigation against a
+ * static bundle means the machine, and a fast navigation with no landmark still means the app.
  */
-export function explain(at: {
-  record: Warmup | undefined;
-  cold: boolean;
-  budget: number;
-  ms: number;
-}): string {
-  const server = at.record?.warm
-    ? `the development server was warmed in ${at.record.ms} ms before this run`
-    : `the development server was NOT warmed (${at.record?.why ?? "no record"}), so this page may ` +
-      `be paying for the module graph`;
+export function explain(at: { ms: number }): string {
   return (
-    `the app did not become interactive within ${at.budget} ms ` +
-    `(${at.cold ? "cold" : "warm"} budget). The navigation itself took ${at.ms} ms, and ` +
-    `${server}. If the navigation was fast and the landmark never appeared, the app did not ` +
-    `mount and this is a product failure; if the navigation itself was slow, the server was ` +
-    `still compiling and this is #639.`
+    `the app did not become interactive within ${STARTUP} ms. The navigation itself took ` +
+    `${at.ms} ms, against a built bundle served as three requests. If the navigation was fast ` +
+    `and the landmark never appeared, the app did not mount and this is a product failure; if ` +
+    `the navigation itself was slow, the machine serving or fetching it was.`
   );
 }
