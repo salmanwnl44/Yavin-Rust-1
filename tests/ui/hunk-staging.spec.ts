@@ -75,6 +75,17 @@ async function panel(page: Page, bothDiff: string = TWO_HUNK_DIFF) {
                 if (argv.includes("--cached")) return ok(applied ? diffs.first : "");
                 return ok(applied ? diffs.second : diffs.both);
               }
+              // GIT-12.4: the two reads that name a file's bytes. `__blob` lets a test move them
+              // under the diff, which is how "the file changed since this diff was shown" is
+              // spelled without a real Git.
+              if (argv[0] === "hash-object") {
+                const blob = (window as unknown as { __blob?: string }).__blob ?? "aaa";
+                return ok(`${blob}\n`);
+              }
+              if (argv[0] === "ls-files" && argv.includes("-s")) {
+                const blob = (window as unknown as { __blob?: string }).__blob ?? "aaa";
+                return ok(`100644 ${blob} 0\ta.ts\n`);
+              }
               if (argv[0] === "apply" && argv.includes("--cached")) {
                 applied = true;
                 return ok("");
@@ -521,4 +532,43 @@ test("GIT-10 a diff of two files counts and numbers each file's own lines", asyn
   await expect(diffView.getByText("+3", { exact: true })).toHaveCount(0);
   // The second file's lines are numbered from its own hunk header, not on from the first's.
   await expect(diffView.getByText("41", { exact: true }).first()).toBeVisible();
+});
+
+test("GIT-12.4 a hunk action on a diff that is no longer current is refused before any apply", async ({
+  page,
+}) => {
+  // `git apply`'s own context matching cannot catch this: the patch would apply cleanly against
+  // bytes the user never saw. So the refusal has to happen before `apply` is reached, and the
+  // assertion that matters is that no `apply` was sent at all.
+  const region = await panel(page);
+  await region.getByText("a.ts").click();
+  const diffView = page.locator("section[aria-label='Git diff editor']");
+  await expect(diffView.getByText("TWO", { exact: true })).toBeVisible();
+
+  // The file changes under the open diff, as a save from another editor or a terminal would
+  // leave it: Git now names different bytes than when this diff was computed.
+  await page.evaluate(() => {
+    (window as unknown as { __blob?: string }).__blob = "bbb";
+  });
+
+  await diffView.getByRole("button", { name: "Stage Hunk" }).first().click();
+
+  await expect(region.getByText(/out of date/i)).toBeVisible();
+  await expect(region.getByText(/Reopen the diff and try again/i)).toBeVisible();
+  expect(await applyCalls(page), "nothing was applied").toEqual([]);
+});
+
+test("GIT-12.4 a hunk action goes through when the diff is still current", async ({ page }) => {
+  // The other half: the guard must not refuse ordinary work. Same flow, nothing changed
+  // underneath, and the apply still happens -- so a passing refusal test above is about
+  // staleness and not about the guard refusing everything.
+  const region = await panel(page);
+  await region.getByText("a.ts").click();
+  const diffView = page.locator("section[aria-label='Git diff editor']");
+  await expect(diffView.getByText("TWO", { exact: true })).toBeVisible();
+
+  await diffView.getByRole("button", { name: "Stage Hunk" }).first().click();
+
+  await expect.poll(async () => (await applyCalls(page)).length).toBe(1);
+  await expect(region.getByText(/out of date/i)).toHaveCount(0);
 });

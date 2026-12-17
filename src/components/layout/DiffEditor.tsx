@@ -22,6 +22,12 @@ export interface DiffDocument {
   originalPath?: string;
   /** Shown above the diff: why it may not describe what the editor holds. */
   notice?: string;
+  /**
+   * The blob ids this diff was computed from (GIT-12.4): present for a real Git diff, and used to
+   * refuse a hunk action whose diff is no longer the current one. Absent for the untracked-file
+   * plain-content view, which has no hunk actions.
+   */
+  blobIds?: { index: string; worktree: string };
 }
 
 interface ParsedDiffLine {

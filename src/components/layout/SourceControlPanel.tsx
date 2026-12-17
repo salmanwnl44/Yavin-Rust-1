@@ -512,6 +512,12 @@ export function SourceControlPanel({
       const text = entry.untracked
         ? await native("read_file_content", { path: entry.path })
         : await activeRepo.store.repository.diff(entry.path, staged, entry.originalPath);
+      // The bytes this diff describes (GIT-12.4), taken with it so a hunk action can tell whether
+      // it is still acting on what the user saw. Only for a tracked file: an untracked one has no
+      // hunk actions, so there is nothing to guard and no reason to pay for two reads.
+      const blobIds = entry.untracked
+        ? undefined
+        : await activeRepo.store.repository.blobIds(entry.path);
       if (!alive.current || current !== diffGeneration.current) return;
       const unsaved = hasUnsavedEdits(entry.path);
       // Hunk-level staging makes no sense for an untracked file, an unresolved conflict, or a
@@ -530,6 +536,7 @@ export function SourceControlPanel({
         ...(hunkStagingSafe
           ? { repoId: activeRepo.repoId, kind: staged ? "staged" : "unstaged" }
           : {}),
+        ...(blobIds ? { blobIds } : {}),
         ...(entry.originalPath ? { originalPath: entry.originalPath } : {}),
       });
     } catch (error) {

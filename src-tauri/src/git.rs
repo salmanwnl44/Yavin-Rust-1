@@ -272,8 +272,11 @@ fn operation_scope(subcommand: &str, rest: &[String]) -> Scope {
             Some("list") | Some("show") => Scope::Read,
             _ => Scope::WorktreeLocal,
         },
+        // `hash-object` is here because the allow-list refuses its `-w` form: without it the
+        // command writes nothing and only prints an id (GIT-12.4). A write lock to name a file's
+        // bytes would serialise every diff click behind every working-tree operation.
         "status" | "log" | "show" | "diff" | "blame" | "ls-files" | "for-each-ref"
-        | "rev-parse" | "cat-file" | "check-ref-format" => Scope::Read,
+        | "rev-parse" | "cat-file" | "check-ref-format" | "hash-object" => Scope::Read,
         // `git remote <verb> ...` can add/remove/rename; only the bare listing is a read.
         "remote" if rest.is_empty() || rest.first().map(String::as_str) == Some("get-url") => {
             Scope::Read
@@ -1177,7 +1180,7 @@ const BLAME: &[FlagRule] = &[flag("--porcelain")];
 // WS10: `ls-files -u -z -- <path>` lists the unmerged index stages for a path, so a merge-conflict
 // resolution can be *verified* (no stages left) after it stages the file. A read, confined to a
 // path like every other; `validate_shape` allows the whole index or one path.
-const LS_FILES: &[FlagRule] = &[flag("-u"), flag("-z")];
+const LS_FILES: &[FlagRule] = &[flag("-s"), flag("-u"), flag("-z")];
 // The branch name being validated is the whole point of this call, so it must pass
 // through untouched (even if it starts with '-') for Git's own check to accept/reject.
 const CHECK_REF_FORMAT: &[FlagRule] = &[value_flag("--branch")];
@@ -1234,6 +1237,12 @@ fn rules_for(subcommand: &str) -> Option<&'static [FlagRule]> {
         "diff" => DIFF,
         "blame" => BLAME,
         "ls-files" => LS_FILES,
+        // `hash-object` names the bytes currently in the working tree, which is how a hunk
+        // action decides whether the diff it came from is still the current one (GIT-12.4).
+        // **NONE, so no flag at all**: the `-w` form writes an object into the database and
+        // `--stdin` reads content from the caller instead of the named file, and neither is a
+        // read of one file. Without them it only prints an id.
+        "hash-object" => NONE,
         "add" => NONE,
         "restore" => RESTORE,
         "rm" => RM,
@@ -1596,6 +1605,14 @@ fn validate_shape(subcommand: &str, flags: &[&str], positionals: &[&str]) -> Res
             [] => Ok(()),
             [path] if is_path_inside(path) => Ok(()),
             _ => refuse("ls-files takes at most one file path inside the repository, after --"),
+        },
+        // GIT-12.4: exactly one path inside the repository, and never "everything" -- hashing the
+        // whole tree is not what this is for, and a path outside it would read a file the
+        // workspace does not cover. The flag list above refuses `-w` and `--stdin` separately,
+        // which is what keeps this a read.
+        "hash-object" => match positionals {
+            [path] if is_path_inside(path) => Ok(()),
+            _ => refuse("hash-object takes exactly one file path inside the repository, after --"),
         },
         // Every positional of these is a path, and each one has to be inside the repository.
         "diff" | "add" | "status" => paths_inside(subcommand, positionals),
@@ -4405,6 +4422,9 @@ mod tests {
             &["stash", "clear"],
             &["stash", "show", "stash@{0}"],
             &["stash", "show", "--no-color", "-p", "stash@{0}"],
+            // GIT-12.4: the two reads that name a file's bytes.
+            &["ls-files", "-s", "--", "a.txt"],
+            &["hash-object", "--", "a.txt"],
         ];
         for shape in shapes {
             let a = args(shape);
@@ -4471,6 +4491,46 @@ mod tests {
             let a = args(&allowed);
             let result = validate_args(&a[0], &a[1..]);
             assert!(result.is_ok(), "{allowed:?} must validate, got {result:?}");
+        }
+    }
+
+    /// GIT-12.4: naming the bytes a hunk action would apply against is a read of one file, and
+    /// nothing wider. `hash-object` is the only subcommand here that could write if it were
+    /// allowed a flag, so what it is *refused* matters as much as what it permits.
+    #[test]
+    fn naming_a_files_bytes_is_a_read_of_one_file_inside_the_repository() {
+        for allowed in [
+            vec!["hash-object", "--", "a.txt"],
+            vec!["hash-object", "--", "sub/dir/a.txt"],
+            vec!["ls-files", "-s", "--", "a.txt"],
+            vec!["ls-files", "-s", "--", "sub/dir/a.txt"],
+        ] {
+            let a = args(&allowed);
+            let result = validate_args(&a[0], &a[1..]);
+            assert!(result.is_ok(), "{allowed:?} must validate, got {result:?}");
+        }
+
+        for refused in [
+            // `-w` writes the object into the database: not a read.
+            vec!["hash-object", "-w", "--", "a.txt"],
+            // `--stdin` hashes what the caller sends instead of the named file, so the path the
+            // shape check validated would not be what was read.
+            vec!["hash-object", "--stdin"],
+            vec!["hash-object", "--stdin-paths"],
+            // Outside the repository, through each spelling the path check has to cover.
+            vec!["hash-object", "--", "../outside.txt"],
+            vec!["hash-object", "--", "C:/Windows/win.ini"],
+            // Never "everything": hashing the whole tree is not what this is for.
+            vec!["hash-object"],
+            vec!["hash-object", "--", "a.txt", "b.txt"],
+            vec!["ls-files", "-s", "--", "../outside.txt"],
+        ] {
+            let a = args(&refused);
+            let result = validate_args(&a[0], &a[1..]);
+            assert!(
+                result.is_err(),
+                "{refused:?} must be refused, got {result:?}"
+            );
         }
     }
 
