@@ -37,6 +37,16 @@ export interface EditorModel {
   getValue(): string;
   /** Replaces what differs from `text` in one undoable edit, as the engine's own edit would. */
   applyExternal(text: string): void;
+  /**
+   * Replaces exactly `ranges`, in one undoable edit (ED-15.1). Offsets into the model's current
+   * text, which is the document's text of the version these ranges were measured against.
+   *
+   * Separate from `applyExternal` because that one has to *find* what changed, and the best it
+   * can do is the span between the longest common prefix and suffix -- one span covering every
+   * range, so a selection sitting between two of them is inside the replacement and moves. Given
+   * the ranges, nothing between them is touched.
+   */
+  applyRanges(ranges: readonly { start: number; end: number; text: string }[]): void;
   onDidChangeContent(listener: () => void): Disposable;
   setLanguage(languageId: string): void;
   /** Ends the current undo group: the next edit starts a new one. */
@@ -102,13 +112,21 @@ export function createEditorModelBridge(
     entry.model.dispose();
   };
 
-  /** Brings a model up to its document, if the document moved on without it. */
-  const sync = (entry: Entry) => {
+  /**
+   * Brings a model up to its document, if the document moved on without it.
+   *
+   * `ranges` is the change that took the document to this version, when the change was a ranged
+   * one and the model is on the version it was measured against (ED-15.1). Either condition
+   * failing -- a whole-text edit, or a model more than one version behind -- means the ranges do
+   * not describe the distance to cover, and the whole text is the only safe thing to apply.
+   */
+  const sync = (entry: Entry, ranges?: readonly { start: number; end: number; text: string }[]) => {
     const { doc, model } = entry;
     if (entry.pushing || doc.version === entry.synced) return;
     entry.applying = true;
     try {
-      model.applyExternal(doc.text);
+      if (ranges?.length && entry.synced === doc.version - 1) model.applyRanges(ranges);
+      else model.applyExternal(doc.text);
     } finally {
       entry.applying = false;
     }
@@ -131,7 +149,9 @@ export function createEditorModelBridge(
     // A save is an undo stop, so Undo can land exactly on the version saved -- typing after
     // it starts a new group instead of extending the one that was saved.
     if (event.type === "saving") entry.model.pushUndoStop();
-    sync(entry);
+    // The ranges the change carried, when it carried any (ED-15.1). `sync` decides whether they
+    // still describe the distance the model has to cover.
+    sync(entry, event.type === "changed" ? event.ranges : undefined);
     // A rename or Save As can change what the document is written in.
     const language = naming.languageOf(doc);
     if (language !== entry.language) {

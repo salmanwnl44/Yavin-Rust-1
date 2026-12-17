@@ -1,7 +1,8 @@
 import type { DocumentService, TextDocument } from "../documents.ts";
 import { isEqualOrAncestor, resourceId } from "../resource.ts";
 import type { ResourceUri } from "../resource.ts";
-import { applyTextEdits, OverlappingEditsError } from "./positions.ts";
+import { applyTextEdits, OverlappingEditsError, rangesOf } from "./positions.ts";
+import type { TextRange } from "./positions.ts";
 import type { PositionEncoding } from "./positions.ts";
 import type { CreateFile, DeleteFile, RenameFile, TextEdit, WorkspaceEdit } from "./protocol.ts";
 import { fromLspUri, lspPath, lspResourceId } from "./uris.ts";
@@ -162,7 +163,24 @@ export async function applyWorkspaceEdit(
 
   // --- Resolve and check everything, in order ----------------------------------------------
   /** Each document's text once this edit is applied, and the version it was computed from. */
-  const planned = new Map<TextDocument, { version: number; text: string }>();
+  const planned = new Map<
+    TextDocument,
+    {
+      version: number;
+      text: string;
+      /**
+       * The change as ranges, when it can be expressed that way (ED-15.1) -- which is when this
+       * document has exactly one operation. A second operation is measured against the result of
+       * the first, not against the text these offsets refer to, and composing the two correctly
+       * is more than the saving is worth: `null` means the whole text is applied instead, which
+       * is what every edit did before.
+       *
+       * One operation per document is what a rename, a code action and a formatting edit all
+       * send, so this is the ordinary path and not a special case.
+       */
+      ranges: TextRange[] | null;
+    }
+  >();
   const steps: Step[] = [];
   for (const [index, operation] of operations.entries()) {
     if (operation.kind !== "text") {
@@ -221,6 +239,9 @@ export async function applyWorkspaceEdit(
       planned.set(doc, {
         version: plan?.version ?? doc.version,
         text: applyTextEdits(plan?.text ?? doc.text, operation.edits, encoding),
+        // Offsets into the document's text as it is now, so only the first operation's are
+        // usable; see the field's own comment.
+        ranges: plan ? null : rangesOf(doc.text, operation.edits, encoding),
       });
     } catch (error) {
       if (error instanceof OverlappingEditsError)
@@ -244,6 +265,18 @@ export async function applyWorkspaceEdit(
   const editText = (doc: TextDocument, text: string) => {
     if (text === doc.text) return;
     host.documents.edit(doc.key, text);
+    changed.push(doc.key);
+    touched.push(doc);
+  };
+  /**
+   * The planned change, as ranges where they are known and as the whole text otherwise
+   * (ED-15.1). Either way one version and one event, so a server watching versions sees the
+   * same thing and only the editor notices the difference.
+   */
+  const editPlanned = (doc: TextDocument, plan: { text: string; ranges: TextRange[] | null }) => {
+    if (plan.text === doc.text) return;
+    if (plan.ranges) host.documents.editRanges(doc.key, plan.ranges);
+    else host.documents.edit(doc.key, plan.text);
     changed.push(doc.key);
     touched.push(doc);
   };
@@ -272,7 +305,7 @@ export async function applyWorkspaceEdit(
         // typed in while it ran: stopping says what was done rather than losing the typing.
         if (step.doc.version !== plan.version)
           throw new Error(`${step.doc.name} changed while the edit was being applied`);
-        editText(step.doc, plan.text);
+        editPlanned(step.doc, plan);
       }
     }
   } catch (error) {

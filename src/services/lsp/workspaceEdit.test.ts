@@ -320,3 +320,85 @@ test("a change that cannot be resolved refuses the edit and says which change it
   assert.equal(result.failedChange, 1);
   assert.equal(documents.get("/w/a.ts"), undefined, "the edit that could have applied did not");
 });
+
+test("ED-15.1 a rename across two files applies as ranges, one version each", async () => {
+  const { documents, host } = setup({
+    "/w/a.ts": "const old = 1;\nold + old;\n",
+    "/w/b.ts": "import { old } from './a';\n",
+  });
+  const a = (await documents.open("/w/a.ts"))!;
+  const b = (await documents.open("/w/b.ts"))!;
+  const versions = { a: a.version, b: b.version };
+
+  // What a rename-symbol answer looks like: one operation per file, several edits in each.
+  const events: { id: string; version: number; ranges: number | null }[] = [];
+  documents.subscribe((event) => {
+    if (event.type === "changed")
+      events.push({ id: event.id, version: event.version, ranges: event.ranges?.length ?? null });
+  });
+
+  const result = await applyWorkspaceEdit(
+    {
+      documentChanges: [
+        {
+          textDocument: { uri: "file:///w/a.ts", version: a.version },
+          edits: [edit(0, 6, 9, "renamed"), edit(1, 0, 3, "renamed"), edit(1, 6, 9, "renamed")],
+        },
+        {
+          textDocument: { uri: "file:///w/b.ts", version: b.version },
+          edits: [edit(0, 9, 12, "renamed")],
+        },
+      ],
+    },
+    host,
+  );
+
+  assert.equal(result.applied, true, result.failureReason);
+  assert.equal(a.text, "const renamed = 1;\nrenamed + renamed;\n");
+  assert.equal(b.text, "import { renamed } from './a';\n");
+
+  // Each document moved exactly one version, and each change carried its ranges rather than a
+  // whole text -- which is what lets the editor leave untouched lines alone. A server watching
+  // versions still sees one step per document, as it did before.
+  assert.equal(a.version, versions.a + 1);
+  assert.equal(b.version, versions.b + 1);
+  assert.deepEqual(
+    events.map((event) => event.ranges),
+    [3, 1],
+    "three ranges for the file with three edits, one for the other",
+  );
+});
+
+test("ED-15.1 two operations on one document still apply, as a whole text", async () => {
+  const { documents, host } = setup({ "/w/a.ts": "alpha beta gamma\n" });
+  const doc = (await documents.open("/w/a.ts"))!;
+  const before = doc.version;
+  const ranges: (number | null)[] = [];
+  documents.subscribe((event) => {
+    if (event.type === "changed") ranges.push(event.ranges?.length ?? null);
+  });
+
+  // The second operation's offsets are against the result of the first, not against the text
+  // the first was measured on, so the planner declines to express this as ranges. It must still
+  // produce the right text, in one version, which is the part that matters.
+  const result = await applyWorkspaceEdit(
+    {
+      documentChanges: [
+        {
+          textDocument: { uri: "file:///w/a.ts", version: doc.version },
+          edits: [edit(0, 0, 5, "ALPHA")],
+        },
+        {
+          textDocument: { uri: "file:///w/a.ts", version: doc.version },
+          edits: [edit(0, 11, 16, "GAMMA")],
+        },
+      ],
+    },
+    host,
+  );
+
+  assert.equal(result.applied, true, result.failureReason);
+  assert.equal(doc.text, "ALPHA beta GAMMA\n");
+  assert.equal(doc.version, before + 1, "still one version for the whole edit");
+  assert.deepEqual(ranges, [null], "and applied as a whole text, not as ranges");
+});
