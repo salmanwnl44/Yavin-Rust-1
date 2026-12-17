@@ -25,7 +25,7 @@ import { EDITOR_SETTING_LIST } from "../editor/editorSettings.ts";
 import { TASK_DEFINITIONS, type ResolvedTask } from "./tasks/model.ts";
 import { createTaskService, type TaskService } from "./tasks/service.ts";
 import { createTaskDiscovery, type TaskDiscovery } from "./tasks/taskDiscovery.ts";
-import { onResourceChanges } from "./native.ts";
+import { onResourceChanges, refreshWhenWritten } from "./native.ts";
 import { readTrust } from "./trust.ts";
 import { createBreakpointRegistry } from "./debug/breakpoints.ts";
 import { DEBUG_SETTING_LIST } from "./debug/config.ts";
@@ -248,6 +248,31 @@ export const stopWindowInventoryFeed: () => void = isTauri()
       refreshInventory: () =>
         Promise.allSettled([...extensionInventoryRefreshers].map((one) => one())),
     })
+  : () => {};
+
+/**
+ * What this window does when another window grants or revokes a capability (WS-6.4).
+ *
+ * `grants` is the third of `SHARED_STORES`, watched natively and emitted like the other two, and
+ * until now it reached nobody: `App.tsx` subscribes `session` and `trust`, and its comment said
+ * nothing showed grants yet. Something does -- `ExtensionPermissions` shows exactly them -- so a
+ * capability revoked in another window stayed on screen here until this window next had its own
+ * reason to read the file.
+ *
+ * Here rather than beside those two, because the grants are held by the extension registry and
+ * not by `App`: `refreshGrants` is the reader either way, and this is where the other
+ * inventory-shaped refresh already lives.
+ *
+ * The window is not *acting* on what it shows -- the native side is the authority and checks on
+ * every call -- so this is about a stale statement of what an extension may do, not a stale
+ * permission. A statement about permissions is still worth keeping true.
+ */
+export const stopWindowGrantsFeed: () => void = isTauri()
+  ? refreshWhenWritten(
+      "grants",
+      () => refreshGrants(extensionRegistry),
+      () => {},
+    )
   : () => {};
 export const extensionInstaller = createExtensionInstaller({
   service: marketplace,

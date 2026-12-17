@@ -1168,8 +1168,8 @@ export default function App() {
   // WS-6.4: another Yavin window is another process over the same files. When one writes the
   // recent list or a trust decision, this window is told which store moved and reads it again,
   // so the list and the badge are what is actually on disk rather than what they were when
-  // this window last had reason to ask. (`grants` is watched natively too, and nothing here
-  // shows them yet, so there is nothing to refresh for it.)
+  // this window last had reason to ask. (`grants` is the third store, and is subscribed in
+  // `services/workspaces.ts` instead -- the extension registry holds them, not this component.)
   useEffect(() => {
     const stopSession = refreshWhenWritten("session", readSession, rememberSession);
     const stopTrust = refreshWhenWritten("trust", readTrust, setTrust);
