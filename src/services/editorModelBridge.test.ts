@@ -26,8 +26,47 @@ class FakeModel implements EditorModel {
   }
   applyExternal(text: string) {
     this.externals++;
+    // The span computed before the value moves, because that is what is being replaced. One
+    // span, between the common prefix and suffix -- which is the whole point of the contrast
+    // with `applyRanges` (ED-15.1).
+    const span = changedSpan(this.value, text);
     this.value = text;
+    this.carry([span]);
     this.fire();
+  }
+  /** Exactly these ranges, as Monaco applies a list of edits: all measured against the text now. */
+  ranged = 0;
+  applyRanges(ranges: readonly { start: number; end: number; text: string }[]) {
+    if (!ranges.length) return;
+    this.ranged++;
+    const ordered = [...ranges].sort((a, b) => a.start - b.start);
+    let result = "";
+    let at = 0;
+    for (const range of ordered) {
+      result += this.value.slice(at, range.start) + range.text;
+      at = range.end;
+    }
+    this.value = result + this.value.slice(at);
+    this.carry(ordered);
+    this.fire();
+  }
+  /**
+   * Where a selection ends up after `spans` were replaced, the way an editor moves one: a
+   * selection inside a replaced span goes to its end, one after it shifts by the net length
+   * change, and one before it does not move at all.
+   */
+  selection: { start: number; end: number } | null = null;
+  private carry(spans: readonly { start: number; end: number; text: string }[]) {
+    if (!this.selection) return;
+    const move = (at: number) => {
+      let moved = at;
+      for (const span of spans) {
+        if (span.end <= at) moved += span.text.length - (span.end - span.start);
+        else if (span.start < at) return span.start + span.text.length;
+      }
+      return moved;
+    };
+    this.selection = { start: move(this.selection.start), end: move(this.selection.end) };
   }
   /** The user typing. */
   type(text: string) {
@@ -116,6 +155,14 @@ function setup(files: Record<string, string>) {
 }
 
 const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+/** One document open over `text`, with its model: what the ranged-edit tests need and no more. */
+async function bridgeOver(text: string) {
+  const key = "/w/a.ts";
+  const { documents, bridge } = setup({ [key]: text });
+  await documents.open(key);
+  return { docs: documents, key, model: bridge.open(key) as FakeModel };
+}
 
 test("a model is created from the document's own text, once per document", async () => {
   const { documents, bridge, created } = setup({ "/w/a.ts": "a\r\nb" });
@@ -367,4 +414,43 @@ test("changedSpan finds the same span as a character-by-character comparison, at
   }
   assert.deepEqual(changedSpan("same", "same"), { start: 4, end: 4, text: "" });
   assert.deepEqual(changedSpan("", "new"), { start: 0, end: 0, text: "new" });
+});
+
+test("ED-15.1 a ranged edit leaves a selection between the ranges where it was", async () => {
+  // Two replacements with untouched text between them. The selection sits in that gap, which is
+  // what tells the two paths apart: `applyExternal` can only replace the span from the first
+  // change to the last, and the gap is inside it.
+  const original = "alpha MIDDLE omega";
+  const ranges = [
+    { start: 0, end: 5, text: "ALPHA" },
+    { start: 13, end: 18, text: "OMEGA" },
+  ];
+  const expected = "ALPHA MIDDLE OMEGA";
+  // The gap, "MIDDLE", at offsets 6..12 -- the same before and after, since both replacements
+  // are the same length as what they replace.
+  const inTheGap = { start: 6, end: 12 };
+
+  const ranged = await bridgeOver(original);
+  ranged.model.selection = { ...inTheGap };
+  ranged.docs.editRanges(ranged.key, ranges);
+  assert.equal(ranged.model.getValue(), expected);
+  assert.equal(ranged.model.ranged, 1, "applied as ranges, not as a whole text");
+  assert.deepEqual(
+    ranged.model.selection,
+    inTheGap,
+    "the selection between the two ranges did not move",
+  );
+
+  // The same change as a whole-text edit, for the contrast: one span from the first difference
+  // to the last, so the gap is replaced and the selection is dragged to its end.
+  const whole = await bridgeOver(original);
+  whole.model.selection = { ...inTheGap };
+  whole.docs.edit(whole.key, expected);
+  assert.equal(whole.model.getValue(), expected, "the same text either way");
+  assert.equal(whole.model.ranged, 0, "and this one went the whole-text route");
+  assert.notDeepEqual(
+    whole.model.selection,
+    inTheGap,
+    "which is what the ranged path exists to avoid",
+  );
 });

@@ -7,6 +7,7 @@ import {
   resourceId,
   unprefixed,
 } from "./resource.ts";
+import { applyRanges, type TextRange } from "./lsp/positions.ts";
 import type { ResourceUri } from "./resource.ts";
 import type { ResourceChange } from "./resourceEvents.ts";
 import { languageFor } from "./language.ts";
@@ -148,7 +149,20 @@ export function documentStatus(doc: TextDocument): DocumentStatus {
 
 export type DocumentEvent =
   | { readonly type: "opened"; readonly id: DocumentId }
-  | { readonly type: "changed"; readonly id: DocumentId; readonly version: number }
+  | {
+      readonly type: "changed";
+      readonly id: DocumentId;
+      readonly version: number;
+      /**
+       * Which parts changed, by offsets into the text *before* this version (ED-15.1). Present
+       * only for an `editRanges` call; a whole-text `edit` says nothing here, because it has
+       * nothing true to say -- Replace All and a backup restore genuinely replace everything.
+       *
+       * A listener that ignores this is still correct: the new text is the document's, as it
+       * always was. The ranges only let a listener that can do better, do better.
+       */
+      readonly ranges?: readonly TextRange[];
+    }
   | { readonly type: "saving"; readonly id: DocumentId; readonly version: number }
   | { readonly type: "saved"; readonly id: DocumentId; readonly version: number }
   | {
@@ -865,6 +879,42 @@ export function createDocumentService(io: DocumentIO, options: DocumentServiceOp
         throw new DocumentError("proposed", `${doc.name} is not a proposal.`);
       await verify(doc);
       return doc.external !== null;
+    },
+
+    /**
+     * Replaces several parts of the document at once (ED-15.1).
+     *
+     * Every range is measured against the text as it is now, not against the text as earlier
+     * ranges in the same call leave it -- one act, so they cannot be read in sequence. One
+     * version bump for the lot, because a workspace edit is one undoable thing and a language
+     * server watching versions must not be shown a state that never existed.
+     *
+     * Offsets into the document's own text, which is LF-ended and has no byte-order mark, as
+     * this service defines text everywhere. Not protocol positions: `positions.ts` stays the
+     * only module that knows a position encoding exists.
+     *
+     * Overlapping ranges are refused and nothing is applied, by the same check the protocol's
+     * edits go through -- `applyRanges` is shared, so the two cannot come to disagree.
+     */
+    editRanges(key: string, edits: readonly TextRange[]): TextDocument {
+      const doc = required(key);
+      // No ranges is not a no-op by accident: it is what a workspace edit touching a document
+      // with nothing to change in it looks like, and bumping the version would tell every
+      // listener, and every watching server, that something happened.
+      if (!edits.length) return doc;
+      // `applyRanges` throws on an overlap, before `doc` is touched. Normalised afterwards for
+      // the same reason `edit` normalises: a range's text may carry CRLF.
+      const next = normalize(applyRanges(doc.text, edits));
+      if (next === doc.text) return doc;
+      const wasDirty = doc.dirty;
+      doc.text = next;
+      doc.version++;
+      doc.dirty = isDirty(doc);
+      emit(
+        { type: "changed", id: doc.id, version: doc.version, ranges: edits },
+        wasDirty !== doc.dirty,
+      );
+      return doc;
     },
 
     /** The document's text is now `text`: a new version, and dirty unless it is what is on disk. */

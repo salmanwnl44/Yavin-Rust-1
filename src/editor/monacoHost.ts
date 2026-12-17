@@ -138,6 +138,32 @@ class MonacoModel implements EditorModel {
     this.model.pushStackElement();
   }
 
+  /**
+   * Exactly these ranges, as one undo step (ED-15.1). Offsets into the model's current text.
+   *
+   * `applyExternal` has to work out what changed and can only offer the span between the common
+   * prefix and suffix; three replacements scattered through a file come out as one span covering
+   * all of them, so a selection between two of them sits inside the replacement and moves. Here
+   * the ranges are known, and Monaco is given them.
+   *
+   * Every range is measured against the text as it is now, and Monaco reads a list of edits the
+   * same way, so no sorting or offsetting is needed: they are handed over as they are.
+   */
+  applyRanges(ranges: readonly { start: number; end: number; text: string }[]): void {
+    if (!ranges.length) return;
+    const operations = ranges.map((range) => {
+      const start = this.model.getPositionAt(range.start);
+      const end = this.model.getPositionAt(range.end);
+      return {
+        range: new monaco.Range(start.lineNumber, start.column, end.lineNumber, end.column),
+        text: range.text,
+      };
+    });
+    this.model.pushStackElement();
+    this.model.pushEditOperations([], operations, () => null);
+    this.model.pushStackElement();
+  }
+
   onDidChangeContent(listener: () => void) {
     return this.model.onDidChangeContent(listener);
   }

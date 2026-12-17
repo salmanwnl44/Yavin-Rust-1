@@ -1166,6 +1166,107 @@ test("ED-5.1 a write that fails after a second save joined it is not reported to
   failures.write = null;
 });
 
+test("ED-15.1 editRanges applies every range against the text as it was, in one version", async () => {
+  const { docs, events } = setup({ "/w/a.ts": "one two three four five" });
+  const doc = (await docs.open("/w/a.ts"))!;
+  const before = doc.version;
+
+  // Three non-adjacent ranges, given out of order and each a *different length* from what it
+  // replaces. Both parts matter: out of order, so the result cannot depend on which arrived
+  // first; different lengths, so applying them one after another -- each to the result of the
+  // last -- would give a visibly different answer instead of accidentally the same one.
+  const after = docs.editRanges("/w/a.ts", [
+    { start: 19, end: 23, text: "F" },
+    { start: 0, end: 3, text: "1" },
+    { start: 8, end: 13, text: "333" },
+  ]);
+  assert.equal(after.text, "1 two 333 four F");
+  // The same text a whole-text edit would have produced, which is the property that matters:
+  // the ranged path is an optimisation, never a different answer.
+  const { docs: other } = setup({ "/w/a.ts": "one two three four five" });
+  await other.open("/w/a.ts");
+  assert.equal(other.edit("/w/a.ts", "1 two 333 four F").text, after.text);
+
+  assert.equal(after.version, before + 1, "one bump for the call, not one per range");
+  const changed = events.filter((event) => event.type === "changed");
+  assert.equal(changed.length, 1, "and one event");
+  assert.deepEqual(
+    changed[0].type === "changed" ? changed[0].ranges : undefined,
+    [
+      { start: 19, end: 23, text: "F" },
+      { start: 0, end: 3, text: "1" },
+      { start: 8, end: 13, text: "333" },
+    ],
+    "the event carries the ranges, as they were given",
+  );
+});
+
+test("ED-15.1 overlapping ranges are refused and change nothing", async () => {
+  const { docs, events } = setup({ "/w/a.ts": "one two three" });
+  const doc = (await docs.open("/w/a.ts"))!;
+  const was = { text: doc.text, version: doc.version, dirty: doc.dirty };
+
+  assert.throws(
+    () =>
+      docs.editRanges("/w/a.ts", [
+        { start: 0, end: 7, text: "x" },
+        { start: 4, end: 9, text: "y" },
+      ]),
+    /overlap/i,
+  );
+  // Refused before anything is applied, not half-applied and then reported: a document left
+  // partly edited would be a worse outcome than the refusal.
+  assert.deepEqual(
+    { text: doc.text, version: doc.version, dirty: doc.dirty },
+    was,
+    "the document is untouched",
+  );
+  assert.equal(
+    events.filter((event) => event.type === "changed").length,
+    0,
+    "and nothing was announced",
+  );
+});
+
+test("ED-15.1 an empty range list changes nothing, and a closed document still throws", async () => {
+  const { docs, events } = setup({ "/w/a.ts": "one two three" });
+  const doc = (await docs.open("/w/a.ts"))!;
+
+  // What a workspace edit touching a document with nothing to change in it looks like. A
+  // version bump here would tell every listener, and every watching server, that something
+  // happened.
+  assert.equal(docs.editRanges("/w/a.ts", []).version, doc.version);
+  assert.equal(
+    events.filter((event) => event.type === "changed").length,
+    0,
+    "no version, no event",
+  );
+
+  // A range that replaces text with itself is the same case, arrived at differently.
+  assert.equal(
+    docs.editRanges("/w/a.ts", [{ start: 0, end: 3, text: "one" }]).version,
+    doc.version,
+  );
+
+  // And a document nobody opened is an error, as it is for `edit`.
+  assert.throws(() => docs.editRanges("/w/never.ts", []), DocumentError);
+  assert.throws(() => docs.edit("/w/never.ts", "x"), DocumentError);
+});
+
+test("ED-15.1 a ranged edit marks the document dirty and clean again like any other", async () => {
+  const { docs } = setup({ "/w/a.ts": "one two" });
+  const doc = (await docs.open("/w/a.ts"))!;
+  assert.equal(doc.dirty, false);
+
+  docs.editRanges("/w/a.ts", [{ start: 0, end: 3, text: "ONE" }]);
+  assert.equal(doc.dirty, true, "edited away from what is on disk");
+
+  // Back to exactly the disk's text, by range: clean again, which is `isDirty` doing the
+  // deciding rather than the edit path remembering that it edited.
+  docs.editRanges("/w/a.ts", [{ start: 0, end: 3, text: "one" }]);
+  assert.equal(doc.dirty, false);
+});
+
 test("ED-5 a save asked while the before-save step runs waits for it, and writes once", async () => {
   const fake = fakeDisk({ "/w/a.ts": "old" });
   const docs = createDocumentService(fake.io);

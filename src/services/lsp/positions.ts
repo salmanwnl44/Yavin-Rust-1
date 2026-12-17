@@ -191,14 +191,50 @@ export function applyTextEdits(
   encoding: PositionEncoding = "utf-16",
 ): string {
   if (!edits.length) return text;
+  return applyRanges(text, rangesOf(text, edits, encoding));
+}
+
+/**
+ * `edits` as offsets into `text`, which is the one place a position encoding is turned into an
+ * offset (ED-15.1). Not sorted or checked -- that is [`applyRanges`]'s part, and a caller that
+ * wants to hand the ranges to something else should hand over what the server said.
+ */
+export function rangesOf(
+  text: string,
+  edits: readonly TextEdit[],
+  encoding: PositionEncoding = "utf-16",
+): TextRange[] {
   const index = new LineIndex(text);
-  const spans = edits
-    .map((edit, order) => ({
-      start: index.offsetAt(edit.range.start, encoding),
-      end: index.offsetAt(edit.range.end, encoding),
-      text: edit.newText,
-      order,
-    }))
+  return edits.map((edit) => ({
+    start: index.offsetAt(edit.range.start, encoding),
+    end: index.offsetAt(edit.range.end, encoding),
+    text: edit.newText,
+  }));
+}
+
+/** A replacement of `text.slice(start, end)`, by offsets into the text as it was. */
+export interface TextRange {
+  readonly start: number;
+  readonly end: number;
+  readonly text: string;
+}
+
+/**
+ * `text` with `ranges` applied, all of them measured against `text` as it was.
+ *
+ * Sorted and checked here rather than by each caller (ED-15.1): `applyTextEdits` needs it for
+ * the protocol's edits and `DocumentService.editRanges` needs the same rule for a document's own
+ * offsets, and two implementations of "do these overlap" is how they come to disagree about a
+ * case like two insertions at one point.
+ *
+ * Edits at the same position keep the order they were given in. A range whose end precedes its
+ * start is read as an insertion there, which is what the protocol says to do with it. Overlapping
+ * ranges are refused, not guessed at.
+ */
+export function applyRanges(text: string, ranges: readonly TextRange[]): string {
+  if (!ranges.length) return text;
+  const spans = ranges
+    .map((range, order) => ({ ...range, order }))
     .map((span) => (span.end < span.start ? { ...span, end: span.start } : span))
     .sort((a, b) => a.start - b.start || a.order - b.order);
   for (let i = 1; i < spans.length; i++)
