@@ -11,6 +11,7 @@ export interface IndexVerification {
     | "verified"
     | "unanchored"
     | "missing"
+    | "signatureUnavailable"
     | "invalid"
     | "unknownKey"
     | "keyRevoked"
@@ -115,6 +116,12 @@ export function describeRegistryTrust(
         "Registry index not signed",
         "This registry's index has no signature.",
         "Try again later; if it persists, the registry may have been tampered with.",
+      );
+    case "signatureUnavailable":
+      return refused(
+        "Registry could not be reached",
+        "This registry's signature could not be fetched, so its index could not be authenticated.",
+        "This is a problem reaching the registry, not a problem with the index: try again.",
       );
     case "invalid":
       return refused(
