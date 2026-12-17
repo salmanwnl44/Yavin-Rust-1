@@ -255,6 +255,57 @@ export function scanForSecrets(files) {
   return problems;
 }
 
+/**
+ * The window's test hooks, as they appear in a bundle that carries them (#709).
+ *
+ * These are `window` properties the UI suite reaches for. They used to be gated on
+ * `import.meta.env.DEV`, so no build could have them and nothing needed checking; the suite now
+ * runs against the built application, which means a build *can* be made with them -- anything
+ * built with `VITE_TEST_HOOKS=1`. That build must never be the one that ships.
+ *
+ * They are not equally harmful (reading the language servers' state is not the same as setting
+ * the workspace roots), and the check does not grade them. Any one of them in a release bundle
+ * means the release was built with the flag, and that is the fault.
+ */
+const TEST_HOOK_MARKERS = [
+  { text: "__yavinPropose", what: "the proposal test hook" },
+  { text: "__yavinSetRoots", what: "the multiple-roots test hook" },
+  { text: "__yavinLsp", what: "the language-server test hook" },
+  { text: "__yavinWorkspaces", what: "the workspace-lifecycle test hook" },
+  { text: "__yavinFlushSession", what: "the session-flush test hook" },
+  { text: "__yavinEditor", what: "the editor test hook" },
+  { text: "__yavinThemes", what: "the theme-list test hook" },
+];
+
+/**
+ * Test hooks in the built web assets (#709). One problem per hook found, per file.
+ *
+ * A plain substring search, not a regular expression: these are property names a minifier keeps
+ * verbatim because they are reached from outside the bundle, which is what makes them findable
+ * and what makes them a problem.
+ *
+ * Verified both ways before this check was written: a build with no flag contains none of the
+ * six, and `VITE_TEST_HOOKS=1` puts all six in. So a clean release passes without anything being
+ * excluded, and a flagged one cannot pass at all.
+ */
+export function testHookProblems(files) {
+  const problems = [];
+  for (const file of files) {
+    let text;
+    try {
+      text = readFileSync(file, "utf8");
+    } catch {
+      continue;
+    }
+    for (const { text: marker, what } of TEST_HOOK_MARKERS)
+      if (text.includes(marker))
+        problems.push(
+          `${file} contains ${what} (${marker}): that is a VITE_TEST_HOOKS build, not a release.`,
+        );
+  }
+  return problems;
+}
+
 /** A built installer's problems (name, size), plus its SHA-256 and size for the record. */
 export function validateInstaller(
   path,
@@ -324,8 +375,12 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
 
   // 3. No secret leaked into the shipped frontend (dist/) or the production config.
   const dist = join(app, "dist");
-  if (existsSync(dist)) problems.push(...scanForSecrets(textFiles(dist)));
-  else notes.push("dist/ is absent: run the frontend build before a full artifact validation.");
+  if (existsSync(dist)) {
+    const built = textFiles(dist);
+    problems.push(...scanForSecrets(built));
+    // #709: and no test hook, now that the UI suite runs against a build that has them.
+    problems.push(...testHookProblems(built));
+  } else notes.push("dist/ is absent: run the frontend build before a full artifact validation.");
   problems.push(...scanForSecrets([join(tauriDir, "tauri.conf.json")]));
 
   const releaseDir = join(process.env.CARGO_TARGET_DIR ?? join(tauriDir, "target"), "release");

@@ -3939,10 +3939,18 @@ mod tests {
     fn past_the_queue_an_authority_request_is_refused_and_told_so() {
         let held = held_session(&["acme.one"]);
 
-        // Fill every worker and then the queue behind them. Each of the first
-        // `AUTHORITY_WORKERS` is in the authority; the next `MAX_AUTHORITY_QUEUE` are waiting.
+        // Fill every worker, and only then the queue behind them.
+        //
+        // In two steps, and the order matters. Sending all of them first and waiting afterwards
+        // races: nothing makes a worker take its request off the queue before the next arrives,
+        // so the reader can enqueue `MAX_AUTHORITY_QUEUE` of them while every worker is still
+        // being woken, and the request after that overflows a queue this test means to be exactly
+        // full. It then refuses one of the fill requests instead of the one below, which is a
+        // correct refusal of the wrong request -- CI saw it as `q64` answered where `over` was
+        // expected. Waiting for each worker to report that it is *in* its call proves those four
+        // are out of the queue, which is what leaves room for exactly `MAX_AUTHORITY_QUEUE` more.
         let filled = AUTHORITY_WORKERS + MAX_AUTHORITY_QUEUE;
-        for n in 0..filled {
+        for n in 0..AUTHORITY_WORKERS {
             held.session
                 .message(secret_request("acme.one", &format!("q{n}")));
         }
@@ -3953,6 +3961,10 @@ mod tests {
                     .is_ok(),
                 "every worker is in a call"
             );
+        }
+        for n in AUTHORITY_WORKERS..filled {
+            held.session
+                .message(secret_request("acme.one", &format!("q{n}")));
         }
 
         // One more. There is no worker free and no room to wait, so it is refused -- now, not

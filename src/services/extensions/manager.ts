@@ -86,7 +86,7 @@ export interface HostNotice {
 }
 
 /** What one lifecycle operation is: the queue runs them one at a time, in the order asked. */
-export type LifecycleKind = "restart" | "reload" | "trust" | "dispose";
+export type LifecycleKind = "restart" | "reload" | "trust" | "dispose" | "inventory";
 
 /** Workspace Trust (cleared by trusting the folder), or crashes (cleared by Restart/Reload). */
 export type HoldKind = "trust" | "crashes";
@@ -96,6 +96,12 @@ export type ManagerOptions = Omit<ExtensionHostOptions, "generation" | "onCrash"
   workspaceGeneration: number;
   /** Re-discovers installed extensions (Reload). */
   rediscover?(): Promise<unknown>;
+  /**
+   * Re-reads each registered extension's grants, signature and integrity from the inventory
+   * (FEXT-3.3). Wanted after another window has written it: a grant revoked there is a decision
+   * this window must show, and the install path already refreshes them for its own writes.
+   */
+  refreshGrants?(): Promise<unknown>;
   now?(): number;
   /**
    * How long after a crash the host is made again (FEXT-4.2), by crash. Given by the tests,
@@ -495,6 +501,30 @@ export function createExtensionHostManager(options: ManagerOptions) {
         if (heldBy === "crashes") hold(null, null);
         await end("Restarted.");
         resume();
+      });
+    },
+    /**
+     * Takes on an inventory another window wrote (FEXT-3.3): the installed set and the grants,
+     * and **not** the host.
+     *
+     * Deliberately not `reload()`. Reloading ends the host, so every extension running in this
+     * window would lose its state because a different window installed something -- which is
+     * the thing #447's delta rediscovery exists to avoid. The delta leaves an unchanged copy
+     * registered and running and touches only what moved.
+     *
+     * On the queue all the same, so it cannot interleave with a reload or a trust change that
+     * is replacing the host underneath it.
+     *
+     * No generation is compared here. The native side only emits when the count beside the
+     * document has moved past what this window last took on (`written_elsewhere`), so an event
+     * already means another window's write; tracking it again in the renderer would be a second,
+     * worse copy of that.
+     */
+    refreshInventory(): Promise<void> {
+      return serialize("inventory", async () => {
+        await options.rediscover?.();
+        await options.refreshGrants?.();
+        publish();
       });
     },
     /** Ends the host, re-discovers the installed extensions, and starts lazily again. */

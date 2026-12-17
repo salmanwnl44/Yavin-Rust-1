@@ -208,6 +208,7 @@ function setup(
   });
   let trusted = options.trusted ?? true;
   let rediscovered = 0;
+  let grantsRefreshed = 0;
   const manager = (
     workspace: WorkspaceId | null = A,
     generation = 1,
@@ -235,6 +236,7 @@ function setup(
       onProfileSettings: options.onProfileSettings,
       report: options.report,
       rediscover: async () => void rediscovered++,
+      refreshGrants: async () => void grantsRefreshed++,
       ...(options.crashBackoffMs ? { crashBackoffMs: options.crashBackoffMs } : {}),
       ...(now ? { now } : {}),
     });
@@ -264,6 +266,7 @@ function setup(
     add,
     setTrusted: (value: boolean) => (trusted = value),
     rediscovered: () => rediscovered,
+    grantsRefreshed: () => grantsRefreshed,
   };
 }
 
@@ -1271,6 +1274,41 @@ test("FEXT-2.1 work asked for during a restart lands in the host the restart mad
     "active",
     "and the snapshot the window reads is that host's own, with the extension running in it",
   );
+});
+
+test("FEXT-3.3 taking on another window's inventory reads the grants and spares the host", async () => {
+  const t = setup();
+  t.add({}, GREETER);
+  const m = t.manager();
+  await m.executeCommand("acme.hello.greet");
+  assert.equal(m.getSnapshot().host, "running", "the host is up to begin with");
+
+  await m.refreshInventory();
+
+  // Both halves ran. The grants are the half that matters here and the one nothing else proves:
+  // a grant revoked in another window reaches the registry only through `refreshGrants`, because
+  // rediscovery registers copies and does not read `permissions.granted` back out.
+  assert.equal(t.rediscovered(), 1, "the installed set was read again");
+  assert.equal(t.grantsRefreshed(), 1, "and so were the grants");
+
+  // ... and the host was left alone, which is the whole point of not using `reload()`: a window
+  // must not lose the state of every extension it is running because a *different* window
+  // installed something.
+  assert.equal(m.getSnapshot().host, "running", "the host was not ended");
+  assert.equal(m.getSnapshot().busy, null, "and the queue is clear afterwards");
+});
+
+test("FEXT-3.3 a burst of events from another window costs one pass, not one each", async () => {
+  const t = setup();
+  t.add({}, GREETER);
+  const m = t.manager();
+
+  // Three events arriving while the first pass is still waiting its turn. The feed does not
+  // debounce; this is the coalescing it relies on instead.
+  await Promise.all([m.refreshInventory(), m.refreshInventory(), m.refreshInventory()]);
+
+  assert.equal(t.rediscovered(), 1, "one discovery for the three asks");
+  assert.equal(t.grantsRefreshed(), 1, "and one read of the grants");
 });
 
 test("FEXT-2.1 asking twice for the same thing asks once, and busy says which", async () => {

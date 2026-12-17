@@ -1,4 +1,5 @@
 import { native } from "./native.ts";
+import { TEST_HOOKS } from "../editor/testHooks.ts";
 import { folderKey } from "./paths.ts";
 import {
   createSessionCoordinator,
@@ -325,8 +326,8 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
   // and a write owed from before carries the cursor, which moves without marking anything
   // (ED-10), so it is a real write that arrives looking like one the test's own typing caused.
   // `flush` resolving is exactly the condition those tests want, and it is the only thing that
-  // states it. Production builds drop this entirely.
-  if (import.meta.env.DEV) {
+  // states it. The release build drops this entirely.
+  if (TEST_HOOKS) {
     const hook = window as unknown as { __yavinFlushSession?: () => Promise<void> };
     hook.__yavinFlushSession = async () => {
       windowSessions.current()?.markDirty();
