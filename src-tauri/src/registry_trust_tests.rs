@@ -1515,3 +1515,150 @@ fn the_pinned_floor_admits_the_published_registry() {
     let without = BUILTIN.replace("\"minSequence\": 1,", "");
     assert!(RegistryAnchors::parse(&without).is_err());
 }
+
+// --- EXT-10.2 the index and its signature as one file -------------------------------------------
+
+/// An envelope holding `index` and a signature over it, as `build-registry.mjs` publishes one.
+fn envelope(seed: u8, key_id: &str, registry: &str, index: &[u8]) -> Vec<u8> {
+    let record: serde_json::Value =
+        serde_json::from_slice(&sign(seed, key_id, registry, index)).unwrap();
+    let mut one = record.as_object().unwrap().clone();
+    one.insert(
+        "index".into(),
+        serde_json::Value::String(base64::engine::general_purpose::STANDARD.encode(index)),
+    );
+    serde_json::to_vec(&one).unwrap()
+}
+
+/// EXT-10.2: one fetch carries both, and what comes out of it verifies exactly as the pair does.
+///
+/// The point of the envelope is that the index cannot be stale with respect to the signature over
+/// it, so the two must reach the same verdict: `open_envelope` hands `authenticate` the same two
+/// arguments the two-file path hands it, which is why there is one implementation of every rule
+/// about anchors, sequences, expiry and key status rather than two.
+#[test]
+fn ext102_an_envelope_verifies_exactly_as_the_pair_does() {
+    let index = index(1, "acme", "2027-01-01");
+    let sealed = envelope(7, "k1", "acme", &index);
+    let (out, signature) = open_envelope(&sealed, 4 * 1024 * 1024).unwrap();
+    assert_eq!(out, index, "the index bytes come back exactly");
+    // The same verdict as the pair, from the same function.
+    assert_eq!(
+        status(&anchors(), &out, Some(&signature), None),
+        IndexStatus::Verified
+    );
+    assert_eq!(
+        status(
+            &anchors(),
+            &index,
+            Some(&sign(7, "k1", "acme", &index)),
+            None
+        ),
+        IndexStatus::Verified
+    );
+}
+
+/// EXT-10.2: an envelope whose index was changed does not verify. The signature is over the index
+/// bytes, so changing them inside the envelope breaks it exactly as changing `index.json` would.
+#[test]
+fn ext102_a_changed_envelope_does_not_verify() {
+    let index = index(1, "acme", "2027-01-01");
+    let sealed = envelope(7, "k1", "acme", &index);
+    let mut one: serde_json::Value = serde_json::from_slice(&sealed).unwrap();
+    let swapped = index_issued(1, "acme", "2026-10-19", "2027-06-01");
+    one["index"] =
+        serde_json::Value::String(base64::engine::general_purpose::STANDARD.encode(&swapped));
+    let (out, signature) = open_envelope(&serde_json::to_vec(&one).unwrap(), 4 * 1024 * 1024)
+        .expect("it is still well-formed: the bytes inside it are what changed");
+    assert_eq!(out, swapped);
+    assert_eq!(
+        status(&anchors(), &out, Some(&signature), None),
+        IndexStatus::Invalid,
+        "the signature is over the bytes, so other bytes do not verify"
+    );
+}
+
+/// EXT-10.2 step 4: the limit that applies to `index.json` applies to what an envelope holds.
+///
+/// Without this, the envelope would be a way around `MAX_INDEX`: the envelope's own bound has to
+/// allow for base64's 4/3 expansion, so a bound on the envelope alone admits a larger index than
+/// the two-file path ever would.
+#[test]
+fn ext102_the_index_limit_applies_inside_the_envelope() {
+    let index = index(1, "acme", "2027-01-01");
+    let sealed = envelope(7, "k1", "acme", &index);
+    let small = (index.len() - 1) as u64;
+    let refused = open_envelope(&sealed, small).unwrap_err();
+    assert!(
+        refused.starts_with("RegistryIndexInvalid:") && refused.contains("over the"),
+        "{refused}"
+    );
+    // And it is the decoded length that is measured, not the envelope's.
+    assert!(open_envelope(&sealed, index.len() as u64).is_ok());
+}
+
+/// EXT-10.2: the strictness the pair has, the envelope has. A field nobody expects, a missing
+/// one, a wrong schema, duplicate keys and bad base64 are each refused -- and refused by
+/// `open_envelope`, before anything is verified, so a malformed envelope never reaches the
+/// signature check at all.
+#[test]
+fn ext102_a_malformed_envelope_is_refused() {
+    let index = index(1, "acme", "2027-01-01");
+    let good = envelope(7, "k1", "acme", &index);
+    let edited = |f: &dyn Fn(&mut serde_json::Map<String, serde_json::Value>)| {
+        let mut one: serde_json::Value = serde_json::from_slice(&good).unwrap();
+        f(one.as_object_mut().unwrap());
+        serde_json::to_vec(&one).unwrap()
+    };
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "an unknown field",
+            edited(&|m| {
+                m.insert("extra".into(), serde_json::Value::Bool(true));
+            }),
+        ),
+        (
+            "no index",
+            edited(&|m| {
+                m.remove("index");
+            }),
+        ),
+        (
+            "no signature",
+            edited(&|m| {
+                m.remove("signature");
+            }),
+        ),
+        (
+            "schema 2",
+            edited(&|m| {
+                m.insert("schema".into(), serde_json::json!(2));
+            }),
+        ),
+        (
+            "index that is not base64",
+            edited(&|m| {
+                m.insert("index".into(), serde_json::json!("not base64 !!!"));
+            }),
+        ),
+        ("not JSON at all", b"{".to_vec()),
+        (
+            // Written out rather than built from `good`, which would depend on serde's field
+            // order: the point is two keys of the same name, and the rest need only be plausible.
+            "a duplicate key",
+            br#"{"schema":1,"schema":1,"registryId":"acme","keyId":"k1","algorithm":"ed25519","signature":"AA==","index":"e30="}"#.to_vec(),
+        ),
+    ];
+    for (what, bytes) in cases {
+        let refused = open_envelope(&bytes, 4 * 1024 * 1024);
+        assert!(
+            refused.is_err(),
+            "{what} should be refused, got {:?}",
+            refused.map(|(i, _)| i.len())
+        );
+        assert!(
+            refused.unwrap_err().starts_with("RegistryIndexInvalid:"),
+            "{what} is reported as an invalid index"
+        );
+    }
+}

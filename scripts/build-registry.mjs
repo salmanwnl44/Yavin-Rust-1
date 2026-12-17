@@ -303,6 +303,18 @@ if (
   // The same content: the published index and its signature, as they are.
   written.set("index.json", readFileSync(indexFile));
   written.set("index.json.sig", readFileSync(signatureFile));
+  // EXT-10.2: and the envelope beside them. Built from the two rather than copied, so a registry
+  // published before the envelope existed grows one the next time this runs without the index
+  // being re-signed -- the signature is over the index bytes, which have not changed.
+  written.set(
+    "index.signed.json",
+    Buffer.from(
+      JSON.stringify({
+        ...JSON.parse(readFileSync(signatureFile, "utf8")),
+        index: readFileSync(indexFile).toString("base64"),
+      }),
+    ),
+  );
 } else {
   const day = (d) => d.toISOString().slice(0, 10);
   const now = new Date();
@@ -341,17 +353,28 @@ if (
       );
       process.exit(1);
     }
+    const record = {
+      schema: 1,
+      registryId: REGISTRY_ID,
+      keyId: KEY_ID,
+      algorithm: "ed25519",
+      signature: signature.toString("base64"),
+    };
+    written.set("index.json.sig", Buffer.from(JSON.stringify(record)));
+    // EXT-10.2: the same record with the index bytes inside it, as one file.
+    //
+    // Two separate files have nothing binding them, so a CDN mid-publish can serve a new
+    // `index.json` with the old `index.json.sig` for its cache window -- and a client checking
+    // that pair concludes the index was changed after it was signed. A correctly published
+    // registry that looks tampered with is the worst failure available here, because it reads
+    // exactly like the attack the signature exists to catch.
+    //
+    // The index bytes themselves, not a hash: a hash would still need the second fetch the
+    // envelope exists to remove. Both forms are published -- clients already in the field read
+    // only the pair, so dropping it would break them.
     written.set(
-      "index.json.sig",
-      Buffer.from(
-        JSON.stringify({
-          schema: 1,
-          registryId: REGISTRY_ID,
-          keyId: KEY_ID,
-          algorithm: "ed25519",
-          signature: signature.toString("base64"),
-        }),
-      ),
+      "index.signed.json",
+      Buffer.from(JSON.stringify({ ...record, index: bytes.toString("base64") })),
     );
   }
 }
