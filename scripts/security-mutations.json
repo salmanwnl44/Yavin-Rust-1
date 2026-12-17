@@ -1412,6 +1412,30 @@
       "args": ["-p", "yavin-ide", "--lib", "--", "ext103", "registry_trust", "ext21"]
     },
     {
+      "id": "EXT-10.2 M13",
+      "what": "an envelope used to carry an index past the size limit",
+      "edits": [
+        {
+          "file": "src/registry_trust.rs",
+          "from": "    if index.len() as u64 > max_index {",
+          "to": "    if false && index.len() as u64 > max_index {"
+        }
+      ],
+      "args": ["-p", "yavin-ide", "--lib", "--", "ext102", "registry_trust"]
+    },
+    {
+      "id": "EXT-10.2 M14",
+      "what": "an envelope accepted without checking the schema it declares",
+      "edits": [
+        {
+          "file": "src/registry_trust.rs",
+          "from": "    if envelope.schema != 1 {",
+          "to": "    if false && envelope.schema != 1 {"
+        }
+      ],
+      "args": ["-p", "yavin-ide", "--lib", "--", "ext102", "registry_trust"]
+    },
+    {
       "id": "EXT-21 M11",
       "what": "an unreadable replay record read as nothing accepted",
       "edits": [

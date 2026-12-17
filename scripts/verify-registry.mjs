@@ -32,7 +32,19 @@ const dayOf = (text) =>
  * ahead; \`local\`: the repository's index bytes, if they should match. Returns the problems (empty:
  * fine) and what was found.
  */
-export function check({ anchors, base, index, signature, today: now, warnDays, local = null }) {
+/** The one-file form of the index and its signature (EXT-10.2). */
+const ENVELOPE = "index.signed.json";
+
+export function check({
+  anchors,
+  base,
+  index,
+  signature,
+  envelope = null,
+  today: now,
+  warnDays,
+  local = null,
+}) {
   const today = Math.floor(now / DAY);
   const problems = [];
   const found = {};
@@ -46,6 +58,28 @@ export function check({ anchors, base, index, signature, today: now, warnDays, l
     sig = JSON.parse(signature.toString("utf8"));
   } catch {
     return { problems: ["index.json.sig is not JSON"], found };
+  }
+  // EXT-10.2: the envelope must say exactly what the pair says. It is a second copy of the same
+  // facts, and the whole value of it is that a client reading it reaches the same verdict as one
+  // reading the pair -- so a build that let the two drift would be worse than not publishing it.
+  if (envelope) {
+    let one;
+    try {
+      one = JSON.parse(envelope.toString("utf8"));
+    } catch {
+      return { problems: [`${ENVELOPE} is not JSON`], found };
+    }
+    const want = ["schema", "registryId", "keyId", "algorithm", "signature", "index"];
+    if (one.schema !== 1 || Object.keys(one).sort().join() !== [...want].sort().join()) {
+      problems.push(`${ENVELOPE} must hold exactly ${want.join(", ")} (schema 1)`);
+    } else {
+      if (!Buffer.from(one.index, "base64").equals(index))
+        problems.push(`${ENVELOPE} does not hold the bytes of index.json`);
+      const pair = JSON.parse(signature.toString("utf8"));
+      const differs = want.filter((key) => key !== "index").filter((key) => one[key] !== pair[key]);
+      if (differs.length)
+        problems.push(`${ENVELOPE} and index.json.sig disagree about ${differs.join(", ")}`);
+    }
   }
   const fields = ["schema", "registryId", "keyId", "algorithm", "signature"];
   if (Object.keys(sig).sort().join() !== [...fields].sort().join() || sig.schema !== 1)
@@ -140,11 +174,22 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
       return null;
     }
   };
-  const [index, signature] = files
-    ? [readOrNull(join(files, "index.json")), readOrNull(join(files, "index.json.sig"))]
-    : await Promise.all([fetchBytes(`${base}index.json`), fetchBytes(`${base}index.json.sig`)]);
+  const [index, signature, envelope] = files
+    ? [
+        readOrNull(join(files, "index.json")),
+        readOrNull(join(files, "index.json.sig")),
+        readOrNull(join(files, ENVELOPE)),
+      ]
+    : await Promise.all([
+        fetchBytes(`${base}index.json`),
+        fetchBytes(`${base}index.json.sig`),
+        // EXT-10.2: not required. A registry published before the envelope existed has none, and
+        // the client falls back to the pair, so its absence is not a problem to report.
+        fetchBytes(`${base}${ENVELOPE}`),
+      ]);
   const local = localDir && localDir !== "none" ? readFileSync(join(localDir, "index.json")) : null;
   const { problems, found } = check({
+    envelope,
     anchors,
     base,
     index,

@@ -418,9 +418,30 @@ pub fn fetch_url(
 ) -> Result<u64, String> {
     // No resume: the index, its signature and icons are small, and a retry of a small file is
     // cheaper than a range request (EXT-10.4). `restart` is never reached because `from` is 0.
-    fetch_from(registry, url, path, kind, max, 0, sink, &mut || {
-        Err("MarketplaceUnavailable: the download cannot be resumed.".to_string())
-    })
+    fetch_fresh(registry, url, path, kind, max, false, sink)
+}
+
+/// `fetch_url`, optionally asking caches for the origin's current bytes (EXT-10.2).
+pub fn fetch_fresh(
+    registry: &Registry,
+    url: &str,
+    path: &str,
+    kind: Kind,
+    max: u64,
+    no_cache: bool,
+    sink: &mut dyn FnMut(&[u8]) -> Result<(), String>,
+) -> Result<u64, String> {
+    fetch_from(
+        registry,
+        url,
+        path,
+        kind,
+        max,
+        0,
+        no_cache,
+        sink,
+        &mut || Err("MarketplaceUnavailable: the download cannot be resumed.".to_string()),
+    )
 }
 
 /// How many times a dropped download is picked up again before it is given up on (EXT-10.4).
@@ -444,6 +465,10 @@ pub fn fetch_from(
     kind: Kind,
     max: u64,
     from: u64,
+    // `no_cache`: ask every cache on the way for the origin's current bytes (EXT-10.2). Only the
+    // one retry after an index and signature disagree sets this -- it is a way out of a cache
+    // serving a mismatched pair, not something to do routinely.
+    no_cache: bool,
     sink: &mut dyn FnMut(&[u8]) -> Result<(), String>,
     restart: &mut dyn FnMut() -> Result<(), String>,
 ) -> Result<u64, String> {
@@ -463,6 +488,11 @@ pub fn fetch_from(
         let mut request = agent.get(&url);
         if have > 0 {
             request = request.header("Range", &format!("bytes={have}-"));
+        }
+        if no_cache {
+            request = request
+                .header("Cache-Control", "no-cache")
+                .header("Pragma", "no-cache");
         }
         let mut response = request.call().map_err(|e| {
             format!("MarketplaceUnavailable: the marketplace could not be reached ({e}).")
@@ -702,17 +732,35 @@ pub struct Staged {
 /// anchors Yavin pins -- never against anything the registry or the window supplies -- and,
 /// verified, remembered as the highest accepted from that registry (in `root`), so an older
 /// one is refused later as a replay.
+/// One small registry file into memory, optionally past any cache on the way (EXT-10.2).
+fn read_fresh(
+    registry: &Registry,
+    path: &str,
+    max: u64,
+    no_cache: bool,
+) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    fetch_fresh(
+        registry,
+        &url_in(registry, path)?,
+        path,
+        Kind::Text,
+        max,
+        no_cache,
+        &mut |chunk| {
+            bytes.extend_from_slice(chunk);
+            Ok(())
+        },
+    )?;
+    Ok(bytes)
+}
+
 pub fn authenticated_index(
     registry: &Registry,
     root: Option<&Path>,
 ) -> Result<(Vec<u8>, crate::registry_trust::IndexVerification), String> {
     let read = |path: &str, max: u64| -> Result<Vec<u8>, String> {
-        let mut bytes = Vec::new();
-        fetch(registry, path, Kind::Text, max, &mut |chunk| {
-            bytes.extend_from_slice(chunk);
-            Ok(())
-        })?;
-        Ok(bytes)
+        read_fresh(registry, path, max, false)
     };
     // The anchors first, then the index, then the signature -- and the signature only if an
     // anchor exists for this registry (EXT-10.1).
@@ -730,13 +778,38 @@ pub fn authenticated_index(
         .and_then(|a| a.for_base(&registry.base))
         .map(|a| a.id.clone());
     let anchored = registry_id.is_some();
-    let index = read("index.json", MAX_INDEX)?;
+    // EXT-10.2: one fetch when the registry publishes an envelope, which is what binds the index
+    // to the signature over it. Only worth asking for where there is an anchor: without one
+    // nothing checks a signature, so the envelope would be a second request for the same index.
+    let envelope = if anchored {
+        match read(
+            crate::registry_trust::ENVELOPE_FILE,
+            crate::registry_trust::MAX_ENVELOPE,
+        ) {
+            Ok(bytes) => Some(crate::registry_trust::open_envelope(&bytes, MAX_INDEX)?),
+            // Not served: an older layout, or a registry that does not sign. The pair below is
+            // the fallback, which is why dropping `index.json.sig` is not on the table -- clients
+            // already in the field read only that.
+            Err(e) if e.starts_with("NotFound") => None,
+            // Anything else is the registry being unreachable rather than untrustworthy, and the
+            // pair gets its own chance to say so.
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    let index = match &envelope {
+        Some((index, _)) => index.clone(),
+        None => read("index.json", MAX_INDEX)?,
+    };
     // For an anchored registry the fetch is classified three ways, not two. Anything that was
     // not a 404 used to return `Err` and fail both browsing and installing, which reported a
     // registry being briefly unreachable as though its index were untrustworthy.
     let mut unreachable = false;
-    let signature = if anchored {
-        match read(
+    let signature = match &envelope {
+        // The envelope carried both, so there is nothing more to ask for.
+        Some((_, signature)) => Some(signature.clone()),
+        None if anchored => match read(
             crate::registry_trust::SIGNATURE_FILE,
             crate::registry_trust::MAX_SIGNATURE,
         ) {
@@ -748,9 +821,8 @@ pub fn authenticated_index(
                 unreachable = true;
                 None
             }
-        }
-    } else {
-        None
+        },
+        None => None,
     };
     // What was accepted before (EXT-21): unreadable, the index is never taken as verified --
     // nor is the record overwritten -- until the user resets it.
@@ -769,14 +841,60 @@ pub fn authenticated_index(
         },
         _ => (None, false),
     };
+    let today = crate::package_trust::today();
+    let mut index = index;
     let mut verification = crate::registry_trust::authenticate(
         &anchors,
         &registry.base,
         &index,
         signature.as_deref(),
         seen.as_ref(),
-        crate::package_trust::today(),
+        today,
     );
+    // EXT-10.2: on the two-file path only, one retry past the caches before tampering is
+    // reported.
+    //
+    // `Invalid` from a pair of separate fetches has two causes that look identical from here: the
+    // index really was changed after it was signed, or a cache served one of the two from before
+    // a publish. The second is ordinary and temporary, and reporting it as the first tells the
+    // user a correctly published registry has been tampered with -- which is both wrong and
+    // unactionable.
+    //
+    // Once, not in a loop: a server that serves a genuinely mismatched pair twice is telling us
+    // something, and asking a third time would only delay saying so. The envelope path is
+    // excluded because it cannot have this problem -- one fetch cannot be half-stale, which is
+    // the whole reason it exists.
+    if envelope.is_none()
+        && anchored
+        && verification.status == crate::registry_trust::IndexStatus::Invalid
+    {
+        let again = (|| {
+            let index = read_fresh(registry, "index.json", MAX_INDEX, true)?;
+            let signature = read_fresh(
+                registry,
+                crate::registry_trust::SIGNATURE_FILE,
+                crate::registry_trust::MAX_SIGNATURE,
+                true,
+            )?;
+            Ok::<_, String>((index, signature))
+        })();
+        if let Ok((fresh_index, fresh_signature)) = again {
+            let retried = crate::registry_trust::authenticate(
+                &anchors,
+                &registry.base,
+                &fresh_index,
+                Some(&fresh_signature),
+                seen.as_ref(),
+                today,
+            );
+            // Only a better answer is taken. A retry that is still `Invalid` leaves the first
+            // verification in place, so what is reported is what the registry actually serves.
+            if retried.status.verified() {
+                index = fresh_index;
+                verification = retried;
+            }
+        }
+    }
     if state_invalid && verification.status.verified() {
         verification.status = crate::registry_trust::IndexStatus::StateInvalid;
     }
@@ -982,6 +1100,7 @@ fn stage_package(
                     Kind::Package,
                     size,
                     0,
+                    false,
                     &mut |chunk| {
                         let (file, hasher) = &mut *state.borrow_mut();
                         hasher.update(chunk);
@@ -1186,6 +1305,159 @@ pub(crate) mod tests {
     use std::io::BufRead;
     use std::net::TcpListener;
     use std::path::Path;
+
+    // --- EXT-10.2 the index and its signature are one thing -----------------------------------
+
+    /// EXT-10.2: the envelope is preferred, and one fetch of it is all the index takes.
+    ///
+    /// `index.json` is not served at all here, which is the strongest form of the claim: if the
+    /// client still verified, it did so from the envelope alone.
+    #[test]
+    fn ext102_the_envelope_is_preferred_and_is_one_fetch() {
+        let (index, signature) =
+            crate::registry_trust::fixtures::signed(serde_json::json!({"extensions": []}), 1);
+        let sealed = envelope_of(&index, &signature);
+        let base = serve_watching(move |path, _nth, _fresh| {
+            if path.ends_with(crate::registry_trust::ENVELOPE_FILE) {
+                (200, sealed.clone())
+            } else {
+                // Neither half of the pair exists: only the envelope can have answered.
+                (404, Vec::new())
+            }
+        });
+        let registry = registry_with(&base, true).unwrap();
+        let (bytes, verification) = crate::registry_trust::with_anchors(
+            crate::registry_trust::fixtures::anchors_for(&base),
+            || authenticated_index(&registry, None).unwrap(),
+        );
+        assert_eq!(String::from_utf8(bytes).unwrap(), index);
+        assert!(
+            verification.status.verified(),
+            "verified from the envelope alone: {verification:?}"
+        );
+    }
+
+    /// EXT-10.2: an old layout, with no envelope, still works. This is why `index.json.sig` is
+    /// not being dropped -- clients already in the field read only the pair, and registries
+    /// already published have only the pair to offer.
+    #[test]
+    fn ext102_a_registry_without_an_envelope_falls_back_to_the_pair() {
+        let (index, signature) =
+            crate::registry_trust::fixtures::signed(serde_json::json!({"extensions": []}), 1);
+        let (i, g) = (index.clone(), signature.clone());
+        let base = serve_watching(move |path, _nth, _fresh| {
+            if path.ends_with(crate::registry_trust::ENVELOPE_FILE) {
+                (404, Vec::new())
+            } else if path.ends_with(crate::registry_trust::SIGNATURE_FILE) {
+                (200, g.clone().into_bytes())
+            } else {
+                (200, i.clone().into_bytes())
+            }
+        });
+        let registry = registry_with(&base, true).unwrap();
+        let (bytes, verification) = crate::registry_trust::with_anchors(
+            crate::registry_trust::fixtures::anchors_for(&base),
+            || authenticated_index(&registry, None).unwrap(),
+        );
+        assert_eq!(String::from_utf8(bytes).unwrap(), index);
+        assert!(verification.status.verified(), "{verification:?}");
+    }
+
+    /// EXT-10.2 step 3: a cache serving one half from before a publish is not tampering, and one
+    /// retry past the caches is what tells the two apart.
+    ///
+    /// The server answers the first request for `index.json` with a *newer* index than the
+    /// signature covers -- exactly what a CDN does mid-publish -- and the matching pair
+    /// afterwards. Without the retry the user is told a correctly published registry was changed
+    /// after it was signed, which is both wrong and unactionable.
+    #[test]
+    fn ext102_a_stale_half_from_a_cache_is_retried_and_not_reported_as_tampering() {
+        let (fresh_index, fresh_signature) =
+            crate::registry_trust::fixtures::signed(serde_json::json!({"extensions": []}), 2);
+        // The older signature, over an index this server will not serve: the mismatch.
+        let (_, stale_signature) = crate::registry_trust::fixtures::signed(
+            serde_json::json!({"extensions": [{"id": "acme.gone", "versions": []}]}),
+            1,
+        );
+        let fresh = fresh_index.clone();
+        let asked_fresh = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let witness = asked_fresh.clone();
+        let base = serve_watching(move |path, nth, no_cache| {
+            if path.ends_with(crate::registry_trust::ENVELOPE_FILE) {
+                return (404, Vec::new());
+            }
+            if path.ends_with(crate::registry_trust::SIGNATURE_FILE) {
+                if no_cache {
+                    witness.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                // The first answer is the stale signature; the retry gets the matching one.
+                return if nth == 1 {
+                    (200, stale_signature.clone().into_bytes())
+                } else {
+                    (200, fresh_signature.clone().into_bytes())
+                };
+            }
+            (200, fresh.clone().into_bytes())
+        });
+        let registry = registry_with(&base, true).unwrap();
+        let (bytes, verification) = crate::registry_trust::with_anchors(
+            crate::registry_trust::fixtures::anchors_for(&base),
+            || authenticated_index(&registry, None).unwrap(),
+        );
+        assert_eq!(String::from_utf8(bytes).unwrap(), fresh_index);
+        assert!(
+            verification.status.verified(),
+            "the retry recovered it rather than reporting tampering: {verification:?}"
+        );
+        assert!(
+            asked_fresh.load(std::sync::atomic::Ordering::SeqCst),
+            "and the retry asked the caches to stand aside"
+        );
+    }
+
+    /// EXT-10.2 step 3: a registry that really does serve a mismatched pair is reported as
+    /// `Invalid` after **exactly one** retry.
+    ///
+    /// The retry is a way out of a stale cache, not a way to keep asking: a server that answers
+    /// the same way twice is telling us something, and a loop would only delay saying so. The
+    /// count is the assertion, because "once" is the part that is easy to get wrong.
+    #[test]
+    fn ext102_a_pair_that_stays_mismatched_is_invalid_after_exactly_one_retry() {
+        let (index, _) =
+            crate::registry_trust::fixtures::signed(serde_json::json!({"extensions": []}), 2);
+        let (_, other) = crate::registry_trust::fixtures::signed(
+            serde_json::json!({"extensions": [{"id": "acme.gone", "versions": []}]}),
+            1,
+        );
+        let tries = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let counted = tries.clone();
+        let (i, g) = (index.clone(), other.clone());
+        let base = serve_watching(move |path, _nth, _fresh| {
+            if path.ends_with(crate::registry_trust::ENVELOPE_FILE) {
+                return (404, Vec::new());
+            }
+            if path.ends_with(crate::registry_trust::SIGNATURE_FILE) {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return (200, g.clone().into_bytes());
+            }
+            (200, i.clone().into_bytes())
+        });
+        let registry = registry_with(&base, true).unwrap();
+        let (_, verification) = crate::registry_trust::with_anchors(
+            crate::registry_trust::fixtures::anchors_for(&base),
+            || authenticated_index(&registry, None).unwrap(),
+        );
+        assert_eq!(
+            verification.status,
+            crate::registry_trust::IndexStatus::Invalid,
+            "what the registry actually serves is what is reported"
+        );
+        assert_eq!(
+            tries.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the first fetch and one retry -- not a loop"
+        );
+    }
 
     #[test]
     fn registries_are_https_and_paths_stay_inside_them() {
@@ -1487,6 +1759,71 @@ pub(crate) mod tests {
             }
         });
         format!("http://127.0.0.1:{port}/registry/")
+    }
+
+    /// `serve`, but telling the responder which request this is for that path and whether it
+    /// asked caches to stand aside (EXT-10.2).
+    ///
+    /// `serve` reads the request headers and drops them, which is right for every other test and
+    /// no use for this one: the whole claim of step 3 is that the *retry* carries
+    /// `Cache-Control: no-cache`, and a server that cannot see a header cannot witness that.
+    pub(crate) fn serve_watching(
+        respond: impl Fn(&str, u32, bool) -> (u16, Vec<u8>) + Send + 'static,
+    ) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut counts: std::collections::HashMap<String, u32> =
+                std::collections::HashMap::new();
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = std::io::BufReader::new(&stream);
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_err() {
+                    continue;
+                }
+                let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let mut no_cache = false;
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap_or(0) == 0 || header == "\r\n" {
+                        break;
+                    }
+                    let lowered = header.to_ascii_lowercase();
+                    if lowered.starts_with("cache-control:") && lowered.contains("no-cache") {
+                        no_cache = true;
+                    }
+                }
+                drop(reader);
+                let nth = {
+                    let seen = counts.entry(path.clone()).or_insert(0);
+                    *seen += 1;
+                    *seen
+                };
+                let (status, body) = respond(&path, nth, no_cache);
+                let head = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+        format!("http://127.0.0.1:{port}/registry/")
+    }
+
+    /// The envelope for `index` and `signature`, as `build-registry.mjs` publishes it.
+    pub(crate) fn envelope_of(index: &str, signature: &str) -> Vec<u8> {
+        use base64::Engine;
+        let mut record: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(signature).unwrap();
+        record.insert(
+            "index".into(),
+            base64::engine::general_purpose::STANDARD
+                .encode(index.as_bytes())
+                .into(),
+        );
+        serde_json::to_vec(&record).unwrap()
     }
 
     pub(crate) fn sha(bytes: &[u8]) -> String {
@@ -1931,6 +2268,7 @@ mod hardening_tests {
             Kind::Package,
             LIMITS.package,
             0,
+            false,
             &mut |chunk| {
                 let (bytes, hasher) = &mut *state.borrow_mut();
                 hasher.update(chunk);

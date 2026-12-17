@@ -50,6 +50,8 @@ use std::time::{Duration, Instant};
 pub const SIGNATURE_FILE: &str = "index.json.sig";
 /// The largest signature file read.
 pub const MAX_SIGNATURE: u64 = 4096;
+/// The index and its signature as one file (EXT-10.2).
+pub const ENVELOPE_FILE: &str = "index.signed.json";
 const DOMAIN: &[u8] = b"Yavin.RegistryIndex.v1\0";
 const BUILTIN: &str = include_str!("registry_anchors.json");
 /// Where the highest accepted index per registry is kept (in the extensions folder).
@@ -384,6 +386,81 @@ struct SignatureFile {
     key_id: String,
     algorithm: String,
     signature: String,
+}
+
+/// `index.signed.json`: the index bytes and the signature record in one file (EXT-10.2).
+///
+/// The index and its signature used to be two separate GETs with nothing binding them. During a
+/// publish or a renewal a CDN can serve the new `index.json` with the old `index.json.sig` for
+/// its cache window, and the result is not "try again later" -- it is `Invalid`, which tells the
+/// user the index "was changed after it was signed". A correctly published registry looking
+/// tampered with is the worst available failure, because it is indistinguishable from the attack
+/// the check exists to catch.
+///
+/// The envelope carries the index *bytes*, not a hash of them: a hash would still need the second
+/// fetch it is meant to remove.
+///
+/// Base64 is the padded standard alphabet, and `serde` rejects any field not named here -- the
+/// same strictness as `SignatureFile`, for the same reason.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Envelope {
+    schema: u32,
+    registry_id: String,
+    key_id: String,
+    algorithm: String,
+    signature: String,
+    /// The exact bytes of `index.json`, base64.
+    index: String,
+}
+
+/// The largest envelope read: the index base64-encoded (4/3, plus padding) and the record beside
+/// it. The decoded index is checked against `max_index` separately by `open_envelope`, so a
+/// generous bound here cannot be used to smuggle a larger index past that limit (EXT-10.2).
+pub const MAX_ENVELOPE: u64 = MAX_SIGNATURE + 4 * (4 * 1024 * 1024) / 3 + 1024;
+
+/// Splits an envelope into the index bytes and a signature record `authenticate` can read
+/// (EXT-10.2).
+///
+/// Returning the signature as the *bytes of a signature file* rather than a parsed value is
+/// deliberate: `authenticate` then runs on the envelope path exactly as it does on the two-file
+/// path, with one implementation of every rule about anchors, sequences, expiry and key status.
+/// An envelope that took its own route through those checks would be a second place for them to
+/// be wrong.
+///
+/// `max_index` bounds the *decoded* index, so the limit that applies to `index.json` applies here
+/// too (EXT-10.2 step 4).
+pub fn open_envelope(bytes: &[u8], max_index: u64) -> Result<(Vec<u8>, Vec<u8>), String> {
+    use base64::Engine;
+    let bad = |why: &str| format!("RegistryIndexInvalid: {ENVELOPE_FILE} {why}.");
+    if !unambiguous(bytes) {
+        return Err(bad("has a duplicate key"));
+    }
+    let envelope: Envelope = serde_json::from_slice(bytes)
+        .map_err(|e| bad(&format!("is not the expected JSON ({e})")))?;
+    if envelope.schema != 1 {
+        return Err(bad(&format!("has schema {}, not 1", envelope.schema)));
+    }
+    let index = base64::engine::general_purpose::STANDARD
+        .decode(envelope.index.as_bytes())
+        .map_err(|e| bad(&format!("does not hold base64 index bytes ({e})")))?;
+    if index.len() as u64 > max_index {
+        return Err(format!(
+            "RegistryIndexInvalid: {ENVELOPE_FILE} holds an index of {} bytes, over the {max_index} allowed.",
+            index.len()
+        ));
+    }
+    // The record `index.json.sig` would have carried, built from the envelope's own fields so the
+    // two forms cannot disagree about what a signature record is.
+    let signature = serde_json::to_vec(&serde_json::json!({
+        "schema": envelope.schema,
+        "registryId": envelope.registry_id,
+        "keyId": envelope.key_id,
+        "algorithm": envelope.algorithm,
+        "signature": envelope.signature,
+    }))
+    .map_err(|e| bad(&format!("could not be read as a signature record ({e})")))?;
+    Ok((index, signature))
 }
 
 /// The highest index accepted from a registry.
