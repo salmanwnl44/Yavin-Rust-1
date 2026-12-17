@@ -70,6 +70,16 @@ import type {
 import { asResourceChangeBatch, asWatcherStatus } from "./resourceEvents.ts";
 import type { ResourceChangeBatch, WatcherStatus } from "./resourceEvents.ts";
 
+/**
+ * What `copy_path` says when the thing that stopped it was an entry it could not take, rather
+ * than one of the refusals it makes before creating anything (WS-7.1).
+ *
+ * **Must stay identical to `file_tree::PARTIAL_COPY_HINT`** in
+ * `src-tauri/crates/ide-workspace/src/file_tree.rs`. Nothing can check the two against each
+ * other at build time, so each side has a test that pins its own copy and names the other file.
+ */
+export const PARTIAL_COPY_HINT = "Some entries could not be copied.";
+
 interface Commands {
   get_default_workspace: { args: undefined; result: string | null };
   list_workspace_files: { args: { path: string; maxDepth: number }; result: FileNode };
@@ -331,7 +341,11 @@ interface Commands {
    */
   delete_path: { args: { path: string; recursive: boolean; permanent: boolean }; result: void };
   duplicate_path: { args: { path: string }; result: string };
-  copy_path: { args: { src: string; dest: string }; result: void };
+  copy_path: {
+    args: { src: string; dest: string; copyWhatIsReadable: boolean };
+    /** WS-7.1: what the copy took, and what it left behind with the reason for each. */
+    result: { copied: number; skipped: { path: string; reason: string }[] };
+  };
   reveal_in_explorer: { args: { path: string }; result: void };
   open_folder_dialog: { args: undefined; result: string | null };
   pick_folder_dialog: { args: undefined; result: string | null };

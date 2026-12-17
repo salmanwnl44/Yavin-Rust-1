@@ -626,6 +626,21 @@ fn settle(record: &IntentRecord) -> RecoveryItem {
 /// The operation as a whole: every path in its end state, every path untouched, a mixture,
 /// or some path in neither -- never one path at a time.
 fn settle_generic(record: &IntentRecord) -> RecoveryItem {
+    // WS-7.1: a staging tree belongs to the operation, never to the user -- a copy builds the
+    // tree under a hidden sibling and renames it into place, so one still there means the copy
+    // was interrupted. Removing it is what makes "nothing was touched" true of the destination:
+    // the alternative is a hidden half-copy nobody can account for, left for ever.
+    //
+    // Only `Temporary` effects, so nothing of the user's is removed by this. A save's temporary
+    // is settled by `settle_save`, which can still roll one forward, and never reaches here.
+    for effect in &record.effects {
+        if effect.role == Role::Temporary {
+            let path = Path::new(&effect.path);
+            if !is_absent(path) {
+                let _ = fs::remove_dir_all(path).or_else(|_| fs::remove_file(path));
+            }
+        }
+    }
     let (mut all_post, mut all_pre, mut neither) = (true, true, Vec::new());
     for effect in &record.effects {
         let path = Path::new(&effect.path);
@@ -1342,6 +1357,97 @@ mod tests {
         // settled one path at a time.
         assert_eq!(outcome_with(true, true), Outcome::Partial);
         fs::remove_dir_all(&dir).ok();
+    }
+
+    /// WS-7.1: an interrupted copy's staging tree is swept, and nothing of the user's is.
+    ///
+    /// A directory copy is built under a hidden sibling and renamed into place only once the
+    /// whole tree succeeded, so one still there at the next start says the copy was interrupted.
+    /// It is this process's scratch, never the user's, and leaving it would mean a hidden
+    /// half-copy nobody can account for -- which is what makes the "nothing was touched" the
+    /// report gives about the destination true rather than merely narrow.
+    #[test]
+    fn an_interrupted_copys_staging_tree_is_swept_and_nothing_else_is() {
+        let dir = temp("staging-sweep-files");
+        let source = dir.join("src");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("x.ts"), "x").unwrap();
+        let destination = dir.join("src_copy");
+        // What the crash left: a part-built staging tree, and no destination.
+        let staging = dir.join(".src_copy.yavin-copy-1234-5678");
+        fs::create_dir_all(staging.join("deep")).unwrap();
+        fs::write(staging.join("deep/half.ts"), "half").unwrap();
+        // A folder of the user's that merely sits beside it, to prove the sweep is not a
+        // directory-wide clean.
+        let innocent = dir.join(".hidden-of-theirs");
+        fs::create_dir(&innocent).unwrap();
+        fs::write(innocent.join("keep.ts"), "keep").unwrap();
+
+        let root = temp("staging-sweep");
+        crashed(
+            &root,
+            IntentKind::Copy,
+            vec![
+                Effect::new(
+                    clean(&destination),
+                    DiskState::Absent,
+                    DiskState::CopyOf {
+                        source: clean(&source),
+                    },
+                ),
+                Effect::new(clean(&staging), DiskState::Absent, DiskState::Absent)
+                    .role(Role::Temporary),
+            ],
+        );
+        let found = only_action(&recover(&root, "me")).clone();
+
+        assert!(!staging.exists(), "the staging tree is gone");
+        assert!(
+            !destination.exists(),
+            "and no half-copy was put in its place"
+        );
+        // The source and the bystander are untouched, which is the half a sweep could get wrong.
+        assert_eq!(fs::read_to_string(source.join("x.ts")).unwrap(), "x");
+        assert_eq!(
+            fs::read_to_string(innocent.join("keep.ts")).unwrap(),
+            "keep"
+        );
+        // The destination was absent before and is absent now, and the staging effect expects
+        // absent at both ends, so once swept the whole record reads as never started.
+        assert_eq!(found.outcome, Outcome::NotApplied, "{found:?}");
+    }
+
+    /// WS-7.1: a completed copy leaves no staging tree, and recovery says it completed.
+    #[test]
+    fn a_completed_copys_record_has_nothing_to_sweep() {
+        let dir = temp("staging-done-files");
+        let source = dir.join("src");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("x.ts"), "x").unwrap();
+        let destination = dir.join("src_copy");
+        fs::create_dir_all(&destination).unwrap();
+        fs::write(destination.join("x.ts"), "x").unwrap();
+        let staging = dir.join(".src_copy.yavin-copy-1234-5678");
+
+        let root = temp("staging-done");
+        crashed(
+            &root,
+            IntentKind::Copy,
+            vec![
+                Effect::new(
+                    clean(&destination),
+                    DiskState::Absent,
+                    DiskState::CopyOf {
+                        source: clean(&source),
+                    },
+                ),
+                Effect::new(clean(&staging), DiskState::Absent, DiskState::Absent)
+                    .role(Role::Temporary),
+            ],
+        );
+        let found = only_action(&recover(&root, "me")).clone();
+        assert_eq!(found.outcome, Outcome::Completed, "{found:?}");
+        assert!(destination.join("x.ts").exists(), "the copy is left alone");
     }
 
     #[test]

@@ -82,7 +82,13 @@ import {
 } from "./services/documents";
 import type { DocumentIO, DocumentService, TextDocument } from "./services/documents";
 import { languageLabel } from "./services/language";
-import { native, onResourceChanges, onWatcherStatus, refreshWhenWritten } from "./services/native";
+import {
+  native,
+  onResourceChanges,
+  onWatcherStatus,
+  PARTIAL_COPY_HINT,
+  refreshWhenWritten,
+} from "./services/native";
 import { createWatchTracker } from "./services/resourceEvents";
 import {
   asRecoveryHealth,
@@ -2623,10 +2629,46 @@ export default function App() {
       const copy = await native("duplicate_path", { path });
       await refreshAround(copy);
     });
+  /**
+   * Copies an entry (WS-7.1).
+   *
+   * Tried first the strict way: an entry that cannot be read fails the whole copy and leaves
+   * nothing behind, because the finding here was precisely that a copy reported success while
+   * being incomplete. Only then is the partial copy offered, named for what it is -- so a folder
+   * with one locked file inside it is not a dead end, but is never quietly half-copied either.
+   */
   const handleCopyPath = (src: string, dest: string) =>
     run(async () => {
-      await native("copy_path", { src, dest });
-      await refreshAround(dest);
+      const report = await native("copy_path", { src, dest, copyWhatIsReadable: false }).catch(
+        (error: unknown) => String(error),
+      );
+      if (typeof report !== "string") {
+        await refreshAround(dest);
+        return;
+      }
+      // Only an entry the copy could not take is worth offering the forgiving mode for. Every
+      // other refusal -- the destination exists, it is inside the source, the name is not usable
+      // -- is decided before anything is created and would fail identically on a retry, so
+      // offering the button there would be an invitation to press one that cannot work. The
+      // sentence is `file_tree::PARTIAL_COPY_HINT`, pinned by a test on each side.
+      if (!report.includes(PARTIAL_COPY_HINT)) throw new Error(report);
+      setDialog({
+        title: "Copy what can be read?",
+        message: `${src} was not copied, and nothing was left behind.\n\n${report}\n\nCopying what can be read instead will leave out whatever cannot, and list it.`,
+        confirmLabel: "Copy What Can Be Read",
+        danger: true,
+        submit: () =>
+          run(async () => {
+            const partial = await native("copy_path", { src, dest, copyWhatIsReadable: true });
+            await refreshAround(dest);
+            if (partial.skipped.length)
+              reportError(
+                `Copied ${partial.copied} ${partial.copied === 1 ? "entry" : "entries"}, leaving out ${partial.skipped.length}: ${partial.skipped
+                  .map((entry) => `${entry.path} (${entry.reason})`)
+                  .join("; ")}`,
+              );
+          }),
+      });
     });
   const handleMovePath = (src: string, dest: string) =>
     handleRename(src, dest.replace(/\/$/, "") + "/" + src.split("/").pop());

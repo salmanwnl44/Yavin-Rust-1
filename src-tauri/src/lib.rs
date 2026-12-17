@@ -906,9 +906,20 @@ fn duplicate_path(
         let copied = DiskState::CopyOf {
             source: source.clone(),
         };
-        let plan = vec![Planned::new(PathBuf::from(&destination), copy, copied)];
+        // WS-7.1: the hidden sibling a directory copy is built under, so an interrupted copy's
+        // half-built tree is swept at the next start rather than left hidden in the folder. It
+        // should be absent both before and after -- the copy renames it into place -- so a
+        // recovery that finds it there knows the copy did not finish.
+        let mut plan = vec![Planned::new(PathBuf::from(&destination), copy, copied)];
+        if let Some(staging) = file_tree::staging_name(Path::new(&destination)) {
+            plan.push(
+                Planned::new(staging, Expectation::Absent, DiskState::Absent)
+                    .pre(DiskState::Absent)
+                    .role(Role::Temporary),
+            );
+        }
         expecting(&watch, OperationKind::Copy, plan, || {
-            file_tree::copy_path(&source, &destination)
+            file_tree::copy_path(&source, &destination, false).map(|_| ())
         })?;
         Ok(destination)
     })
@@ -1243,7 +1254,9 @@ fn copy_path(
     watch: State<'_, Watch>,
     src: String,
     dest: String,
-) -> Result<(), String> {
+    // WS-7.1: accept a copy that could not take everything, and report what it left.
+    copy_what_is_readable: bool,
+) -> Result<file_tree::CopyReport, String> {
     with_workspace(&state, |manager| {
         let destination = manager.validate_path(&dest)?;
         let source = file_tree::clean_path_str(manager.validate_path(&src)?);
@@ -1255,9 +1268,19 @@ fn copy_path(
             source: source.clone(),
         };
         let mut plan = made_folders(&destination);
+        let staging = file_tree::staging_name(&destination);
         plan.push(Planned::new(destination, copy, copied));
+        // The staging tree, as in `duplicate_path`: absent before and after, so one found at the
+        // next start says the copy was interrupted, and is swept rather than left hidden.
+        if let Some(staging) = staging {
+            plan.push(
+                Planned::new(staging, Expectation::Absent, DiskState::Absent)
+                    .pre(DiskState::Absent)
+                    .role(Role::Temporary),
+            );
+        }
         expecting(&watch, OperationKind::Copy, plan, || {
-            file_tree::copy_path(&source, &target)
+            file_tree::copy_path(&source, &target, copy_what_is_readable)
         })
     })
 }

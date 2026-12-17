@@ -131,3 +131,37 @@ test("every allow-list entry has a reason written above it", () => {
     );
   }
 });
+
+test("WS-7.1 the partial-copy hint is the same sentence on both sides of the boundary", () => {
+  // `copy_path` reports an entry it could not take by putting this sentence in the error, and
+  // the window offers "copy what can be read" only on seeing it -- because every other refusal
+  // is decided before anything is created and would fail identically on a retry.
+  //
+  // Two constants in two languages with no build-time link between them. Each side has a test
+  // pinning its own literal; this is the one that compares them, which is the only check that
+  // can actually catch a rename of one without the other.
+  const rust = readFileSync(
+    new URL("../src-tauri/crates/ide-workspace/src/file_tree.rs", import.meta.url),
+    "utf8",
+  );
+  const ts = readFileSync(new URL("../src/services/native.ts", import.meta.url), "utf8");
+
+  const inRust = /pub const PARTIAL_COPY_HINT: &str = "([^"]*)";/.exec(rust);
+  const inTs = /export const PARTIAL_COPY_HINT = "([^"]*)";/.exec(ts);
+  assert.ok(inRust, "file_tree.rs still declares PARTIAL_COPY_HINT as a literal this can read");
+  assert.ok(inTs, "native.ts still declares PARTIAL_COPY_HINT as a literal this can read");
+  assert.equal(
+    inTs[1],
+    inRust[1],
+    "the window checks for the exact sentence the native side sends; these have drifted apart",
+  );
+  assert.ok(inRust[1].length > 0, "and it is not empty, which would match every error");
+
+  // The window really does gate on it, rather than offering the retry for any failure.
+  const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.match(
+    app,
+    /if \(!report\.includes\(PARTIAL_COPY_HINT\)\) throw new Error\(report\);/,
+    "App.tsx offers the forgiving copy only on the hint",
+  );
+});

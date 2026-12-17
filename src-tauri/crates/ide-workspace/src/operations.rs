@@ -1129,7 +1129,7 @@ mod tests {
                 source: clean(&source),
             },
         );
-        crate::file_tree::copy_path(&clean(&source), &clean(&destination)).unwrap();
+        crate::file_tree::copy_path(&clean(&source), &clean(&destination), false).unwrap();
         op.complete();
         for path in [
             destination.clone(),

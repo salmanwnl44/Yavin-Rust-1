@@ -20,6 +20,7 @@ pub mod extension_id;
 pub mod file_tree;
 pub mod git_harden;
 pub mod grants;
+pub mod links;
 pub mod lsp_framing;
 pub mod lsp_process;
 pub mod operations;

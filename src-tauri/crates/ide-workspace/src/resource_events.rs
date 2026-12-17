@@ -14,9 +14,14 @@
 //!
 //! This reports what happened to the filesystem and nothing else. Whether a change matters --
 //! to the explorer, to Git, to an open document -- is each consumer's decision, which is why
-//! nothing but Git's own internals is filtered here: `build/`, `dist/`, `node_modules/` and the
-//! rest are ordinary folders as far as the filesystem is concerned, and a folder of that name
-//! can hold hand-written source. It lives on the native side, as an exception to TypeScript
+//! almost nothing is filtered here: `build/`, `dist/`, `node_modules/` and the rest are ordinary
+//! folders as far as the filesystem is concerned, and a folder of that name can hold
+//! hand-written source.
+//!
+//! Two things are left out, and only two, because neither is a change to the workspace at all:
+//! Git's own internals (`is_git_internal`) and Yavin's own scratch space (`is_app_scratch`, the
+//! staging tree a directory copy is built under). A consumer cannot be expected to recognise
+//! either, and a path under them has no content to be a change to. It lives on the native side, as an exception to TypeScript
 //! owning behavior, because it has to sit next to the event source: a burst of thousands of
 //! raw events cannot be shipped over IPC just to be merged there, a rename's two halves are only
 //! recognisable as adjacent notifications, and Yavin's writes happen in native commands that
@@ -183,6 +188,36 @@ fn is_git_internal(path: &Path, root: &Path) -> bool {
         .any(|component| matches!(component, Component::Normal(name) if name == ".git"))
 }
 
+/// Whether `path` is inside scratch space of Yavin's own, which is never content.
+///
+/// The second -- and, like `.git`, the last -- thing this stream leaves out (WS-7.1). A copy of a
+/// directory is built under a hidden sibling named `.<name>.yavin-copy-<pid>-<nanos>` and renamed
+/// into place only once the whole tree succeeded, so the user never sees a half-copy. Without
+/// this, that staging tree arrives as a burst of `Created` events for a hidden folder, each
+/// credited to no operation -- which is the stream's way of saying *somebody else changed this* --
+/// followed by nothing, because the rename takes the folder away again.
+///
+/// Filtered here rather than left to each consumer, for the reason `.git` is: these are not
+/// changes to the workspace at all, and a consumer cannot be expected to recognise a name it did
+/// not invent. The marker is the app's own and distinctive enough that a user's file carrying it
+/// is not a case worth trading this for.
+fn is_app_scratch(path: &Path, root: &Path) -> bool {
+    let inside = path.strip_prefix(root).unwrap_or(path);
+    inside.components().any(|component| {
+        matches!(component, Component::Normal(name)
+            if name.to_string_lossy().contains(SCRATCH_MARKER))
+    })
+}
+
+/// What marks a path as Yavin's own scratch. Kept beside `file_tree::staging_name`, which is
+/// what puts it there; a test asserts the two still agree.
+pub(crate) const SCRATCH_MARKER: &str = ".yavin-copy-";
+
+/// Whether this stream reports `path` at all.
+fn reported(path: &Path, root: &Path) -> bool {
+    !is_git_internal(path, root) && !is_app_scratch(path, root)
+}
+
 fn normalize(result: notify::Result<notify::Event>, root: &Path) -> Vec<Raw> {
     let event = match result {
         Ok(event) => event,
@@ -192,7 +227,7 @@ fn normalize(result: notify::Result<notify::Event>, root: &Path) -> Vec<Raw> {
         let scope = event
             .paths
             .first()
-            .filter(|path| !is_git_internal(path, root))
+            .filter(|path| reported(path, root))
             .map(clean_path_str);
         return vec![Raw::Rescan(scope)];
     }
@@ -201,7 +236,7 @@ fn normalize(result: notify::Result<notify::Event>, root: &Path) -> Vec<Raw> {
         .paths
         .iter()
         .map(|path| path.as_path())
-        .filter(|path| !is_git_internal(path, root))
+        .filter(|path| reported(path, root))
         .collect();
     let clean = |path: &Path| clean_path_str(path);
     match event.kind {
@@ -1437,6 +1472,35 @@ mod tests {
         Ok(event)
     }
 
+    /// WS-7.1: a copy's staging tree is not reported, and `file_tree` still marks it the way
+    /// this filter looks for it.
+    ///
+    /// The two live in different modules, so the agreement between them is the kind that breaks
+    /// quietly: a renamed marker would leave the filter matching nothing and every staged copy
+    /// arriving as a burst of changes credited to nobody.
+    #[test]
+    fn a_copys_staging_tree_is_not_reported_and_the_marker_is_the_one_file_tree_writes() {
+        let root = Path::new("/w");
+        let staging = crate::file_tree::staging_name(Path::new("/w/project/thing")).unwrap();
+        assert!(
+            is_app_scratch(&staging, root),
+            "file_tree's own staging name is filtered: {}",
+            staging.display(),
+        );
+        // And everything inside it, which is where the burst would come from.
+        assert!(is_app_scratch(&staging.join("deep/a.ts"), root));
+        assert!(!reported(&staging.join("deep/a.ts"), root));
+
+        // The destination itself is reported: it is the copy, and the window has to learn of it.
+        assert!(reported(Path::new("/w/project/thing"), root));
+        assert!(reported(Path::new("/w/project/thing/deep/a.ts"), root));
+        // So is an ordinary hidden folder: this filters the app's marker, not dot-names.
+        assert!(reported(Path::new("/w/.vscode/settings.json"), root));
+        assert!(reported(Path::new("/w/.env"), root));
+        // Both exceptions, and only those two.
+        assert!(!reported(Path::new("/w/.git/index"), root));
+    }
+
     #[test]
     fn folders_named_like_build_output_are_reported_and_only_git_internals_are_not() {
         let root = Path::new("/w");
@@ -1888,7 +1952,8 @@ mod tests {
                 source: clean_path_str(&source),
             },
         );
-        crate::file_tree::copy_path(&clean_path_str(&source), &clean_path_str(&copy_to)).unwrap();
+        crate::file_tree::copy_path(&clean_path_str(&source), &clean_path_str(&copy_to), false)
+            .unwrap();
         copy.complete();
         // Either spelling, which is what the assertion below accepts: the platform reports the
         // tree's root or the deepest file in it, and both mean the copy arrived.
@@ -1935,10 +2000,23 @@ mod tests {
         let renamed_to = clean_path_str(&new);
         let changes = recorder.arrived(&[&[&renamed_to]], "the rename");
         assert!(!changes.is_empty());
+        // The rename's own paths are the rename's.
         assert!(
-            changes.iter().all(|c| c.operation == Some(rename_id)),
+            changes
+                .iter()
+                .filter(
+                    |c| c.path == renamed_to || c.from.as_deref() == Some(&*clean_path_str(&old))
+                )
+                .all(|c| c.operation == Some(rename_id)),
             "{changes:?}"
         );
+        // And nothing in the batch is external, which is what this is really about. Not all of
+        // it is the *rename's*: since WS-7.1 a directory copy arrives as one rename of its
+        // staging tree into place, so the folder-modified events for each level of the new tree
+        // can still be settling when this batch is collected, and they carry the copy's id. A
+        // change credited to the copy that made the folder is not a change from outside -- the
+        // assertion above and the external-write check before it are what would catch that.
+        assert!(changes.iter().all(|c| c.operation.is_some()), "{changes:?}");
         recorder.clear();
         let doomed = copy_to.join("deep");
         let delete = expected.begin(OperationKind::Delete);
