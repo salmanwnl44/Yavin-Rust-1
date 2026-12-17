@@ -304,6 +304,20 @@ export function EditorArea({
 
                   <span className="truncate max-w-[140px] text-[12px]">{tab.name}</span>
 
+                  {/* ED-2.1: this file is not in the folder that is open. Said on the tab, with
+                      the whole path in its title, because the name alone looks like any other
+                      file here while Reveal, the Explorer and Source Control cannot reach it. */}
+                  {tab.outside && (
+                    <span
+                      data-outside-workspace
+                      title={`${tab.path} is outside the folder you opened`}
+                      aria-label="outside the folder you opened"
+                      className="shrink-0 rounded-sm border border-border-strong px-1 text-[9px] leading-[1.4] text-ink-3"
+                    >
+                      outside
+                    </span>
+                  )}
+
                   {/* The document's state: unsaved, saving, failed, or changed on disk. */}
                   {tab.dirty || tab.status === "externallyChanged" ? (
                     <span

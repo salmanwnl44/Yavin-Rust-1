@@ -94,6 +94,7 @@ pub const COMMANDS: &[&str] = &[
     "open_workspace",
     "pick_folder_dialog",
     "open_file_dialog",
+    "restore_external_files",
     "save_file_dialog",
     "search_project",
     "search_captures",

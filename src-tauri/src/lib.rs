@@ -200,7 +200,9 @@ const REPORTED_PER_MESSAGE: usize = 256;
 pub(crate) struct ExternalFiles {
     /// Chosen in a dialog: readable and writable.
     granted: Mutex<HashSet<String>>,
-    /// Named by a language server: readable only.
+    /// Readable only: named by a language server, or restored from the session (ED-2.1). Both
+    /// mint the same right, which is why they share a set -- the permission is what the set
+    /// holds, and where it came from changes nothing about what may be done with the file.
     reported: Mutex<HashSet<String>>,
 }
 
@@ -242,6 +244,29 @@ impl ExternalFiles {
             }
             reported.insert(key_of(&file_tree::clean_path_str(Path::new(&uri))));
         }
+    }
+
+    /// Makes a file the session recorded readable again, so a tab restored over it has its
+    /// contents rather than being dropped in silence (ED-2.1).
+    ///
+    /// **Read-only, deliberately, even for a file the user originally chose in a dialog.** The
+    /// session file lives in the user's own configuration directory and is meant to be editable
+    /// by hand, so the paths in it are a list this process is told rather than one it
+    /// established. Reading what that list names is the same trust the session already has --
+    /// it reopens those tabs either way -- while writing to it is not, and a right to write
+    /// that nobody granted in this run is not one worth restoring automatically. Save As, and
+    /// reopening through the dialog, both still mint a full grant.
+    ///
+    /// Shares `REPORTED_LIMIT` with the servers' paths for the same reason it exists: the set
+    /// is bounded, and a session is capped well below it.
+    pub(crate) fn note_restored(&self, path: &str) -> Result<(), String> {
+        let cleaned = file_tree::clean_path_str(Path::new(path));
+        let mut reported = self.reported.lock().map_err(|error| error.to_string())?;
+        if reported.len() >= REPORTED_LIMIT {
+            return Err("Too many files are already open from outside the folder.".into());
+        }
+        reported.insert(key_of(&cleaned));
+        Ok(())
     }
 
     fn holds(set: &Mutex<HashSet<String>>, cleaned: &str) -> Result<bool, String> {
@@ -985,6 +1010,58 @@ fn pick_folder_dialog() -> Result<Option<String>, String> {
     file_tree::pick_workspace_folder()
 }
 
+/// Makes the files a restored session recorded outside the workspace readable again (ED-2.1).
+///
+/// Called once, with the session's own file list, before the tabs are reopened. A path inside
+/// the workspace needs nothing and is skipped here -- the workspace check already allows it --
+/// so this only ever widens what is readable by the paths the session itself holds, and only
+/// to reading. See `ExternalFiles::note_restored` for why it is not a full grant.
+///
+/// Answers with both lists: the paths it made readable, and the ones that are outside and it
+/// could not. The second is the point -- without it the window cannot tell a file it was unable
+/// to permit from one deleted since last time, and reporting the second as a failure would mean
+/// complaining every time somebody tidies up a file between two runs.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RestoredExternals {
+    restored: Vec<String>,
+    refused: Vec<String>,
+}
+
+#[tauri::command]
+fn restore_external_files(
+    state: State<'_, Workspace>,
+    external: State<'_, ExternalFiles>,
+    paths: Vec<String>,
+) -> Result<RestoredExternals, String> {
+    let mut restored = Vec::new();
+    let mut refused = Vec::new();
+    for path in paths {
+        let candidate = Path::new(&path);
+        // Inside the open folder: nothing to grant, and nothing to report. Decided by
+        // `validate_path`, the same check every workspace path goes through, rather than by a
+        // prefix comparison of my own -- a path that merely starts with the root is not
+        // necessarily inside it.
+        let inside = state
+            .0
+            .lock()
+            .map_err(|e| e.to_string())?
+            .as_ref()
+            .and_then(|manager| manager.validate_path(candidate).ok())
+            .is_some();
+        if inside {
+            continue;
+        }
+        let cleaned = file_tree::clean_path_str(candidate);
+        // One unusable path does not cost the rest their tabs.
+        match external.note_restored(&cleaned) {
+            Ok(()) => restored.push(cleaned),
+            Err(_) => refused.push(cleaned),
+        }
+    }
+    Ok(RestoredExternals { restored, refused })
+}
+
 #[tauri::command]
 fn open_file_dialog(
     state: State<'_, Workspace>,
@@ -1345,6 +1422,7 @@ pub fn run() {
             open_workspace,
             pick_folder_dialog,
             open_file_dialog,
+            restore_external_files,
             save_file_dialog,
             search_project,
             search_captures,
@@ -1541,6 +1619,74 @@ mod tests {
     /// How the window spells a path: what every file command receives.
     fn spelled(path: &Path) -> String {
         file_tree::clean_path_str(path)
+    }
+
+    /// ED-2.1: a file outside the folder, recorded by the session, is readable again after a
+    /// restart -- and only readable.
+    ///
+    /// Before this, the grant died with the process, so restoring a session that had such a tab
+    /// called `documents.open` on a path nothing permitted: the open failed and the tab was
+    /// dropped without a word. The file was in the session, and neither the tab nor any
+    /// explanation came back.
+    #[test]
+    fn a_file_the_session_recorded_outside_the_folder_is_readable_again_and_not_writable() {
+        let outside = temp_folder("ed21-restored");
+        let recorded = outside.join("notes.txt");
+        std::fs::write(&recorded, "kept\n").unwrap();
+        let neighbour = outside.join("private.txt");
+        std::fs::write(&neighbour, "not in the session\n").unwrap();
+
+        let nothing_open = Workspace(Mutex::new(None));
+        let external = ExternalFiles::default();
+        // A fresh process: the session's path is permitted by nothing yet.
+        assert!(
+            external.readable(&spelled(&recorded)).unwrap().is_none(),
+            "nothing is readable before the session is restored"
+        );
+
+        external.note_restored(&spelled(&recorded)).unwrap();
+
+        // Readable: the tab gets its contents.
+        assert_eq!(
+            with_readable_file(&nothing_open, &external, &spelled(&recorded), |manager| {
+                manager.read_file(spelled(&recorded))
+            })
+            .unwrap(),
+            "kept\n"
+        );
+        // And not writable -- the write path still refuses it, and says why rather than
+        // reporting a path it has never heard of.
+        let refused = with_file(&nothing_open, &external, &spelled(&recorded), |manager| {
+            manager.read_file(spelled(&recorded))
+        })
+        .unwrap_err();
+        assert!(
+            refused.contains("outside the folder you opened") && refused.contains("Save As"),
+            "{refused}"
+        );
+
+        // One path, not its folder: the neighbour the session never named stays unreachable.
+        assert!(
+            external.readable(&spelled(&neighbour)).unwrap().is_none(),
+            "a restored path is one file, not the folder it sits in"
+        );
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    /// ED-2.1: and the set it goes into is bounded, so a session file edited to name a great
+    /// many paths cannot grow it without limit.
+    #[test]
+    fn restoring_more_paths_than_the_limit_is_refused_rather_than_unbounded() {
+        let external = ExternalFiles::default();
+        for n in 0..REPORTED_LIMIT {
+            external
+                .note_restored(&format!("C:/outside/f{n}.txt"))
+                .unwrap();
+        }
+        let refused = external
+            .note_restored("C:/outside/one-too-many.txt")
+            .unwrap_err();
+        assert!(refused.contains("Too many files"), "{refused}");
     }
 
     /// ED-2: a file the user picked in a native dialog can be read and written wherever it

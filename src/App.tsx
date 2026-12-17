@@ -485,6 +485,15 @@ export default function App() {
     extensionWebviews.subscribe,
     extensionWebviews.getSnapshot,
   );
+  /** Whether `path` is a file the open folder does not contain (ED-2). No folder: everything. */
+  const outsideWorkspace = (path: string | null | undefined) => {
+    if (!path) return false;
+    const root = workspacePath.replace(/[\\/]+$/, "");
+    if (!root) return true;
+    const same = (a: string) => (navigator.platform.startsWith("Win") ? a.toLowerCase() : a);
+    const inside = `${same(root)}/`;
+    return !same(path.replace(/\\/g, "/")).startsWith(inside);
+  };
   const tabs: EditorTab[] = openTabs.map((tab) => {
     const panelKey = panelOfTab(tab.id);
     if (panelKey) {
@@ -492,8 +501,13 @@ export default function App() {
       return { ...tab, name: panel?.title || tab.name, dirty: false };
     }
     const doc = tab.id === "welcome" ? undefined : documents.get(tab.path);
+    // ED-2.1: a file outside the open folder looks like any other tab, so a Save As goes
+    // somewhere the user may not expect and Reveal, the Explorer and Source Control all have
+    // nothing to do with it. From the document's own path, not from the tab's: an untitled
+    // document saved elsewhere changes path, and the tab follows it.
+    const outside = Boolean(doc?.path) && outsideWorkspace(doc?.path);
     return doc
-      ? { ...tab, name: doc.name, dirty: doc.dirty, status: documentStatus(doc) }
+      ? { ...tab, name: doc.name, dirty: doc.dirty, status: documentStatus(doc), outside }
       : { ...tab, dirty: false };
   });
   const [activeTabId, setActiveTabId] = useState("welcome");
@@ -816,6 +830,32 @@ export default function App() {
   const restoreTabs = useCallback(
     async (state: WorkspaceSession, live: () => boolean = () => true) => {
       const revision = workspaceRevision.current;
+      // Files outside the folder need permission before they can be read (ED-2.1). A grant
+      // does not survive the process, so a tab over such a file used to fail its open and be
+      // dropped in silence -- the session held the file and neither the tab nor any reason for
+      // its absence came back. Done before the opens, in one call for the whole list, and the
+      // native side skips every path that is inside the folder and needs nothing.
+      //
+      // Not fatal: with no folder open, or if the call itself fails, the opens below proceed
+      // and the ones that cannot be permitted are the only ones that fail.
+      //
+      // `refused` is what makes the reporting below safe. Without it, a file the session held
+      // and that is simply not there any more -- the ordinary case after somebody tidies up
+      // between two runs -- is indistinguishable from one that could not be permitted, and
+      // every restore would complain about it.
+      let restoredExternal: { restored: string[]; refused: string[] } = {
+        restored: [],
+        refused: [],
+      };
+      if (state.files.length) {
+        const answer = await native("restore_external_files", {
+          paths: [...state.files],
+        }).catch(() => null);
+        // Defensively shaped: a build without the command answers `null`, and a window that
+        // threw here would restore no tabs at all rather than merely no outside ones.
+        if (Array.isArray(answer?.restored) && Array.isArray(answer?.refused))
+          restoredExternal = answer;
+      }
       // Opened together rather than one after another: this is startup, and fifty files read
       // in series is fifty round trips the window waits through before it is usable.
       // `Promise.all` keeps the results in tab order.
@@ -836,6 +876,20 @@ export default function App() {
           return path;
         }
       };
+      // A file the session held, outside the folder, that could not be made readable and so did
+      // not come back. Named rather than dropped in silence: the tab's absence is otherwise
+      // indistinguishable from the user having closed it themselves (ED-2.1).
+      //
+      // Only the ones the native side says it refused -- a file deleted since last time also
+      // fails to open, and that is not worth a word, which is what `catch(() => null)` above
+      // means too.
+      //
+      // By resource identity, not by string: the native side answers with its own spelling of
+      // each path, which is rarely the one the session wrote.
+      const refused = new Set(restoredExternal.refused.map(identity));
+      const lost = state.files.filter(
+        (path, index) => read[index] === null && refused.has(identity(path)),
+      );
       const opened: OpenTab[] = [];
       const seen = new Set<string>();
       /** The document behind each reopened tab: what state kept by document id is keyed by. */
@@ -902,8 +956,17 @@ export default function App() {
       if (unlocked.length) setEditAnyway((previous) => new Set([...previous, ...unlocked]));
       const active = state.active ? documentFor(state.active) : undefined;
       if (active) setActiveTabId(active.key);
+      // Last, so it is not overwritten by anything the restore itself reports.
+      if (lost.length)
+        reportError(
+          `${lost.length === 1 ? "This file was" : `${lost.length} files were`} open outside the folder last time and could not be reopened: ${lost
+            .slice(0, 5)
+            .join(
+              ", ",
+            )}${lost.length > 5 ? ", ..." : ""}. Open ${lost.length === 1 ? "it" : "them"} again to keep working on ${lost.length === 1 ? "it" : "them"}.`,
+        );
     },
-    [documents, views],
+    [documents, views, reportError],
   );
 
   /**
@@ -2952,15 +3015,6 @@ export default function App() {
     run(async () => {
       if (activeDocument) await documents.keepLocal(activeDocument.key);
     });
-  /** Whether `path` is a file the open folder does not contain (ED-2). No folder: everything. */
-  const outsideWorkspace = (path: string | null | undefined) => {
-    if (!path) return false;
-    const root = workspacePath.replace(/[\\/]+$/, "");
-    if (!root) return true;
-    const same = (a: string) => (navigator.platform.startsWith("Win") ? a.toLowerCase() : a);
-    const inside = `${same(root)}/`;
-    return !same(path.replace(/\\/g, "/")).startsWith(inside);
-  };
   /** What the editor says about the document in front, from the document's own state. */
   const notice = ((): DocumentNotice | undefined => {
     const doc = activeDocument;

@@ -27,4 +27,10 @@ export interface OpenTab extends RecentFile {
 export interface EditorTab extends OpenTab {
   dirty: boolean;
   status?: DocumentStatus;
+  /**
+   * ED-2.1: this file is not inside the folder that is open, so the Explorer, Reveal and Source
+   * Control have nothing to say about it and a save goes somewhere the tabs beside it do not.
+   * Marked on the tab because it is otherwise indistinguishable from the rest.
+   */
+  outside?: boolean;
 }
