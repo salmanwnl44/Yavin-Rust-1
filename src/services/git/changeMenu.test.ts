@@ -19,6 +19,7 @@ const actions: ChangeMenuActions = {
   stage: () => void calls.push("stage"),
   unstage: () => void calls.push("unstage"),
   discard: () => void calls.push("discard"),
+  deleteUntracked: () => void calls.push("deleteUntracked"),
   acceptSide: (side) => void calls.push(side),
   ignore: () => void calls.push("ignore"),
   reveal: () => void calls.push("reveal"),
@@ -109,4 +110,86 @@ test(".gitignore gains the file once, anchored, keeping the file's line endings"
   assert.equal(withIgnored("node_modules", "/a.log"), "node_modules\n/a.log\n");
   assert.equal(withIgnored("dist\r\n", "/a.log"), "dist\r\n/a.log\r\n");
   assert.equal(withIgnored("/a.log\n", "/a.log"), "/a.log\n", "already there: unchanged");
+});
+
+test("GIT-11.2 an untracked file can be deleted, and a wholly untracked folder cannot", () => {
+  const file = buildChangeMenu(entry("?", "?", { untracked: true }), "unstaged", actions, false);
+  const item = file.find((entry) => entry.label === "Delete Untracked File\u2026")!;
+  assert.ok(item, "an untracked file offers the delete");
+  assert.equal(item.danger, true, "it is a destructive action and reads as one");
+  assert.notEqual(item.disabled, true);
+
+  // It sits after Discard -- which for an untracked file is disabled and says why -- so the
+  // reader meets the reason before the thing that acts on it.
+  const order = labels(file);
+  assert.ok(
+    order.indexOf("Discard Changes") < order.indexOf("Delete Untracked File\u2026"),
+    "the delete comes after the Discard it explains",
+  );
+
+  // A `dir/` entry -- what `-unormal` produces for a wholly untracked folder -- must not be
+  // offered: that would mean deleting a tree from something that reads as being about one file.
+  // `Repository.status()` passes `-uall`, so no such entry reaches the panel today; this pins
+  // the guard that keeps a later change to `-unormal` from widening the delete silently.
+  const folder = buildChangeMenu(
+    entry("?", "?", { untracked: true, path: "build/" }),
+    "unstaged",
+    actions,
+    false,
+  );
+  assert.ok(
+    !labels(folder).includes("Delete Untracked File\u2026"),
+    "a folder Git reports as a whole is not offered",
+  );
+  assert.ok(labels(folder).includes("Add to .gitignore"), "but it can still be ignored");
+});
+
+test("GIT-11.2 only an untracked file gets the delete, and never while Git is busy", () => {
+  for (const [x, y] of [
+    [" ", "M"],
+    ["M", " "],
+    ["A", " "],
+    ["D", " "],
+  ] as const) {
+    assert.ok(
+      !labels(buildChangeMenu(entry(x, y), "unstaged", actions, false)).includes(
+        "Delete Untracked File\u2026",
+      ),
+      `${x}${y} is tracked: Discard is what applies to it, not a delete`,
+    );
+  }
+
+  // A conflicted file takes the conflict menu, which has no delete at all.
+  assert.ok(
+    !labels(
+      buildChangeMenu(
+        entry("U", "U", { untracked: true, conflict: true }),
+        "unstaged",
+        actions,
+        false,
+      ),
+    ).includes("Delete Untracked File\u2026"),
+  );
+
+  // Staged group: an untracked file cannot be in it, but `all` can show either side, and a
+  // delete belongs to the unstaged half.
+  assert.ok(
+    !labels(
+      buildChangeMenu(entry("?", "?", { untracked: true }), "staged", actions, false),
+    ).includes("Delete Untracked File\u2026"),
+  );
+
+  const busy = buildChangeMenu(entry("?", "?", { untracked: true }), "unstaged", actions, true);
+  assert.equal(
+    busy.find((item) => item.label === "Delete Untracked File\u2026")!.disabled,
+    true,
+    "a delete while another Git operation runs is off, like Stage and Discard",
+  );
+});
+
+test("GIT-11.2 the delete calls its own action, not discard", () => {
+  calls.length = 0;
+  const items = buildChangeMenu(entry("?", "?", { untracked: true }), "unstaged", actions, false);
+  items.find((item) => item.label === "Delete Untracked File\u2026")!.onClick!();
+  assert.deepEqual(calls, ["deleteUntracked"], "never the discard action");
 });

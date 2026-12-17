@@ -27,6 +27,7 @@ import {
   groupChanges,
   hasStagedPart,
   hasUnstagedPart,
+  isDeletableUntracked,
   isDiscardable,
   opensStagedDiff,
 } from "../../services/git/changeGroups";
@@ -66,6 +67,7 @@ import {
   MoreIcon,
   PlusIcon,
   RefreshIcon,
+  TrashIcon,
   UndoIcon,
 } from "../ui/Icons";
 
@@ -653,6 +655,111 @@ export function SourceControlPanel({
   };
 
   /**
+   * Deletes an untracked file (GIT-11.2).
+   *
+   * Its own action, never folded into Discard, because the two have different worst cases:
+   * Discard loses edits to a file Git still has, this loses a whole file Git has never seen.
+   * So the question says "delete" and names the file, where Discard's says "discard saved
+   * changes" -- a user who misreads one for the other should not lose work either way.
+   *
+   * To the Recycle Bin (`permanent: false`), not a discard copy, and not `git clean`.
+   *
+   * The issue's decision says there is no recycle-bin command and that `delete_path` is a hard
+   * delete. That stopped being true when ED-4.1 added `permanent`, and the bin is the better
+   * undo of the two: it is the OS's own, the user already knows where it is, and it outlives
+   * both the next discard and the workspace close, where a discard copy does not. Where there
+   * is no bin -- a network share, some removable volumes -- the recycling delete is refused and
+   * says why, so nothing goes silently.
+   *
+   * Taking a discard copy *as well* was the first thing tried and is wrong: `keepCopies` clears
+   * the previous discard's copies before this delete runs, so a delete the filesystem then
+   * refuses would cost the user an undo for an action that never happened.
+   *
+   * `git clean` would be the Git-shaped way to do this and has no undo at all.
+   */
+  const deleteUntracked = (entry: GitEntry) => {
+    if (!activeRepo) return;
+    // Before the question, as Discard does (ED-4.3): asking what to delete and then refusing is
+    // worse than not asking. The same rule, because a file open with unsaved edits is a file
+    // whose edits a delete would take with it.
+    if (dirty) {
+      activeRepo.store.setNotice("Save or close unsaved editors before deleting files.");
+      return;
+    }
+    onDialog({
+      title: "Delete untracked file",
+      message: `Delete ${entry.path}? Git has never seen this file, so there is no committed version of it to go back to -- it goes to the Recycle Bin, where you can put it back.`,
+      confirmLabel: "Delete File",
+      danger: true,
+      submit: () => runDeleteUntracked(entry),
+    });
+  };
+
+  /** The delete itself, once the question has been answered: the dialog waits on this, so a
+   *  failure is reported in place rather than only in the panel's status line. */
+  const runDeleteUntracked = async (entry: GitEntry) => {
+    if (!activeRepo) return;
+    await guarded("discard", async () => {
+      await native("delete_path", { path: entry.path, recursive: false, permanent: false });
+      await callbacks.current.onChanged();
+      return "Moved the untracked file to the Recycle Bin.";
+    });
+  };
+
+  /** The same, for every untracked file in the group (GIT-11.2). */
+  const deleteAllUntracked = (targetEntries: GitEntry[]) => {
+    if (!activeRepo) return;
+    const chosen = targetEntries.filter(isDeletableUntracked);
+    if (!chosen.length) {
+      // Never a silent no-op: say what it covers and why nothing happened.
+      activeRepo.store.setNotice(
+        "No untracked files to delete. Folders Git reports as a whole, and files whose names are not valid text, are left alone.",
+      );
+      return;
+    }
+    if (dirty) {
+      activeRepo.store.setNotice("Save or close unsaved editors before deleting files.");
+      return;
+    }
+    const count = `${chosen.length} untracked file${chosen.length === 1 ? "" : "s"}`;
+    onDialog({
+      title: "Delete all untracked files",
+      message: `Delete ${count}? Git has never seen them, so there is no committed version of them to go back to -- they go to the Recycle Bin, where you can put them back.`,
+      confirmLabel: "Delete Files",
+      danger: true,
+      submit: () => runDeleteAllUntracked(chosen),
+    });
+  };
+
+  /** The batch itself. The list it was asked about is passed in, so what runs is what the
+   *  question described and not a newer status. */
+  const runDeleteAllUntracked = async (chosen: GitEntry[]) => {
+    if (!activeRepo) return;
+    await guarded("discard", async () => {
+      // One at a time, so a file that cannot be deleted is reported as itself and the rest
+      // still go -- the same shape `runDiscardAll` uses, for the same reason.
+      const deleted: string[] = [];
+      const failures: string[] = [];
+      for (const entry of chosen) {
+        const path = entry.path;
+        try {
+          await native("delete_path", { path, recursive: false, permanent: false });
+          deleted.push(path);
+        } catch (error) {
+          failures.push(`${path}: ${String(error)}`);
+        }
+      }
+      if (deleted.length) await callbacks.current.onChanged();
+      if (failures.length) {
+        throw new Error(
+          `Deleted ${deleted.length} of ${chosen.length} files. ${failures.join(" ")}`,
+        );
+      }
+      return `Moved ${deleted.length} untracked file${deleted.length === 1 ? "" : "s"} to the Recycle Bin.`;
+    });
+  };
+
+  /**
    * Resolves a conflicted file by taking one side whole, then staging it as resolved --
    * what "Accept Current/Incoming Change" does in a VS Code-family merge editor.
    *
@@ -864,6 +971,14 @@ export function SourceControlPanel({
     discardable === 0
       ? `Nothing to discard: ${DISCARD_SCOPE}`
       : `Discard changes in ${discardable} tracked file${discardable === 1 ? "" : "s"}. Untracked, staged-only and conflicted files are not affected.`;
+
+  // GIT-11.2: the same for Delete All Untracked, for the same reason -- the two headers that
+  // carry it must not promise different things.
+  const untrackedHere = entries.filter(isDeletableUntracked).length;
+  const deleteAllTitle =
+    untrackedHere === 0
+      ? "Nothing to delete: there are no untracked files here. Folders Git reports as a whole, and files whose names are not valid text, are left alone."
+      : `Delete ${untrackedHere} untracked file${untrackedHere === 1 ? "" : "s"} to the Recycle Bin. Tracked files, staged changes and conflicts are not affected.`;
 
   const toggleSection = (name: keyof SectionVisibility) =>
     setSectionVisible((prev) => ({ ...prev, [name]: !prev[name] }));
@@ -1865,6 +1980,15 @@ export function SourceControlPanel({
                             <UndoIcon size={12} />
                           </IconAction>
                           <IconAction
+                            label={"Delete All Untracked Files\u2026"}
+                            title={deleteAllTitle}
+                            danger
+                            disabled={busy || loading || untrackedHere === 0}
+                            onClick={() => deleteAllUntracked(entries)}
+                          >
+                            <TrashIcon size={12} />
+                          </IconAction>
+                          <IconAction
                             label="Stage All Changes"
                             disabled={busy || loading}
                             onClick={() => void stageAll(groups.unstaged)}
@@ -1886,6 +2010,15 @@ export function SourceControlPanel({
                             onClick={() => discardAll(entries)}
                           >
                             <UndoIcon size={12} />
+                          </IconAction>
+                          <IconAction
+                            label={"Delete All Untracked Files\u2026"}
+                            title={deleteAllTitle}
+                            danger
+                            disabled={busy || loading || untrackedHere === 0}
+                            onClick={() => deleteAllUntracked(entries)}
+                          >
+                            <TrashIcon size={12} />
                           </IconAction>
                           {allStaged ? (
                             <IconAction
@@ -1930,6 +2063,7 @@ export function SourceControlPanel({
                         stage: () => stageOne(rowMenu.entry),
                         unstage: () => unstageOne(rowMenu.entry),
                         discard: () => discard(rowMenu.entry),
+                        deleteUntracked: () => deleteUntracked(rowMenu.entry),
                         acceptSide: (side) => void acceptConflictSide(rowMenu.entry, side),
                         ignore: () => void ignoreFile(rowMenu.entry),
                         reveal: onReveal ? () => onReveal(rowMenu.entry.path) : undefined,

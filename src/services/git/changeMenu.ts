@@ -1,6 +1,11 @@
 import type { MenuItem } from "../../components/ui/ContextMenu.tsx";
 import type { GitEntry } from "./parsers/status.ts";
-import { hasStagedPart, hasUnstagedPart, isDiscardable } from "./changeGroups.ts";
+import {
+  hasStagedPart,
+  hasUnstagedPart,
+  isDeletableUntracked,
+  isDiscardable,
+} from "./changeGroups.ts";
 import type { ChangeGroup } from "./changeGroups.ts";
 
 export interface ChangeMenuActions {
@@ -10,6 +15,8 @@ export interface ChangeMenuActions {
   stage: () => void;
   unstage: () => void;
   discard: () => void;
+  /** Removes an untracked file from disk (GIT-11.2). Its own action, never part of Discard. */
+  deleteUntracked: () => void;
   acceptSide: (side: "ours" | "theirs") => void;
   ignore: () => void;
   reveal?: () => void;
@@ -74,6 +81,23 @@ export function buildChangeMenu(
             ? "An untracked file has nothing to go back to"
             : "There is no working-tree change here for Discard to restore",
         onClick: actions.discard,
+      });
+    // GIT-11.2: an untracked file has nothing for Discard to restore, so Discard is disabled
+    // for it and says why. What the user usually wants there is for the file to be gone -- which
+    // is a different act with a different worst case (Discard loses edits to a tracked file;
+    // this loses a whole file), so it is a separate item with its own wording and its own
+    // confirmation rather than a quietly widened Discard.
+    //
+    // It is placed after Discard so a reader meets the reason Discard is off before the thing
+    // that does apply.
+    // `isDeletableUntracked` decides, so this row and the group header's count cannot disagree
+    // about which files the delete covers.
+    if (inUnstaged && isDeletableUntracked(entry))
+      items.push({
+        label: "Delete Untracked File\u2026",
+        danger: true,
+        disabled: busy,
+        onClick: actions.deleteUntracked,
       });
     if (entry.untracked) items.push({ label: "Add to .gitignore", onClick: actions.ignore });
   }

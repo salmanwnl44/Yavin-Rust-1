@@ -1,9 +1,17 @@
 import assert from "node:assert/strict";
-import { existsSync, lstatSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { forEachAutocrlf } from "./testing/realGit.ts";
 import { parseGitEntries } from "./parsers/status.ts";
-import { isDiscardable } from "./changeGroups.ts";
+import { isDeletableUntracked, isDiscardable } from "./changeGroups.ts";
 
 /**
  * Real Git, real `Repository`: Discard restores the bytes the index holds (GIT-04).
@@ -198,3 +206,96 @@ forEachAutocrlf(
     assert.equal(r.git("status", "--porcelain").trim(), "?? mine.txt");
   },
 );
+
+/**
+ * GIT-11.2: which of real Git's status entries the untracked delete may act on.
+ *
+ * The delete itself is `delete_path`, a native command with its own tests (`file_tree.rs`), so
+ * what is worth proving here is the half real Git decides: whether what Git reports as untracked
+ * is what the panel offers to delete.
+ *
+ * **The issue's premise about folders does not hold for this app.** It says a wholly untracked
+ * folder arrives as one `dir/` entry, as `-unormal` produces. `Repository.status()` passes
+ * `-uall` (`repository.ts:188`), so Git lists every file inside such a folder instead and no
+ * `dir/` entry is ever produced. The guard in `isDeletableUntracked` is kept because it costs
+ * one condition and a later change to `-unormal` would otherwise turn a one-file action into a
+ * tree delete -- but it guards a shape this app does not currently generate, and this test says
+ * so rather than pretending to exercise it.
+ */
+forEachAutocrlf(
+  "the untracked delete covers every untracked file real Git reports, folders listed through",
+  async (r) => {
+    writeFileSync(join(r.root, "tracked.ts"), "export const a = 1;\n");
+    r.git("add", "-A");
+    r.git("commit", "-qm", "base");
+    // Now: a modified tracked file, a staged-only change, a loose untracked file, and a folder
+    // nothing in which is tracked.
+    writeFileSync(join(r.root, "tracked.ts"), "export const a = 2;\n");
+    writeFileSync(join(r.root, "staged.ts"), "export const b = 1;\n");
+    r.git("add", "staged.ts");
+    writeFileSync(join(r.root, "loose.txt"), "scratch\n");
+    mkdirSync(join(r.root, "out"), { recursive: true });
+    writeFileSync(join(r.root, "out", "one.log"), "1\n");
+    writeFileSync(join(r.root, "out", "two.log"), "2\n");
+
+    const entries = parseGitEntries(await r.repository.status(), r.root);
+    const relative = (paths: string[]) => paths.map((path) => path.slice(r.root.length + 1));
+    const deletable = entries.filter(isDeletableUntracked).map((entry) => entry.path);
+    // Under `-uall` the folder is listed through, so each of its files is its own entry and each
+    // is deletable in its own right. The user deletes files, never a tree, because Git named the
+    // files.
+    assert.deepEqual(relative(deletable).sort(), ["loose.txt", "out/one.log", "out/two.log"]);
+    assert.ok(
+      !relative(deletable).includes("out/"),
+      "and no entry stands for the folder as a whole",
+    );
+    assert.ok(
+      !entries.some((entry) => entry.path.endsWith("/")),
+      "which is `-uall`: nothing Git reported here is a directory entry",
+    );
+
+    // Discard and the delete divide the changes between them: nothing is offered both.
+    const discardable = entries.filter(isDiscardable).map((entry) => entry.path);
+    assert.deepEqual(relative(discardable), ["tracked.ts"]);
+    assert.equal(
+      discardable.filter((path) => deletable.includes(path)).length,
+      0,
+      "no file is offered both a Discard and a delete",
+    );
+    // The staged-only file is neither: it is unstaged, not discarded and not deleted.
+    assert.ok(!relative(discardable).includes("staged.ts"));
+    assert.ok(!relative(deletable).includes("staged.ts"));
+
+    // And once a file is gone from disk, Git stops reporting it -- which is what the panel's
+    // refresh after the delete relies on.
+    rmSync(join(r.root, "loose.txt"));
+    rmSync(join(r.root, "out", "one.log"));
+    const after = parseGitEntries(await r.repository.status(), r.root);
+    assert.deepEqual(
+      relative(after.filter(isDeletableUntracked).map((entry) => entry.path)),
+      ["out/two.log"],
+      "the deleted files are gone from status; the one left is still offered",
+    );
+    assert.equal(
+      after.filter(isDiscardable).length,
+      1,
+      "and deleting them left the tracked modification alone",
+    );
+  },
+);
+
+/** GIT-11.2: a file Git ignores is not in status at all, so the delete never offers it. */
+forEachAutocrlf("an ignored file is not among the untracked files a delete covers", async (r) => {
+  writeFileSync(join(r.root, ".gitignore"), "secret.env\n");
+  r.git("add", "-A");
+  r.git("commit", "-qm", "ignore");
+  writeFileSync(join(r.root, "secret.env"), "TOKEN=1\n");
+  writeFileSync(join(r.root, "keep.txt"), "keep\n");
+
+  const entries = parseGitEntries(await r.repository.status(), r.root);
+  const deletable = entries
+    .filter(isDeletableUntracked)
+    .map((entry) => entry.path.slice(r.root.length + 1));
+  assert.deepEqual(deletable, ["keep.txt"], "the ignored file is not offered for deletion");
+  assert.ok(existsSync(join(r.root, "secret.env")), "and is still there");
+});

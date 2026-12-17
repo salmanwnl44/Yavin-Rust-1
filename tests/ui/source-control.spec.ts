@@ -209,6 +209,20 @@ async function panel(page: Page, scenario: Partial<Scenario> = {}) {
             return null;
           }
           if (command === "discard_copy_clear") return null;
+          // GIT-11.2: deleting an untracked file. `permanent` is recorded too, because which of
+          // the two acts this is -- the Recycle Bin or gone for good -- is the point.
+          if (command === "delete_path") {
+            const w = window as unknown as {
+              __deleted?: { path: string; permanent: boolean }[];
+              __failDelete?: string[];
+            };
+            if (w.__failDelete?.includes(args.path as string)) throw "Permission denied";
+            (w.__deleted ??= []).push({
+              path: args.path as string,
+              permanent: args.permanent as boolean,
+            });
+            return null;
+          }
           // A leftover index.lock: what the scenario says is there, and removing it (GIT-03).
           if (command === "git_stale_lock")
             return state.lock ?? { present: false, removable: false, ageSeconds: 0, reason: "" };
@@ -1148,6 +1162,14 @@ async function discardedPaths(page: Page) {
   );
 }
 
+/** The files a delete removed, and whether each went to the Recycle Bin or for good. */
+async function deletedPaths(page: Page) {
+  return page.evaluate(
+    () =>
+      (window as unknown as { __deleted?: { path: string; permanent: boolean }[] }).__deleted ?? [],
+  );
+}
+
 /** The files a copy was kept of before discarding, which is what Undo puts back. */
 async function copiedPaths(page: Page) {
   return page.evaluate(() => (window as unknown as { __copies?: string[] }).__copies ?? []);
@@ -1841,4 +1863,129 @@ test("GIT-12.3 Stage All says which files it could not stage because of their na
   const message = region.getByText(/Staged 1 file/);
   await expect(message).toBeVisible();
   await expect(message).toContainText("its name is not valid text");
+});
+
+test("GIT-11.2 an untracked file's row offers a delete, which must be confirmed before anything goes", async ({
+  page,
+}) => {
+  const region = await panel(page, { status: " M a.ts\0?? new.txt\0" });
+  await region
+    .getByRole("button", { name: "Open diff for /work/new.txt" })
+    .click({ button: "right" });
+  const menu = page.getByRole("menu", { name: "File actions" });
+  const item = menu.getByRole("menuitem", { name: "Delete Untracked File…" });
+  await expect(item).toBeVisible();
+  await item.click();
+
+  // ED-4.3: it loses a whole file, so focus starts on Cancel -- a reflexive Enter does not
+  // delete. The wording is the other half of this: it has to say "Delete", name the file, and
+  // not read like Discard's "discard saved changes".
+  const dialog = page.getByRole("dialog", { name: "Delete untracked file" });
+  await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused();
+  const said = (await dialog.textContent()) ?? "";
+  expect(said).toContain("/work/new.txt");
+  expect(said).toContain("Recycle Bin");
+  expect(said).not.toContain("discard saved changes");
+  await page.keyboard.press("Enter");
+  await expect(dialog).toHaveCount(0);
+  expect(await deletedPaths(page)).toEqual([]);
+
+  // Accepted, it goes -- to the Recycle Bin, not for good.
+  await region
+    .getByRole("button", { name: "Open diff for /work/new.txt" })
+    .click({ button: "right" });
+  await menu.getByRole("menuitem", { name: "Delete Untracked File…" }).click();
+  await answerConfirm(page, true);
+  expect(await deletedPaths(page)).toEqual([{ path: "/work/new.txt", permanent: false }]);
+  // Not a discard: Git was never asked to restore anything, and no copy was taken.
+  expect(await discardedPaths(page)).toEqual([]);
+  expect(await copiedPaths(page)).toEqual([]);
+});
+
+test("GIT-11.2 a tracked file's row offers no delete, and an untracked one no Discard", async ({
+  page,
+}) => {
+  const region = await panel(page, { status: " M a.ts\0?? new.txt\0" });
+  await region.getByRole("button", { name: "Open diff for /work/a.ts" }).click({ button: "right" });
+  const menu = page.getByRole("menu", { name: "File actions" });
+  await expect(menu.getByRole("menuitem", { name: "Delete Untracked File…" })).toHaveCount(0);
+  await expect(menu.getByRole("menuitem", { name: "Discard Changes" })).toBeVisible();
+  await page.keyboard.press("Escape");
+
+  // And the pair the other way round, which is the whole point of GIT-11.2: Discard is there
+  // but disabled and says why, and the delete is what actually applies.
+  await region
+    .getByRole("button", { name: "Open diff for /work/new.txt" })
+    .click({ button: "right" });
+  await expect(menu.getByRole("menuitem", { name: "Delete Untracked File…" })).toBeVisible();
+  await expect(menu.getByRole("menuitem", { name: "Discard Changes" })).toHaveAttribute(
+    "aria-disabled",
+    "true",
+  );
+});
+
+test("GIT-11.2 Delete All Untracked Files names the count, and takes only the untracked files", async ({
+  page,
+}) => {
+  // Two untracked files, one tracked and modified, one staged. Only the first two may go.
+  const region = await panel(page, { status: " M a.ts\0M  b.ts\0?? new.txt\0?? other.txt\0" });
+  const button = region.getByRole("button", { name: "Delete All Untracked Files…" });
+  await expect(button).toBeEnabled();
+  await expect(button).toHaveAttribute("title", /2 untracked files/);
+  await button.click();
+
+  const said = await answerConfirm(page, true);
+  expect(said).toContain("2 untracked files");
+  expect(said).toContain("Recycle Bin");
+  expect(await deletedPaths(page)).toEqual([
+    { path: "/work/new.txt", permanent: false },
+    { path: "/work/other.txt", permanent: false },
+  ]);
+  // The tracked files are untouched: a delete is not a discard, and must not become one.
+  expect(await discardedPaths(page)).toEqual([]);
+  await expect(region.getByRole("status")).toContainText(
+    "Moved 2 untracked files to the Recycle Bin.",
+  );
+});
+
+test("GIT-11.2 with nothing untracked the delete-all button is off and says why", async ({
+  page,
+}) => {
+  const region = await panel(page, { status: " M a.ts\0M  b.ts\0" });
+  const button = region.getByRole("button", { name: "Delete All Untracked Files…" });
+  await expect(button).toBeDisabled();
+  // Never a silent no-op: the title says what it covers even when it can do nothing.
+  await expect(button).toHaveAttribute("title", /no untracked files/);
+  expect(await deletedPaths(page)).toEqual([]);
+});
+
+test("GIT-11.2 a partly failed delete-all says how many went and names the one that did not", async ({
+  page,
+}) => {
+  const region = await panel(page, { status: "?? a.txt\0?? b.txt\0?? c.txt\0" });
+  await page.evaluate(() => {
+    (window as unknown as { __failDelete: string[] }).__failDelete = ["/work/b.txt"];
+  });
+  await region.getByRole("button", { name: "Delete All Untracked Files…" }).click();
+  await answerConfirm(page, true);
+
+  const status = region.getByRole("status");
+  await expect(status).toContainText("Deleted 2 of 3 files.");
+  await expect(status).toContainText("/work/b.txt");
+  await expect(status).toContainText("Permission denied");
+  // The other two really did go, and the failure of one did not stop them.
+  expect((await deletedPaths(page)).map((entry) => entry.path)).toEqual([
+    "/work/a.txt",
+    "/work/c.txt",
+  ]);
+});
+
+test("GIT-11.2 declining the delete-all confirmation changes nothing", async ({ page }) => {
+  const region = await panel(page, { status: "?? a.txt\0?? b.txt\0" });
+  await region.getByRole("button", { name: "Delete All Untracked Files…" }).click();
+  const dialog = page.getByRole("dialog", { name: "Delete all untracked files" });
+  await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused();
+  await answerConfirm(page, false);
+  await expect(dialog).toHaveCount(0);
+  expect(await deletedPaths(page)).toEqual([]);
 });

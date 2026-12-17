@@ -33,6 +33,31 @@ export const isDiscardable = (e: GitEntry) =>
   !e.untracked &&
   (e.worktree === "M" || e.worktree === "D" || e.worktree === "T");
 
+/**
+ * What "Delete Untracked File" may remove: a file Git has never seen (GIT-11.2).
+ *
+ * The complement of `isDiscardable` for the untracked case -- Discard has nothing to restore
+ * for these, and deleting is what the user actually wants -- but a narrower set than "every
+ * untracked entry":
+ *
+ * - **Not a `dir/` entry.** With `-unormal`, Git reports a wholly untracked folder as one entry
+ *   ending in `/` rather than listing what is inside it, and deleting that would mean deleting a
+ *   tree from an action whose name and confirmation are about one file. `Repository.status()`
+ *   passes `-uall` (`repository.ts:188`), so no such entry reaches here today -- the condition
+ *   is what keeps a later change to `-unormal` from silently widening a one-file delete into a
+ *   recursive one, and `discardWorktree.realgit.test.ts` records that it is defensive.
+ * - **Not an unreadable name** (GIT-12.3), for the same reason `isDiscardable` excludes them:
+ *   the delete has to name the file and this one's name cannot be expressed.
+ * - **Not a conflict**, which is resolved by taking a side; `UU` files are not untracked, but
+ *   `AA` and `DU` carry `untracked` in some status spellings, so it is stated rather than
+ *   assumed.
+ *
+ * Here rather than at the call sites so the row's menu item, the group header's count, its
+ * title and the question it asks all agree about what is being deleted.
+ */
+export const isDeletableUntracked = (e: GitEntry) =>
+  !e.unsupportedName && !e.conflict && e.untracked && !e.path.endsWith("/");
+
 export type ChangeGroup = "conflicts" | "staged" | "unstaged" | "all";
 
 export interface GroupedChanges {
