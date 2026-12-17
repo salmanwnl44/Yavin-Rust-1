@@ -1,26 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { attachWorktree, normalizeCommonDir } from "./identity.ts";
+import { attachWorktree } from "./identity.ts";
 import type { RepoEntry, RepositoryEntry } from "./registry.ts";
-
-test("normalizeCommonDir passes an already-absolute common dir through unchanged", () => {
-  assert.equal(normalizeCommonDir("/work/feature", "/work/main/.git"), "/work/main/.git");
-  assert.equal(normalizeCommonDir("C:/work/feature", "C:/work/main/.git"), "C:/work/main/.git");
-});
-
-test("normalizeCommonDir resolves a relative common dir against the worktree root", () => {
-  assert.equal(normalizeCommonDir("/work/main", ".git"), "/work/main/.git");
-  assert.equal(normalizeCommonDir("/work/main/", ".git"), "/work/main/.git");
-});
-
-test("normalizeCommonDir normalizes backslashes from a Windows Git", () => {
-  assert.equal(normalizeCommonDir("C:/work/main", "C:\\work\\main\\.git"), "C:/work/main/.git");
-});
-
-test("normalizeCommonDir falls back to the worktree root when Git reports nothing", () => {
-  assert.equal(normalizeCommonDir("/work/main", ""), "/work/main");
-  assert.equal(normalizeCommonDir("/work/main", "   "), "/work/main");
-});
 
 function worktree(root: string): RepoEntry {
   return { repoId: root, root, status: "ready", store: {} as RepoEntry["store"] };

@@ -396,6 +396,10 @@ test("WATCHER_INVALIDATES maps every event kind to the fields Section H's watche
     // under the name `branches`).
     remotes: { fields: ["branch", "branches"], graphReset: true },
     stash: { fields: ["entries", "stashes"], graphReset: false },
+    // GIT-12.1: deliberately empty. `knownWorktrees` is not a `RepoSnapshot` field, so there is
+    // nothing here for a worktree add or prune to invalidate -- and anything non-empty would make
+    // `git worktree add`, which touches no ref, cost a `status` per worktree.
+    worktrees: { fields: [], graphReset: false },
   };
   for (const kind of Object.keys(expected) as GitChangeEvent["kind"][]) {
     assert.deepEqual(WATCHER_INVALIDATES[kind], expected[kind], `mismatch for "${kind}"`);
@@ -456,6 +460,53 @@ test("'refs'/'remotes'/'stash' events refresh every worktree of the repository",
       `both worktrees get the same fields for "${kind}"`,
     );
   }
+});
+
+test("GIT-12.1 a 'worktrees' event refreshes the worktree list and no snapshot field", () => {
+  // `git worktree add` touches no ref and changes no status, so anything in `fields` here would
+  // make adding a worktree cost a `git status` per worktree for nothing. The list it *does*
+  // refresh lives on the `RepositoryEntry`, not on a `RepoSnapshot`, which is why the table's
+  // entry is empty rather than missing.
+  const a = fakeWorktree("/work/a");
+  const b = fakeWorktree("/work/b");
+  const repository: RepositoryEntry = {
+    repositoryId: "/work/.git",
+    worktrees: [a.entry, b.entry],
+    knownWorktrees: [],
+  };
+  const refreshed: string[] = [];
+
+  applyGitChangeEvent(
+    repository,
+    { repositoryId: "/work/.git", kind: "worktrees" },
+    Date.now(),
+    (id) => refreshed.push(id),
+  );
+
+  assert.deepEqual(refreshed, ["/work/.git"], "the repository's worktree list is re-read, once");
+  assert.deepEqual(a.refreshCalls, [], "and worktree A refreshes nothing");
+  assert.deepEqual(b.refreshCalls, [], "nor does worktree B");
+});
+
+test("GIT-12.1 a 'worktrees' event is repository-wide, and an echo of Yavin's own add is dropped", () => {
+  // Not in PER_WORKTREE_KINDS: a worktree being added or pruned is not an event *about* one of
+  // the existing worktrees, so it carries no `worktreeRoot` and must not be filtered by one.
+  const a = fakeWorktree("/work/a");
+  const repository: RepositoryEntry = {
+    repositoryId: "/work/.git",
+    worktrees: [a.entry],
+    knownWorktrees: [],
+  };
+  const refreshed: string[] = [];
+  applyGitChangeEvent(
+    repository,
+    // A `worktreeRoot` that matches nothing: a per-worktree kind would resolve to no targets and
+    // do nothing. This kind must still act.
+    { repositoryId: "/work/.git", kind: "worktrees", worktreeRoot: "/work/gone" },
+    Date.now(),
+    (id) => refreshed.push(id),
+  );
+  assert.deepEqual(refreshed, ["/work/.git"]);
 });
 
 /**

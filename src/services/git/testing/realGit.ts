@@ -7,6 +7,32 @@ import type { TestContext } from "node:test";
 import { Repository } from "../repository.ts";
 
 /**
+ * The repository identity for a worktree, as `discover_common_dir` computes it natively
+ * (GIT-12.1): `--git-common-dir` resolved against the queried directory and then canonicalised.
+ *
+ * `realpathSync.native` is what makes this a real test of the identity rather than of string
+ * equality -- it resolves the drive-letter case and short names that are the whole reason the
+ * frontend stopped deriving this from path text. A lookup that fails falls back to the worktree's
+ * own root, exactly as the native side does.
+ */
+function commonDirOf(root: string): string {
+  const out = spawnSync("git", ["rev-parse", "--git-common-dir"], {
+    cwd: root,
+    encoding: "utf8",
+    env: gitEnv(),
+  });
+  if (out.status !== 0) return root;
+  const printed = out.stdout.trim();
+  if (!printed) return root;
+  const absolute = /^([a-zA-Z]:[\\/]|[\\/])/.test(printed) ? printed : join(root, printed);
+  try {
+    return realpathSync.native(absolute);
+  } catch {
+    return absolute;
+  }
+}
+
+/**
  * Test-only harness: a real `Repository` whose `git_exec` runs the real `git` binary in
  * a real temporary repository. Only the Tauri transport is replaced -- every argv is
  * built by production code and executed by Git itself, so what these tests assert is
@@ -135,7 +161,7 @@ function install() {
           // As the Rust command does (GIT-1): opening a worktree that is already open hands
           // back the same handle and holds it too.
           holds.set(root, (holds.get(root) ?? 0) + 1);
-          return { repoId: root, root };
+          return { repoId: root, root, repositoryId: commonDirOf(root) };
         }
         case "git_repo_state":
           return "";
@@ -265,7 +291,7 @@ export function realRepo({ autocrlf = false }: RealRepoOptions = {}): RealRepo {
   roots.set(repoId, root);
   return {
     root,
-    repository: new Repository(repoId, root),
+    repository: new Repository(repoId, root, commonDirOf(root)),
     git: (...args) => git(root, ...args),
     autocrlf,
     eol,
