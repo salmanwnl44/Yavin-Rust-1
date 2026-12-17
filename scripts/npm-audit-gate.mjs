@@ -38,10 +38,20 @@ export const ACCEPTED = [
     package: "dompurify",
     until: "2027-03-31",
     why:
-      "Fixed in dompurify 3.5.0. monaco-editor 0.57.0 pins dompurify at exactly 3.4.15, so the " +
-      "bump is either a semver-major monaco-editor upgrade or an `overrides` entry that forces " +
-      "monaco onto a version it did not pin -- a dependency decision, not a CI one. The npm " +
-      "ecosystem added to .github/dependabot.yml by this same change is what proposes it.",
+      "Not reachable in Yavin's own sanitizing, and not fixed by the upgrade npm proposes. " +
+      "Every dompurify advisory in this family needs an option Yavin never sets: IN_PLACE " +
+      "(GHSA-p98j, GHSA-6688, GHSA-mrv2), SAFE_FOR_TEMPLATES (GHSA-cg2g, GHSA-qm7q, this one), " +
+      "PARSER_MEDIA_TYPE=application/xhtml+xml (GHSA-c6gr), or a removing afterSanitize hook. " +
+      "Yavin's two call sites -- ExtensionMarkdown.tsx:98 and MarkdownPreview.tsx:57 -- pass " +
+      "only FORBID_TAGS, FORBID_ATTR, ALLOW_DATA_ATTR, ALLOW_ARIA_ATTR and " +
+      "RETURN_DOM_FRAGMENT, and the tree registers no hook (grep for addHook). What is NOT " +
+      "checked here is monaco-editor's own sanitizing, which Yavin does not control. " +
+      "`npm audit fix --force` says it fixes this by installing monaco-editor 0.58.0: it does " +
+      "not. 0.58.0 pins dompurify at exactly 3.4.17, inside the same <=3.4.18 vulnerable range " +
+      "(npm view monaco-editor@0.58.0 dependencies). So that route is a semver-major upgrade " +
+      "that changes nothing here, and the only real fix for monaco's copy is an `overrides` " +
+      "entry forcing it off the version it pinned -- a dependency decision, not a CI one. " +
+      "Dependabot proposes the direct half (dompurify 3.5.1) in the npm group.",
   },
 ];
 
