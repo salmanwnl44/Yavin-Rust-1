@@ -1375,6 +1375,18 @@
       ]
     },
     {
+      "id": "EXT-10.3 M12",
+      "what": "a replay let in whenever the record cannot be written",
+      "edits": [
+        {
+          "file": "src/registry_trust.rs",
+          "from": "    raise_session_floor(root, id, accepted.clone());",
+          "to": "    let _ = &accepted;"
+        }
+      ],
+      "args": ["-p", "yavin-ide", "--lib", "--", "ext103", "registry_trust", "ext21"]
+    },
+    {
       "id": "EXT-21 M11",
       "what": "an unreadable replay record read as nothing accepted",
       "edits": [

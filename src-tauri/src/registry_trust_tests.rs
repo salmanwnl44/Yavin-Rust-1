@@ -451,22 +451,22 @@ fn verified(sequence: u64) -> IndexVerification {
 #[test]
 fn the_highest_accepted_index_is_kept() {
     let dir = seen_dir("highest");
-    let accepted = verified(5);
-    record_seen(&dir, &accepted).unwrap();
+    let mut accepted = verified(5);
+    record_seen(&dir, &mut accepted).unwrap();
     assert_eq!(read_seen(&dir).unwrap()["acme"].sequence, 5);
     // An older one is never recorded over it; a refused one never at all.
-    let older = IndexVerification {
+    let mut older = IndexVerification {
         sequence: Some(4),
         ..accepted.clone()
     };
-    record_seen(&dir, &older).unwrap();
+    record_seen(&dir, &mut older).unwrap();
     assert_eq!(read_seen(&dir).unwrap()["acme"].sequence, 5);
-    let refused = IndexVerification {
+    let mut refused = IndexVerification {
         sequence: Some(9),
         status: IndexStatus::Invalid,
         ..accepted
     };
-    record_seen(&dir, &refused).unwrap();
+    record_seen(&dir, &mut refused).unwrap();
     assert_eq!(read_seen(&dir).unwrap()["acme"].sequence, 5);
 }
 
@@ -549,7 +549,11 @@ fn the_recorded_floor_never_goes_down_when_windows_record_at_once() {
             .map(|records| {
                 scope.spawn(move || {
                     for verification in records {
-                        insisting("a record", || record_seen(folder, verification));
+                        // Cloned per attempt: `record_seen` now writes a warning back into the
+                        // verification it is given, and these are shared across the threads.
+                        insisting("a record", || {
+                            record_seen(folder, &mut verification.clone())
+                        });
                     }
                 })
             })
@@ -584,8 +588,8 @@ fn the_recorded_floor_never_goes_down_when_windows_record_at_once() {
 #[test]
 fn a_lower_sequence_recorded_last_does_not_lower_the_floor() {
     let dir = seen_dir("floor-order");
-    record_seen(&dir, &verified(9)).unwrap();
-    record_seen(&dir, &verified(5)).unwrap();
+    record_seen(&dir, &mut verified(9)).unwrap();
+    record_seen(&dir, &mut verified(5)).unwrap();
     let recorded = &read_seen(&dir).unwrap()["acme"];
     assert_eq!(recorded.sequence, 9);
     assert_eq!(recorded.sha256, format!("{:064x}", 9));
@@ -604,7 +608,7 @@ fn a_record_that_cannot_be_read_is_never_written_over() {
         r#"{"acme": 9}"#,
     ] {
         std::fs::write(&state, damaged).unwrap();
-        let refused = record_seen(&dir, &verified(5)).unwrap_err();
+        let refused = record_seen(&dir, &mut verified(5)).unwrap_err();
         assert!(refused.starts_with("RegistryStateInvalid"), "{refused}");
         assert_eq!(
             std::fs::read_to_string(&state).unwrap(),
@@ -620,7 +624,7 @@ fn a_record_that_cannot_be_read_is_never_written_over() {
             read_seen(&dir).unwrap().is_empty(),
             "and nothing is accepted yet"
         );
-        record_seen(&dir, &verified(5)).unwrap();
+        record_seen(&dir, &mut verified(5)).unwrap();
         assert_eq!(read_seen(&dir).unwrap()["acme"].sequence, 5);
     }
 }
@@ -630,7 +634,7 @@ fn a_record_that_cannot_be_read_is_never_written_over() {
 #[test]
 fn the_record_is_written_byte_for_byte_as_before() {
     let dir = seen_dir("bytes");
-    record_seen(&dir, &verified(3)).unwrap();
+    record_seen(&dir, &mut verified(3)).unwrap();
     let mut expected: std::collections::BTreeMap<String, Seen> = Default::default();
     expected.insert(
         "acme".to_string(),
@@ -642,6 +646,190 @@ fn the_record_is_written_byte_for_byte_as_before() {
     assert_eq!(
         std::fs::read(dir.join(STATE_FILE)).unwrap(),
         serde_json::to_vec_pretty(&expected).unwrap()
+    );
+}
+
+/// Makes the record unwritable, and says whether it could be made so.
+///
+/// Read-only on the file itself, which on Windows is enough to fail the rename `write_durably`
+/// finishes with. If the platform or the filesystem will not take it, the test says so and stops
+/// rather than passing on a write that in fact succeeded.
+fn make_unwritable(dir: &std::path::Path) -> bool {
+    std::fs::create_dir_all(dir).unwrap();
+    let file = dir.join(STATE_FILE);
+    std::fs::write(&file, b"{}\n").unwrap();
+    let Ok(metadata) = std::fs::metadata(&file) else {
+        return false;
+    };
+    let mut permissions = metadata.permissions();
+    permissions.set_readonly(true);
+    std::fs::set_permissions(&file, permissions).is_ok()
+        && std::fs::metadata(&file).is_ok_and(|m| m.permissions().readonly())
+}
+
+/// Lets the scratch folder be cleaned up again afterwards.
+fn make_writable(dir: &std::path::Path) {
+    let file = dir.join(STATE_FILE);
+    // `set_readonly(false)` is what clippy warns about on Unix, where it would widen the mode to
+    // 0o666. This is the Windows read-only attribute being taken back off a scratch file so the
+    // folder can be removed, which is the one case the lint is not about.
+    #[cfg(windows)]
+    if let Ok(metadata) = std::fs::metadata(&file) {
+        let mut permissions = metadata.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        let _ = std::fs::set_permissions(&file, permissions);
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(metadata) = std::fs::metadata(&file) {
+            let mut permissions = metadata.permissions();
+            permissions.set_mode(0o644);
+            let _ = std::fs::set_permissions(&file, permissions);
+        }
+    }
+}
+
+/// EXT-10.3: a record that cannot be *written* does not fail an index that verified.
+///
+/// It used to. `authenticated_index` propagated this with `?`, so a read-only record -- a full
+/// disk, a locked-down profile, a file someone marked read-only -- turned every correctly signed,
+/// correctly sequenced index into a refusal. The registry looked broken because the device was,
+/// and nothing said which.
+///
+/// Deliberately not the same as a record that cannot be *read*, which stays fail-closed: see
+/// `a_record_that_cannot_be_read_is_never_written_over`. An unreadable record cannot say what the
+/// floor is, so an older index cannot be told from a current one. An unwritable one knows the
+/// floor perfectly well.
+#[test]
+fn ext103_a_record_that_cannot_be_written_still_verifies_and_warns() {
+    let dir = seen_dir("unwritable");
+    if !make_unwritable(&dir) {
+        // Not a silent pass: if this ever stops being settable the test stops proving anything,
+        // and saying so is the only way that becomes visible.
+        panic!("the record could not be made read-only, so this test proves nothing");
+    }
+
+    let mut accepted = verified(7);
+    let outcome = record_seen(&dir, &mut accepted);
+
+    assert!(
+        outcome.is_ok(),
+        "a verified index is not refused: {outcome:?}"
+    );
+    assert_eq!(
+        accepted.status,
+        IndexStatus::Verified,
+        "and it is still verified"
+    );
+    let warning = accepted
+        .record_warning
+        .as_deref()
+        .expect("the window is told the acceptance was not kept");
+    // The words matter here in a way they did not before: this is now shown to a person beside
+    // an index that is fine, so it has to say what happened, what it affects, and that the index
+    // is still good. The bare "Access is denied. (os error 5)" this used to pass through said
+    // none of the three.
+    assert!(warning.starts_with("VerificationUnavailable:"), "{warning}");
+    assert!(warning.contains(STATE_FILE), "names the record: {warning}");
+    assert!(
+        warning.contains("The index is verified"),
+        "says the index is still good: {warning}"
+    );
+    assert!(
+        warning.contains("past the end of this session"),
+        "says what is actually lost: {warning}"
+    );
+
+    make_writable(&dir);
+}
+
+/// EXT-10.3: and the floor it could not write down still holds for the rest of the run.
+///
+/// This is what makes warning instead of failing safe. Without it, a device whose record cannot
+/// be written would accept a verified index, fail to remember it, and accept an older one from
+/// the same registry a moment later -- the replay this whole flow exists to refuse, reached
+/// without the attacker touching anything but the network.
+#[test]
+fn ext103_the_floor_this_run_accepted_holds_when_the_record_could_not_keep_it() {
+    let dir = seen_dir("unwritable-floor");
+    if !make_unwritable(&dir) {
+        panic!("the record could not be made read-only, so this test proves nothing");
+    }
+
+    let mut accepted = verified(7);
+    record_seen(&dir, &mut accepted).unwrap();
+    assert!(
+        accepted.record_warning.is_some(),
+        "nothing was written down"
+    );
+    // Nothing durable holds it: the file is the one `make_unwritable` wrote.
+    assert!(
+        !read_seen(&dir).unwrap().contains_key("acme"),
+        "the record really is empty, so the floor below is the in-memory one alone"
+    );
+
+    // The floor this run accepted is the one an index is now checked against.
+    let held = floor(&dir, "acme", None).expect("this run remembers accepting 7");
+    assert_eq!(held.sequence, 7);
+
+    // ... and an older index from the same registry is a replay, not a fresh index.
+    let fresh = index(5, "acme", "2027-01-01");
+    let older = authenticate(
+        &anchors(),
+        BASE,
+        &fresh,
+        Some(&sign(7, "k1", "acme", &fresh)),
+        floor(&dir, "acme", None).as_ref(),
+        TODAY,
+    );
+    assert_eq!(
+        older.status,
+        IndexStatus::Replay,
+        "an index below the floor this run accepted is refused: {older:?}"
+    );
+
+    // The record's own floor still wins when it is the higher of the two: the session floor is a
+    // floor, not an override.
+    let recorded = Seen {
+        sequence: 9,
+        sha256: format!("{:064x}", 9),
+    };
+    assert_eq!(
+        floor(&dir, "acme", Some(recorded)).unwrap().sequence,
+        9,
+        "the higher of the two is the floor"
+    );
+
+    make_writable(&dir);
+}
+
+/// EXT-10.3: the user's reset clears this run's floor as well as the file.
+///
+/// A reset is the user saying to forget what was accepted, and it is the one recovery this flow
+/// offers. A floor left behind in memory would keep refusing the very indexes the reset is meant
+/// to let through, until the window was restarted -- so the reset would only half work, in the
+/// situation where it is the only thing to try.
+#[test]
+fn ext103_a_reset_clears_the_floor_this_run_accepted() {
+    let dir = seen_dir("reset-floor");
+    let mut accepted = verified(9);
+    record_seen(&dir, &mut accepted).unwrap();
+    assert_eq!(read_seen(&dir).unwrap()["acme"].sequence, 9);
+    assert_eq!(floor(&dir, "acme", None).unwrap().sequence, 9);
+
+    reset_seen(&dir)
+        .unwrap()
+        .expect("there was a record to keep");
+
+    assert!(
+        read_seen(&dir).unwrap().is_empty(),
+        "the file was set aside"
+    );
+    assert!(
+        floor(&dir, "acme", None).is_none(),
+        "and this run no longer holds a floor the reset was supposed to clear"
     );
 }
 

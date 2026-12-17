@@ -17,6 +17,7 @@ const checked = (status: IndexVerification["status"], more: Partial<IndexVerific
     expiresAt: "2027-10-19",
     sha256: "a".repeat(64),
     anchorsRevision: 1,
+    recordWarning: null,
     ...more,
   },
 });

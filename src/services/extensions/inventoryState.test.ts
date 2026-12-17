@@ -100,6 +100,7 @@ test("EXT-21 an unreadable registry replay record is refused, said, and installs
       expiresAt: null,
       sha256: "a",
       anchorsRevision: 1,
+      recordWarning: null,
     },
   })!;
   assert.equal(said.tone, "error");

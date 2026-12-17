@@ -754,9 +754,16 @@ pub fn authenticated_index(
     };
     // What was accepted before (EXT-21): unreadable, the index is never taken as verified --
     // nor is the record overwritten -- until the user resets it.
+    //
+    // EXT-10.3: and what this run has accepted, whether or not the record kept it. The higher of
+    // the two is the floor, so a device that cannot write the record is not open to a replay for
+    // the rest of its run.
     let (seen, state_invalid) = match (root, &registry_id) {
         (Some(root), Some(id)) => match crate::registry_trust::read_seen(root) {
-            Ok(mut seen) => (seen.remove(id), false),
+            Ok(mut seen) => (
+                crate::registry_trust::floor(root, id, seen.remove(id)),
+                false,
+            ),
             Err(e) if e.starts_with("RegistryStateInvalid") => (None, true),
             Err(e) => return Err(e),
         },
@@ -779,7 +786,9 @@ pub fn authenticated_index(
         verification.status = crate::registry_trust::IndexStatus::SignatureUnavailable;
     }
     if let Some(root) = root {
-        crate::registry_trust::record_seen(root, &verification)?;
+        // `?` only for a record that cannot be *read*; one that cannot be written sets
+        // `record_warning` on the verification and leaves the index verified (EXT-10.3).
+        crate::registry_trust::record_seen(root, &mut verification)?;
     }
     Ok((index, verification))
 }

@@ -73,6 +73,7 @@ const verification = (status: IndexVerification["status"]): IndexVerification =>
   expiresAt: null,
   sha256: "a".repeat(64),
   anchorsRevision: 3,
+  recordWarning: null,
 });
 
 /** What one window knows of the registry's trust, as the window-wide store keeps it. */

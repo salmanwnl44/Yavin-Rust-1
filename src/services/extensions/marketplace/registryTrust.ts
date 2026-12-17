@@ -29,6 +29,15 @@ export interface IndexVerification {
   expiresAt: string | null;
   sha256: string;
   anchorsRevision: number;
+  /**
+   * Why the acceptance was not written down, when it could not be (EXT-10.3).
+   *
+   * The index is still verified: a record that cannot be *written* does not make a correctly
+   * signed index untrustworthy, it only means this device will not remember accepting it past
+   * this run. A record that cannot be *read* is a different thing and still shows as
+   * `stateInvalid`.
+   */
+  recordWarning: string | null;
 }
 
 /** What the window knows of a registry's index: authenticated (or not), or unreachable. */
@@ -63,6 +72,7 @@ export function asRegistryTrust(value: unknown): RegistryTrust | null {
       expiresAt: line(v.expiresAt),
       sha256: v.sha256,
       anchorsRevision: count(v.anchorsRevision) ?? 0,
+      recordWarning: line(v.recordWarning),
     },
   };
 }

@@ -370,6 +370,10 @@ pub struct IndexVerification {
     /// The index's SHA-256 (what a replay check compares).
     pub sha256: String,
     pub anchors_revision: u32,
+    /// Why the acceptance was not written down, when it could not be (EXT-10.3). The index is
+    /// still verified: see `record_seen`. `None` whenever there was nothing to say.
+    #[serde(default)]
+    pub record_warning: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -465,6 +469,7 @@ pub fn authenticate(
         expires_at: None,
         sha256,
         anchors_revision: 0,
+        record_warning: None,
     };
     let Ok(anchors) = anchors else {
         return out;
@@ -702,9 +707,20 @@ fn not_saved(error: StoreError) -> String {
         StoreError::NotWritable => format!(
             "VerificationUnavailable: Yavin's record of accepted registry indexes ({STATE_FILE}) cannot be read right now; it was left exactly as it is and nothing was changed."
         ),
-        // `Io` carries `encode_state`'s refusal to write over a record it could not read, and
-        // that is already the words for it.
-        StoreError::Io(message) => message,
+        // `Io` carries two different things. One is `encode_state`'s refusal to write over a
+        // record it could not read, which is already the words for it.
+        StoreError::Io(message) if message.starts_with("RegistryStateInvalid") => message,
+        // The other is the filesystem saying no, which arrives as bare text like "Access is
+        // denied. (os error 5)". That was tolerable while this only ever aborted an install
+        // beside other errors that explained themselves; EXT-10.3 shows it to the user as a
+        // warning on an index that verified, where on its own it says nothing about what
+        // happened, what it affects, or that the index is still good.
+        StoreError::Io(message) => format!(
+            "VerificationUnavailable: Yavin accepted this registry's index but could not record \
+             having done so in {STATE_FILE} ({message}). The index is verified and the extensions \
+             it lists can be installed; until the record can be written, Yavin will not remember \
+             this index past the end of this session."
+        ),
         other => format!("InstallFailed: {STATE_FILE} could not be written ({other}); nothing was changed."),
     }
 }
@@ -742,6 +758,14 @@ pub fn reset_seen(root: &Path) -> Result<Option<PathBuf>, String> {
         })
     })
     .map_err(not_saved)??;
+    // And this run's floor with it (EXT-10.3). A reset is the user saying to forget what was
+    // accepted; a floor left behind in memory would keep refusing the indexes the reset is
+    // supposed to let through, until the window was restarted -- which would make the one
+    // recovery this flow offers only half work.
+    SESSION_FLOOR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(folder, _), _| folder != root);
     Ok(Some(moved))
 }
 
@@ -751,7 +775,55 @@ pub fn reset_seen(root: &Path) -> Result<Option<PathBuf>, String> {
 /// maximum: the sequence goes in only if it is above the one the file holds at that moment. So
 /// whichever window writes last, the recorded floor can only go up -- two windows accepting
 /// different indexes at once cannot leave the lower of them on record.
-pub fn record_seen(root: &Path, verification: &IndexVerification) -> Result<(), String> {
+/// The highest index accepted from each registry *this run*, keyed by record folder and registry
+/// id (EXT-10.3).
+///
+/// The file is the durable floor; this is the one that holds when the file cannot be written. A
+/// device whose `registry-state.json` is read-only would otherwise accept a verified index, fail
+/// to write it down, and then accept an older one from the same registry a moment later -- the
+/// replay this whole flow exists to refuse, reachable without the attacker touching anything but
+/// the network. Warning instead of failing (below) is only safe because of this.
+///
+/// Keyed by root as well as id so two records in one process are two floors. Tests are the
+/// reason that matters -- they run in parallel threads over their own temporary folders -- but it
+/// is also the honest key: the floor belongs to a record, not to a process.
+static SESSION_FLOOR: std::sync::LazyLock<
+    std::sync::Mutex<BTreeMap<(std::path::PathBuf, String), Seen>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(BTreeMap::new()));
+
+/// The floor to check an index against: the higher of what the record holds and what this run has
+/// already accepted (EXT-10.3).
+///
+/// A poisoned lock is recovered rather than propagated. The alternative is refusing every
+/// registry fetch for the rest of the run because some unrelated thread panicked, and the value
+/// behind it is a map of numbers that no panic can leave half-written.
+pub fn floor(root: &Path, id: &str, from_file: Option<Seen>) -> Option<Seen> {
+    let key = (root.to_path_buf(), id.to_string());
+    let session = SESSION_FLOOR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned();
+    match (from_file, session) {
+        (Some(file), Some(run)) if run.sequence > file.sequence => Some(run),
+        (Some(file), _) => Some(file),
+        (None, run) => run,
+    }
+}
+
+/// Raises this run's floor for `id`, and says whether it moved.
+fn raise_session_floor(root: &Path, id: &str, seen: Seen) {
+    let key = (root.to_path_buf(), id.to_string());
+    let mut floors = SESSION_FLOOR.lock().unwrap_or_else(|e| e.into_inner());
+    match floors.get(&key) {
+        Some(held) if held.sequence >= seen.sequence => {}
+        _ => {
+            floors.insert(key, seen);
+        }
+    }
+}
+
+pub fn record_seen(root: &Path, verification: &mut IndexVerification) -> Result<(), String> {
     let (Some(id), Some(sequence), true) = (
         &verification.registry_id,
         verification.sequence,
@@ -771,24 +843,38 @@ pub fn record_seen(root: &Path, verification: &IndexVerification) -> Result<(), 
     // The lock lives beside the record, so the folder has to exist before the store is used;
     // `write_durably` used to be what made it.
     std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
-    let sha256 = verification.sha256.as_str();
+    let sha256 = verification.sha256.clone();
+    let accepted = Seen {
+        sequence,
+        sha256: sha256.clone(),
+    };
+    // Raised before the write is attempted, and kept whatever the write does. This is what makes
+    // the warning below safe: an index accepted in this run is never undercut in this run, even
+    // when nothing durable records it.
+    raise_session_floor(root, id, accepted.clone());
     let store = state_store(root);
-    insisting(RECORD_PATIENCE, || {
+    let written = insisting(RECORD_PATIENCE, || {
         store.update(|record| {
             if let Record::Known(seen) = record {
                 if seen.get(id).is_none_or(|s| sequence > s.sequence) {
-                    seen.insert(
-                        id.clone(),
-                        Seen {
-                            sequence,
-                            sha256: sha256.to_string(),
-                        },
-                    );
+                    seen.insert(id.clone(), accepted.clone());
                 }
             }
         })
-    })
-    .map_err(not_saved)
+    });
+    // A record that cannot be *written* does not fail an index that verified (EXT-10.3). It used
+    // to: `authenticated_index` propagated this with `?`, so a read-only or full disk turned a
+    // correctly signed, correctly sequenced index into a refusal -- the registry looking broken
+    // because the device was.
+    //
+    // Deliberately not the same as a record that cannot be *read*, which stays fail-closed and
+    // keeps `StateInvalid`: an unreadable record cannot say what the floor is, so an older index
+    // cannot be told from a current one. An unwritable one knows the floor perfectly well; it
+    // just cannot remember it past this run, and `SESSION_FLOOR` covers the rest of this run.
+    if let Err(why) = written {
+        verification.record_warning = Some(not_saved(why));
+    }
+    Ok(())
 }
 
 /// Why a code package is refused from a registry whose index has `status` (`Code: message`).
