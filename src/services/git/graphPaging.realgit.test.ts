@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { gitStdin, nativeCalls, realRepo } from "./testing/realGit.ts";
+import { git, gitStdin, nativeCalls, realRepo } from "./testing/realGit.ts";
+import { GitRegistry } from "./registry.ts";
+import { Repository as Repo } from "./repository.ts";
 import type { RealRepo } from "./testing/realGit.ts";
 import { GRAPH_PAGE_SIZE, GraphLoader, MAX_GRAPH_TIPS } from "./graph/incremental.ts";
 import { buildCommitGraph } from "./graph/model.ts";
@@ -364,6 +366,93 @@ test("GIT-9.2: an annotated tag among the scope's tips does not keep the paging 
       ["commit 3", "commit 2", "commit 1"],
     );
     assert.equal(loader.getSnapshot().notice, "");
+  } finally {
+    r.dispose();
+  }
+});
+
+/**
+ * GIT-13.2: shallow-ness read from a real shallow clone, not from a mocked `rev-parse`.
+ *
+ * `tests/ui/commit-graph.spec.ts` has two scenarios for the incomplete-history notice, and both
+ * serve `--is-shallow-repository` from a boolean in the scenario object. That tests the notice,
+ * which is a view question and belongs there. What it cannot test is the half underneath: that a
+ * clone Git itself truncated is the one Yavin calls truncated. A clone is what this makes.
+ *
+ * It matters because the two states are not symmetrical. A full clone that paged to its end has
+ * really reached the first commit; a shallow one has reached the grafted boundary and has no way
+ * to say so except this flag, so getting it wrong presents a cut-off history as a complete one.
+ */
+test("GIT-13.2: a real shallow clone reports shallow, and a full clone does not", async () => {
+  const r = realRepo();
+  try {
+    for (let n = 1; n <= 6; n++) r.git("commit", "--allow-empty", "-qm", `commit ${n}`);
+
+    // `--depth` needs a transport, not a plain path copy: `file://` is the local one.
+    const clonePath = `${r.root}-shallow`;
+    git(r.root, "clone", "-q", "--depth", "2", `file://${r.root.replace(/\\/g, "/")}`, clonePath);
+
+    // Register the clone the way the app does, through the real open path.
+    const registry = new GitRegistry({ storageKey: null });
+    const opened = await registry.open(clonePath);
+    assert.ok(opened, "the clone opened");
+
+    const clone = new Repo(opened.repoId, opened.root);
+    assert.equal(await clone.isShallow(), true, "the clone Git truncated is reported truncated");
+    assert.equal(await r.repository.isShallow(), false, "and the full fixture is not");
+
+    // The flag is not cosmetic: the clone really does hold less history than the original.
+    const deep = (await r.repository.graphLog(50)).split("\n").filter(Boolean).length;
+    const shallow = (await clone.graphLog(50)).split("\n").filter(Boolean).length;
+    assert.equal(deep, 6);
+    assert.equal(shallow, 2, "two commits, which is the depth that was asked for");
+    assert.ok(shallow < deep, "so paging to its end is a boundary, not the first commit");
+  } finally {
+    r.dispose();
+  }
+});
+
+/**
+ * GIT-13.2: and the loader puts that answer in the snapshot the view reads, asked once.
+ */
+test("GIT-13.2: the graph loader reports a real clone's shallow-ness, and asks Git once", async () => {
+  const r = realRepo();
+  try {
+    for (let n = 1; n <= 6; n++) r.git("commit", "--allow-empty", "-qm", `commit ${n}`);
+    const clonePath = `${r.root}-shallow-loader`;
+    git(r.root, "clone", "-q", "--depth", "2", `file://${r.root.replace(/\\/g, "/")}`, clonePath);
+    const registry = new GitRegistry({ storageKey: null });
+    const opened = await registry.open(clonePath);
+    assert.ok(opened);
+    const clone = new Repo(opened.repoId, opened.root);
+
+    let asked = 0;
+    const counting = {
+      graphLog: (limit: number, tips: readonly string[] = [], scope?: "all" | string) =>
+        clone.graphLog(limit, tips, scope),
+      scopeTips: (scope?: "all" | string) => clone.scopeTips(scope),
+      isShallow: () => {
+        asked++;
+        return clone.isShallow();
+      },
+    } as unknown as Repository;
+
+    const loader = new GraphLoader(counting);
+    // `setScope("auto")` would be a no-op -- "auto" is already the scope -- so the first page is
+    // asked for directly, which is what the view's own first render does.
+    await loader.loadMore();
+    assert.equal(loader.getSnapshot().shallow, true, "the snapshot says the history is truncated");
+    assert.equal(asked, 1, "asked once, on the first page");
+    assert.equal(loader.getSnapshot().commits.length, 2, "and the clone's two commits are loaded");
+
+    // Paging to the end does not ask again, and does not forget.
+    let pages = 0;
+    while (loader.getSnapshot().hasMore) {
+      await loader.loadMore();
+      assert.ok(++pages < 10, "paging must terminate");
+    }
+    assert.equal(loader.getSnapshot().shallow, true, "still truncated at the end of the history");
+    assert.equal(asked, 1, "and Git was not asked a second time");
   } finally {
     r.dispose();
   }
