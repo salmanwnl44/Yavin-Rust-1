@@ -410,7 +410,7 @@ test("an editor whose code fails to load says so in its own area, and how to rec
   page,
 }) => {
   // The editor's code does not arrive, as with a damaged install.
-  // Under either name, as in `cold-start.spec.ts`: `/CodeEditor.tsx` from the development
+  // Under either name, as in `startup.spec.ts`: `/CodeEditor.tsx` from the development
   // server, `/assets/CodeEditor-<hash>.js` from a build (#709).
   await page.route(/\/CodeEditor\.tsx|\/assets\/CodeEditor-[^/]*\.js$/, (route) => route.abort());
   await fixture(page, { "/work/a.ts": "kept" });

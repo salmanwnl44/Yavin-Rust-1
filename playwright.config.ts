@@ -2,11 +2,6 @@ import { defineConfig } from "@playwright/test";
 
 export default defineConfig({
   testDir: "./tests/ui",
-  // Pays for the development server's first page load before any test can be charged for it
-  // (#639). `webServer.url` waits for the server to answer, which is not the same as the server
-  // having compiled the module graph Vite builds on request -- and the first `goto("/")` of a run
-  // pays for all of it, inside whichever test went first.
-  globalSetup: "./tests/ui/global-setup.ts",
   fullyParallel: false,
   workers: 1,
   // Never retried, here or on CI: a second attempt hides an intermittent product failure exactly
@@ -45,7 +40,10 @@ export default defineConfig({
     command: "npm run build && npx vite preview --host 127.0.0.1 --port 1420 --strictPort",
     url: "http://127.0.0.1:1420",
     reuseExistingServer: false,
-    // The build is part of starting the server now; 60 s is not enough for it.
+    // The build is part of starting the server now, and this is where the first-page cost went
+    // (#720): it is paid once, here, before Playwright starts, rather than inside whichever test
+    // happened to go first. `npm run build` was measured at 35 s on this machine, so 300 s is slack
+    // for a loaded runner rather than a number anything is near.
     timeout: 300_000,
     env: { VITE_TEST_HOOKS: "1" },
   },
