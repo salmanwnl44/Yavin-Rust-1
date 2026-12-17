@@ -687,6 +687,57 @@ pub fn resolve(root: &str, range: &Range, candidates: &[Candidate]) -> Result<Pl
     })
 }
 
+/// One extension that requires another, and would stop working without it (EXT-5.2).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Dependent {
+    /// The extension that would break.
+    pub id: String,
+    /// The range it asks for, as written, so the window can say what it needs.
+    pub range: String,
+}
+
+/// Which enabled extensions require `id`, and so would break if it were removed or disabled
+/// (EXT-5.2).
+///
+/// The question asked when something is about to *go away*, which is not the question `resolve`
+/// asks. `resolve`'s `WouldBreakDependents` check is about a dependency changing *version*: it
+/// has a new version in hand and asks whose declared range it falls outside. Here there is no new
+/// version, and every required range fails for the same reason -- the thing is not there at all.
+///
+/// Takes what each enabled extension declares rather than a `Candidate`, so it can be asked by a
+/// caller that has manifests and an inventory and no resolver run: `uninstall` and `set_enabled`
+/// both have exactly that, and building candidates for them would mean inventing versions and
+/// sources that no decision here reads.
+///
+/// Pass only the enabled ones. A disabled extension is already not working, and nothing is broken
+/// by taking away what it needed.
+///
+/// Optional requirements never count. That rule lives in `Declared::required()` and is not
+/// restated here, so this and `load_requirements` cannot drift apart on it -- an extension whose
+/// optional dependency is missing is one `authorize_in` already treats as fine.
+///
+/// Sorted by id, and an extension never counts as its own dependent.
+pub fn dependents_on<'a>(
+    id: &str,
+    enabled: impl Iterator<Item = (&'a str, &'a Declared)>,
+) -> Vec<Dependent> {
+    let mut found: Vec<Dependent> = enabled
+        .filter(|(other, _)| *other != id)
+        .filter_map(|(other, declared)| {
+            declared
+                .required()
+                .find(|need| need.id == id)
+                .map(|need| Dependent {
+                    id: other.to_string(),
+                    range: need.range.text.clone(),
+                })
+        })
+        .collect();
+    found.sort();
+    found.dedup();
+    found
+}
+
 #[cfg(test)]
 #[path = "extension_dependencies_tests.rs"]
 mod tests;

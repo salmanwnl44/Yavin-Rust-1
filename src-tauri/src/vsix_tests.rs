@@ -458,7 +458,7 @@ fn a_vsix_installs_through_the_inventory_and_its_files_are_read_only_from_its_co
     service.finish(&staged.token, id, false).unwrap();
     assert_eq!(inventory(&root).extensions[id], record);
     // Uninstall removes it, and its files with it.
-    service.uninstall(id).unwrap();
+    service.uninstall(id, false).unwrap();
     assert!(service
         .resource_of(id, "extension/theme/dracula.json")
         .is_err());

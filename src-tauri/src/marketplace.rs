@@ -1172,8 +1172,10 @@ pub fn extensions_discard(
 pub fn extensions_uninstall(
     service: State<'_, ExtensionService>,
     id: String,
+    // `force`: remove it even though enabled extensions still need it (EXT-5.2).
+    force: Option<bool>,
 ) -> Result<String, String> {
-    service.uninstall(&id)
+    service.uninstall(&id, force.unwrap_or(false))
 }
 
 #[cfg(test)]

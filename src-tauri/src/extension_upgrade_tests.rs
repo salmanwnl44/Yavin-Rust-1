@@ -164,9 +164,9 @@ fn ext21_a_newer_inventory_is_left_in_place_and_nothing_runs() {
         assert!(refused.contains("Nothing needs to be deleted"), "{refused}");
         for refused in [
             service.host_copy("acme.hello").map(|_| ()),
-            service.set_enabled("acme.hello", false).map(|_| ()),
+            service.set_enabled("acme.hello", false, false).map(|_| ()),
             service.set_grants("acme.hello", None, &[]).map(|_| ()),
-            service.uninstall("acme.hello").map(|_| ()),
+            service.uninstall("acme.hello", false).map(|_| ()),
             service.restore_set_aside("inventory.json").map(|_| ()),
         ] {
             assert!(refused.unwrap_err().starts_with("InventoryUnsupported"));
@@ -471,7 +471,7 @@ fn ext21_damaged_inventories_and_their_backups() {
         }
     }
     // Disabled -- and, enabled, still no code: nothing vouches for it.
-    service.set_enabled("acme.hello", true).unwrap();
+    service.set_enabled("acme.hello", true, false).unwrap();
     {
         let e = service.host_copy("acme.hello").unwrap_err();
         assert!(e.starts_with("IntegrityUnverified"), "{e}");
@@ -883,7 +883,7 @@ fn ext21_starting_over_is_explicit_and_keeps_everything() {
     let rebuilt = inventory(&fx);
     assert!(rebuilt.grants.is_empty());
     // Disabled -- and, enabled, still no code: nothing vouches for it.
-    service.set_enabled("acme.hello", true).unwrap();
+    service.set_enabled("acme.hello", true, false).unwrap();
     {
         let e = service.host_copy("acme.hello").unwrap_err();
         assert!(e.starts_with("IntegrityUnverified"), "{e}");

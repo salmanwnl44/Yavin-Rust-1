@@ -3576,7 +3576,10 @@ mod tests {
         let load = json!({"type": "load", "extensionId": "acme.probe", "workspaceId": "w", "hostGeneration": 1}).to_string();
         prepare(&shared, &load).unwrap();
         shared.screen(&json!({"type": "loaded", "extensionId": "acme.probe"}).to_string());
-        authority.service.set_enabled("acme.probe", false).unwrap();
+        authority
+            .service
+            .set_enabled("acme.probe", false, false)
+            .unwrap();
         let (answer, told) = shared.screen(&request("storage.update")).refused();
         assert!(answer.contains("ExtensionDisabled"), "{answer}");
         assert!(told.is_none(), "not a permission the user can give");
@@ -3591,7 +3594,10 @@ mod tests {
         let deactivate = json!({"type": "request", "requestId": "d", "method": "deactivate", "params": {}, "extensionId": "acme.probe", "workspaceId": "w", "hostGeneration": 1}).to_string();
         prepare(&shared, &deactivate).unwrap();
         // A refusal the user can act on is told once, not on every repeat.
-        authority.service.set_enabled("acme.probe", true).unwrap();
+        authority
+            .service
+            .set_enabled("acme.probe", true, false)
+            .unwrap();
         let first = shared.screen(&request("documents.all")).refused().1;
         assert_eq!(first.unwrap().capability.as_deref(), Some("documents.read"));
         assert!(shared
@@ -3654,7 +3660,10 @@ mod tests {
         assert!(passed.contains("THE DOCUMENT TEXT"));
         // Disabled meanwhile: nothing carried either.
         assert!(shared.screen(&read_text("r3")).is_pass());
-        authority.service.set_enabled("acme.probe", false).unwrap();
+        authority
+            .service
+            .set_enabled("acme.probe", false, false)
+            .unwrap();
         let sent = prepare(&shared, &answer("r3", "THE DOCUMENT TEXT")).unwrap();
         assert!(
             !sent.contains("THE DOCUMENT TEXT") && sent.contains("ExtensionDisabled"),

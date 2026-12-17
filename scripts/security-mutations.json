@@ -405,6 +405,18 @@
       "args": ["-p", "yavin-ide", "--lib", "--", "extension_dependencies", "ext12", "dependency"]
     },
     {
+      "id": "EXT-5.2 D11",
+      "what": "a dependency removed or disabled out from under what needs it",
+      "edits": [
+        {
+          "file": "src/extension_dependencies.rs",
+          "from": "                .required()\n                .find(|need| need.id == id)",
+          "to": "                .required()\n                .find(|need| false && need.id == id)"
+        }
+      ],
+      "args": ["-p", "yavin-ide", "--lib", "--", "ext52", "extension_dependencies"]
+    },
+    {
       "id": "EXT-12 D8",
       "what": "cycles not checked",
       "edits": [

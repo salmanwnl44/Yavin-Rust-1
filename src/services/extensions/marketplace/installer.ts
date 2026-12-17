@@ -66,7 +66,8 @@ export interface InstallerNative {
   commit(token: string, id: string): Promise<{ folder: string; replaced: boolean }>;
   finish(token: string, id: string, keep: boolean): Promise<void>;
   discard(token: string): Promise<void>;
-  uninstall(id: string): Promise<string>;
+  /** `force` (EXT-5.2): remove it even though enabled extensions still require it. */
+  uninstall(id: string, force?: boolean): Promise<string>;
 }
 
 /** What a package asks to be allowed, for the user to review before it installs (EXT-07). */
@@ -85,7 +86,7 @@ export const nativeInstaller: InstallerNative = {
   commit: (token, id) => native("extensions_commit", { token, id }),
   finish: (token, id, keep) => native("extensions_finish", { token, id, keep }),
   discard: (token) => native("extensions_discard", { token }),
-  uninstall: (id) => native("extensions_uninstall", { id }),
+  uninstall: (id, force) => native("extensions_uninstall", { id, force }),
 };
 
 const normal = (path: string) => path.replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase();

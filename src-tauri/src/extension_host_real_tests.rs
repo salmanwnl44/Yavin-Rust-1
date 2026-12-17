@@ -1231,7 +1231,10 @@ fn the_windows_state_cannot_grant_or_bypass() {
 
     // Disabled natively: its code is not called, its privileged requests are refused, and it
     // is not loaded again -- whatever the window believes.
-    yavin.extensions.set_enabled("acme.probe", false).unwrap();
+    yavin
+        .extensions
+        .set_enabled("acme.probe", false, false)
+        .unwrap();
     let call = yavin
         .send(session, json!({"type": "request", "requestId": "x", "method": "command.run", "params": {"id": "acme.probe.go", "args": []}, "extensionId": "acme.probe", "workspaceId": WS, "hostGeneration": 22_001}))
         .unwrap_err();
@@ -1246,7 +1249,10 @@ fn the_windows_state_cannot_grant_or_bypass() {
     assert_eq!(deactivated["ok"], true, "{deactivated}");
 
     // Untrusted natively: nothing loads, nothing is called, nothing privileged passes.
-    yavin.extensions.set_enabled("acme.probe", true).unwrap();
+    yavin
+        .extensions
+        .set_enabled("acme.probe", true, false)
+        .unwrap();
     yavin
         .authority
         .trusted
@@ -2371,14 +2377,22 @@ fn a_dependency_loads_first_in_the_same_host() {
         "app"
     );
     // Its dependency disabled: the dependent's code is refused at once; the dependency's too.
-    yavin.extensions.set_enabled("acme.base", false).unwrap();
+    // Forced (EXT-5.2): leaving a dependent enabled with its dependency gone is what the refusal
+    // exists to prevent, and it is exactly the state this test is here to exercise.
+    yavin
+        .extensions
+        .set_enabled("acme.base", false, true)
+        .unwrap();
     let refused = run("acme.app").unwrap_err();
     assert!(refused.starts_with("DependencyUnavailable"), "{refused}");
     assert!(run("acme.base")
         .unwrap_err()
         .starts_with("ExtensionDisabled"));
     // Enabled again: both run.
-    yavin.extensions.set_enabled("acme.base", true).unwrap();
+    yavin
+        .extensions
+        .set_enabled("acme.base", true, false)
+        .unwrap();
     assert_eq!(
         yavin
             .ask(
