@@ -493,6 +493,11 @@ export const workspaces = createWorkspaceManager<WorkspaceServices>(
             // EXT-29: extensions' diagnostics in the Problems view, under owners of their own.
             problems: { publish: publishProblems, clear: clearProblems },
             rediscover: () => rediscoverExtensions(extensionRegistry),
+            // FEXT-3.3: and each copy's grants, signature and integrity, for when the inventory
+            // this re-reads was written by another window. A grant revoked there is a decision
+            // this window must show, and rediscovery alone does not carry it: `refreshGrants` is
+            // what reads `permissions.granted` back out of the inventory.
+            refreshGrants: isTauri() ? () => refreshGrants(extensionRegistry) : undefined,
             // Workspace Trust, asked before any extension code runs.
             trusted: () => readTrust().then((trust) => trust.trusted),
             notify: (level, extensionId, text) => {
