@@ -48,6 +48,14 @@ async function desktop(
     /** Paths `is_read_only` reports as read-only on disk. */
     readOnly?: string[];
     /**
+     * ED-2.1: files that exist but are outside every folder, as one the user picked in a dialog
+     * last time is. Unreadable until `restore_external_files` has permitted them -- which is the
+     * real rule, and the reason such a tab used to come back empty.
+     */
+    outside?: Record<string, string>;
+    /** Of those, the ones `restore_external_files` refuses, as it does once its set is full. */
+    unrestorable?: string[];
+    /**
      * Keep the session and the backup store in `localStorage`, so that a reload is a real
      * restart: the window dies with nothing saved and comes back to what it left behind.
      */
@@ -71,6 +79,10 @@ async function desktop(
     const locked = new Set(setup.readOnly ?? []);
 
     const directories = new Set(["/work", "/work/src", "/work/src/deep", "/other"]);
+    /** ED-2.1: readable only once the native side has said so, and never by the tree. */
+    const unrestorable = new Set(setup.unrestorable ?? []);
+    const outside: Record<string, string> = { ...setup.outside };
+    const permitted = new Set<string>();
     const files: Record<string, string> = {
       "/work/a.ts": "the contents of a",
       "/work/b.ts": "the contents of b",
@@ -176,8 +188,22 @@ async function desktop(
               .map(node);
             return { ...node(path), children };
           }
+          // ED-2.1: what the window asks for before it reopens the session's tabs. Mirrors the
+          // native rule -- a path inside a folder needs nothing, and is not answered for.
+          if (command === "restore_external_files") {
+            const granted = ((args.paths as string[]) ?? []).filter(
+              (one) => one in outside && !unrestorable.has(one),
+            );
+            for (const one of granted) permitted.add(one);
+            return granted;
+          }
           if (command === "read_file_content") {
             const path = args.path as string;
+            if (path in outside) {
+              if (!permitted.has(path))
+                throw `${path} is outside the folder you opened. Use Save As to choose where to keep your changes.`;
+              return outside[path];
+            }
             if (missing.has(path) || files[path] === undefined) throw `Cannot read ${path}`;
             if (setup.slowReads)
               await new Promise((resolve) => setTimeout(resolve, setup.slowReads));
@@ -746,4 +772,88 @@ test("ED-1.2 an untitled tab the session forgot is still rescued by its backup a
   await page.reload();
   await expect(page.getByRole("tab", { name: /Untitled-1/ })).toHaveCount(1);
   await expectText(page, "orphaned, but not lost");
+});
+
+/**
+ * ED-2.1: a file outside every folder, open when the window closed, comes back with its contents
+ * and says on its tab that it is not in the folder.
+ *
+ * A grant dies with the process, so restoring a session that held such a tab called
+ * `read_file_content` on a path nothing permitted: the read failed, the tab was dropped, and the
+ * window said nothing. The file was still in the session and the user was given no reason for
+ * its absence.
+ *
+ * What the permission itself does -- readable, and only readable -- is asserted natively in
+ * `src-tauri/src/lib.rs`, where it lives. These three are what only the window can answer.
+ */
+test("ED-2.1 a restored session asks for its outside files once, for the whole list", async ({
+  page,
+}) => {
+  await desktop(page, {
+    session: {
+      folders: ["/work"],
+      workspaces: [{ folder: "/work", files: ["/work/a.ts", "C:/elsewhere/notes.txt"] }],
+    },
+    outside: { "C:/elsewhere/notes.txt": "kept outside the folder" },
+  });
+
+  // Asked once, with every path the session held -- not once per file, and not only for the ones
+  // the window judges to be outside: the native side is what decides that, against the root it
+  // actually has open.
+  await expect.poll(async () => (await calls(page, "restore_external_files")).length).toBe(1);
+  const [asked] = await calls(page, "restore_external_files");
+  expect(asked.args.paths).toEqual(["/work/a.ts", "C:/elsewhere/notes.txt"]);
+
+  // And the tab has the file, not an empty editor.
+  await expect(page.getByRole("tab", { name: /notes\.txt/ })).toHaveCount(1);
+  await page.getByRole("tab", { name: /notes\.txt/ }).click();
+  await expectText(page, "kept outside the folder");
+});
+
+test("ED-2.1 an outside file is marked on its tab, and one inside the folder is not", async ({
+  page,
+}) => {
+  await desktop(page, {
+    session: {
+      folders: ["/work"],
+      workspaces: [{ folder: "/work", files: ["/work/a.ts", "C:/elsewhere/notes.txt"] }],
+    },
+    outside: { "C:/elsewhere/notes.txt": "kept outside the folder" },
+  });
+
+  const outsideTab = page.getByRole("tab", { name: /notes\.txt/ });
+  await expect(outsideTab).toHaveCount(1);
+
+  // The marker, and the whole path in its title: the name on the tab is exactly what makes the
+  // two indistinguishable, and Reveal, the Explorer and Source Control cannot reach this one.
+  const marker = outsideTab.locator("[data-outside-workspace]");
+  await expect(marker).toHaveText("outside");
+  await expect(marker).toHaveAttribute("title", /C:\/elsewhere\/notes\.txt/);
+
+  // The file the folder holds carries no marker at all.
+  await expect(
+    page.getByRole("tab", { name: /a\.ts/ }).locator("[data-outside-workspace]"),
+  ).toHaveCount(0);
+});
+
+test("ED-2.1 an outside file that cannot be permitted is named, not silently dropped", async ({
+  page,
+}) => {
+  await desktop(page, {
+    session: {
+      folders: ["/work"],
+      workspaces: [{ folder: "/work", files: ["/work/a.ts", "C:/elsewhere/notes.txt"] }],
+    },
+    outside: { "C:/elsewhere/notes.txt": "kept outside the folder" },
+    // As the native side answers once its bounded set is full.
+    unrestorable: ["C:/elsewhere/notes.txt"],
+  });
+
+  // The file the folder holds is back, as it always was.
+  await expect(page.getByRole("tab", { name: /a\.ts/ })).toHaveCount(1);
+  // The other is not -- and the window names it and says why, rather than leaving its absence to
+  // look like the user having closed it last time.
+  await expect(page.getByRole("tab", { name: /notes\.txt/ })).toHaveCount(0);
+  await expect(appAlert(page)).toContainText("could not be reopened");
+  await expect(appAlert(page)).toContainText("C:/elsewhere/notes.txt");
 });

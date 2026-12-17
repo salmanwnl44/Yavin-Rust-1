@@ -336,6 +336,14 @@ interface Commands {
   open_folder_dialog: { args: undefined; result: string | null };
   pick_folder_dialog: { args: undefined; result: string | null };
   open_file_dialog: { args: undefined; result: string | null };
+  /**
+   * ED-2.1: makes the session's files that are outside the open folder readable again, and
+   * answers with the ones it did. A grant does not survive the process, so without this a
+   * restored tab over such a file has nothing to show.
+   *
+   * Read-only, even for a file originally chosen in a dialog: see `note_restored` natively.
+   */
+  restore_external_files: { args: { paths: string[] }; result: string[] };
   /** Hot exit (ED-1): the unsaved text of one document, kept beside the session. */
   backup_write: { args: { backup: BackupRecord }; result: void };
   backup_list: { args: { workspace: string }; result: BackupRecord[] };

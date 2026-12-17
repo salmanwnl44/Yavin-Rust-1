@@ -97,6 +97,7 @@
     "allow-open-workspace",
     "allow-pick-folder-dialog",
     "allow-open-file-dialog",
+    "allow-restore-external-files",
     "allow-save-file-dialog",
     "allow-search-project",
     "allow-search-captures",
