@@ -92,6 +92,22 @@ enum Unusable {
 }
 pub const STAGING: &str = ".staging";
 
+/// Where a copy goes on its way out (EXT-5.1).
+///
+/// Uninstall used to remove the record and then delete the folders, discarding the result. On
+/// Windows a file of a running extension is locked, so the delete failed, the command reported
+/// success, and the folder stayed at the root with no record -- where the next listing *adopted*
+/// it as a new, enabled extension. The extension came back.
+///
+/// A rename is the step that can be trusted here: it fails atomically when a file is locked, and
+/// succeeds while handles stay open. So each folder is renamed in here first, and only then is the
+/// record removed; if the rename fails the record stays and the command says so. `.trash` rather
+/// than deleting in place so that a crash between the two leaves something for the sweep to find.
+///
+/// Begins with a dot, so `discover` passes over it with `.store` and `.staging` and nothing in
+/// here is ever discovered, let alone adopted.
+pub const TRASH: &str = ".trash";
+
 /// The file an operation's owner holds open, inside its staging folder, for as long as the
 /// operation runs (EXT-1.2).
 ///
@@ -1632,7 +1648,10 @@ impl ExtensionService {
                     let keep = folders_of(inventory.extensions.get(&id));
                     for folder in folders_of(operation.before.as_ref()) {
                         if !keep.contains(&folder) {
-                            remove_copy(root, &folder);
+                            // Ignored on purpose (EXT-5.1): nothing records this copy any more,
+                            // and a leftover is swept the next time recovery runs. The answer is
+                            // still there to be had, which it was not before.
+                            let _ = remove_copy(root, &folder);
                         }
                     }
                     note(
@@ -1667,6 +1686,31 @@ impl ExtensionService {
                 }
             }
             let _ = fs::remove_dir(root.join(LEGACY_PREVIOUS));
+        }
+        // Tombstones of an uninstall whose delete did not finish (EXT-5.1). Nothing records
+        // them and nothing discovers them; this is only to stop them accumulating. A delete that
+        // fails again is left for the next start, exactly as it was.
+        if let Ok(entries) = fs::read_dir(root.join(TRASH)) {
+            let mut swept = 0usize;
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let gone = if path.is_dir() {
+                    fs::remove_dir_all(&path)
+                } else {
+                    fs::remove_file(&path)
+                };
+                if gone.is_ok() {
+                    swept += 1;
+                }
+            }
+            if swept > 0 {
+                note(
+                    inventory,
+                    None,
+                    format!("{swept} uninstalled extension folders were cleaned up."),
+                );
+            }
+            let _ = fs::remove_dir(root.join(TRASH));
         }
         // Staging nothing owns any more -- which is now asked of each entry rather than assumed
         // of the whole folder. A window installing something has a folder in here, and before
@@ -2544,7 +2588,9 @@ impl ExtensionService {
         // Only now: a failed write leaves it the window's, to finish again.
         inner.waiting.remove(op);
         for folder in gone.iter().filter(|f| !kept.contains(f)) {
-            remove_copy(&paths.root, folder);
+            // Ignored on purpose (EXT-5.1), as above: the record no longer names this copy, and
+            // recovery sweeps what is left of it.
+            let _ = remove_copy(&paths.root, folder);
         }
         let _ = fs::remove_dir(paths.root.join(STORE).join(&id));
         Ok(())
@@ -2552,23 +2598,75 @@ impl ExtensionService {
 
     // --- Uninstall, enable/disable -------------------------------------------------------------
 
-    /// Removes `id` from the inventory (and its disabled state), then deletes its copies.
+    /// Moves `id`'s copies out of the way, then removes it from the inventory -- or says why it
+    /// cannot (EXT-5.1).
+    ///
+    /// In that order, and the order is the fix. It used to remove the record and then delete the
+    /// folders, discarding the delete's result: on Windows a file of a running extension is
+    /// locked, so the delete failed, the command answered success, and the folder stayed at the
+    /// root with no record -- where the next listing adopted it as a new, enabled extension. The
+    /// extension the person had just uninstalled came back, enabled, with its grants gone.
+    ///
+    /// A rename is the step that can be trusted: it fails atomically when a file is locked, and
+    /// succeeds while handles stay open. So each folder is renamed into `.trash` first. If any
+    /// rename fails, the ones already moved go back and the record stays exactly as it was, so
+    /// the inventory still describes the disk and the answer is `ExtensionInUse` rather than a
+    /// success that was not one.
     pub fn uninstall(&self, requested: &str) -> Result<String, String> {
         let id = canonical_id(requested)
             .ok_or_else(|| format!("InvalidRequest: \"{requested}\" is not an extension id."))?;
         let (mut inner, paths) = self.lock()?;
         self.settle(&mut inner, paths, &id)?;
         self.reconcile(&mut inner, paths)?;
-        let record = self.write(&mut inner, paths, |inv| {
+        // Read before anything moves: the folders to move are the record's, and the record is
+        // what is put back if they will not.
+        let record = inner
+            .inventory
+            .as_ref()
+            .and_then(|inv| inv.extensions.get(&id).cloned())
+            .ok_or_else(|| {
+                format!("UnknownExtension: {id} is not installed in Yavin's extensions folder.")
+            })?;
+        let mut graves: Vec<(String, PathBuf)> = Vec::new();
+        for folder in folders_of(Some(&record)) {
+            match entomb(&paths.root, &folder) {
+                Ok(Some(grave)) => graves.push((folder, grave)),
+                Ok(None) => {}
+                Err(why) => {
+                    // Back where they were, so the record that stays still describes the disk.
+                    for (folder, grave) in graves.iter().rev() {
+                        let _ = exhume(&paths.root, folder, grave);
+                    }
+                    return Err(format!(
+                        "ExtensionInUse: {id} could not be uninstalled because its files are in \
+                         use ({why}). Close the windows using it, or restart Yavin, and try again."
+                    ));
+                }
+            }
+        }
+        let written = self.write(&mut inner, paths, |inv| {
             inv.disabled.remove(&id);
             inv.grants.remove(&id);
             profiles::forget_extension(&mut inv.profiles, &id);
             inv.extensions.remove(&id).ok_or_else(|| {
                 format!("UnknownExtension: {id} is not installed in Yavin's extensions folder.")
             })
-        })?;
-        for folder in folders_of(Some(&record)) {
-            remove_copy(&paths.root, &folder);
+        });
+        let record = match written {
+            Ok(record) => record,
+            Err(why) => {
+                // The record could not be written, so the copies are still its: put them back.
+                for (folder, grave) in graves.iter().rev() {
+                    let _ = exhume(&paths.root, folder, grave);
+                }
+                return Err(why);
+            }
+        };
+        // Nothing references the tombstones now. A delete that fails here is no longer a
+        // correctness problem -- there is no record and nothing discovers `.trash` -- so it is
+        // left for the sweep at the next start.
+        for (_, grave) in &graves {
+            let _ = fs::remove_dir_all(grave);
         }
         let _ = fs::remove_dir(paths.root.join(STORE).join(&id));
         // Its secrets go with it (EXT-13). If the store cannot delete them now, that is said;
@@ -4603,9 +4701,16 @@ fn version_order(a: &str, b: &str) -> std::cmp::Ordering {
 
 /// Deletes a copy no record uses any more: a store copy, or an IDE-09 folder directly in the
 /// root -- never a link, never anything outside the root.
-fn remove_copy(root: &Path, folder: &str) {
+/// Deletes a copy's folder, and says whether it went (EXT-5.1).
+///
+/// It used to discard `remove_dir_all`'s result, so every caller believed it had worked. Callers
+/// that genuinely do not mind -- because a leftover is swept at the next start -- still ignore the
+/// answer, but they do so visibly, and the ones that must know now can.
+///
+/// `Ok(())` when there is nothing of the sort there: a folder already gone is the wanted end.
+fn remove_copy(root: &Path, folder: &str) -> std::io::Result<()> {
     if !folder_ok(folder) {
-        return;
+        return Ok(());
     }
     let path = join(root, folder);
     let real_folder = fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
@@ -4614,8 +4719,48 @@ fn remove_copy(root: &Path, folder: &str) {
         _ => false,
     };
     if real_folder && inside {
-        let _ = fs::remove_dir_all(&path);
+        return fs::remove_dir_all(&path);
     }
+    Ok(())
+}
+
+/// Renames `folder` into `.trash`, for a copy on its way out (EXT-5.1).
+///
+/// `Ok(None)` when there is nothing there to move -- a folder already gone needs no tombstone.
+/// The error is the rename's own, which on Windows is what a locked file looks like.
+fn entomb(root: &Path, folder: &str) -> std::io::Result<Option<PathBuf>> {
+    if !folder_ok(folder) {
+        return Ok(None);
+    }
+    let path = join(root, folder);
+    if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+        return Ok(None);
+    }
+    let trash = root.join(TRASH);
+    fs::create_dir_all(&trash)?;
+    // Unique by time and by a counter, because two uninstalls in one millisecond are a thing and
+    // a tombstone that collides would take the other's folder with it.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = folder.replace(['/', '\\'], "-");
+    let grave = trash.join(format!(
+        "{name}-{}-{n}",
+        ide_workspace::durable::now_millis()
+    ));
+    fs::rename(&path, &grave)?;
+    Ok(Some(grave))
+}
+
+/// Puts a tombstone back where it came from, when an uninstall could not finish (EXT-5.1).
+///
+/// Without this a half-done uninstall would leave the record describing folders that have moved:
+/// the record stays when the uninstall is refused, so the disk has to stay with it.
+fn exhume(root: &Path, folder: &str, grave: &Path) -> std::io::Result<()> {
+    let path = join(root, folder);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::rename(grave, &path)
 }
 
 /// Yavin's extensions folder, and in development builds the repository's samples.

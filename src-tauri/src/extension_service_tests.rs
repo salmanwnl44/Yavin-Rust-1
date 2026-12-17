@@ -5836,3 +5836,142 @@ fn a_staged_copy_changed_after_hashing_is_refused() {
         "and said why: {refused}"
     );
 }
+
+/// EXT-5.1: a copy whose files are held open is not uninstalled, and says so.
+///
+/// This is the defect the whole change is for. Uninstall removed the record and *then* deleted
+/// the folders, discarding the delete's result. On Windows a file of a running extension is
+/// locked, so the delete failed, the command answered success, and the folder stayed at the root
+/// with no record -- where the next listing adopted it as a new, enabled extension. The
+/// extension the person had just uninstalled came back, enabled, with its grants gone.
+#[test]
+#[cfg(windows)]
+fn an_extension_whose_files_are_held_open_is_not_uninstalled() {
+    let fx = fixture("in-use");
+    let service = fx.service();
+    install(&fx, &service, "acme.hello", "1.0.0");
+    let folder = {
+        let inv = inventory(&fx);
+        inv.extensions["acme.hello"].active.folder.clone()
+    };
+    let held = fx.root.join(folder.replace('/', "\\")).join(MANIFEST_FILE);
+    // A handle of the kind a loaded extension holds: open for reading, no sharing of the delete.
+    let handle = fs::File::open(&held).unwrap();
+
+    let refused = service.uninstall("acme.hello").unwrap_err();
+    assert!(
+        refused.starts_with("ExtensionInUse:"),
+        "refused, with its own kind: {refused}"
+    );
+    assert!(
+        refused.contains("in use"),
+        "and said why, in words someone can act on: {refused}"
+    );
+    // The record is intact: the inventory still describes the disk.
+    let inv = inventory(&fx);
+    assert!(
+        inv.extensions.contains_key("acme.hello"),
+        "the record stays when the copy could not go: {inv:?}"
+    );
+    assert_eq!(
+        inv.extensions["acme.hello"].active.folder, folder,
+        "and still names the folder the copy is in"
+    );
+    // And nothing was adopted as a second, new extension by the next listing.
+    let listing = service.list(None).unwrap();
+    let ours: Vec<_> = listing
+        .extensions
+        .iter()
+        .filter(|one| one.id.as_deref() == Some("acme.hello"))
+        .collect();
+    assert_eq!(ours.len(), 1, "one entry, not a re-adopted twin: {ours:?}");
+    assert_eq!(version_listed(&service, "acme.hello"), "1.0.0");
+
+    // Once the handle goes, the uninstall goes through.
+    drop(handle);
+    service.uninstall("acme.hello").unwrap();
+    assert!(inventory(&fx).extensions.is_empty());
+    assert!(store_copies(&fx, "acme.hello").is_empty());
+}
+
+/// EXT-5.1: a legacy root-level folder is uninstalled and does not come back.
+///
+/// IDE-09 named the folder after the id, directly in the root, and `reconcile` adopts any such
+/// folder the inventory does not know. That is wanted for migration and was the re-adoption hole:
+/// a root folder whose delete failed was indistinguishable from one that had never been
+/// installed. Renaming it out of the root before the record goes closes it -- there is nothing
+/// left at the root to adopt.
+#[test]
+fn a_legacy_root_folder_is_uninstalled_and_is_not_adopted_again() {
+    let fx = fixture("legacy-uninstall");
+    let service = fx.service();
+    // As IDE-09 left it: the folder is the id, in the root, with no record at all.
+    let legacy = fx.root.join("acme.hello");
+    fs::create_dir_all(&legacy).unwrap();
+    fs::write(
+        legacy.join(MANIFEST_FILE),
+        r#"{"publisher":"acme","name":"hello","version":"1.0.0","engines":{"yavin":"^2.0.0"},"main":"extension.js"}"#,
+    )
+    .unwrap();
+    fs::write(legacy.join("extension.js"), "module.exports = {};").unwrap();
+    // Listing adopts it, which is the migration behaviour and stays.
+    assert_eq!(version_listed(&service, "acme.hello"), "1.0.0");
+    assert!(inventory(&fx).extensions.contains_key("acme.hello"));
+
+    service.uninstall("acme.hello").unwrap();
+    assert!(!legacy.exists(), "the folder left the root");
+    assert!(inventory(&fx).extensions.is_empty());
+    // The point: a reconcile does not find it and adopt it back.
+    let listing = service.list(None).unwrap();
+    assert!(
+        !listing
+            .extensions
+            .iter()
+            .any(|one| one.id.as_deref() == Some("acme.hello")),
+        "nothing came back: {:?}",
+        listing.extensions
+    );
+    assert!(inventory(&fx).extensions.is_empty(), "nor in the record");
+}
+
+/// EXT-5.1: a tombstone a failed delete left behind is swept at the next start.
+///
+/// `.trash` exists so that a crash between the rename and the delete leaves something to find.
+/// What must not happen is that it accumulates, or that anything discovers it.
+#[test]
+fn a_tombstone_left_behind_is_swept_and_never_adopted() {
+    let fx = fixture("tombstone");
+    // As an interrupted uninstall leaves it: a whole extension folder, inside `.trash`.
+    let grave = fx.root.join(TRASH).join("acme.hello-1700000000000-0");
+    fs::create_dir_all(&grave).unwrap();
+    fs::write(
+        grave.join(MANIFEST_FILE),
+        r#"{"publisher":"acme","name":"hello","version":"1.0.0","engines":{"yavin":"^2.0.0"},"main":"extension.js"}"#,
+    )
+    .unwrap();
+    fs::write(grave.join("extension.js"), "module.exports = {};").unwrap();
+
+    // A restart: a new service over the same folder.
+    let service = fx.service();
+    let listing = service.list(None).unwrap();
+    // Never discovered, so never adopted -- `.trash` starts with a dot, like `.store`.
+    assert!(
+        !listing
+            .extensions
+            .iter()
+            .any(|one| one.id.as_deref() == Some("acme.hello")),
+        "a tombstone is not an extension: {:?}",
+        listing.extensions
+    );
+    // Swept, rather than left to accumulate. Asserted before anything reads the inventory file,
+    // which need not exist at all when there was nothing to record.
+    assert!(
+        !grave.exists(),
+        "the tombstone was cleaned up at the next start"
+    );
+    assert!(
+        fx.root.join(INVENTORY).exists(),
+        "the sweep is recorded, so there is an inventory to read"
+    );
+    assert!(inventory(&fx).extensions.is_empty());
+}

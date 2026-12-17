@@ -581,22 +581,44 @@ pub fn authenticated_index(
         })?;
         Ok(bytes)
     };
-    let index = read("index.json", MAX_INDEX)?;
-    let signature = match read(
-        crate::registry_trust::SIGNATURE_FILE,
-        crate::registry_trust::MAX_SIGNATURE,
-    ) {
-        Ok(bytes) => Some(bytes),
-        // Not served: unsigned (refused for a pinned registry).
-        Err(e) if e.starts_with("NotFound") => None,
-        Err(e) => return Err(e),
-    };
+    // The anchors first, then the index, then the signature -- and the signature only if an
+    // anchor exists for this registry (EXT-10.1).
+    //
+    // The signature used to be fetched before anything looked at whether there was an anchor to
+    // check it against. For a user-configured registry there never is: the index is unsigned by
+    // definition, so the request was pointless -- and where the host answers a missing object
+    // with 403 rather than 404 it was worse than pointless, because only `NotFound` counted as
+    // unsigned and every other error failed browsing outright. A private mirror could not be
+    // browsed at all.
     let anchors = crate::registry_trust::anchors();
     let registry_id = anchors
         .as_ref()
         .ok()
         .and_then(|a| a.for_base(&registry.base))
         .map(|a| a.id.clone());
+    let anchored = registry_id.is_some();
+    let index = read("index.json", MAX_INDEX)?;
+    // For an anchored registry the fetch is classified three ways, not two. Anything that was
+    // not a 404 used to return `Err` and fail both browsing and installing, which reported a
+    // registry being briefly unreachable as though its index were untrustworthy.
+    let mut unreachable = false;
+    let signature = if anchored {
+        match read(
+            crate::registry_trust::SIGNATURE_FILE,
+            crate::registry_trust::MAX_SIGNATURE,
+        ) {
+            Ok(bytes) => Some(bytes),
+            // Not served at all: the registry does not sign its index.
+            Err(e) if e.starts_with("NotFound") => None,
+            // Served badly, or not reachable: nothing is known about the index either way.
+            Err(_) => {
+                unreachable = true;
+                None
+            }
+        }
+    } else {
+        None
+    };
     // What was accepted before (EXT-21): unreadable, the index is never taken as verified --
     // nor is the record overwritten -- until the user resets it.
     let (seen, state_invalid) = match (root, &registry_id) {
@@ -617,6 +639,11 @@ pub fn authenticated_index(
     );
     if state_invalid && verification.status.verified() {
         verification.status = crate::registry_trust::IndexStatus::StateInvalid;
+    }
+    // Said as what it is: a registry that could not be reached, which is worth retrying, rather
+    // than an index that is unsigned, which is not.
+    if unreachable {
+        verification.status = crate::registry_trust::IndexStatus::SignatureUnavailable;
     }
     if let Some(root) = root {
         crate::registry_trust::record_seen(root, &verification)?;
@@ -1458,6 +1485,7 @@ pub(crate) mod tests {
 #[cfg(test)]
 mod hardening_tests {
     use super::*;
+    use crate::extension_package::tests::temp;
     use crate::marketplace::tests::serve;
 
     #[test]
@@ -1640,5 +1668,104 @@ mod hardening_tests {
             "{error}"
         );
         assert!(get("loop.json").unwrap_err().contains("more than 3 times"));
+    }
+
+    /// EXT-10.1: the signature is asked for only when there is an anchor to check it against.
+    ///
+    /// It used to be fetched first, before anything looked at whether an anchor existed. For a
+    /// user-configured registry there never is one -- the index is unsigned by definition -- so
+    /// the request was pointless. Where the host answers a missing object with 403 rather than
+    /// 404 it was worse than pointless: only `NotFound` counted as unsigned, so every other
+    /// answer failed browsing outright and a private mirror could not be browsed at all.
+    #[test]
+    fn an_unanchored_registry_is_browsable_even_where_a_missing_signature_is_refused() {
+        let dir = temp("unanchored-403");
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = asked.clone();
+        let base = serve(move |path| match path {
+            "/registry/index.json" => (
+                200,
+                vec![("Content-Type", "application/json".into())],
+                br#"{"extensions":[]}"#.to_vec(),
+            ),
+            // As an object store that will not say what it does not have: 403, not 404.
+            "/registry/index.json.sig" => {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                (403, vec![], b"denied".to_vec())
+            }
+            _ => (404, vec![], vec![]),
+        });
+        let registry = registry(&base).unwrap();
+        let root = dir.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        // No anchors at all for this base: it is an unanchored registry.
+        let (_, verification) = crate::registry_trust::with_anchors(
+            crate::registry_trust::fixtures::anchors_for("http://127.0.0.1:1/other/"),
+            || authenticated_index(&registry, Some(&root)),
+        )
+        .expect("an unanchored registry is browsable");
+        assert_eq!(
+            verification.status,
+            crate::registry_trust::IndexStatus::Unanchored,
+            "unsigned by definition, not a fetch failure"
+        );
+        // And the pointless request was never made.
+        assert_eq!(
+            asked.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the signature is not asked for when nothing could check it"
+        );
+    }
+
+    /// EXT-10.1: an anchored registry whose signature cannot be fetched says so, and says it is
+    /// worth retrying -- rather than reporting the index as altered or failing outright.
+    #[test]
+    fn an_anchored_registry_whose_signature_is_unreachable_is_told_apart_from_one_that_is_altered()
+    {
+        let dir = temp("anchored-403");
+        let code = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(403));
+        let answered = code.clone();
+        let base = serve(move |path| match path {
+            "/registry/index.json" => (
+                200,
+                vec![("Content-Type", "application/json".into())],
+                br#"{"extensions":[]}"#.to_vec(),
+            ),
+            "/registry/index.json.sig" => (
+                answered.load(std::sync::atomic::Ordering::SeqCst) as u16,
+                vec![],
+                b"no".to_vec(),
+            ),
+            _ => (404, vec![], vec![]),
+        });
+        let registry = registry(&base).unwrap();
+        let root = dir.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let status = |root: &std::path::Path| {
+            crate::registry_trust::with_anchors(
+                crate::registry_trust::fixtures::anchors_for(&base),
+                || authenticated_index(&registry, Some(root)),
+            )
+            .map(|(_, v)| v.status)
+        };
+        // 403: reachable but not served. Not `Invalid` -- nothing is known about the index --
+        // and not an error, which used to fail browsing as well as installing.
+        assert_eq!(
+            status(&root).expect("a fetch problem is not a hard failure"),
+            crate::registry_trust::IndexStatus::SignatureUnavailable
+        );
+        // 500 is the same kind of answer.
+        code.store(500, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            status(&root).unwrap(),
+            crate::registry_trust::IndexStatus::SignatureUnavailable
+        );
+        // 404 still means the registry does not sign its index, which is a different thing.
+        code.store(404, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            status(&root).unwrap(),
+            crate::registry_trust::IndexStatus::Missing,
+            "a 404 is still Missing, not Unavailable"
+        );
     }
 }
