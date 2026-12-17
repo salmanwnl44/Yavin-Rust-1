@@ -901,6 +901,12 @@ fn stage_package(
         PackageSource::File { .. } => None,
     };
     let (op, folder) = service.begin(expected_id, expected_version, &label)?;
+    // EXT-5.3: everything below -- the download, the unpack, the VSIX adaptation -- runs with the
+    // operation marked as running, and until now a panic or an early return in any of it left it
+    // marked that way with nothing to clear it. The guard gives it up when this scope ends unless
+    // `staged_with` or `abort` already did, so the extension can be installed again at once
+    // rather than after `abandoned_after()`.
+    let _staging = service.staging_guard(&op);
     let archive = folder.join("package.yvx");
     // A package from a registry whose index could not be authenticated (EXT-20): only one
     // with no code is installed from it.

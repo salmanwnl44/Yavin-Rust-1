@@ -736,8 +736,13 @@ struct Inner {
     /// another one has written since (EXT-1.1). `None` with an inventory present means it was
     /// read before this was known, and is re-read on the next look.
     generation: Option<u64>,
-    /// Operations of this process whose native work is running now (a download).
-    running: HashSet<String>,
+    /// Operations of this process whose native work is running now (a download), since when.
+    ///
+    /// The instant is what lets a wedged one be given up on (EXT-5.3). This used to be a set, so
+    /// an operation that stopped making progress -- a download against a server that accepts the
+    /// connection and then says nothing -- answered `Busy` for that extension id until the window
+    /// was restarted, with nothing able to clear it.
+    running: HashMap<String, Instant>,
     /// Operations of this process waiting for their window (staged, or committed), since when.
     /// An operation in neither set has no owner: a step of it failed (EXT-06).
     waiting: HashMap<String, Instant>,
@@ -778,6 +783,39 @@ fn held_by_a_live_owner(root: &Path, op: &str) -> bool {
 /// On Windows an open file cannot be deleted, so the handle goes before the folder, every time.
 /// Which is the same moment the operation stops being this window's live work and becomes
 /// something another window's recovery may reclaim -- one fact, not two.
+/// Gives up a staging operation that nothing else finished (EXT-5.3).
+///
+/// Held by whoever does the work between `begin` and `staged_with`, which is the only place that
+/// can tell an abandoned operation from a running one: the service itself cannot, because from
+/// inside it a download that will never finish looks exactly like one that is about to.
+///
+/// A `Drop` guard rather than catching the unwind, so it covers the early returns too -- which
+/// are the common case, there being a dozen of them in that path and one panic.
+pub struct StagingGuard<'a> {
+    service: &'a ExtensionService,
+    op: String,
+}
+
+impl Drop for StagingGuard<'_> {
+    fn drop(&mut self) {
+        // Already staged or already aborted: nothing owed. Checked rather than assumed, because
+        // the success path drops this guard too, and aborting there would throw away the very
+        // package that had just been staged.
+        if !self.service.is_running(&self.op) {
+            return;
+        }
+        self.service.diagnostics().record(
+            Event::new("InstallAbandoned", "install")
+                .correlation(format!("install-{}", self.op))
+                .detail(
+                    "The install stopped before the package was staged; the operation was given \
+                     up so the extension can be installed again without waiting.",
+                ),
+        );
+        self.service.abort(&self.op);
+    }
+}
+
 fn release(inner: &mut Inner, op: &str) {
     inner.owned.remove(op);
 }
@@ -1274,10 +1312,34 @@ impl ExtensionService {
     /// The lock, with the inventory read (and recovered) the first time.
     fn lock(&self) -> Result<(MutexGuard<'_, Inner>, &Paths), String> {
         let paths = self.paths()?;
-        let mut inner = self
-            .inner
-            .lock()
-            .map_err(|_| "InstallFailed: the extension inventory is unavailable.".to_string())?;
+        // A panic while this lock was held used to end extension management for the run: every
+        // call and every `authorize` answered "the extension inventory is unavailable" until the
+        // window was restarted, because `Mutex` stays poisoned for ever once poisoned (EXT-5.3).
+        //
+        // The value behind it is recovered instead, the way `extension_host.rs`'s `held` does.
+        // What makes that sound is the next two lines rather than the recovery itself: whatever
+        // panicked may have left the cached inventory half-updated, so it is thrown away and the
+        // branch below re-reads it from disk. The file is the inventory's only real home -- every
+        // write goes to it under its own lock -- so a cache discarded here loses nothing.
+        //
+        // The poison is cleared once it has been acted on, so this is paid once and not on every
+        // call for the rest of the run.
+        let mut inner = match self.inner.lock() {
+            Ok(inner) => inner,
+            Err(poisoned) => {
+                let mut inner = poisoned.into_inner();
+                inner.inventory = None;
+                inner.generation = None;
+                self.inner.clear_poison();
+                self.diagnostics()
+                    .record(Event::new("InventoryRecovered", "host").detail(
+                        "An extension operation stopped unexpectedly while it held the \
+                         inventory; what was cached was discarded and the inventory was read \
+                         again from disk.",
+                    ));
+                inner
+            }
+        };
         if inner.inventory.is_none() {
             let (loaded, restored) = self.load(paths)?;
             let before = loaded.clone();
@@ -1951,13 +2013,17 @@ impl ExtensionService {
         let Some((op, state)) = found else {
             return Ok(());
         };
-        let waiting = inner
-            .waiting
-            .get(&op)
-            .is_some_and(|since| since.elapsed() < self.abandoned_after());
-        if inner.running.contains(&op) || waiting {
+        // An operation is only in the way while it is still plausibly making progress. Both sets
+        // are read the same way (EXT-5.3): one that entered either longer ago than
+        // `abandoned_after()` is treated as abandoned and settled below, rather than standing in
+        // the way of this id for the rest of the run.
+        let fresh =
+            |at: Option<&Instant>| at.is_some_and(|since| since.elapsed() < self.abandoned_after());
+        if fresh(inner.running.get(&op)) || fresh(inner.waiting.get(&op)) {
             return Err(format!("Busy: {id} is already being installed."));
         }
+        // Abandoned: it is no longer running, whatever it thought.
+        inner.running.remove(&op);
         // Each end leaves `waiting` only once its write succeeded: a failed one is tried again.
         match state {
             OpState::Committed => self.finish_locked(inner, paths, &op, true),
@@ -2038,8 +2104,35 @@ impl ExtensionService {
                 ),
             ),
         }
-        inner.running.insert(op.clone());
+        inner.running.insert(op.clone(), Instant::now());
         Ok((op, folder))
+    }
+
+    /// Gives up `op` if nothing else has (EXT-5.3): held across the staging work.
+    ///
+    /// Between `begin` and `staged_with` the work happens in the caller -- the download, the
+    /// unpack, the VSIX adaptation -- and a panic or an early return anywhere in there left `op`
+    /// in `running` with nothing to take it out. Until step 3 of EXT-5.3 that wedged the
+    /// extension id for the rest of the run; it now clears after `abandoned_after()`, and this
+    /// makes it immediate instead, which is what the person looking at the Extensions view needs.
+    ///
+    /// Nothing to disarm. `staged_with` and `abort` both take `op` out of `running`, so "still in
+    /// `running` when this is dropped" is exactly "neither staged nor aborted", which is the only
+    /// case the guard should act on.
+    pub fn staging_guard<'a>(&'a self, op: &str) -> StagingGuard<'a> {
+        StagingGuard {
+            service: self,
+            op: op.to_string(),
+        }
+    }
+
+    /// Whether `op`'s native work is still marked as running (EXT-5.3).
+    fn is_running(&self, op: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .running
+            .contains_key(op)
     }
 
     /// The package of `op` is unpacked into `<staging>/files`: its manifest must be what
@@ -2191,7 +2284,7 @@ impl ExtensionService {
     pub fn discard(&self, op: &str) -> Result<(), String> {
         operation_id_ok(op)?;
         let (inner, _) = self.lock()?;
-        if inner.running.contains(op) {
+        if inner.running.contains_key(op) {
             return Err(format!("Busy: {op} is still being downloaded."));
         }
         let committed = inner
@@ -2521,13 +2614,6 @@ impl ExtensionService {
     /// After `commit`: keep the new copy, or roll back to the record as it was.
     pub fn finish(&self, op: &str, requested: &str, keep: bool) -> Result<(), String> {
         operation_id_ok(op)?;
-        if !keep {
-            self.diagnostics().record(
-                Event::new("InstallRolledBack", "update")
-                    .extension(canonical_id(requested).unwrap_or_default())
-                    .correlation(format!("install-{op}")),
-            );
-        }
         let (mut inner, paths) = self.lock()?;
         let id = inner
             .inventory
@@ -2538,6 +2624,19 @@ impl ExtensionService {
             return Err(format!(
                 "InvalidRequest: {op} is not an install of \"{requested}\"."
             ));
+        }
+        // Recorded here, not before the lock (EXT-5.3). It used to be the first thing this did,
+        // so any call with a wrong or expired token wrote "the previous version was restored"
+        // about an extension whose previous version nothing had touched -- a record of an event
+        // that did not happen, in the one place someone looks to find out what did. A stale
+        // token is the ordinary case for it: a window that was reloaded while an install was in
+        // flight retries with the token it still holds.
+        if !keep {
+            self.diagnostics().record(
+                Event::new("InstallRolledBack", "update")
+                    .extension(canonical_id(requested).unwrap_or_default())
+                    .correlation(format!("install-{op}")),
+            );
         }
         self.finish_locked(&mut inner, paths, op, keep)
     }

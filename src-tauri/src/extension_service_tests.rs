@@ -5975,3 +5975,227 @@ fn a_tombstone_left_behind_is_swept_and_never_adopted() {
     );
     assert!(inventory(&fx).extensions.is_empty());
 }
+
+// --- EXT-5.3: a panic or a stuck operation cannot wedge extension management -------------------
+
+/// EXT-5.3: a call with a wrong token records nothing about rolling anything back.
+///
+/// `finish` recorded `InstallRolledBack` as the very first thing it did, before the lock, before
+/// the operation was looked up and before the id was checked. So a call naming an operation that
+/// does not exist -- or one belonging to a different extension -- wrote "the previous version was
+/// restored" about an extension whose previous version nothing had touched.
+///
+/// A record of something that did not happen, in the one place someone looks to find out what
+/// did. And a stale token is the ordinary way to get here, not a rare one: a window reloaded
+/// while an install was in flight retries with the token it still holds.
+#[test]
+fn ext53_a_rollback_is_not_recorded_for_a_call_that_was_refused() {
+    let fx = fixture("ext53-false-rollback");
+    let service = fx.service();
+    install(&fx, &service, "acme.hello", "1.0.0");
+
+    // An operation that never existed.
+    let refused = service
+        .finish("0123456789abcdef0123456789abcdef", "acme.hello", false)
+        .unwrap_err();
+    assert!(refused.starts_with("InvalidRequest"), "{refused}");
+    assert!(
+        service
+            .diagnostics_for("main", Some("acme.hello"))
+            .iter()
+            .all(|one| one.code != "InstallRolledBack"),
+        "nothing was rolled back, so nothing says it was"
+    );
+
+    // And one that exists but belongs to another extension: the id check is the other half of
+    // the guard, and it also used to happen after the record was written.
+    install(&fx, &service, "acme.other", "1.0.0");
+    let op = stage_file(
+        &service,
+        &fx.package("acme.other", "2.0.0"),
+        "acme.other",
+        "2.0.0",
+    )
+    .unwrap();
+    let wrong = service.finish(&op, "acme.hello", false).unwrap_err();
+    assert!(wrong.starts_with("InvalidRequest"), "{wrong}");
+    assert!(
+        service
+            .diagnostics_for("main", Some("acme.hello"))
+            .iter()
+            .all(|one| one.code != "InstallRolledBack"),
+        "and not about the extension the caller named either"
+    );
+
+    // The real thing still records, so this test cannot pass by the record never being written.
+    service.commit(&op, "acme.other").unwrap();
+    service.finish(&op, "acme.other", false).unwrap();
+    let rolled = service.diagnostics_for("main", Some("acme.other"));
+    assert!(
+        rolled.iter().any(|one| one.code == "InstallRolledBack"),
+        "a real rollback is still recorded: {rolled:?}"
+    );
+}
+
+/// EXT-5.3: a panic while the inventory was held does not end extension management.
+///
+/// `Mutex` stays poisoned for ever once poisoned, and `lock()` turned that into an error. So one
+/// panic anywhere under this lock made every extension call and every `authorize` answer "the
+/// extension inventory is unavailable" until the window was restarted -- the whole subsystem
+/// gone, for the rest of the session, from one failure in one operation.
+///
+/// The cache is also discarded and re-read, because whatever panicked may have left it
+/// half-updated. **This test does not prove that part**, and tried to twice before saying so:
+/// clearing the cached extension list is invisible because `list` reconciles against the store
+/// folder, and clearing the cached `disabled` set is invisible because `reconcile` writes, and
+/// every write re-reads under the inventory's own file lock regardless.
+///
+/// That is the honest finding rather than a gap in the test: the discard is defence in depth, and
+/// what makes the recovery sound in the first place is that the file is the inventory's only real
+/// home. What this test does prove is the part that was actually broken -- that a panic under the
+/// lock no longer ends extension management -- and it corrupts the cache first so that it proves
+/// it in the worst case rather than the tidy one.
+#[test]
+fn ext53_a_panic_under_the_lock_is_recovered_and_the_inventory_re_read() {
+    let fx = fixture("ext53-poisoned");
+    let service = fx.service();
+    install(&fx, &service, "acme.hello", "1.0.0");
+    install(&fx, &service, "acme.other", "1.0.0");
+    service.set_enabled("acme.other", false).unwrap();
+    assert_eq!(service.list(None).unwrap().disabled, vec!["acme.other"]);
+
+    let died = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let mut held = service.inner.lock().unwrap();
+                // What a half-finished operation could leave behind: a cache that no longer says
+                // what the file says. `generation` is left alone, matching the file, so nothing
+                // else would prompt a re-read.
+                held.inventory.as_mut().unwrap().disabled.clear();
+                panic!("an operation stopped while it held the inventory");
+            })
+            .join()
+    });
+    assert!(died.is_err(), "the lock really is poisoned now");
+
+    // The subsystem still works at all -- which before this fix it did not.
+    assert_eq!(version_listed(&service, "acme.hello"), "1.0.0");
+    // ... and on an inventory that agrees with the file, whichever way it got there.
+    assert_eq!(
+        service.list(None).unwrap().disabled,
+        vec!["acme.other"],
+        "what the panic left in the cache is not what callers are given"
+    );
+
+    // And it is said, because a panic that went unreported is how this was invisible.
+    assert!(
+        service
+            .diagnostics_for("main", None)
+            .iter()
+            .any(|one| one.code == "InventoryRecovered"),
+        "the recovery is recorded"
+    );
+
+    // Writing still works too: a recovered lock is a working lock, not a read-only one.
+    install(&fx, &service, "acme.other", "1.0.0");
+    assert_eq!(version_listed(&service, "acme.other"), "1.0.0");
+    assert_eq!(version_listed(&service, "acme.hello"), "1.0.0");
+}
+
+/// EXT-5.3: an operation whose native work stopped does not hold the id for ever.
+///
+/// `running` was a set with no times in it, so an operation that stopped making progress -- a
+/// download against a server that accepts the connection and then says nothing -- answered
+/// `Busy` for that extension id until the window was restarted. `waiting` already expired;
+/// `running` is now read the same way.
+#[test]
+fn ext53_an_operation_that_stopped_running_stops_being_busy() {
+    let fx = fixture("ext53-stuck-running");
+    let service = fx.service();
+
+    // `begin` leaves the operation in `running`: this is the state a download sits in, and the
+    // state an abandoned one is stuck in.
+    let (op, _folder) = service.begin("acme.hello", "1.0.0", "file").unwrap();
+
+    let busy = service.begin("acme.hello", "2.0.0", "file").unwrap_err();
+    assert!(
+        busy.starts_with("Busy"),
+        "while it is running it is in the way: {busy}"
+    );
+
+    // Long enough ago to be given up on.
+    *service.abandoned_after.lock().unwrap() = Some(Duration::ZERO);
+    let (again, _) = service
+        .begin("acme.hello", "2.0.0", "file")
+        .expect("an abandoned operation is settled rather than standing in the way for ever");
+    assert_ne!(again, op, "a new operation, not the stuck one handed back");
+}
+
+/// EXT-5.3: a panic in the staging work gives the operation up, rather than wedging the id.
+///
+/// The work between `begin` and `staged_with` happens in the caller -- the download, the unpack,
+/// the VSIX adaptation -- so nothing inside the service could tell an operation that had died
+/// from one still going. `StagingGuard`'s `Drop` is what tells it, and `Drop` runs while
+/// unwinding, which is why a panic is the case worth testing rather than an early return.
+#[test]
+fn ext53_a_panic_while_staging_releases_the_operation() {
+    let fx = fixture("ext53-panic-staging");
+    let service = fx.service();
+    let (op, _folder) = service.begin("acme.hello", "1.0.0", "file").unwrap();
+
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _staging = service.staging_guard(&op);
+        panic!("the download thread died");
+    }));
+    assert!(panicked.is_err(), "the panic really happened");
+
+    // No wait, and no restart: the id is free at once.
+    let (again, _) = service
+        .begin("acme.hello", "1.0.0", "file")
+        .expect("the guard gave the operation up as it unwound");
+    assert_ne!(again, op);
+
+    // And the abandoned operation is gone from the inventory, not left as a half-install.
+    assert!(
+        !inventory(&fx).operations.contains_key(&op),
+        "the dead operation was aborted, not just unmarked"
+    );
+}
+
+/// EXT-5.3: the guard does not throw away a package that was staged.
+///
+/// The success path drops the guard too. If it acted unconditionally it would abort the very
+/// operation it had just been holding, which would be a far worse bug than the one it fixes --
+/// every install would undo itself. "Still in `running`" is the check that tells the two apart.
+#[test]
+fn ext53_the_guard_leaves_a_staged_operation_alone() {
+    let fx = fixture("ext53-guard-success");
+    let service = fx.service();
+    let pkg = fx.package("acme.hello", "1.0.0");
+
+    let op = {
+        let (op, folder) = service.begin("acme.hello", "1.0.0", "file").unwrap();
+        let _guard = service.staging_guard(&op);
+        fs::copy(&pkg, folder.join("package.yvx")).unwrap();
+        let sha256 = crate::extension_package::hex(&{
+            use sha2::Digest;
+            sha2::Sha256::digest(fs::read(&pkg).unwrap())
+        });
+        crate::extension_package::unpack(
+            &folder.join("package.yvx"),
+            &folder.join("files"),
+            &crate::extension_package::LIMITS,
+        )
+        .unwrap();
+        service.staged_with(&op, &sha256, None).unwrap();
+        op
+        // The guard drops here, after a successful staging.
+    };
+
+    // Still there to be committed: the guard saw it was no longer running and did nothing.
+    service
+        .commit(&op, "acme.hello")
+        .expect("the staged operation survived the guard");
+    service.finish(&op, "acme.hello", true).unwrap();
+    assert_eq!(version_listed(&service, "acme.hello"), "1.0.0");
+}
