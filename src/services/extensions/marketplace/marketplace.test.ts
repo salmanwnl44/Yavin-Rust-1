@@ -1251,6 +1251,7 @@ test("EXT-22 an update from a registry whose index failed is blocked -- never Up
         expiresAt: null,
         sha256: "a",
         anchorsRevision: 1,
+        recordWarning: null,
       },
     },
     true,
@@ -1298,6 +1299,7 @@ test("EXT-22 what the shown registry refuses: everything when its index failed o
       expiresAt: null,
       sha256: "a",
       anchorsRevision: 1,
+      recordWarning: null,
     },
   });
   assert.equal(registryRefusal(null, true), null);
