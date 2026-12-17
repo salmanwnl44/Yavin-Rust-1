@@ -9,7 +9,7 @@ import {
   encode,
   fingerprint,
 } from "./documents.ts";
-import type { DocumentEvent, DocumentIO, ExpectedContent } from "./documents.ts";
+import type { DocumentEvent, DocumentIO, ExpectedContent, TextDocument } from "./documents.ts";
 import { languageFor, languageLabel } from "./language.ts";
 
 /**
@@ -1067,6 +1067,103 @@ test("ED-5 a rescan does not call a briefly locked file deleted", async () => {
   await docs.applyResourceChanges([], ["/w"]);
   assert.equal(locked.external, null);
   assert.equal(documentStatus(locked), "clean");
+});
+
+/**
+ * ED-5.1: what a save asked *after* the step, while the write itself is in flight, is told.
+ *
+ * The test above pins the step window, where the second caller joins the first save's promise
+ * and learns when the write really happened. This pins the window after it, which behaves
+ * differently and deliberately: `inFlightSaves` holds the promise only while the step runs, so a
+ * save asked once the write is on its way gets the document back at once, reported as `saving`
+ * rather than made to wait for the disk. The write already carries the latest text, so there is
+ * nothing it could add by waiting.
+ *
+ * It is pinned because the difference is invisible at the call site and matters: a caller that
+ * read this return as "saved" would report success for a write still in flight. **Every caller
+ * that acts on the outcome refuses to start while a save is in flight** -- Save All
+ * (`App.tsx:3575`), closing the window (`mayClose`), closing editors (`closeAll` and the tab
+ * path), and switching workspace (`canLeaveWorkspace`) all check `anySaving()` first, and the
+ * conflict-resolution path re-reads the document afterwards instead of trusting the return. A new
+ * caller that skips that guard is the thing this test exists to make visible.
+ */
+test("ED-5.1 a save asked while the write is in flight is told it is saving, and does not write twice", async () => {
+  const { docs, disk, hold, calls } = setup({ "/w/a.ts": "old" });
+  const doc = (await docs.open("/w/a.ts"))!;
+  docs.edit("/w/a.ts", "typed");
+
+  const writes = () => calls.filter((call) => call.startsWith("write ")).length;
+  const release = hold("write");
+  const first = docs.save("/w/a.ts");
+  // Not just a flush: the save fingerprints what it read before it writes, so waiting for the
+  // write itself is what puts the document in the state this test is about.
+  await until(() => writes() === 1, "the first save reached its write");
+  assert.equal(documentStatus(doc), "saving", "and is parked on it");
+
+  // A second save now -- past the step, into the write. Raced against a turn of the loop rather
+  // than awaited outright, because the two possible behaviours are "answers at once" and "waits
+  // for the disk", and awaiting cannot tell them apart: it would simply hang on the second.
+  const pending = Symbol("still waiting on the disk");
+  const second = docs.save("/w/a.ts");
+  try {
+    const answer = await Promise.race([second, flush().then(() => pending)]);
+    assert.notEqual(answer, pending, "the second save answers instead of waiting for the write");
+    const told = answer as TextDocument;
+    assert.equal(
+      documentStatus(told),
+      "saving",
+      "told the document is saving, which is true, rather than that it is clean",
+    );
+    assert.equal(writes(), 1, "and adds no write of its own");
+  } finally {
+    // Whatever the assertions said: a write left parked on the gate would keep the whole run
+    // alive to its timeout, and a test that fails should say so and finish.
+    release();
+    await Promise.allSettled([first, second]);
+  }
+  assert.equal(disk.get("/w/a.ts"), "typed");
+  assert.equal(writes(), 1, "still the one write when both have settled");
+  assert.equal(documentStatus(doc), "clean", "and that write is what lands");
+});
+
+/**
+ * ED-5.1: and the failure of that write is not reported to the joining caller either, which is
+ * the sharper half -- a caller treating the immediate return as success would report a save that
+ * then failed as having worked, with nothing anywhere saying otherwise.
+ *
+ * The document itself does carry it: `saveFailed` is what the panel and the tab read.
+ */
+test("ED-5.1 a write that fails after a second save joined it is not reported to that caller", async () => {
+  const { docs, hold, failures, calls } = setup({ "/w/a.ts": "old" });
+  const doc = (await docs.open("/w/a.ts"))!;
+  docs.edit("/w/a.ts", "typed");
+
+  const writes = () => calls.filter((call) => call.startsWith("write ")).length;
+  const release = hold("write");
+  const first = docs.save("/w/a.ts");
+  await until(() => writes() === 1, "the first save reached its write");
+  failures.write = "The disk is full";
+
+  // Joins the write in flight: answers at once, and answers without error. Raced for the same
+  // reason as the test above -- awaiting a save that waited would hang rather than fail.
+  const pending = Symbol("still waiting on the disk");
+  const second = docs.save("/w/a.ts");
+  try {
+    const answer = await Promise.race([second, flush().then(() => pending)]);
+    assert.notEqual(answer, pending, "the joining save answers");
+    assert.equal(documentStatus(answer as TextDocument), "saving", "and reports no failure");
+  } finally {
+    release();
+    await Promise.allSettled([second]);
+  }
+
+  await assert.rejects(first, /disk is full/, "the save that owns the write does learn");
+  assert.equal(
+    documentStatus(doc),
+    "saveFailed",
+    "and the document says so, which is where the UI reads it",
+  );
+  failures.write = null;
 });
 
 test("ED-5 a save asked while the before-save step runs waits for it, and writes once", async () => {
