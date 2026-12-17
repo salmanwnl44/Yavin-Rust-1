@@ -158,7 +158,10 @@ test("a real page that cannot load its modules reports the browser's own error",
   // message carries what the browser said about it. Proves the listeners are attached before the
   // navigation and that the catch-and-append path runs -- neither of which the unit tests above
   // can show.
-  await page.route("**/src/main.tsx", (route) => route.abort());
+  // The entry module, under either name: the development server serves `/src/main.tsx` and a
+  // build serves `/assets/index-<hash>.js`. The suite runs against the build (#709), and this
+  // test is about a page with no entry module, not about how the entry is spelled.
+  await page.route(/\/src\/main\.tsx$|\/assets\/index-[^/]*\.js$/, (route) => route.abort());
 
   const failure = await openApp(page).then(
     () => null,

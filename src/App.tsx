@@ -5,6 +5,7 @@ import type { MarkdownLink } from "./services/markdownLinks";
 import type { MarkdownPreviewHandle } from "./components/layout/MarkdownPreview";
 import type { DialogRequest } from "./components/ui/AppDialog";
 import type { EditorHandle, EditorState, EditorAction } from "./editor/editorTypes";
+import { TEST_HOOKS } from "./editor/testHooks";
 import { createEditorViews } from "./services/editorViews";
 import { createNavigationHistory, type NavLocation } from "./services/navigationHistory";
 import { matchesShortcut, shortcutLabel } from "./services/commands";
@@ -1253,11 +1254,11 @@ export default function App() {
     [documents, reportError, views, navHistory],
   );
 
-  // Development builds only, and only for the UI tests: opens a proposal in the editor. Nothing
-  // in the product creates one yet -- that arrives with ChangeSets -- and production builds drop
-  // this entirely.
+  // Only where the test hooks are installed (`TEST_HOOKS`): opens a proposal in the editor.
+  // Nothing in the product creates one yet -- that arrives with ChangeSets -- and the release
+  // build drops this entirely.
   useEffect(() => {
-    if (!import.meta.env.DEV) return;
+    if (!TEST_HOOKS) return;
     const hook = window as unknown as {
       __yavinPropose?: (path: string, text: string) => Promise<void>;
     };
@@ -1270,10 +1271,10 @@ export default function App() {
       delete hook.__yavinPropose;
     };
   }, [documents]);
-  // Development builds only, and only for the UI tests: shows several roots. The native side
-  // opens one folder per window, so nothing in the product adds a second root yet.
+  // Only where the test hooks are installed: shows several roots. The native side opens one
+  // folder per window, so nothing in the product adds a second root yet.
   useEffect(() => {
-    if (!import.meta.env.DEV) return;
+    if (!TEST_HOOKS) return;
     const hook = window as unknown as { __yavinSetRoots?: (paths: string[]) => Promise<void> };
     hook.__yavinSetRoots = async (paths) => {
       explorer.setRoots(paths);
@@ -2262,18 +2263,19 @@ export default function App() {
     [documents, outline],
   );
   const revealSymbol = useCallback((range: EditorRange) => editorRef.current?.select(range), []);
-  // Development builds only: the UI tests read the servers' state.
+  // Only where the test hooks are installed: the UI tests read the servers' state.
   useEffect(() => {
-    if (!import.meta.env.DEV) return;
+    if (!TEST_HOOKS) return;
     const hook = window as unknown as { __yavinLsp?: unknown };
     hook.__yavinLsp = lsp;
     return () => {
       delete hook.__yavinLsp;
     };
   }, [lsp]);
-  // Development builds only: the UI tests read the workspace's lifecycle and switch timings.
+  // Only where the test hooks are installed: the UI tests read the workspace's lifecycle and
+  // switch timings.
   useEffect(() => {
-    if (!import.meta.env.DEV) return;
+    if (!TEST_HOOKS) return;
     const hook = window as unknown as { __yavinWorkspaces?: unknown };
     hook.__yavinWorkspaces = workspaces;
     return () => {

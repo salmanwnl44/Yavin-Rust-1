@@ -16,6 +16,18 @@ export default defineConfig(async () => ({
   plugins: [react(), tailwindcss()],
   define: { __YAVIN_VERSION__: JSON.stringify(version) },
 
+  // Component names survive minification only in a test-hook build (#709).
+  //
+  // The UI suite runs against the built application, and one of its tests reads React's own
+  // DevTools hook to check that typing re-renders neither `App` nor `CodeEditor`. It finds them
+  // by `fiber.type.name`, which minification rewrites to a single letter -- so the test could
+  // not find them at all and silently passed its search rather than its assertion.
+  //
+  // Tied to `VITE_TEST_HOOKS` rather than switched on for everyone: keeping names costs bytes in
+  // the shipped bundle for a benefit only the suite gets, and `validate-artifact.mjs` already
+  // refuses a release built with that flag.
+  esbuild: { keepNames: process.env.VITE_TEST_HOOKS === "1" },
+
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //
   // 1. prevent Vite from obscuring rust errors

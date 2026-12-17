@@ -4,6 +4,7 @@
  * `editor.theme` setting offers this list; a chosen theme that is no longer here (its extension
  * disabled or uninstalled) resolves to Yavin Dark, and the choice is kept for when it returns.
  */
+import { TEST_HOOKS } from "./testHooks";
 
 export interface EditorTheme {
   id: string;
@@ -92,3 +93,13 @@ export const editorThemes = {
     };
   },
 };
+
+// Only where the test hooks are installed (#709): the UI suite reads the theme list.
+//
+// It used to reach the list by `await import("/src/editor/themes.ts")` from inside the page,
+// which is a path only the development server serves -- the suite runs against the build now, and
+// there the module is inside a chunk under a hashed name. A hook is what the other such reads
+// already use, and unlike a module path it does not depend on how the bundle is laid out.
+if (TEST_HOOKS) {
+  (window as unknown as { __yavinThemes?: typeof editorThemes }).__yavinThemes = editorThemes;
+}

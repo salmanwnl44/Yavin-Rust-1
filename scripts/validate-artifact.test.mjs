@@ -10,6 +10,7 @@ import {
   expectedInstallerName,
   missingResources,
   scanForSecrets,
+  testHookProblems,
   validateInstaller,
   locateInstaller,
   markerProblems,
@@ -117,6 +118,35 @@ test("scanForSecrets catches a private key, the test-registry hook, and the e2e 
     assert.ok(problems.some((p) => p.includes("test-registry")));
     assert.ok(problems.some((p) => p.includes("end-to-end test identifier")));
     assert.ok(!problems.some((p) => p.includes("ok.js")));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("testHookProblems refuses a bundle built with VITE_TEST_HOOKS and passes a release one", () => {
+  const dir = mkdtempSync(join(tmpdir(), "yavin-hooks-"));
+  try {
+    // What a `VITE_TEST_HOOKS=1` bundle actually looks like: the property names survive
+    // minification, because they are reached from outside the bundle.
+    const flagged = join(dir, "index-abc123.js");
+    writeFileSync(flagged, "const w=window;w.__yavinPropose=async(a,b)=>{};w.__yavinLsp=l;");
+    const alsoFlagged = join(dir, "CodeEditor-def456.js");
+    writeFileSync(alsoFlagged, "window.__yavinEditor=e;");
+    // And a release bundle, where the branch is dead code and the names are gone. Mentioning
+    // "yavin" is not the test -- the hook names are.
+    const release = join(dir, "index-999999.js");
+    writeFileSync(release, 'const v="2.2.1";window.yavinReady=!0;export{v};');
+
+    const problems = testHookProblems([flagged, alsoFlagged, release]);
+    assert.equal(problems.length, 3, problems.join("\n"));
+    assert.ok(problems.some((p) => p.includes("__yavinPropose")));
+    assert.ok(problems.some((p) => p.includes("__yavinLsp")));
+    assert.ok(problems.some((p) => p.includes("__yavinEditor")));
+    assert.ok(problems.every((p) => p.includes("VITE_TEST_HOOKS build, not a release")));
+    assert.ok(
+      !problems.some((p) => p.includes("index-999999.js")),
+      "a release bundle is not refused",
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
