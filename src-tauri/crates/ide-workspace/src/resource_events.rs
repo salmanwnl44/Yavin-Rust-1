@@ -34,8 +34,8 @@ use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Component, Path};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{channel, RecvTimeoutError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -46,6 +46,21 @@ pub const SETTLE: Duration = Duration::from_millis(300);
 /// The longest a batch is held, however busy the filesystem stays. Without it a build that
 /// never pauses for `SETTLE` would never be reported at all.
 pub const MAX_BATCH_LATENCY: Duration = Duration::from_millis(1000);
+
+/// Notifications held between the filesystem backend and the thread that describes them
+/// (WS-10.3). Generous, because the ordinary case is a burst that fits and is coalesced; past it
+/// the batch collapses to a rescan, which is both cheaper and the only truthful answer once
+/// individual notifications have been lost.
+const EVENT_QUEUE: usize = 8_192;
+
+/// How long an unpaired old name is carried past the end of its batch, waiting for the new name
+/// (WS-10.3).
+///
+/// A rename is two notifications, and a batch boundary can fall between them -- which reported a
+/// renamed file as *deleted*, closing the document in the window rather than following it. Long
+/// enough to cover a boundary, short enough that a real deletion is not held back noticeably;
+/// one name at a time, so the carry cannot accumulate.
+const RENAME_GRACE: Duration = Duration::from_millis(500);
 /// Changes one batch may hold before it stops tracking them individually and reports a rescan
 /// of their common folder instead. Past this point per-file detail is worth less than bounded
 /// memory, and every consumer can reconcile a folder from a listing.
@@ -233,8 +248,20 @@ fn normalize(result: notify::Result<notify::Event>, root: &Path) -> Vec<Raw> {
 /// immediately follows it (and, where the backend supplies one, has the same tracker). Anything
 /// else arriving first means it will not be paired: the old name is reported as deleted and the
 /// new name, when it comes, as created -- never a guessed rename between unrelated files. At
-/// most one old name is ever pending, and none survives the end of the batch. A move between
-/// folders arrives on Windows as a removal and a creation and is reported as exactly that.
+/// most one old name is ever pending. A move between folders arrives on Windows as a removal
+/// and a creation and is reported as exactly that.
+///
+/// One old name *does* survive the end of a batch, for up to [`RENAME_GRACE`] (WS-10.3). A
+/// batch ends on a settle gap or a latency ceiling, and nothing stops that boundary falling
+/// between a rename's two notifications -- which reported a renamed file as deleted, so the
+/// window closed the document instead of following it. The watcher loop holds the name and
+/// hands it to the next batch before its first `push`, which keeps the adjacency rule exactly as
+/// it is: the carried name pairs with that batch's first notification or with nothing. If the
+/// grace period passes with no next batch, the deletion is reported, as before -- later by up to
+/// half a second, which is the price of not being wrong about it.
+///
+/// The name lives in the loop rather than in a `Burst`, because a `Burst` is built per batch and
+/// "at most one pending, and it is this batch's" is worth keeping true of the type.
 ///
 /// Coalescing: at most one live change per path, in the order the paths first changed, by
 /// these rules (`x` is the change already held for the path):
@@ -275,6 +302,23 @@ impl Burst {
             root,
             ..Self::default()
         }
+    }
+
+    /// Takes the old name still waiting for its pair, so the caller may carry it into the next
+    /// batch (WS-10.3). Called instead of letting [`Self::finish`] turn it into a deletion.
+    fn take_pending_from(&mut self) -> Option<(String, Option<usize>)> {
+        self.pending_from.take()
+    }
+
+    /// Puts a carried-over old name back, before anything is pushed.
+    ///
+    /// Before, strictly: `push` consults `pending_from` first, so this is what makes the carried
+    /// name pair with the *first* notification of this batch and no other -- the same adjacency
+    /// rule as within a batch, which is the rule that keeps unrelated files from being guessed
+    /// into a rename.
+    fn adopt_pending_from(&mut self, from: (String, Option<usize>)) {
+        debug_assert!(self.changes.is_empty(), "adopted after the batch began");
+        self.pending_from = Some(from);
     }
 
     fn push(&mut self, raw: Raw) {
@@ -658,8 +702,21 @@ where
     }
     let generation = GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
     let root_clean = clean_path_str(root);
-    let (sender, receiver) = channel();
-    let mut watcher = notify::recommended_watcher(sender).map_err(|e| e.to_string())?;
+    // Bounded (WS-10.3): an unbounded channel grows without limit while the thread is busy, so
+    // a tree being written faster than it can be described became memory rather than back
+    // pressure. `try_send`, never `send`, because this closure runs on the backend's own thread
+    // and blocking it would stall the notifications themselves.
+    let (sender, receiver) = std::sync::mpsc::sync_channel(EVENT_QUEUE);
+    let overflowed = Arc::new(AtomicBool::new(false));
+    let handler_overflowed = Arc::clone(&overflowed);
+    let mut watcher = notify::recommended_watcher(move |event| {
+        if sender.try_send(event).is_err() {
+            // Dropped, and said so: the watcher thread turns this into a rescan, which is the
+            // one honest thing to report when the detail is gone.
+            handler_overflowed.store(true, Ordering::Relaxed);
+        }
+    })
+    .map_err(|e| e.to_string())?;
     watcher
         .watch(root, RecursiveMode::Recursive)
         .map_err(|e| e.to_string())?;
@@ -748,8 +805,64 @@ where
         // the root, so the detail that was dropped is replaced by an instruction to re-read
         // rather than by silence.
         let mut dropped_detail = false;
-        while let Ok(first) = receiver.recv() {
+        // An old name waiting for its pair across a batch boundary, and when the wait began
+        // (WS-10.3). At most one, so the carry cannot accumulate.
+        let mut carried: Option<((String, Option<usize>), Instant)> = None;
+        loop {
+            // The first notification of the next batch. Bounded while something is carried --
+            // waiting for ever would mean a real deletion was never reported at all, which is a
+            // worse answer than reporting it half a second late.
+            let first = match &carried {
+                Some((_, since)) => {
+                    match receiver.recv_timeout(RENAME_GRACE.saturating_sub(since.elapsed())) {
+                        Ok(event) => event,
+                        // The pair never came: the old name was a deletion after all. Reported
+                        // through a burst of its own, so `finish` converts it exactly as it
+                        // always has, rather than by a second spelling of that rule here.
+                        Err(RecvTimeoutError::Timeout) => {
+                            let mut alone = Burst::new(root_clean.clone());
+                            if let Some((from, _)) = carried.take() {
+                                alone.adopt_pending_from(from);
+                            }
+                            let (mut changes, rescan, failures, root_removed) = alone.finish();
+                            let working_trees = expected.attribute(&mut changes);
+                            let job = Attribution {
+                                changes,
+                                rescan,
+                                working_trees,
+                                failure: failures.last().cloned(),
+                                root_removed,
+                            };
+                            if hand_over(&handoff, job, ATTRIBUTION_HANDOFF).is_err() {
+                                dropped_detail = true;
+                            }
+                            continue;
+                        }
+                        // The watch was dropped. The carried name goes with it: the workspace is
+                        // closed and there is nobody to tell.
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+                None => match receiver.recv() {
+                    Ok(event) => event,
+                    Err(_) => return,
+                },
+            };
             let mut burst = Burst::new(root_clean.clone());
+            // Before the first push, which is what makes a carried name pair with the first
+            // notification of this batch and with nothing else.
+            if let Some((from, _)) = carried.take() {
+                burst.adopt_pending_from(from);
+            }
+            // Notifications were lost while this thread was busy. Pushed as a rescan through the
+            // burst's own collapse machinery, so it is reduced and reported the way a backend's
+            // own rescan already is -- and pushed first, so it covers everything in this batch.
+            if overflowed.swap(false, Ordering::Relaxed) {
+                // Drained first: what is queued is already covered by the rescan, and describing
+                // it would be work spent on detail that is known to be incomplete.
+                while receiver.try_recv().is_ok() {}
+                burst.push(Raw::Rescan(None));
+            }
             for raw in normalize(first, &root) {
                 burst.push(raw);
             }
@@ -770,6 +883,8 @@ where
                     Err(RecvTimeoutError::Disconnected) => return,
                 }
             }
+            // Taken before `finish`, which would otherwise turn it into a deletion.
+            carried = burst.take_pending_from().map(|from| (from, Instant::now()));
             let (mut changes, mut rescan, failures, root_removed) = burst.finish();
             // The cheap half: a lock and a comparison. The processes happen on the worker.
             let working_trees = expected.attribute(&mut changes);
@@ -1060,6 +1175,170 @@ mod tests {
             burst.push(created(&format!("a{}/f{index}", index % 2)));
         }
         let (_, rescan, _, _) = burst.finish();
+        assert_eq!(rescan, [ROOT.to_string()]);
+    }
+
+    /// Two bursts, the way the watcher loop runs them: the second adopts what the first was
+    /// still holding. This is the seam the carry-over is made of.
+    fn across_a_boundary(first: Vec<Raw>, second: Vec<Raw>) -> (Vec<Summary>, Vec<Summary>) {
+        let mut one = Burst::new(ROOT.into());
+        for raw in first {
+            one.push(raw);
+        }
+        let carried = one.take_pending_from();
+        let summarise = |burst: Burst| -> Vec<Summary> {
+            burst
+                .finish()
+                .0
+                .into_iter()
+                .map(|change| (change.kind, change.path, change.from))
+                .collect()
+        };
+        let before = summarise(one);
+
+        let mut two = Burst::new(ROOT.into());
+        // Before the first push, exactly as the loop does it.
+        if let Some(from) = carried {
+            two.adopt_pending_from(from);
+        }
+        for raw in second {
+            two.push(raw);
+        }
+        (before, summarise(two))
+    }
+
+    /// WS-10.3: a rename whose two notifications fall either side of a batch boundary is still a
+    /// rename.
+    ///
+    /// A batch ends on a settle gap or a latency ceiling, and nothing stopped that landing
+    /// between the old name and the new one. The old name was then reported as a *deletion* --
+    /// so an open document for a renamed file was closed rather than followed, which is the user
+    /// losing their place in a file they only moved.
+    #[test]
+    fn a_rename_split_across_a_batch_boundary_is_still_one_rename() {
+        let (before, after) = across_a_boundary(vec![from("a.ts")], vec![to("b.ts")]);
+        assert!(
+            before.is_empty(),
+            "the first batch reports nothing about it yet, {before:?}"
+        );
+        assert_eq!(after, [renamed("a.ts", "b.ts")]);
+
+        // And the rest of the first batch is unaffected: only the unpaired name is carried.
+        let (before, after) = across_a_boundary(
+            vec![created("kept.ts"), from("a.ts")],
+            vec![to("b.ts"), modified("later.ts")],
+        );
+        assert_eq!(before, [change(ChangeKind::Created, "kept.ts")]);
+        assert_eq!(
+            after,
+            [
+                renamed("a.ts", "b.ts"),
+                change(ChangeKind::Modified, "later.ts")
+            ]
+        );
+    }
+
+    /// WS-10.3: and the adjacency rule is unchanged by the carry.
+    ///
+    /// The carried name pairs with the first notification of the next batch or with nothing. A
+    /// rename is never guessed between two files that merely changed near each other -- that
+    /// would move a document to a path the user never named, which is worse than the deletion
+    /// this is fixing.
+    #[test]
+    fn a_carried_name_pairs_with_the_first_notification_of_the_next_batch_and_no_other() {
+        // Something unrelated first: the carried name was a deletion, and the new name a
+        // creation, exactly as within one batch.
+        let (_, after) = across_a_boundary(
+            vec![from("a.ts")],
+            vec![modified("unrelated.ts"), to("b.ts")],
+        );
+        assert_eq!(
+            after,
+            [
+                change(ChangeKind::Deleted, "a.ts"),
+                change(ChangeKind::Modified, "unrelated.ts"),
+                change(ChangeKind::Created, "b.ts"),
+            ]
+        );
+
+        // Tracker ids that disagree are not a pair either, carried or not.
+        let mut one = Burst::new(ROOT.into());
+        one.push(Raw::RenameFrom(p("a.ts"), Some(1)));
+        let carried = one.take_pending_from().expect("the old name is held");
+        let mut two = Burst::new(ROOT.into());
+        two.adopt_pending_from(carried);
+        two.push(Raw::RenameTo(p("b.ts"), Some(2)));
+        let after: Vec<Summary> = two
+            .finish()
+            .0
+            .into_iter()
+            .map(|change| (change.kind, change.path, change.from))
+            .collect();
+        assert_eq!(
+            after,
+            [
+                change(ChangeKind::Deleted, "a.ts"),
+                change(ChangeKind::Created, "b.ts"),
+            ],
+            "different trackers are different files"
+        );
+
+        // Nothing follows at all: still the deletion it always was, which is what the loop
+        // reports when the grace period passes.
+        let mut alone = Burst::new(ROOT.into());
+        alone.adopt_pending_from((p("a.ts"), None));
+        let after: Vec<Summary> = alone
+            .finish()
+            .0
+            .into_iter()
+            .map(|change| (change.kind, change.path, change.from))
+            .collect();
+        assert_eq!(after, [change(ChangeKind::Deleted, "a.ts")]);
+    }
+
+    /// WS-10.3: the grace period is half a second, and saying so here is what stops it growing
+    /// quietly.
+    ///
+    /// It is the delay added to every real deletion that happens to be the last thing in a
+    /// batch, so it is a cost paid in the common case to be right about the rare one. The loop
+    /// cannot be driven from a test -- its channel is created inside `start_resource_watcher`
+    /// and there is no way in -- so the bound is asserted where it is declared.
+    #[test]
+    fn the_rename_grace_period_stays_short() {
+        assert!(
+            RENAME_GRACE <= Duration::from_millis(500),
+            "{RENAME_GRACE:?} is long enough for a user to notice a deletion missing"
+        );
+        assert!(
+            RENAME_GRACE < SETTLE + MAX_BATCH_LATENCY,
+            "a carried name must not outlive the batch that could pair it"
+        );
+    }
+
+    /// WS-10.3: notifications lost to a full channel become a rescan, through the collapse the
+    /// burst already does for a backend's own rescan.
+    ///
+    /// The changes that *did* arrive are still reported. They are true, merely incomplete, and
+    /// the rescan beside them is what says so.
+    #[test]
+    fn a_full_event_channel_is_reported_as_a_rescan_of_everything() {
+        let (changes, rescan) = run(vec![Raw::Rescan(None), created("a.ts"), modified("b/c.ts")]);
+        assert_eq!(
+            rescan,
+            [ROOT.to_string()],
+            "one scope, the root: nothing narrower is known once notifications were dropped"
+        );
+        assert_eq!(
+            changes,
+            [
+                change(ChangeKind::Created, "a.ts"),
+                change(ChangeKind::Modified, "b/c.ts"),
+            ],
+            "what did arrive is still reported"
+        );
+
+        // And the queue being full twice in one batch is still one scope, not two.
+        let (_, rescan) = run(vec![Raw::Rescan(None), created("a.ts"), Raw::Rescan(None)]);
         assert_eq!(rescan, [ROOT.to_string()]);
     }
 
