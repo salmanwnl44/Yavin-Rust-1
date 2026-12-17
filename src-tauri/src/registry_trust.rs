@@ -320,6 +320,14 @@ pub enum IndexStatus {
     Unanchored,
     /// The registry is pinned but served no signature.
     Missing,
+    /// The registry is pinned and its signature could not be fetched at all -- a server error, a
+    /// refusal, a network failure (EXT-10.1).
+    ///
+    /// Distinct from `Missing`, which is a 404 and means the registry does not sign its index,
+    /// and from `Unavailable`, which is Yavin having no anchors to check anything with. All three
+    /// leave the index unauthenticated and the remedies are different, so the refusal has to say
+    /// which: this one is worth retrying, the other two are not.
+    SignatureUnavailable,
     /// The signature does not verify: the index or the signature was changed.
     Invalid,
     /// Signed with a key not pinned for this registry.
@@ -789,6 +797,7 @@ pub fn refusal(status: IndexStatus, label: &str) -> String {
         IndexStatus::Verified => String::new(),
         IndexStatus::Unanchored => format!("RegistryUnverified: {label} comes from a registry Yavin has no key for, so its index cannot be authenticated; Yavin installs extensions with code only from an authenticated registry."),
         IndexStatus::Missing => format!("SignatureMissing: the registry's index is not signed; {label} was not installed."),
+        IndexStatus::SignatureUnavailable => format!("SignatureUnavailable: the registry's signature could not be fetched, so its index could not be authenticated; {label} was not installed. This is a problem reaching the registry, not a problem with the index: try again."),
         IndexStatus::Invalid => format!("SignatureInvalid: the registry's index does not match its signature: it was changed after it was signed. {label} was not installed."),
         IndexStatus::UnknownKey => format!("UntrustedKey: the registry's index is signed with a key this Yavin does not trust for it. {label} was not installed; a Yavin update may be needed."),
         IndexStatus::KeyRevoked => format!("KeyRevoked: the registry's index is signed with a key Yavin no longer trusts (revoked). {label} was not installed."),
