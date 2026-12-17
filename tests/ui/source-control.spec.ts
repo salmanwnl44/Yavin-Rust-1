@@ -15,6 +15,11 @@ interface Scenario {
   probe: "ready" | "missing" | "invalid";
   /** What `recovery_report` returns at startup; nothing to report when absent. */
   recovery?: unknown;
+  /**
+   * GIT-12.3: whether the fake Git's status output is flagged as not valid UTF-8, as the native
+   * side flags it. Only with this set does a U+FFFD in a path mean the name is unreadable.
+   */
+  statusNotUtf8?: boolean;
   /** What `git_stale_lock` finds: a leftover `index.lock`, or none when absent (GIT-03). */
   lock?: {
     present: boolean;
@@ -48,7 +53,13 @@ async function panel(page: Page, scenario: Partial<Scenario> = {}) {
       is_dir: entries[path],
       children: null as unknown,
     });
-    const ok = (stdout: string) => ({ stdout, stderr: "", code: 0, truncated: false });
+    const ok = (stdout: string, notUtf8 = false) => ({
+      stdout,
+      stderr: "",
+      code: 0,
+      truncated: false,
+      stdout_not_utf8: notUtf8,
+    });
     // Real native-event plumbing (mirrors terminal.spec.ts's/multi-repo.spec.ts's
     // proven pattern) -- needed to simulate a "resource-changes" batch from the
     // general filesystem watcher.
@@ -144,7 +155,7 @@ async function panel(page: Page, scenario: Partial<Scenario> = {}) {
             const forcedBranchDelete = action === "deleteBranch" && argvForFailure.includes("-D");
             const failure = action && !forcedBranchDelete ? state.fail[action] : undefined;
             if (failure) throw failure;
-            if (action === "status") return ok(state.status);
+            if (action === "status") return ok(state.status, state.statusNotUtf8 === true);
             if (action === "branchInfo") return ok(state.branchInfo);
             if (action === "branches") return ok(state.branches);
             if (action === "remotes") return ok(state.remotes);
@@ -1769,4 +1780,65 @@ test("a lock something is holding is explained instead of offered", async ({ pag
 
   await expect(region.getByRole("status")).toContainText("moments ago");
   await expect(region.getByRole("button", { name: "Remove stale lock" })).toHaveCount(0);
+});
+
+/**
+ * GIT-12.3: a file whose name Git could not spell in text is listed, named as unusable, and
+ * every control that would act on it is disabled.
+ *
+ * Listed rather than hidden on purpose: `git status` is not clean, and a change the user cannot
+ * see at all leaves them with no way to find out why. Disabled rather than silently ignored
+ * because there is no pathspec that could name the file -- Yavin's argv is `string`, and the
+ * bytes on disk cannot be put into one.
+ */
+test("GIT-12.3 a file whose name is not valid text is named as unusable and cannot be acted on", async ({
+  page,
+}) => {
+  const region = await panel(page, {
+    // One readable file, one whose name came back with a replacement character, and the flag
+    // that says those bytes really were undecodable.
+    status: " M good.ts\0 M b\uFFFDd.ts\0",
+    statusNotUtf8: true,
+  });
+
+  // It is there, and it says why it cannot be used.
+  const unusable = region.locator("[data-change-row][data-unsupported-name=true]");
+  await expect(unusable).toHaveCount(1);
+  await expect(unusable).toContainText("Yavin cannot act on this file: its name is not valid text");
+  await expect(unusable).toHaveAttribute("aria-disabled", "true");
+
+  // Its neighbour is untouched: the flag covers the whole of Git's output, but only the path
+  // that actually carries the replacement character is unusable.
+  const good = region.getByRole("button", { name: "Open diff for /work/good.ts" });
+  await expect(good).toHaveCount(1);
+  await expect(good).not.toHaveAttribute("aria-disabled", "true");
+
+  // Every control on the row refuses. `toBeDisabled` covers the real `disabled` attribute, which
+  // is what stops a click reaching the handler at all.
+  for (const control of await unusable.getByRole("button").all())
+    await expect(control).toBeDisabled();
+  await expect(unusable.getByRole("checkbox")).toBeDisabled();
+
+  // And the row itself does not open a diff. Forced, because Playwright refuses an ordinary
+  // click on an element reporting `aria-disabled` -- which is itself the first half of the
+  // answer; the force is what proves the handler is gated too and not merely unreachable.
+  const before = await gitCalls(page, "status");
+  await unusable.click({ force: true });
+  await expect(region.getByRole("button", { name: /^Open diff for \/work\/b/ })).toHaveCount(0);
+  expect(await gitCalls(page, "status")).toBe(before);
+});
+
+/** GIT-12.3: and a bulk action says it left the file out, rather than appearing to cover it. */
+test("GIT-12.3 Stage All says which files it could not stage because of their names", async ({
+  page,
+}) => {
+  const region = await panel(page, {
+    status: " M good.ts\0 M b\uFFFDd.ts\0",
+    statusNotUtf8: true,
+  });
+
+  await region.getByRole("button", { name: /^Stage All/ }).click();
+  const message = region.getByText(/Staged 1 file/);
+  await expect(message).toBeVisible();
+  await expect(message).toContainText("its name is not valid text");
 });

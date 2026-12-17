@@ -8,6 +8,7 @@ import {
   staleLock,
 } from "./backend.ts";
 import type { GitOperation, RepoInfo } from "./backend.ts";
+import type { ToolOutput } from "../native.ts";
 import { describeGitError, gitFailureText } from "./parsers/errors.ts";
 import { parseStashList } from "./parsers/stash.ts";
 import { buildFilePatch, parseFileDiffs } from "./diffHunks.ts";
@@ -141,6 +142,11 @@ export class Repository {
   }
 
   private async run(args: string[]): Promise<string> {
+    return (await this.execute(args)).stdout;
+  }
+
+  /** `run`, keeping the whole result for the one caller that needs more than the text. */
+  private async execute(args: string[]): Promise<ToolOutput> {
     let output;
     try {
       output = await gitExec(this.repoId, args, crypto.randomUUID());
@@ -148,7 +154,7 @@ export class Repository {
       throw new Error(describeGitError(error));
     }
     if (output.code !== 0) throw new Error(describeGitError(gitFailureText(output)));
-    return output.stdout;
+    return output;
   }
 
   /**
@@ -180,6 +186,21 @@ export class Repository {
 
   status(): Promise<string> {
     return this.run(["status", "--porcelain=v1", "-z", "-uall", "--", "."]);
+  }
+
+  /**
+   * `status()`, with whether Git's own bytes were valid text (GIT-12.3).
+   *
+   * Separate from `status()` rather than a change to it, and separate from `run`, because only
+   * this one call needs the answer: every other caller wants the text and nothing else, and
+   * widening `run`'s return would make all of them handle a field they have no use for.
+   *
+   * `notUtf8` means a path in this output has had bytes replaced by U+FFFD, so the name shown
+   * for it is not the name on disk and cannot be sent back as a pathspec.
+   */
+  async statusWithEncoding(): Promise<{ text: string; notUtf8: boolean }> {
+    const output = await this.execute(["status", "--porcelain=v1", "-z", "-uall", "--", "."]);
+    return { text: output.stdout, notUtf8: output.stdout_not_utf8 === true };
   }
 
   branchInfo(): Promise<string> {

@@ -142,7 +142,10 @@ function positions(
  * code is the answer. Each hands its own `args` parameter to `gitExec`, which is a forward rather
  * than an argv of its own -- the one argv that reaches `gitExec` directly is built in place.
  */
-const HELPERS = ["run", "runWithInput", "ok"];
+// `execute` is `run` keeping the whole `ToolOutput` (GIT-12.3); both reach `git_exec`, so both
+// build an argv this test must read. A new one shows up here as "teach it that shape" rather
+// than slipping past the allow-list, which is the point of the list being explicit.
+const HELPERS = ["run", "runWithInput", "ok", "execute"];
 
 /** Which argument of a call is the argv, by the name being called; -1 for calls that build none. */
 function argvArgument(call: ts.CallExpression): number {

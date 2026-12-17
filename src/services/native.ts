@@ -870,6 +870,20 @@ export interface ToolOutput {
   stderr: string;
   code: number;
   truncated: boolean;
+  /**
+   * GIT-12.3: `stdout` is a lossy rendering of bytes that were not valid UTF-8, so every byte
+   * that could not be decoded has become U+FFFD.
+   *
+   * Optional because the native side has always sent `ToolOutput` and a window may still be
+   * reading a reply from before this field existed; absent means "not known to be invalid",
+   * which is the same answer as `false` and the safe one.
+   *
+   * What it is for: a replacement character on its own cannot be told from a file genuinely
+   * named with one. This flag is what distinguishes them, and it is a refusal signal rather than
+   * a step towards support -- a pathspec that is not valid UTF-8 cannot be sent back through an
+   * argv of `string`, so such a file can be *named* but never acted on.
+   */
+  stdout_not_utf8?: boolean;
 }
 /**
  * A search's output, and whether it ran out of time (WS-5.2). `stoppedAfterSeconds` is set

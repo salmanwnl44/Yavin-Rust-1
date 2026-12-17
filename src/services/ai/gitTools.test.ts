@@ -34,6 +34,9 @@ async function fixture(f: Fixture = {}) {
   const repository = {
     root,
     status: async () => f.status ?? "",
+    // GIT-12.3: what `RepoStore` calls. Derived from this double's own `status`, read at call
+    // time so the reassignment at the bottom of this file is still honoured.
+    statusWithEncoding: async () => ({ text: await repository.status(), notUtf8: false }),
     branchInfo: async () =>
       f.branchInfo ?? "# branch.head main\n# branch.upstream origin/main\n# branch.ab +0 -0\n",
     branches: async () => f.branches ?? ["main", "feature"],
@@ -63,7 +66,7 @@ async function fixture(f: Fixture = {}) {
     continueOperation: mutate("continueOperation"),
     abort: mutate("abort"),
     skip: mutate("skip"),
-  } as unknown as Repository;
+  } as unknown as Repository & { status: () => Promise<string> };
   const store = new RepoStore(repository);
   await store.refresh();
   const entry: RepoEntry = { repoId: root, root, status: "ready", store };

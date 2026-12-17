@@ -7,9 +7,26 @@ export interface GitEntry {
   worktree: string;
   untracked: boolean;
   conflict: boolean;
+  /**
+   * GIT-12.3: this name is not the name on disk. Git's output was not valid UTF-8 and the bytes
+   * of this path that could not be decoded have become U+FFFD, so the file can be listed and
+   * named but not acted on: the pathspec that would be needed to stage, discard or diff it
+   * cannot be expressed in an argv of `string`.
+   *
+   * Set only when both halves agree -- the output was flagged as invalid *and* this particular
+   * path carries the replacement character. Either alone is not evidence: a file may legitimately
+   * be named with U+FFFD, and an invalid byte elsewhere in the output says nothing about this
+   * path.
+   */
+  unsupportedName?: boolean;
 }
 
-export function parseGitEntries(output: string, root: string): GitEntry[] {
+/**
+ * `notUtf8` is `ToolOutput.stdout_not_utf8` for the very output being parsed -- see `GitEntry`'s
+ * `unsupportedName`. Defaults to `false`, which is what every caller that has only the text
+ * (the real-git suites, and anything reading a stored status) can honestly say.
+ */
+export function parseGitEntries(output: string, root: string, notUtf8 = false): GitEntry[] {
   const records = output.split("\0");
   const entries: GitEntry[] = [];
   const full = (path: string) => root.replace(/\/$/, "") + "/" + path;
@@ -30,6 +47,10 @@ export function parseGitEntries(output: string, root: string): GitEntry[] {
       if (!original) throw new Error("Incomplete Git rename record");
       entry.originalPath = full(original);
     }
+    // A rename's old name counts too: either side unreadable makes the pathspec unsendable, and
+    // `commitFileDiff` and `unstage` both need the pair.
+    if (notUtf8 && (entry.path.includes("\uFFFD") || entry.originalPath?.includes("\uFFFD")))
+      entry.unsupportedName = true;
     entries.push(entry);
   }
   return entries;

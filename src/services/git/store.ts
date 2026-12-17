@@ -376,7 +376,7 @@ export class RepoStore {
     try {
       const [status, branchInfo, refs, remotes, stashList, operationInProgress] = await Promise.all(
         [
-          wants("entries") ? this.repository.status() : undefined,
+          wants("entries") ? this.repository.statusWithEncoding() : undefined,
           wants("branch") ? this.repository.branchInfo() : undefined,
           wants("branches") ? this.repository.refs() : undefined,
           wants("remotes") ? this.repository.remotes() : undefined,
@@ -385,9 +385,11 @@ export class RepoStore {
         ],
       );
       const next: Partial<RepoSnapshot> = {};
-      if (status !== undefined && live("entries") && status !== this.lastStatus) {
-        this.lastStatus = status;
-        next.entries = parseGitEntries(status, this.repository.root);
+      if (status !== undefined && live("entries") && status.text !== this.lastStatus) {
+        this.lastStatus = status.text;
+        // The encoding flag travels with the very bytes it describes (GIT-12.3): a status cached
+        // from an earlier refresh must not be judged by a later call's flag.
+        next.entries = parseGitEntries(status.text, this.repository.root, status.notUtf8);
       }
       if (branchInfo !== undefined && live("branch")) next.branch = parseBranch(branchInfo);
       if (refs !== undefined && live("branches")) {

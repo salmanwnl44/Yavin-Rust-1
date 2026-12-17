@@ -475,12 +475,15 @@ function storeWorktree(
   const repository = {
     root,
     status: method("status", ""),
+    // GIT-12.3: what `RepoStore` calls. Goes through this double's own `status`, so the call is
+    // still recorded in `calls` under that name and every assertion about it still holds.
+    statusWithEncoding: async () => ({ text: await repository.status(), notUtf8: false }),
     branchInfo: method("branchInfo", "# branch.head main\n"),
     refs: method("refs", { local: ["main"], remote: ["origin/main"] }),
     remotes: method("remotes", ["origin"]),
     stashList: method("stashList", ""),
     state: method("state", ""),
-  } as unknown as Repository;
+  } as unknown as Repository & { status: () => Promise<string> };
   const store = new RepoStore(repository);
   const entry = { repoId: root, root, store, status: "ready" } as unknown as RepoEntry;
   return { entry, store, calls };
