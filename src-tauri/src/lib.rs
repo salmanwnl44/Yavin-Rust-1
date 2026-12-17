@@ -949,6 +949,144 @@ fn workspace_for(path: &Path) -> Result<(WorkspaceManager, String), String> {
 }
 
 /// Makes `path` the window's workspace and starts watching it, whichever way it was chosen.
+/// One stop step: a name for the report, and the work.
+type StopStep = (&'static str, fn(&AppHandle));
+
+/// Everything that has to end when the application does, in the order it has always been in.
+///
+/// Terminals first: a shell's children are the most likely to outlive the window, and ending
+/// them is also the quickest of these. The order is pinned by a test, because a refactor that
+/// quietly reordered it would be invisible until something was orphaned.
+const EXIT_STEPS: &[StopStep] = &[
+    ("terminals", |app| {
+        terminal::close_all(&app.state::<Terminals>())
+    }),
+    // Language servers too: the renderer shuts them down politely when it can, and whatever is
+    // left is ended here rather than orphaned.
+    ("language servers", |app| {
+        lsp::stop_all(&app.state::<LspSessions>())
+    }),
+    // Debug adapters, and the programs they debug (IDE-05).
+    ("debug adapters", |app| {
+        dap::stop_all(&app.state::<DapSessions>())
+    }),
+    // Extension hosts, and whatever their extensions were doing (IDE-08).
+    ("extension hosts", |app| {
+        extension_host::stop_all(&app.state::<ExtHostSessions>())
+    }),
+    // EXT-33 E5: end any contained server, remove its workspace ACE, and wait for the ACL
+    // workers to quiesce so none outlives the app.
+    ("contained servers", |app| {
+        app.state::<ide_workspace::c2::C2Authority>().shutdown()
+    }),
+    // A checker is a child process too, and a cold `cargo check` outlives the window by minutes
+    // if nothing stops it.
+    ("checkers", |app| {
+        checkers::cancel_running(&app.state::<Checks>())
+    }),
+    // A test run is a child process too (WS5); stop any still going.
+    ("test runs", |app| {
+        test_runner::cancel_all_runs(&app.state::<TestRuns>())
+    }),
+];
+
+/// What belongs to the workspace being left, and must not run on in the one being entered.
+///
+/// Not [`EXIT_STEPS`]: a folder switch is not a shutdown. Terminals survive it by design --
+/// switching detaches their views and the workspace's `TerminalService` keeps them
+/// (TERMINAL-03) -- and ending language servers, checkers and test runs here would stop work the
+/// user did not ask to stop. (The issue proposed reusing the exit list for both; it cannot be,
+/// for that reason. The helper and the budget are shared, which is the part that was worth
+/// sharing.)
+const LEAVING_STEPS: &[StopStep] = &[("debug adapters", |app| {
+    dap::stop_all(&app.state::<DapSessions>())
+})];
+
+/// Which steps did not finish inside their share of the budget.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct StopReport {
+    unfinished: Vec<&'static str>,
+}
+
+impl StopReport {
+    /// What to say about it, or `None` when everything finished.
+    fn describe(&self) -> Option<String> {
+        match self.unfinished.as_slice() {
+            [] => None,
+            names => Some(format!("still shutting down: {}", names.join(", "))),
+        }
+    }
+}
+
+/// Runs `steps`, each on a worker with its share of `budget`, and reports which did not finish.
+///
+/// **The caller proceeds regardless. That is the point** (WS-11.3). Before this, the exit
+/// sequence and the folder switch both ran their stop work inline with no deadline of any kind,
+/// so one child that would not die held the whole application -- at exit, a window that will not
+/// close; on a switch, a folder that will not open.
+///
+/// Abandoning a step is safe because every child Yavin starts is in a kill-on-close job object
+/// (`ide-workspace/src/lsp_process.rs`): they die with the process whether or not anybody waited
+/// for them. What is lost by abandoning is the orderly part -- a politely closed stdin, a
+/// flushed log -- not the guarantee that nothing outlives the app.
+///
+/// The budget is divided per step rather than shared, so one slow step cannot starve the rest.
+/// Dividing wastes time when an early step is slow and the later ones are instant; sharing would
+/// mean a single hung step consuming all of it and the rest never being asked at all, which is
+/// the failure this exists to prevent.
+fn stop_steps(app: &AppHandle, steps: &[StopStep], budget: std::time::Duration) -> StopReport {
+    let handle = app.clone();
+    let mut bounded: Vec<(&'static str, BoundedStep)> = steps
+        .iter()
+        .map(|(name, step)| {
+            let step = *step;
+            let handle = handle.clone();
+            (*name, Box::new(move || step(&handle)) as BoundedStep)
+        })
+        .collect();
+    run_bounded(&mut bounded, budget)
+}
+
+/// One piece of bounded work, as [`run_bounded`] takes it.
+type BoundedStep = Box<dyn FnOnce() + Send + 'static>;
+
+/// The loop itself, over work that is already closed over whatever it needs.
+///
+/// Separate from [`stop_steps`] so the deadline behaviour can be tested with steps of a test's
+/// own making: building a Tauri `AppHandle` in a unit test is not practical, and the part worth
+/// pinning -- that a step which never returns costs its share and nothing more -- has nothing to
+/// do with what the steps are.
+fn run_bounded(
+    steps: &mut Vec<(&'static str, BoundedStep)>,
+    budget: std::time::Duration,
+) -> StopReport {
+    let mut report = StopReport::default();
+    let Ok(count) = u32::try_from(steps.len()) else {
+        return report;
+    };
+    let share = budget / count.max(1);
+    for (name, step) in steps.drain(..) {
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            step();
+            // The receiver is gone if the step was abandoned; nothing to report to.
+            let _ = done.send(());
+        });
+        if finished.recv_timeout(share).is_err() {
+            report.unfinished.push(name);
+        }
+    }
+    report
+}
+
+/// How long the whole shutdown may take. Past it the window closes with work still winding down,
+/// which is the better of the two outcomes: the children die with the process anyway.
+const EXIT_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// And a folder switch, which is a thing the user is waiting on rather than the end of the
+/// session -- so less of it.
+const LEAVING_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+
 fn enter_workspace(
     app: &AppHandle,
     window: &str,
@@ -966,7 +1104,9 @@ fn enter_workspace(
     app.state::<LocalGit>().revoke_except(now.as_deref());
     // A debug session belongs to the workspace it debugs: the renderer ends it on leaving, and
     // whatever adapter (and debuggee) is left is ended here rather than outliving it (IDE-05).
-    dap::stop_all(&app.state::<DapSessions>());
+    // Bounded, so a stuck adapter delays the new workspace by at most `LEAVING_BUDGET` instead
+    // of indefinitely (WS-11.3).
+    let report = stop_steps(app, LEAVING_STEPS, LEAVING_BUDGET);
     // So are the window's extension hosts: an extension of A never runs on in B (IDE-08) --
     // and any host started in another workspace than this one (EXT-11).
     let entered = state
@@ -979,6 +1119,12 @@ fn enter_workspace(
     // Its terminals are not: switching workspace detaches their views and the workspace's
     // TerminalService keeps them (TERMINAL-03); the page and the application end them.
     watch_workspace(app, watch, &watched);
+    // Said, not waited for: the workspace is open either way, and a user who sees the editor
+    // come up should be told what is still winding down behind it rather than held until it is.
+    if let Some(message) = report.describe() {
+        eprintln!("Leaving the previous workspace, {message}");
+        let _ = app.emit("workspace-shutdown-pending", message);
+    }
     Ok(root)
 }
 
@@ -1536,25 +1682,15 @@ pub fn run() {
                     event,
                     tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
                 ) {
-                    terminal::close_all(&handle.state::<Terminals>());
-                    // Language servers too: the renderer shuts them down politely when it
-                    // can, and whatever is left is ended here rather than orphaned.
-                    lsp::stop_all(&handle.state::<LspSessions>());
-                    // Debug adapters, and the programs they debug (IDE-05).
-                    dap::stop_all(&handle.state::<DapSessions>());
-                    // Extension hosts, and whatever their extensions were doing (IDE-08).
-                    extension_host::stop_all(&handle.state::<ExtHostSessions>());
-                    // EXT-33 E5: end any contained server, remove its workspace ACE, and wait for
-                    // the ACL workers to quiesce so none outlives the app.
-                    handle.state::<ide_workspace::c2::C2Authority>().shutdown();
-                    // A checker is a child process too, and a cold `cargo check` outlives
-                    // the window by minutes if nothing stops it.
-                    checkers::cancel_running(&handle.state::<Checks>());
-                    // A test run is a child process too (WS5); stop any still going.
-                    test_runner::cancel_all_runs(&handle.state::<TestRuns>());
-                    // Leftover temporary files of this process's own records. The records
-                    // themselves are gone unless an operation is still running, which the
-                    // next start then settles.
+                    // Each step on a worker with its share of a deadline (WS-11.3): one child
+                    // that will not die used to hold the whole exit, leaving a window that does
+                    // not close. What each step is, and in what order, is `EXIT_STEPS`.
+                    if let Some(message) = stop_steps(handle, EXIT_STEPS, EXIT_BUDGET).describe() {
+                        eprintln!("Exiting, {message}");
+                    }
+                    // Not a child process and not on the budget: leftover temporary files of
+                    // this process's own records. The records themselves are gone unless an
+                    // operation is still running, which the next start then settles.
                     if let Some(Ok(log)) = handle.state::<Watch>().intents.get() {
                         log.sweep();
                     }
@@ -1571,6 +1707,7 @@ pub fn run() {
 mod tests {
     use super::*;
     use crate::test_scratch::Scratch;
+    use std::time::{Duration, Instant};
 
     fn temp_folder(name: &str) -> Scratch {
         let dir = env::temp_dir().join(format!("yavin-open-{}-{name}", std::process::id()));
@@ -1619,6 +1756,144 @@ mod tests {
     /// How the window spells a path: what every file command receives.
     fn spelled(path: &Path) -> String {
         file_tree::clean_path_str(path)
+    }
+
+    /// WS-11.3: a stop step that never returns costs its share of the budget and nothing more.
+    ///
+    /// Before this, the exit sequence and the folder switch both ran their stop work inline with
+    /// no deadline of any kind, so one child that would not die held the whole application: at
+    /// exit a window that does not close, on a switch a folder that does not open.
+    #[test]
+    fn a_stop_step_that_hangs_costs_its_share_and_is_named_in_the_report() {
+        let budget = Duration::from_millis(600);
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let note = |ran: &Arc<Mutex<Vec<&'static str>>>, what: &'static str| {
+            let ran = Arc::clone(ran);
+            move || ran.lock().unwrap_or_else(|e| e.into_inner()).push(what)
+        };
+
+        let mut steps: Vec<(&'static str, BoundedStep)> = vec![
+            ("first", Box::new(note(&ran, "first"))),
+            // Never returns. The real ones that could do this are a child that ignores its kill
+            // and a lock nobody releases.
+            (
+                "stuck",
+                Box::new(|| std::thread::sleep(Duration::from_secs(300))),
+            ),
+            ("third", Box::new(note(&ran, "third"))),
+        ];
+        // Run on a worker and waited for with the test's own deadline. Without that, a
+        // regression that removed the budget would make this test *hang* rather than fail, and
+        // a hung run reports nothing useful -- it just stops, somewhere, after a timeout
+        // somebody else set.
+        let started = Instant::now();
+        let (answer, from_worker) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = answer.send(run_bounded(&mut steps, budget));
+        });
+        let report = from_worker
+            .recv_timeout(budget * 8)
+            .expect("run_bounded answered; if it did not, the per-step deadline is gone");
+        let took = started.elapsed();
+
+        assert_eq!(
+            report,
+            StopReport {
+                unfinished: vec!["stuck"]
+            },
+            "the one that did not finish, named"
+        );
+        // The steps after it still ran: the budget is divided per step, so one hung step cannot
+        // starve the rest. That is the whole reason it is divided rather than shared.
+        assert_eq!(
+            *ran.lock().unwrap(),
+            ["first", "third"],
+            "and the rest were still asked"
+        );
+        // Bounded by roughly one share, not by the hung step's three hundred seconds. Loose at
+        // the top because this is a thread handoff on a machine running other tests; what is
+        // being pinned is that it returns at all, and in that order of time.
+        assert!(
+            took >= budget / 3,
+            "returned in {took:?}, before the stuck step's share was even spent"
+        );
+        assert!(took < budget * 4, "waited {took:?}, far past the budget");
+    }
+
+    /// WS-11.3: and nothing hung means nothing reported.
+    #[test]
+    fn a_shutdown_where_every_step_finishes_reports_nothing() {
+        let mut steps: Vec<(&'static str, BoundedStep)> =
+            vec![("a", Box::new(|| {})), ("b", Box::new(|| {}))];
+        let report = run_bounded(&mut steps, Duration::from_secs(5));
+        assert_eq!(report, StopReport::default());
+        assert_eq!(report.describe(), None, "and says nothing");
+
+        let mut none: Vec<(&'static str, BoundedStep)> = Vec::new();
+        assert_eq!(
+            run_bounded(&mut none, Duration::from_secs(5)),
+            StopReport::default()
+        );
+    }
+
+    /// WS-11.3: the exit order is pinned, because a refactor that reordered it would be
+    /// invisible until something was orphaned.
+    ///
+    /// Also that a folder switch is *not* a shutdown: terminals survive it by design
+    /// (TERMINAL-03), and ending language servers, checkers or test runs on a switch would stop
+    /// work the user never asked to stop. The two lists are deliberately different, and this is
+    /// where that is written down.
+    #[test]
+    fn the_exit_steps_keep_their_order_and_a_folder_switch_is_not_a_shutdown() {
+        let order: Vec<&str> = EXIT_STEPS.iter().map(|(name, _)| *name).collect();
+        assert_eq!(
+            order,
+            [
+                "terminals",
+                "language servers",
+                "debug adapters",
+                "extension hosts",
+                "contained servers",
+                "checkers",
+                "test runs",
+            ]
+        );
+
+        let leaving: Vec<&str> = LEAVING_STEPS.iter().map(|(name, _)| *name).collect();
+        assert_eq!(leaving, ["debug adapters"]);
+        for survives in ["terminals", "language servers", "checkers", "test runs"] {
+            assert!(
+                !leaving.contains(&survives),
+                "{survives} must not be ended by a folder switch"
+            );
+        }
+        // Every step a switch does take is one the exit also takes: a switch can only ever be a
+        // subset, or leaving a folder would end something closing the app does not.
+        for step in &leaving {
+            assert!(order.contains(step), "{step} is not an exit step");
+        }
+    }
+
+    /// WS-11.3: the report says which steps, or nothing at all.
+    #[test]
+    fn the_report_names_what_is_still_going() {
+        assert_eq!(StopReport::default().describe(), None);
+        assert_eq!(
+            StopReport {
+                unfinished: vec!["checkers"]
+            }
+            .describe()
+            .as_deref(),
+            Some("still shutting down: checkers")
+        );
+        assert_eq!(
+            StopReport {
+                unfinished: vec!["checkers", "test runs"]
+            }
+            .describe()
+            .as_deref(),
+            Some("still shutting down: checkers, test runs")
+        );
     }
 
     /// ED-2.1: a file outside the folder, recorded by the session, is readable again after a
