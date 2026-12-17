@@ -1339,7 +1339,7 @@ fn an_unreadable_replay_record_refuses_installs_until_reset() {
             );
             install(&service, from(&served, "1.0.0", &v1), "1.0.0").unwrap();
             assert_eq!(read_seen(&root).unwrap()[fixtures::REGISTRY_ID].sequence, 3);
-            service.uninstall("acme.hello").unwrap();
+            service.uninstall("acme.hello", false).unwrap();
         }
     });
 }
@@ -1480,7 +1480,7 @@ fn the_floor_holds_after_the_replay_record_is_reset_or_lost() {
             served.publish(&[("acme.hello", "1.0.0", &v1)], 5);
             install(&service, from(&served, "1.0.0", &v1), "1.0.0").unwrap();
             assert_eq!(read_seen(&root).unwrap()[fixtures::REGISTRY_ID].sequence, 5);
-            service.uninstall("acme.hello").unwrap();
+            service.uninstall("acme.hello", false).unwrap();
             // The record reset (kept aside), then lost: the old index is still refused.
             let kept = reset_seen(&root).unwrap().unwrap();
             assert!(kept.exists());

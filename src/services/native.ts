@@ -212,7 +212,9 @@ interface Commands {
     };
     result: import("./extensions/profiles.ts").ProfilesView;
   };
-  extensions_set_enabled: { args: { id: string; enabled: boolean }; result: void };
+  // `force` (EXT-5.2): disable it even though enabled extensions still require it. Optional, so
+  // a caller that does not pass it gets the refusal rather than silently breaking them.
+  extensions_set_enabled: { args: { id: string; enabled: boolean; force?: boolean }; result: void };
   /**
    * One extension's stored state in one scope (FEXT-7.1), shared by every window: read as it
    * stands, or merged key by key under the lock. `changes` carries `null` to remove a key, and
@@ -316,7 +318,8 @@ interface Commands {
   };
   extensions_finish: { args: { token: string; id: string; keep: boolean }; result: void };
   extensions_discard: { args: { token: string }; result: void };
-  extensions_uninstall: { args: { id: string }; result: string };
+  // `force` (EXT-5.2): remove it even though enabled extensions still require it.
+  extensions_uninstall: { args: { id: string; force?: boolean }; result: string };
   create_file: { args: { path: string }; result: void };
   /** Exclusive: fails if anything is there. Resolves to the operation's id (Module 03). */
   create_file_with_content: { args: { path: string; content: string }; result: number };

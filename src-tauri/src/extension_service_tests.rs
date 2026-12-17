@@ -59,6 +59,29 @@ impl Fixture {
         )
     }
 
+    /// A package of `id` that requires `needs` at `range` (EXT-5.2). Separate from `package`
+    /// rather than a parameter on it, because every other test wants a package with no
+    /// dependencies and would have to say so.
+    fn package_needing(&self, id: &str, version: &str, needs: &str, range: &str) -> PathBuf {
+        let (publisher, name) = id.split_once('.').unwrap();
+        let at = self
+            .dir
+            .join("packages")
+            .join(format!("{id}-{version}-needs-{needs}"));
+        fs::create_dir_all(&at).unwrap();
+        let manifest = format!(
+            r#"{{"publisher":"{publisher}","name":"{name}","version":"{version}","engines":{{"yavin":"^2.0.0"}},"main":"extension.js","dependencies":{{"{needs}":"{range}"}}}}"#
+        );
+        let code = format!("module.exports.version = '{version}';");
+        package(
+            &at,
+            &[
+                (MANIFEST_FILE, manifest.as_bytes()),
+                ("extension.js", code.as_bytes()),
+            ],
+        )
+    }
+
     /// An extension folder written by hand (an IDE-09 install, or a sample).
     fn folder(&self, at: &Path, folder: &str, manifest: &str) {
         fs::create_dir_all(at.join(folder)).unwrap();
@@ -222,11 +245,11 @@ fn s02_uninstall_and_install_do_not_interleave() {
     install(&fx, &service, "acme.hello", "1.0.0");
     install(&fx, &service, "acme.other", "1.0.0");
     let (op, folder) = service.begin("acme.hello", "2.0.0", "file").unwrap();
-    let error = service.uninstall("acme.hello").unwrap_err();
+    let error = service.uninstall("acme.hello", false).unwrap_err();
     assert!(error.starts_with("Busy"), "{error}");
     assert_eq!(version_listed(&service, "acme.hello"), "1.0.0");
     // Another extension's uninstall, while this download runs.
-    service.uninstall("acme.other").unwrap();
+    service.uninstall("acme.other", false).unwrap();
     assert!(folder.is_dir(), "the in-flight staging was kept");
     assert!(store_copies(&fx, "acme.other").is_empty());
     // A second install of the same id while the first runs is refused too.
@@ -242,13 +265,13 @@ fn s02_uninstall_and_install_do_not_interleave() {
     service.staged(&op, &"cd".repeat(32)).unwrap();
     // Staged and waiting for its window: still the window's; uninstall waits too.
     assert!(service
-        .uninstall("acme.hello")
+        .uninstall("acme.hello", false)
         .unwrap_err()
         .starts_with("Busy"));
     assert_eq!(version_listed(&service, "acme.hello"), "1.0.0");
     // Abandoned (its window went away): uninstall ends it first, then uninstalls.
     *service.abandoned_after.lock().unwrap() = Some(Duration::ZERO);
-    service.uninstall("acme.hello").unwrap();
+    service.uninstall("acme.hello", false).unwrap();
     let inv = inventory(&fx);
     assert!(
         inv.extensions.is_empty() && inv.operations.is_empty(),
@@ -272,7 +295,7 @@ fn s02_uninstall_and_install_do_not_interleave() {
     .unwrap();
     service.commit(&op, "acme.hello").unwrap();
     // Abandoned after commit: uninstall keeps the commit, then removes everything.
-    service.uninstall("acme.hello").unwrap();
+    service.uninstall("acme.hello", false).unwrap();
     assert!(inventory(&fx).extensions.is_empty());
     assert!(store_copies(&fx, "acme.hello").is_empty());
     assert!(service.finish(&op, "acme.hello", false).is_err());
@@ -453,7 +476,7 @@ fn s07_a_missing_active_folder_falls_back_or_is_reported() {
         service.folder_of("acme.hello").is_err(),
         "nothing is loaded from a broken install"
     );
-    service.uninstall("acme.hello").unwrap();
+    service.uninstall("acme.hello", false).unwrap();
     assert!(inventory(&fx).extensions.is_empty());
 }
 
@@ -594,7 +617,9 @@ fn s10_one_identity_rule_everywhere() {
         .folder_of(&long.to_uppercase())
         .unwrap_err()
         .contains(&long));
-    service.set_enabled(&long.to_uppercase(), false).unwrap();
+    service
+        .set_enabled(&long.to_uppercase(), false, false)
+        .unwrap();
     assert_eq!(service.list(None).unwrap().disabled, vec![long.clone()]);
     // An install names its id canonically.
     assert!(service
@@ -674,7 +699,9 @@ fn s11_duplicates_are_one_entry_with_shadowed_copies() {
         );
     }
     // Without an installed copy, the development one is used.
-    service.uninstall("yavin-samples.hello-world").unwrap();
+    service
+        .uninstall("yavin-samples.hello-world", false)
+        .unwrap();
     fs::remove_dir_all(fx.root.join("hello-copy")).unwrap();
     let listed = entry(&service, "yavin-samples.hello-world");
     assert_eq!(listed.source, "development");
@@ -708,7 +735,7 @@ fn s12_uninstall_forgets_disabled_state() {
         .unwrap()
         .disabled
         .contains(&"acme.hello".to_string()));
-    service.uninstall("acme.hello").unwrap();
+    service.uninstall("acme.hello", false).unwrap();
     assert!(!service
         .list(None)
         .unwrap()
@@ -721,8 +748,8 @@ fn s12_uninstall_forgets_disabled_state() {
         .unwrap()
         .disabled
         .contains(&"acme.hello".to_string()));
-    service.set_enabled("acme.hello", false).unwrap();
-    service.set_enabled("acme.hello", true).unwrap();
+    service.set_enabled("acme.hello", false, false).unwrap();
+    service.set_enabled("acme.hello", true, false).unwrap();
     assert_eq!(
         fx.service().list(None).unwrap().disabled,
         vec!["acme.other"]
@@ -830,8 +857,8 @@ fn a_failed_inventory_write_changes_nothing() {
     let blocker = fx.root.join(INVENTORY);
     fs::remove_file(&blocker).unwrap();
     fs::create_dir(&blocker).unwrap();
-    assert!(service.set_enabled("acme.hello", false).is_err());
-    assert!(service.uninstall("acme.hello").is_err());
+    assert!(service.set_enabled("acme.hello", false, false).is_err());
+    assert!(service.uninstall("acme.hello", false).is_err());
     let pkg = fx.package("acme.hello", "2.0.0");
     assert!(stage_file(&service, &pkg, "acme.hello", "2.0.0").is_err());
     fs::remove_dir(&blocker).unwrap();
@@ -884,7 +911,7 @@ fn a_recorded_folder_outside_the_root_is_never_used_or_deleted() {
     let service = fx.service();
     assert!(entry(&service, "acme.hello").error.is_some());
     assert!(service.folder_of("acme.hello").is_err());
-    service.uninstall("acme.hello").unwrap();
+    service.uninstall("acme.hello", false).unwrap();
     assert!(
         outside.join(MANIFEST_FILE).is_file(),
         "nothing outside the root is deleted"
@@ -1408,7 +1435,7 @@ fn uninstall_forgets_grants_and_disable_suspends_them() {
         .unwrap();
     let copy = service.host_copy("acme.hello").unwrap();
 
-    service.set_enabled("acme.hello", false).unwrap();
+    service.set_enabled("acme.hello", false, false).unwrap();
     assert_eq!(
         service
             .authorize(&copy, Some("documents.read"))
@@ -1424,10 +1451,10 @@ fn uninstall_forgets_grants_and_disable_suspends_them() {
         .host_copy("acme.hello")
         .unwrap_err()
         .starts_with("ExtensionDisabled"));
-    service.set_enabled("acme.hello", true).unwrap();
+    service.set_enabled("acme.hello", true, false).unwrap();
     service.authorize(&copy, Some("documents.read")).unwrap();
 
-    service.uninstall("acme.hello").unwrap();
+    service.uninstall("acme.hello", false).unwrap();
     assert!(inventory(&fx).grants.is_empty());
     assert_eq!(
         service
@@ -1734,7 +1761,7 @@ fn installed(fx: &Fixture) -> ExtensionService {
     install(fx, &service, "acme.hello", "1.0.0");
     install(fx, &service, "acme.hello", "2.0.0");
     install(fx, &service, "acme.other", "1.0.0");
-    service.set_enabled("acme.other", false).unwrap();
+    service.set_enabled("acme.other", false, false).unwrap();
     service
         .set_grants("acme.hello", None, &strings(&["documents.read"]))
         .unwrap();
@@ -1928,7 +1955,7 @@ fn assert_rebuilt(fx: &Fixture, service: &ExtensionService) {
     );
     assert_eq!(staging_entries(fx), 0);
     // Enabled again by the user, it runs.
-    service.set_enabled("acme.hello", true).unwrap();
+    service.set_enabled("acme.hello", true, false).unwrap();
     assert_eq!(version_listed(service, "acme.hello"), "2.0.0");
 }
 
@@ -2189,7 +2216,10 @@ fn ext12_an_install_needs_its_required_dependencies_installed_enabled_and_in_ran
     assert!(error.contains("acme.base 1.4.0 is not ^2.0.0"), "{error}");
     unchanged(&fx, &before);
     // Disabled: refused -- it is not enabled for it.
-    service.set_enabled("acme.base", false).unwrap();
+    // EXT-5.2 refuses this now, and that is the point of it: the state being set up here --
+    // a dependent left enabled with its dependency gone -- is exactly what the refusal exists to
+    // prevent. Forced, because this test wants it on purpose.
+    service.set_enabled("acme.base", false, true).unwrap();
     let before = inventory(&fx);
     let error = install_with(
         &fx,
@@ -2201,7 +2231,7 @@ fn ext12_an_install_needs_its_required_dependencies_installed_enabled_and_in_ran
     .unwrap_err();
     assert!(error.contains("disabled"), "{error}");
     unchanged(&fx, &before);
-    service.set_enabled("acme.base", true).unwrap();
+    service.set_enabled("acme.base", true, false).unwrap();
     // An optional dependency that is not installed does not hold it back.
     install_with(&fx, &service, "acme.extra", "1.0.0", serde_json::json!({"dependencies": {"acme.nowhere": {"version": "^1.0.0", "optional": true}}})).unwrap();
 }
@@ -2240,10 +2270,10 @@ fn ext12_an_update_that_would_break_a_dependent_is_refused_and_changes_nothing()
         "1.1.0"
     );
     // With the dependent disabled, the breaking update is the user's to make.
-    service.set_enabled("acme.app", false).unwrap();
+    service.set_enabled("acme.app", false, false).unwrap();
     install_with(&fx, &service, "acme.base", "2.0.0", serde_json::json!({})).unwrap();
     // ...and the dependent then cannot load: what it needs is not there.
-    service.set_enabled("acme.app", true).unwrap();
+    service.set_enabled("acme.app", true, false).unwrap();
     let error = service.host_copy("acme.app").unwrap_err();
     assert!(error.starts_with("DependencyUnavailable"), "{error}");
     assert!(error.contains("2.0.0 is installed"), "{error}");
@@ -2408,7 +2438,10 @@ fn ext12_loading_and_every_request_check_the_api_and_dependencies_natively() {
     );
     assert!(service.authorize(&app, None).is_ok());
     // Disabled: its dependent's code is refused at once, and it does not load.
-    service.set_enabled("acme.base", false).unwrap();
+    // EXT-5.2 refuses this now, and that is the point of it: the state being set up here --
+    // a dependent left enabled with its dependency gone -- is exactly what the refusal exists to
+    // prevent. Forced, because this test wants it on purpose.
+    service.set_enabled("acme.base", false, true).unwrap();
     assert_eq!(
         service.authorize(&app, None).unwrap_err().code,
         "DependencyUnavailable"
@@ -2417,10 +2450,12 @@ fn ext12_loading_and_every_request_check_the_api_and_dependencies_natively() {
         .host_copy("acme.app")
         .unwrap_err()
         .starts_with("DependencyUnavailable"));
-    service.set_enabled("acme.base", true).unwrap();
+    service.set_enabled("acme.base", true, false).unwrap();
     assert!(service.authorize(&app, None).is_ok());
-    // Removed: the same.
-    service.uninstall("acme.base").unwrap();
+    // Removed: the same. Forced for the same reason as the disable above (EXT-5.2) -- the point
+    // of the assertion that follows is what `authorize` says once the dependency is gone, which
+    // means getting it gone while the dependent is still enabled.
+    service.uninstall("acme.base", true).unwrap();
     assert_eq!(
         service.authorize(&app, None).unwrap_err().code,
         "DependencyUnavailable"
@@ -2478,7 +2513,7 @@ fn ext13_profiles_switch_the_enabled_set_in_one_write_and_survive_a_restart() {
     let service = fx.service();
     install(&fx, &service, "acme.one", "1.0.0");
     install(&fx, &service, "acme.two", "1.0.0");
-    service.set_enabled("acme.two", false).unwrap();
+    service.set_enabled("acme.two", false, false).unwrap();
     let work = service.create_profile("Work").unwrap();
     assert_eq!(work.profiles.len(), 2);
     // The new profile starts as the active one is; switching to it changes nothing yet.
@@ -2486,8 +2521,8 @@ fn ext13_profiles_switch_the_enabled_set_in_one_write_and_survive_a_restart() {
     assert_eq!(switched.profiles.active, "work");
     assert!(inventory(&fx).disabled.contains("acme.two"));
     // In "work", one is disabled and two enabled; "default" keeps what it had.
-    service.set_enabled("acme.one", false).unwrap();
-    service.set_enabled("acme.two", true).unwrap();
+    service.set_enabled("acme.one", false, false).unwrap();
+    service.set_enabled("acme.two", true, false).unwrap();
     service.select_profile("default").unwrap();
     assert_eq!(
         inventory(&fx).disabled.iter().cloned().collect::<Vec<_>>(),
@@ -2524,7 +2559,7 @@ fn ext13_profiles_switch_the_enabled_set_in_one_write_and_survive_a_restart() {
         .starts_with("ProfileNotFound"));
     // Uninstall forgets it in every profile.
     service.create_profile("Other").unwrap();
-    service.uninstall("acme.two").unwrap();
+    service.uninstall("acme.two", false).unwrap();
     assert!(inventory(&fx)
         .profiles
         .list
@@ -2541,7 +2576,10 @@ fn ext13_a_profile_never_grants_and_its_dependencies_are_said() {
     install_with(&fx, &service, "acme.app", "1.0.0", serde_json::json!({"dependencies": {"acme.base": "^1.0.0"}, "permissions": {"version": 1, "request": ["documents.read"]}})).unwrap();
     service.create_profile("Lean").unwrap();
     service.select_profile("lean").unwrap();
-    service.set_enabled("acme.base", false).unwrap();
+    // EXT-5.2 refuses this now, and that is the point of it: the state being set up here --
+    // a dependent left enabled with its dependency gone -- is exactly what the refusal exists to
+    // prevent. Forced, because this test wants it on purpose.
+    service.set_enabled("acme.base", false, true).unwrap();
     service.select_profile("default").unwrap();
     // Switching to a profile that disables a required dependency: done, and said.
     let switched = service.select_profile("lean").unwrap();
@@ -2648,9 +2686,9 @@ fn ext13_concurrent_profile_switches_leave_a_whole_state() {
     service.create_profile("A").unwrap();
     service.create_profile("B").unwrap();
     service.select_profile("a").unwrap();
-    service.set_enabled("acme.one", false).unwrap();
+    service.set_enabled("acme.one", false, false).unwrap();
     service.select_profile("b").unwrap();
-    service.set_enabled("acme.two", false).unwrap();
+    service.set_enabled("acme.two", false, false).unwrap();
     std::thread::scope(|scope| {
         for n in 0..8 {
             let service = service.clone();
@@ -2753,12 +2791,12 @@ fn ext13_secrets_need_the_grant_and_stay_with_their_extension_profile_and_worksp
         .unwrap();
     assert_eq!(get(&one, None, "installation").unwrap(), "one-token");
     // Disabled: refused.
-    service.set_enabled("acme.one", false).unwrap();
+    service.set_enabled("acme.one", false, false).unwrap();
     assert_eq!(
         get(&one, None, "installation").unwrap_err().code,
         "ExtensionDisabled"
     );
-    service.set_enabled("acme.one", true).unwrap();
+    service.set_enabled("acme.one", true, false).unwrap();
     // Without asking for it in its manifest, no grant can give it.
     install(&fx, &service, "acme.plain", "1.0.0");
     let plain = service.host_copy("acme.plain").unwrap();
@@ -2785,7 +2823,7 @@ fn ext13_secrets_need_the_grant_and_stay_with_their_extension_profile_and_worksp
     )
     .unwrap();
     service.select_profile("default").unwrap();
-    service.uninstall("acme.one").unwrap();
+    service.uninstall("acme.one", false).unwrap();
     let left: Vec<String> = backend.0.lock().unwrap().keys().cloned().collect();
     assert!(left.iter().all(|t| !t.contains("/acme.one/")), "{left:?}");
     assert_eq!(get(&two, None, "installation").unwrap(), "two-token");
@@ -3746,7 +3784,7 @@ fn ext17_a_rebuilt_copy_does_not_run_until_reinstalled() {
         ("unchecked", Some("rebuilt"), false)
     );
     assert!(listed.signature.is_none());
-    service.set_enabled("acme.hello", true).unwrap();
+    service.set_enabled("acme.hello", true, false).unwrap();
     let refused = service.host_copy("acme.hello").unwrap_err();
     assert!(refused.starts_with("IntegrityUnverified"), "{refused}");
     // Restarted: still refused.
@@ -4537,7 +4575,7 @@ fn ext19_a_forged_or_changed_trust_record_fails_closed() {
                 || what != "signature status raised"
         );
         // Nothing the user sets grants it: a grant, a setting, enabling it.
-        service.set_enabled("acme.hello", true).unwrap();
+        service.set_enabled("acme.hello", true, false).unwrap();
         assert!(
             refusal(&service, "acme.hello").starts_with("TrustStateInvalid"),
             "{what}"
@@ -4721,7 +4759,7 @@ fn ext19_every_unvouched_copy_needs_a_reinstall() {
     drop(installed(&fx));
     damage_beyond_the_last_good_copy(&fx);
     let service = fx.service();
-    service.set_enabled("acme.hello", true).unwrap();
+    service.set_enabled("acme.hello", true, false).unwrap();
     assert!(refusal(&service, "acme.hello").starts_with("IntegrityUnverified"));
     for copy in inventory(&fx).extensions.values() {
         assert!(copy.active.trust.is_none(), "a rebuild vouches for nothing");
@@ -4918,7 +4956,7 @@ mod sealed_policy {
     fn an_extension_switched_on_in_the_file_stays_off() {
         let fx = fixture("policy-enabled");
         let service = installed_and_granted(&fx);
-        service.set_enabled("acme.hello", false).unwrap();
+        service.set_enabled("acme.hello", false, false).unwrap();
         drop(service);
         rewrite(&fx, |value| {
             value["disabled"] = serde_json::json!([]);
@@ -5036,7 +5074,7 @@ fn a_decision_in_one_window_is_reported_by_the_other_without_a_restart() {
     assert!(b.list(None).unwrap().disabled.is_empty());
 
     let a = fx.service();
-    a.set_enabled("acme.other", false).unwrap();
+    a.set_enabled("acme.other", false, false).unwrap();
 
     assert_eq!(
         b.list(None).unwrap().disabled,
@@ -5058,7 +5096,9 @@ fn taking_the_lock_replaces_a_cached_inventory_another_window_has_written_past()
     install(&fx, &b, "acme.other", "1.0.0");
     assert!(b.cached_disabled().unwrap().is_empty(), "B's copy, as read");
 
-    fx.service().set_enabled("acme.other", false).unwrap();
+    fx.service()
+        .set_enabled("acme.other", false, false)
+        .unwrap();
 
     assert_eq!(
         b.cached_disabled().unwrap(),
@@ -5091,7 +5131,7 @@ fn an_install_in_one_window_survives_another_window_writing() {
     rewind_counter(&fx, stale);
 
     // B writes something of its own, holding a copy it has every reason to think is current.
-    b.set_enabled("acme.other", false).unwrap();
+    b.set_enabled("acme.other", false, false).unwrap();
 
     let ids = listed(&fx.service());
     assert!(
@@ -5124,13 +5164,13 @@ fn the_generation_moves_for_a_write_and_not_for_a_change_that_writes_nothing() {
     install(&fx, &service, "acme.hello", "1.0.0");
 
     let before = counter(&fx);
-    service.set_enabled("acme.hello", false).unwrap();
+    service.set_enabled("acme.hello", false, false).unwrap();
     let after = counter(&fx);
     assert!(after > before, "a write moves it: {before} -> {after}");
 
     // Disabling what is already disabled changes nothing, so nothing is written and no other
     // window is made to re-read.
-    service.set_enabled("acme.hello", false).unwrap();
+    service.set_enabled("acme.hello", false, false).unwrap();
     assert_eq!(
         counter(&fx),
         after,
@@ -5263,7 +5303,7 @@ fn a_change_in_one_window_is_noticed_by_another_and_changes_what_it_allows() {
     assert!(!b.written_elsewhere(), "nothing to notice yet");
 
     let a = fx.service();
-    a.set_enabled("acme.hello", false).unwrap();
+    a.set_enabled("acme.hello", false, false).unwrap();
 
     assert!(b.written_elsewhere(), "B is told that something changed");
     // Asked again straight away, before anything else reads: told once, not on every tick for
@@ -5483,12 +5523,12 @@ fn a_write_makes_the_next_read_work_it_out_again() {
     );
 
     // A write of any kind, through any public method.
-    service.set_enabled("acme.hello", false).unwrap();
+    service.set_enabled("acme.hello", false, false).unwrap();
     assert!(
         service.host_copy("acme.hello").is_err(),
         "disabled, which the next read must see"
     );
-    service.set_enabled("acme.hello", true).unwrap();
+    service.set_enabled("acme.hello", true, false).unwrap();
     service.host_copy("acme.hello").unwrap();
     assert!(
         walks(&service) > after_first,
@@ -5634,7 +5674,7 @@ fn a_disable_in_another_window_reaches_a_check_with_nothing_in_between() {
     );
 
     let a = fx.service();
-    a.set_enabled("acme.hello", false).unwrap();
+    a.set_enabled("acme.hello", false, false).unwrap();
 
     // No `written_elsewhere`, no `list`, no read of any kind: the next thing B does is ask.
     assert!(
@@ -5858,7 +5898,7 @@ fn an_extension_whose_files_are_held_open_is_not_uninstalled() {
     // A handle of the kind a loaded extension holds: open for reading, no sharing of the delete.
     let handle = fs::File::open(&held).unwrap();
 
-    let refused = service.uninstall("acme.hello").unwrap_err();
+    let refused = service.uninstall("acme.hello", false).unwrap_err();
     assert!(
         refused.starts_with("ExtensionInUse:"),
         "refused, with its own kind: {refused}"
@@ -5889,7 +5929,7 @@ fn an_extension_whose_files_are_held_open_is_not_uninstalled() {
 
     // Once the handle goes, the uninstall goes through.
     drop(handle);
-    service.uninstall("acme.hello").unwrap();
+    service.uninstall("acme.hello", false).unwrap();
     assert!(inventory(&fx).extensions.is_empty());
     assert!(store_copies(&fx, "acme.hello").is_empty());
 }
@@ -5918,7 +5958,7 @@ fn a_legacy_root_folder_is_uninstalled_and_is_not_adopted_again() {
     assert_eq!(version_listed(&service, "acme.hello"), "1.0.0");
     assert!(inventory(&fx).extensions.contains_key("acme.hello"));
 
-    service.uninstall("acme.hello").unwrap();
+    service.uninstall("acme.hello", false).unwrap();
     assert!(!legacy.exists(), "the folder left the root");
     assert!(inventory(&fx).extensions.is_empty());
     // The point: a reconcile does not find it and adopt it back.
@@ -6061,7 +6101,7 @@ fn ext53_a_panic_under_the_lock_is_recovered_and_the_inventory_re_read() {
     let service = fx.service();
     install(&fx, &service, "acme.hello", "1.0.0");
     install(&fx, &service, "acme.other", "1.0.0");
-    service.set_enabled("acme.other", false).unwrap();
+    service.set_enabled("acme.other", false, false).unwrap();
     assert_eq!(service.list(None).unwrap().disabled, vec!["acme.other"]);
 
     let died = std::thread::scope(|scope| {
@@ -6198,4 +6238,137 @@ fn ext53_the_guard_leaves_a_staged_operation_alone() {
         .expect("the staged operation survived the guard");
     service.finish(&op, "acme.hello", true).unwrap();
     assert_eq!(version_listed(&service, "acme.hello"), "1.0.0");
+}
+
+// --- EXT-5.2 dependents are checked before a dependency goes away ------------------------------
+
+/// acme.lib installed and enabled, with acme.app requiring it at `^1.0.0`.
+fn with_a_dependent(fx: &Fixture) -> ExtensionService {
+    let service = fx.service();
+    install(fx, &service, "acme.lib", "1.0.0");
+    let op = stage_file(
+        &service,
+        &fx.package_needing("acme.app", "1.0.0", "acme.lib", "^1.0.0"),
+        "acme.app",
+        "1.0.0",
+    )
+    .unwrap();
+    service.commit(&op, "acme.app").unwrap();
+    service.finish(&op, "acme.app", true).unwrap();
+    service
+}
+
+/// EXT-5.2: the whole point. Before this, `uninstall` consulted nothing: the dependents stayed
+/// enabled and loaded and began failing every request with `DependencyUnavailable`, naming the
+/// dependency but not the removal that took it away.
+#[test]
+fn ext52_uninstalling_a_dependency_is_refused_and_names_who_needs_it() {
+    let fx = fixture("ext52-uninstall");
+    let service = with_a_dependent(&fx);
+    let refused = service.uninstall("acme.lib", false).unwrap_err();
+    assert!(
+        refused.starts_with("WouldBreakDependents:"),
+        "a code the window can switch on: {refused}"
+    );
+    // Named, with its range: "something depends on this" is not an answer anyone can act on.
+    assert!(
+        refused.contains("acme.app") && refused.contains("^1.0.0"),
+        "{refused}"
+    );
+    // Refused before anything was written: it is still installed, and still listed.
+    assert!(service.folder_of("acme.lib").is_ok());
+    assert!(entry(&service, "acme.lib").error.is_none());
+}
+
+/// EXT-5.2: forced, it goes, and the diagnostic names what was broken -- otherwise the only
+/// record of a knowing choice would be the dependents failing later for no stated reason.
+#[test]
+fn ext52_forced_the_uninstall_goes_through_and_the_diagnostic_names_the_dependents() {
+    let fx = fixture("ext52-uninstall-force");
+    let service = with_a_dependent(&fx);
+    service.uninstall("acme.lib", true).unwrap();
+    assert!(service.folder_of("acme.lib").is_err(), "it is gone");
+    let broken = service.diagnostics_for("main", Some("acme.lib"));
+    let one = broken
+        .iter()
+        .find(|d| d.code == "DependentsBroken")
+        .unwrap_or_else(|| panic!("no DependentsBroken among {broken:?}"));
+    assert!(one
+        .detail
+        .as_deref()
+        .unwrap_or_default()
+        .contains("acme.app"));
+}
+
+/// EXT-5.2: disabling takes a dependency away just as surely as removing it, and `set_enabled`
+/// consulted nothing either.
+#[test]
+fn ext52_disabling_a_dependency_is_refused_and_forced_is_recorded() {
+    let fx = fixture("ext52-disable");
+    let service = with_a_dependent(&fx);
+    let refused = service.set_enabled("acme.lib", false, false).unwrap_err();
+    assert!(refused.starts_with("WouldBreakDependents:"), "{refused}");
+    assert!(refused.contains("acme.app"), "{refused}");
+    // Nothing was written: it is still enabled.
+    assert!(service.list(None).unwrap().disabled.is_empty());
+    // Forced, it is disabled and the choice is on the record.
+    service.set_enabled("acme.lib", false, true).unwrap();
+    assert_eq!(service.list(None).unwrap().disabled, vec!["acme.lib"]);
+    assert!(service
+        .diagnostics_for("main", Some("acme.lib"))
+        .iter()
+        .any(|d| d.code == "DependentsBroken"));
+}
+
+/// EXT-5.2: enabling cannot break anyone, so it is never refused -- and re-enabling has to work
+/// after a forced disable, or the force would be a one-way door.
+#[test]
+fn ext52_enabling_is_never_refused() {
+    let fx = fixture("ext52-enable");
+    let service = with_a_dependent(&fx);
+    service.set_enabled("acme.lib", false, true).unwrap();
+    service.set_enabled("acme.lib", true, false).unwrap();
+    assert!(service.list(None).unwrap().disabled.is_empty());
+}
+
+/// EXT-5.2: a dependent that is itself disabled is not a reason to refuse. It is already not
+/// working, so nothing of its is broken by taking away what it needed.
+#[test]
+fn ext52_a_disabled_dependent_does_not_block() {
+    let fx = fixture("ext52-disabled-dependent");
+    let service = with_a_dependent(&fx);
+    service.set_enabled("acme.app", false, false).unwrap();
+    // Now nothing enabled needs acme.lib, so both ways through are open without force.
+    service.set_enabled("acme.lib", false, false).unwrap();
+    service.set_enabled("acme.lib", true, false).unwrap();
+    service.uninstall("acme.lib", false).unwrap();
+}
+
+/// EXT-5.2: an optional requirement is not a dependent, through the service and not only through
+/// `dependents_on` -- the manifest has to survive packaging, installing and re-reading with the
+/// `optional` flag intact for the rule to hold where it matters.
+#[test]
+fn ext52_an_optional_dependent_does_not_block() {
+    let fx = fixture("ext52-optional");
+    let service = fx.service();
+    install(&fx, &service, "acme.lib", "1.0.0");
+    let (publisher, name) = ("acme", "opt");
+    let at = fx.dir.join("packages").join("acme.opt-1.0.0");
+    fs::create_dir_all(&at).unwrap();
+    let manifest = format!(
+        r#"{{"publisher":"{publisher}","name":"{name}","version":"1.0.0","engines":{{"yavin":"^2.0.0"}},"main":"extension.js","dependencies":{{"acme.lib":{{"version":"^1.0.0","optional":true}}}}}}"#
+    );
+    let pkg = package(
+        &at,
+        &[
+            (MANIFEST_FILE, manifest.as_bytes()),
+            ("extension.js", b"module.exports = {};"),
+        ],
+    );
+    let op = stage_file(&service, &pkg, "acme.opt", "1.0.0").unwrap();
+    service.commit(&op, "acme.opt").unwrap();
+    service.finish(&op, "acme.opt", true).unwrap();
+    // Enabled, and it names acme.lib -- but optionally, so it is not broken by its absence.
+    assert!(service.list(None).unwrap().disabled.is_empty());
+    service.uninstall("acme.lib", false).unwrap();
 }

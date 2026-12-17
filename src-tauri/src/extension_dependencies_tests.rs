@@ -820,3 +820,120 @@ fn the_api_version_parses() {
     // The same reasoning, and the same cost to check.
     assert!(Range::parse(&super::api().to_string()).is_ok());
 }
+
+// --- EXT-5.2 which extensions break when a dependency goes away ---------------------------------
+
+/// What one extension declares, for `dependents_on`, which wants declarations and not candidates.
+fn needs(id: &str, manifest: Value) -> (String, Declared) {
+    let mut m = json!({"engines": {"yavin": "^2.0.0"}, "main": "extension.js"});
+    for (key, value) in manifest.as_object().unwrap() {
+        m[key] = value.clone();
+    }
+    (id.to_string(), declared(&m, id).unwrap())
+}
+
+fn dependents(id: &str, of: &[(String, Declared)]) -> Vec<String> {
+    dependents_on(id, of.iter().map(|(own, d)| (own.as_str(), d)))
+        .into_iter()
+        .map(|d| format!("{} needs {}", d.id, d.range))
+        .collect()
+}
+
+/// EXT-5.2: the question `uninstall` and `set_enabled` ask, which nothing asked before them.
+#[test]
+fn ext52_a_required_dependency_names_what_would_break() {
+    let all = [
+        needs("acme.lib", json!({})),
+        needs("acme.app", json!({"dependencies": {"acme.lib": "^1.0.0"}})),
+        needs(
+            "acme.tool",
+            json!({"dependencies": {"acme.lib": ">=1.2.0"}}),
+        ),
+        needs(
+            "other.thing",
+            json!({"dependencies": {"acme.other": "^1.0.0"}}),
+        ),
+    ];
+    // Both dependents, with the range each wrote, so the window can say what it needs and not
+    // only that something does.
+    assert_eq!(
+        dependents("acme.lib", &all),
+        ["acme.app needs ^1.0.0", "acme.tool needs >=1.2.0"]
+    );
+    // An extension that requires something else entirely is not dragged in.
+    assert_eq!(dependents("acme.other", &all), ["other.thing needs ^1.0.0"]);
+    // And nothing at all depends on the one that depends on others.
+    assert!(dependents("acme.app", &all).is_empty());
+}
+
+/// EXT-5.2: the rule the issue is explicit about, and the one a naive `requires.iter()` gets
+/// wrong. `authorize_in` already treats a missing optional requirement as fine, so refusing to
+/// remove a dependency on its account would contradict the loader.
+#[test]
+fn ext52_an_optional_requirement_is_not_a_dependent() {
+    let all = [
+        needs(
+            "acme.opt",
+            json!({"dependencies": {"acme.lib": {"version": "^1.0.0", "optional": true}}}),
+        ),
+        needs("acme.hard", json!({"dependencies": {"acme.lib": "^1.0.0"}})),
+    ];
+    // Only the one that cannot do without it.
+    assert_eq!(dependents("acme.lib", &all), ["acme.hard needs ^1.0.0"]);
+}
+
+/// EXT-5.2: an extension is not its own dependent. A manifest may not name itself -- `other_id`
+/// refuses that -- but the caller passes the extension being removed in the same list it passes
+/// everything else, so the guard is about the call shape, not about a manifest.
+#[test]
+fn ext52_an_extension_is_not_its_own_dependent() {
+    let mut all = vec![needs(
+        "acme.app",
+        json!({"dependencies": {"acme.lib": "^1.0.0"}}),
+    )];
+    // Exactly the shape the service builds: the subject is in the list too.
+    all.push(needs("acme.lib", json!({})));
+    assert_eq!(dependents("acme.lib", &all), ["acme.app needs ^1.0.0"]);
+    assert!(dependents("acme.app", &all).is_empty());
+}
+
+/// EXT-5.2: the same extension named twice answers once. `dedup` after `sort` is what makes this
+/// true; a caller that passed a duplicated listing would otherwise see a dependent twice in the
+/// refusal message.
+#[test]
+fn ext52_a_repeated_entry_is_named_once() {
+    let all = [
+        needs("acme.app", json!({"dependencies": {"acme.lib": "^1.0.0"}})),
+        needs("acme.app", json!({"dependencies": {"acme.lib": "^1.0.0"}})),
+    ];
+    assert_eq!(dependents("acme.lib", &all), ["acme.app needs ^1.0.0"]);
+}
+
+/// EXT-5.2: this answers the removal question, which is not the version question `resolve`
+/// answers. Both exist on purpose: an update has a new version to measure a range against, a
+/// removal has nothing, and a range that an update would satisfy still breaks on a removal.
+#[test]
+fn ext52_a_satisfied_range_is_still_a_dependent_when_the_dependency_goes_away() {
+    let all = [needs(
+        "acme.app",
+        json!({"dependencies": {"acme.lib": "^1.0.0"}}),
+    )];
+    // `resolve` is happy with acme.lib at 1.5.0: the range covers it, so there is no conflict to
+    // report and nothing to warn about.
+    let ok = plan(
+        "acme.app",
+        "1.0.0",
+        &[
+            cand(
+                "acme.app",
+                "1.0.0",
+                NEW,
+                json!({"dependencies": {"acme.lib": "^1.0.0"}}),
+            ),
+            cand("acme.lib", "1.5.0", NEW, json!({})),
+        ],
+    );
+    assert!(ok.is_ok(), "an in-range update is not a conflict: {ok:?}");
+    // Taking it away is a different matter, and the range says nothing about it.
+    assert_eq!(dependents("acme.lib", &all), ["acme.app needs ^1.0.0"]);
+}

@@ -219,7 +219,10 @@ export function createExtensionRegistry(options: {
    * Where enabled state is kept (EXT-02: the native inventory). Without it, this window's
    * storage keeps it (the browser preview, tests).
    */
-  persistEnabled?: (id: string, enabled: boolean) => Promise<void>;
+  // `force` (EXT-5.2): disable it even though enabled extensions still require it. Without it the
+  // native side refuses and names them, and the registry puts the state back with that reason on
+  // the entry -- which is how the Extensions view comes to show who would break.
+  persistEnabled?: (id: string, enabled: boolean, force?: boolean) => Promise<void>;
   /**
    * Where grants are decided and kept (EXT-07: the native inventory, which returns the state
    * it then holds). Without it (the browser preview, tests), this window keeps them.
@@ -713,7 +716,7 @@ export function createExtensionRegistry(options: {
      * promise still resolves, because every caller is a click that does not wait, and the reason
      * reaches the view through the snapshot rather than an unhandled rejection.
      */
-    async setEnabled(id: string, enabled: boolean): Promise<void> {
+    async setEnabled(id: string, enabled: boolean, force?: boolean): Promise<void> {
       const entry = extensions.get(id);
       if (!entry)
         throw new ExtensionError("UnknownExtension", id, `There is no extension "${id}".`);
@@ -739,7 +742,7 @@ export function createExtensionRegistry(options: {
       await enqueue(id, async () => {
         const mine = () => asked.get(id)?.seq === seq;
         try {
-          await persist(id, enabled);
+          await persist(id, enabled, force);
           accepted.set(id, enabled);
           // A newer ask is already waiting and owns the marker: it will settle it.
           if (!mine()) return;

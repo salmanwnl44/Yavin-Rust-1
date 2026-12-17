@@ -179,7 +179,7 @@ export const extensionRegistry = createExtensionRegistry({
   // extension back until this settles, and puts it back -- with the reason on the entry, which
   // the Extensions view shows -- if it is refused.
   persistEnabled: isTauri()
-    ? (id, enabled) => native("extensions_set_enabled", { id, enabled })
+    ? (id, enabled, force) => native("extensions_set_enabled", { id, enabled, force })
     : undefined,
   // Grants are decided and kept natively (EXT-07): what is shown is what it then holds.
   persistGrants: isTauri()

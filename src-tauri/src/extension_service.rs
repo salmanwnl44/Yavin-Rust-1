@@ -2711,12 +2711,99 @@ impl ExtensionService {
     /// rename fails, the ones already moved go back and the record stays exactly as it was, so
     /// the inventory still describes the disk and the answer is `ExtensionInUse` rather than a
     /// success that was not one.
-    pub fn uninstall(&self, requested: &str) -> Result<String, String> {
+    /// Which enabled extensions require `id` and would break without it (EXT-5.2).
+    ///
+    /// Built from the reconciled listing, because that is what says which copies are really there
+    /// and readable; the inventory's `disabled` set says which of them are on. An entry whose
+    /// manifest will not parse is skipped rather than guessed at -- it is not working now, so
+    /// nothing of its is broken by this.
+    fn dependents_of(&self, inner: &Inner, listed: &[Listed], id: &str) -> Vec<deps::Dependent> {
+        let disabled = |one: &str| {
+            inner
+                .inventory
+                .as_ref()
+                .is_some_and(|inv| inv.disabled.contains(one))
+        };
+        let declared: Vec<(String, deps::Declared)> = listed
+            .iter()
+            .filter(|one| one.error.is_none())
+            .filter_map(|one| {
+                let own = one.id.as_deref()?;
+                if disabled(own) {
+                    return None;
+                }
+                let value: serde_json::Value =
+                    serde_json::from_str(one.manifest.as_deref().unwrap_or("{}")).ok()?;
+                Some((own.to_string(), deps::declared(&value, own).ok()?))
+            })
+            .collect();
+        deps::dependents_on(id, declared.iter().map(|(own, d)| (own.as_str(), d)))
+    }
+
+    /// Why `id` cannot go away yet, naming who needs it (EXT-5.2).
+    ///
+    /// The dependents are in the message because the window has to be able to list them: being
+    /// told "something depends on this" without being told what is not an answer anyone can act
+    /// on. `doing` is the verb, so uninstall and disable read as themselves.
+    fn refuse_for_dependents(doing: &str, id: &str, dependents: &[deps::Dependent]) -> String {
+        let who = dependents
+            .iter()
+            .map(|d| format!("{} (needs {} {})", d.id, id, d.range))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "WouldBreakDependents: {id} cannot be {doing} because {} still \
+             {} it: {who}. Disable or remove {} first, or repeat this with force.",
+            if dependents.len() == 1 {
+                "one enabled extension"
+            } else {
+                "enabled extensions"
+            },
+            if dependents.len() == 1 {
+                "needs"
+            } else {
+                "need"
+            },
+            if dependents.len() == 1 { "it" } else { "them" },
+        )
+    }
+
+    /// Records that dependents were knowingly broken (EXT-5.2), when force was used.
+    fn note_broken_dependents(&self, doing: &str, id: &str, dependents: &[deps::Dependent]) {
+        if dependents.is_empty() {
+            return;
+        }
+        let who = dependents
+            .iter()
+            .map(|d| d.id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.diagnostics().record(
+            Event::new("DependentsBroken", "install")
+                .extension(id.to_string())
+                .detail(format!(
+                    "{id} was {doing} with force while {who} still needed it; \
+                     those extensions will not load until their requirement is met again."
+                )),
+        );
+    }
+
+    pub fn uninstall(&self, requested: &str, force: bool) -> Result<String, String> {
         let id = canonical_id(requested)
             .ok_or_else(|| format!("InvalidRequest: \"{requested}\" is not an extension id."))?;
         let (mut inner, paths) = self.lock()?;
         self.settle(&mut inner, paths, &id)?;
-        self.reconcile(&mut inner, paths)?;
+        let listed = self.reconcile(&mut inner, paths)?.0;
+        // Before anything is written or moved (EXT-5.2). Until now the dependents stayed enabled
+        // and loaded and began failing every request with `DependencyUnavailable`, which named
+        // the dependency but not the removal that took it away.
+        let dependents = self.dependents_of(&inner, &listed, &id);
+        if !dependents.is_empty() {
+            if !force {
+                return Err(Self::refuse_for_dependents("uninstalled", &id, &dependents));
+            }
+            self.note_broken_dependents("uninstalled", &id, &dependents);
+        }
         // Read before anything moves: the folders to move are the record's, and the record is
         // what is put back if they will not.
         let record = inner
@@ -2788,10 +2875,22 @@ impl ExtensionService {
         Ok(display(&join(&paths.root, &record.active.folder)))
     }
 
-    pub fn set_enabled(&self, requested: &str, enabled: bool) -> Result<(), String> {
+    pub fn set_enabled(&self, requested: &str, enabled: bool, force: bool) -> Result<(), String> {
         let id = canonical_id(requested)
             .ok_or_else(|| format!("InvalidRequest: \"{requested}\" is not an extension id."))?;
         let (mut inner, paths) = self.lock()?;
+        // Disabling takes a dependency away just as surely as removing it (EXT-5.2). Enabling
+        // cannot break anyone, so it is not asked.
+        if !enabled {
+            let listed = self.reconcile(&mut inner, paths)?.0;
+            let dependents = self.dependents_of(&inner, &listed, &id);
+            if !dependents.is_empty() {
+                if !force {
+                    return Err(Self::refuse_for_dependents("disabled", &id, &dependents));
+                }
+                self.note_broken_dependents("disabled", &id, &dependents);
+            }
+        }
         self.write(&mut inner, paths, |inv| {
             if enabled {
                 inv.disabled.remove(&id);
@@ -4907,8 +5006,12 @@ pub fn extensions_set_enabled(
     service: State<'_, ExtensionService>,
     id: String,
     enabled: bool,
+    // `force`: disable it even though enabled extensions still need it (EXT-5.2). An argument
+    // rather than a second command, so the refusal and the override cannot drift apart. `Option`
+    // so a caller that has not been taught about it still compiles and still gets the refusal.
+    force: Option<bool>,
 ) -> Result<(), String> {
-    service.set_enabled(&id, enabled)
+    service.set_enabled(&id, enabled, force.unwrap_or(false))
 }
 
 /// What the calling window may see of extensions' diagnostics (EXT-14): newest first.
