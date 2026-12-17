@@ -8,6 +8,11 @@
 // produced. The version/production-config rules are reused from release-version.mjs (one source of
 // truth), never re-implemented here.
 //
+//   node scripts/validate-artifact.mjs --unpackaged    everything that does not need the packaging
+//                                                      step to have run: the production config,
+//                                                      the version, and the built frontend dist.
+//                                                      For a pull request, where the extension
+//                                                      host and the notices are not built yet.
 //   node scripts/validate-artifact.mjs                 pre-build gate: the production config is
 //                                                      clean, the version is valid, the frontend
 //                                                      dist (if present) carries no leaked secret,
@@ -370,8 +375,18 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   // 2. Required bundle resources present (missing ones fail the build, not the user), and the
   // third-party notices current for both lockfiles (REL-9.3) -- a resource that can be present and
   // out of date, which existence alone would not catch.
-  problems.push(...missingResources(tauriConf, tauriDir));
-  problems.push(...noticesProblems(tauriDir, app));
+  //
+  // `--unpackaged` skips exactly this section (REL-5): the extension host binary and the notices
+  // are produced by the packaging steps, so on a pull request they are legitimately absent and
+  // their absence says nothing about the change. Every other check here needs no bundle and so
+  // still runs -- which is the point of the flag rather than skipping the whole script.
+  const unpackaged = process.argv.includes("--unpackaged");
+  if (unpackaged) {
+    notes.push("--unpackaged: not judging bundle resources or the notices, which packaging makes.");
+  } else {
+    problems.push(...missingResources(tauriConf, tauriDir));
+    problems.push(...noticesProblems(tauriDir, app));
+  }
 
   // 3. No secret leaked into the shipped frontend (dist/) or the production config.
   const dist = join(app, "dist");
