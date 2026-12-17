@@ -343,7 +343,10 @@ interface Commands {
    *
    * Read-only, even for a file originally chosen in a dialog: see `note_restored` natively.
    */
-  restore_external_files: { args: { paths: string[] }; result: string[] };
+  restore_external_files: {
+    args: { paths: string[] };
+    result: { restored: string[]; refused: string[] };
+  };
   /** Hot exit (ED-1): the unsaved text of one document, kept beside the session. */
   backup_write: { args: { backup: BackupRecord }; result: void };
   backup_list: { args: { workspace: string }; result: BackupRecord[] };

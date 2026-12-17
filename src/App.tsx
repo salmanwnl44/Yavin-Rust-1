@@ -838,11 +838,24 @@ export default function App() {
       //
       // Not fatal: with no folder open, or if the call itself fails, the opens below proceed
       // and the ones that cannot be permitted are the only ones that fail.
-      let restoredExternal: string[] = [];
-      if (state.files.length)
-        restoredExternal = await native("restore_external_files", {
+      //
+      // `refused` is what makes the reporting below safe. Without it, a file the session held
+      // and that is simply not there any more -- the ordinary case after somebody tidies up
+      // between two runs -- is indistinguishable from one that could not be permitted, and
+      // every restore would complain about it.
+      let restoredExternal: { restored: string[]; refused: string[] } = {
+        restored: [],
+        refused: [],
+      };
+      if (state.files.length) {
+        const answer = await native("restore_external_files", {
           paths: [...state.files],
-        }).catch(() => []);
+        }).catch(() => null);
+        // Defensively shaped: a build without the command answers `null`, and a window that
+        // threw here would restore no tabs at all rather than merely no outside ones.
+        if (Array.isArray(answer?.restored) && Array.isArray(answer?.refused))
+          restoredExternal = answer;
+      }
       // Opened together rather than one after another: this is startup, and fifty files read
       // in series is fifty round trips the window waits through before it is usable.
       // `Promise.all` keeps the results in tab order.
@@ -867,11 +880,15 @@ export default function App() {
       // not come back. Named rather than dropped in silence: the tab's absence is otherwise
       // indistinguishable from the user having closed it themselves (ED-2.1).
       //
+      // Only the ones the native side says it refused -- a file deleted since last time also
+      // fails to open, and that is not worth a word, which is what `catch(() => null)` above
+      // means too.
+      //
       // By resource identity, not by string: the native side answers with its own spelling of
       // each path, which is rarely the one the session wrote.
-      const permitted = new Set(restoredExternal.map(identity));
+      const refused = new Set(restoredExternal.refused.map(identity));
       const lost = state.files.filter(
-        (path, index) => read[index] === null && !permitted.has(identity(path)),
+        (path, index) => read[index] === null && refused.has(identity(path)),
       );
       const opened: OpenTab[] = [];
       const seen = new Set<string>();

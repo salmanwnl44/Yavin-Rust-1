@@ -191,11 +191,15 @@ async function desktop(
           // ED-2.1: what the window asks for before it reopens the session's tabs. Mirrors the
           // native rule -- a path inside a folder needs nothing, and is not answered for.
           if (command === "restore_external_files") {
-            const granted = ((args.paths as string[]) ?? []).filter(
-              (one) => one in outside && !unrestorable.has(one),
-            );
+            const asked = (args.paths as string[]) ?? [];
+            const granted = asked.filter((one) => one in outside && !unrestorable.has(one));
             for (const one of granted) permitted.add(one);
-            return granted;
+            return {
+              restored: granted,
+              // Outside, and not permitted: the window is told so, which is how it tells this
+              // apart from a file deleted since last time.
+              refused: asked.filter((one) => one in outside && unrestorable.has(one)),
+            };
           }
           if (command === "read_file_content") {
             const path = args.path as string;
@@ -834,6 +838,30 @@ test("ED-2.1 an outside file is marked on its tab, and one inside the folder is 
   await expect(
     page.getByRole("tab", { name: /a\.ts/ }).locator("[data-outside-workspace]"),
   ).toHaveCount(0);
+});
+
+test("ED-2.1 a file simply deleted since last time is still skipped without a word", async ({
+  page,
+}) => {
+  // The regression this pairs with: reporting every file that failed to open, rather than only
+  // the ones the native side said it refused, turned the ordinary "somebody deleted it between
+  // two runs" case into a complaint -- and asking for permission at all crashed a restore in a
+  // window whose build does not answer the new command.
+  await desktop(page, {
+    session: {
+      folders: ["/work"],
+      workspaces: [{ folder: "/work", files: ["/work/a.ts", "/work/gone.ts", "/other/only.ts"] }],
+    },
+    missing: ["/work/gone.ts"],
+    // `/other/only.ts` is on the fake disk and inside no open folder, so it needs permitting and
+    // gets it: a second root's file must come back, not be mistaken for one that is gone.
+    outside: { "/other/only.ts": "only" },
+  });
+
+  await expect(page.getByRole("tab", { name: /a\.ts/ })).toBeVisible();
+  await expect(page.getByRole("tab", { name: /only\.ts/ })).toBeVisible();
+  await expect(page.getByRole("tab", { name: /gone\.ts/ })).toHaveCount(0);
+  await expect(appAlert(page)).toHaveCount(0);
 });
 
 test("ED-2.1 an outside file that cannot be permitted is named, not silently dropped", async ({

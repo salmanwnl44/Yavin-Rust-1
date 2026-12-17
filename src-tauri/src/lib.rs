@@ -1017,15 +1017,25 @@ fn pick_folder_dialog() -> Result<Option<String>, String> {
 /// so this only ever widens what is readable by the paths the session itself holds, and only
 /// to reading. See `ExternalFiles::note_restored` for why it is not a full grant.
 ///
-/// Returns the paths it made readable, so the window can tell a file it could not restore from
-/// one it simply does not need to.
+/// Answers with both lists: the paths it made readable, and the ones that are outside and it
+/// could not. The second is the point -- without it the window cannot tell a file it was unable
+/// to permit from one deleted since last time, and reporting the second as a failure would mean
+/// complaining every time somebody tidies up a file between two runs.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RestoredExternals {
+    restored: Vec<String>,
+    refused: Vec<String>,
+}
+
 #[tauri::command]
 fn restore_external_files(
     state: State<'_, Workspace>,
     external: State<'_, ExternalFiles>,
     paths: Vec<String>,
-) -> Result<Vec<String>, String> {
+) -> Result<RestoredExternals, String> {
     let mut restored = Vec::new();
+    let mut refused = Vec::new();
     for path in paths {
         let candidate = Path::new(&path);
         // Inside the open folder: nothing to grant, and nothing to report. Decided by
@@ -1044,11 +1054,12 @@ fn restore_external_files(
         }
         let cleaned = file_tree::clean_path_str(candidate);
         // One unusable path does not cost the rest their tabs.
-        if external.note_restored(&cleaned).is_ok() {
-            restored.push(cleaned);
+        match external.note_restored(&cleaned) {
+            Ok(()) => restored.push(cleaned),
+            Err(_) => refused.push(cleaned),
         }
     }
-    Ok(restored)
+    Ok(RestoredExternals { restored, refused })
 }
 
 #[tauri::command]
