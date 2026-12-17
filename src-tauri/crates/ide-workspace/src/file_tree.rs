@@ -4,6 +4,8 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use crate::links;
+
 pub const MAX_EDITOR_FILE_SIZE: u64 = 10 * 1024 * 1024; // 10 MB limit
 
 /// The largest image a Markdown preview shows.
@@ -1041,54 +1043,225 @@ fn validate_final_name(path: &Path) -> Result<(), String> {
     }
 }
 
-/// Copies file or directory recursively.
-pub fn copy_path(src: &str, dest: &str) -> Result<(), String> {
+/// What a copy says when the thing that stopped it was an entry it could not take.
+///
+/// The front end offers "copy what can be read" only on seeing this, because the other ways a
+/// copy fails -- the destination already exists, the destination is inside the source, the name
+/// is not usable -- are all decided *before* anything is created, and retrying them in the
+/// forgiving mode would fail in exactly the same way. Offering it there would be an invitation
+/// to press a button that cannot work.
+///
+/// A sentence rather than a code, because the whole message is shown to the user. The agreement
+/// spans the Rust/TypeScript boundary, so it is pinned by a test on each side.
+pub const PARTIAL_COPY_HINT: &str = "Some entries could not be copied.";
+
+/// One entry a copy did not take, and why.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkippedEntry {
+    pub path: String,
+    pub reason: String,
+}
+
+/// What a copy did: how many entries it took, and what it left behind.
+///
+/// `skipped` is only ever non-empty when the caller asked for `copy_what_is_readable`; without
+/// it an entry that cannot be copied fails the whole copy, which is the point of WS-7.1 -- the
+/// finding was that a copy reported success while being incomplete.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CopyReport {
+    pub copied: usize,
+    pub skipped: Vec<SkippedEntry>,
+}
+
+/// The name a directory copy is built under before it is given its real one.
+///
+/// Hidden (a leading dot) and carrying this process's id, so two windows copying into the same
+/// folder cannot collide, and so an interrupted copy's leftovers are recognisable. The caller
+/// records it in the intent plan as `Role::Temporary`, which is what has it swept at the next
+/// start rather than left as clutter nobody can account for.
+pub fn staging_name(destination: &Path) -> Option<PathBuf> {
+    let name = destination.file_name()?.to_string_lossy().into_owned();
+    let unique = format!(
+        ".{name}{}{}-{}",
+        crate::resource_events::SCRATCH_MARKER,
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0)
+    );
+    Some(destination.with_file_name(unique))
+}
+
+/// Copies a file, a directory tree or a link.
+///
+/// **A directory is built under a hidden sibling and renamed into place only once the whole tree
+/// has succeeded** (WS-7.1). Before this, `copy_dir_recursive` created directories as it went and
+/// returned `Err` the moment it met a link, with no cleanup on any error path -- so a copy that
+/// failed left a half-populated `<name>_copy` the user had to notice and remove. A rename is
+/// atomic enough for this: either the destination is the finished copy or it is not there.
+///
+/// A link is **recreated as a link**, from its target text, never followed (see `links`). A copy
+/// can therefore never read or duplicate anything outside the tree it was given, whatever the
+/// links inside it point at.
+///
+/// `copy_what_is_readable` chooses what an entry that cannot be copied means. The default is to
+/// fail the copy, because the finding here is exactly that a copy was called successful while
+/// incomplete; the opt-in keeps a `node_modules` with one locked file from being a dead end, and
+/// returns the list of what it left so the window can say so.
+pub fn copy_path(src: &str, dest: &str, copy_what_is_readable: bool) -> Result<CopyReport, String> {
     let s = Path::new(src);
     let d = Path::new(dest);
     validate_final_name(d)?;
-    if !s.exists() {
-        return Err(format!("Source does not exist: {}", src));
-    }
-    if d.exists() {
+    // `symlink_metadata`, not `exists`: a link whose target is missing is still an entry that is
+    // there, and copying it is now supported.
+    let source_kind = fs::symlink_metadata(s)
+        .map_err(|_| format!("Source does not exist: {}", src))?
+        .file_type();
+    if fs::symlink_metadata(d).is_ok() {
         return Err("Copy destination already exists".into());
     }
     if d.starts_with(s) {
         return Err("Cannot copy a directory into itself".into());
     }
-    if fs::symlink_metadata(s)
-        .map_err(|e| e.to_string())?
-        .file_type()
-        .is_symlink()
-    {
-        return Err("Copying symbolic links is not supported".into());
-    }
-    if s.is_file() {
-        if let Some(parent) = d.parent() {
-            if !parent.exists() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
+    if let Some(parent) = d.parent() {
+        if !parent.exists() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        fs::copy(s, d).map_err(|e| format!("Failed to copy file: {}", e))?;
-        Ok(())
-    } else {
-        copy_dir_recursive(s, d)
     }
+
+    // A link, whatever it leads to, is copied as a link.
+    if source_kind.is_symlink() {
+        let target = links::read(s)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "The link could not be read.".to_string())?;
+        return match links::create(d, &target) {
+            Ok(()) => Ok(CopyReport {
+                copied: 1,
+                skipped: Vec::new(),
+            }),
+            Err(error) => Err(format!("Failed to copy the link: {error}")),
+        };
+    }
+
+    if !source_kind.is_dir() {
+        fs::copy(s, d).map_err(|e| format!("Failed to copy file: {}", e))?;
+        return Ok(CopyReport {
+            copied: 1,
+            skipped: Vec::new(),
+        });
+    }
+
+    // A tree: built aside, then renamed.
+    let staging = staging_name(d).ok_or_else(|| "The destination has no name.".to_string())?;
+    let _ = fs::remove_dir_all(&staging);
+    let mut report = CopyReport::default();
+    let built = fs::create_dir(&staging)
+        .map_err(|e| e.to_string())
+        .and_then(|()| copy_tree(s, &staging, copy_what_is_readable, &mut report));
+    match built {
+        Ok(()) => {}
+        Err(error) => {
+            // Nothing half-copied is left where the user would find it.
+            let _ = fs::remove_dir_all(&staging);
+            return Err(error);
+        }
+    }
+    fs::rename(&staging, d).map_err(|error| {
+        let _ = fs::remove_dir_all(&staging);
+        format!("Failed to put the copy in place: {error}")
+    })?;
+    Ok(report)
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
-    if !dst.exists() {
-        fs::create_dir_all(dst).map_err(|e| e.to_string())?;
-    }
-    for entry in fs::read_dir(src).map_err(|e| e.to_string())?.flatten() {
-        let entry_path = entry.path();
-        if entry.file_type().map_err(|e| e.to_string())?.is_symlink() {
-            return Err("Copying symbolic links is not supported".into());
+/// The tree walk, into a destination the caller created and will remove if this fails.
+///
+/// Every entry is handled explicitly: the `.flatten()` this replaced discarded an entry whose
+/// `DirEntry` could not be read, so an unreadable entry was silently not copied and the copy
+/// still reported success.
+fn copy_tree(
+    src: &Path,
+    dst: &Path,
+    copy_what_is_readable: bool,
+    report: &mut CopyReport,
+) -> Result<(), String> {
+    let entries = fs::read_dir(src).map_err(|e| format!("Cannot read {}: {e}", src.display()))?;
+    for entry in entries {
+        // Skipping or failing is one decision, made once, wherever in this entry it went wrong.
+        let mut give_up = |path: &Path, reason: String| -> Result<(), String> {
+            if copy_what_is_readable {
+                report.skipped.push(SkippedEntry {
+                    path: clean_path_str(path),
+                    reason,
+                });
+                Ok(())
+            } else {
+                Err(format!(
+                    "{PARTIAL_COPY_HINT} {}: {reason}",
+                    clean_path_str(path)
+                ))
+            }
+        };
+        let entry = match entry {
+            Ok(entry) => entry,
+            // No path to name: the directory's own listing failed part-way through.
+            Err(error) => {
+                if copy_what_is_readable {
+                    report.skipped.push(SkippedEntry {
+                        path: clean_path_str(src),
+                        reason: format!("an entry could not be read: {error}"),
+                    });
+                    continue;
+                }
+                return Err(format!(
+                    "{PARTIAL_COPY_HINT} Cannot read an entry of {}: {error}",
+                    src.display()
+                ));
+            }
+        };
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        let kind = match entry.file_type() {
+            Ok(kind) => kind,
+            Err(error) => {
+                give_up(
+                    &from,
+                    format!("what kind of entry it is could not be read: {error}"),
+                )?;
+                continue;
+            }
+        };
+
+        if kind.is_symlink() {
+            match links::read(&from) {
+                Ok(Some(target)) => match links::create(&to, &target) {
+                    Ok(()) => report.copied += 1,
+                    // The one case an ordinary Windows account cannot do anything about: a file
+                    // symbolic link has no privilege-free form.
+                    Err(error) => {
+                        give_up(&from, format!("the link could not be recreated: {error}"))?
+                    }
+                },
+                Ok(None) | Err(_) => {
+                    give_up(&from, "the link could not be read".to_string())?;
+                }
+            }
+            continue;
         }
-        let target_path = dst.join(entry.file_name());
-        if entry_path.is_dir() {
-            copy_dir_recursive(&entry_path, &target_path)?;
-        } else {
-            fs::copy(&entry_path, &target_path).map_err(|e| e.to_string())?;
+        if kind.is_dir() {
+            if let Err(error) = fs::create_dir(&to) {
+                give_up(&from, format!("the folder could not be created: {error}"))?;
+                continue;
+            }
+            report.copied += 1;
+            copy_tree(&from, &to, copy_what_is_readable, report)?;
+            continue;
+        }
+        match fs::copy(&from, &to) {
+            Ok(_) => report.copied += 1,
+            Err(error) => give_up(&from, error.to_string())?,
         }
     }
     Ok(())
@@ -1593,6 +1766,411 @@ mod tests {
         Scratch::new(dir)
     }
 
+    /// Makes a directory link at `link` pointing at `target`, or reports that this machine
+    /// cannot. A junction needs no privilege, so on Windows this nearly always succeeds; a
+    /// symbolic link needs one an ordinary account does not have.
+    fn try_directory_link(link: &Path, target: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            crate::links::create_junction(link, &target.to_string_lossy()).is_ok()
+        }
+        #[cfg(not(windows))]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+    }
+
+    /// Whatever the filesystem left behind beside `destination`: the staging trees a copy builds
+    /// under a hidden sibling. Empty is what a finished -- or a cleanly failed -- copy leaves.
+    fn leftovers(destination: &Path) -> Vec<String> {
+        let parent = destination.parent().unwrap();
+        let mut found: Vec<String> = fs::read_dir(parent)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".yavin-copy-"))
+            .collect();
+        found.sort();
+        found
+    }
+
+    /// WS-7.1: a tree holding a directory link is copied with the link kept as a link.
+    ///
+    /// Before this, `copy_dir_recursive` returned `Err("Copying symbolic links is not supported")`
+    /// the moment it met one -- having already created directories on the way -- and no error
+    /// path cleaned up, so the user was left with a half-populated `<name>_copy`.
+    #[test]
+    fn a_tree_with_a_directory_link_copies_the_link_and_leaves_no_staging_tree() {
+        let tmp = unique_temp_dir("copy_link");
+        let root: &Path = &tmp;
+        let source = root.join("source");
+        let outside = root.join("outside");
+        fs::create_dir_all(source.join("inner")).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(source.join("inner").join("a.txt"), "a").unwrap();
+        // The link points *outside* the tree being copied: a copy that followed it would
+        // duplicate something it was never given.
+        fs::write(outside.join("secret.txt"), "not ours to copy").unwrap();
+        if !try_directory_link(&source.join("elsewhere"), &outside) {
+            return; // No link could be made here; there is nothing to assert.
+        }
+
+        let destination = root.join("copy");
+        let report = copy_path(
+            &clean_path_str(&source),
+            &clean_path_str(&destination),
+            false,
+        )
+        .expect("a tree with a link copies");
+        assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+
+        // The link came across as a link, pointing at the same place.
+        let copied_link = destination.join("elsewhere");
+        let link = links::read(&copied_link)
+            .unwrap()
+            .expect("the copy is a link, not a folder");
+        assert!(link.directory);
+        assert_eq!(
+            fs::canonicalize(&link.text).unwrap(),
+            fs::canonicalize(&outside).unwrap(),
+            "it leads where the original led",
+        );
+        // And nothing through it was duplicated: the file behind the link is reachable through
+        // it (that is what a link is) but was never copied into the tree.
+        assert!(
+            !destination.join("elsewhere.txt").exists(),
+            "nothing outside the source was copied in",
+        );
+        assert_eq!(
+            fs::read_to_string(destination.join("inner/a.txt")).unwrap(),
+            "a"
+        );
+        assert_eq!(leftovers(&destination), Vec::<String>::new());
+    }
+
+    /// WS-7.1: a link's target is kept as text, so a relative one stays relative.
+    ///
+    /// Resolving it would make the copy's link point at the source's neighbour rather than its
+    /// own -- a link that silently means something different from the one it was copied from.
+    #[test]
+    fn a_relative_link_is_recreated_with_the_same_relative_text() {
+        let tmp = unique_temp_dir("copy_relative_link");
+        let root: &Path = &tmp;
+        let source = root.join("source");
+        fs::create_dir_all(source.join("real")).unwrap();
+        fs::write(source.join("real").join("in.txt"), "in").unwrap();
+        if !try_directory_link(&source.join("rel"), Path::new("real")) {
+            return;
+        }
+        // The link was made with relative text; if the filesystem stored something else there is
+        // nothing to prove about keeping it.
+        let original = links::read(&source.join("rel")).unwrap().unwrap();
+        if original.text.is_absolute() {
+            return;
+        }
+
+        let destination = root.join("copy");
+        copy_path(
+            &clean_path_str(&source),
+            &clean_path_str(&destination),
+            false,
+        )
+        .unwrap();
+        let copied = links::read(&destination.join("rel")).unwrap().unwrap();
+        assert_eq!(
+            copied.text, original.text,
+            "the target text came across unchanged, not resolved",
+        );
+        // And because it is relative, it leads to the *copy's* own folder.
+        assert_eq!(
+            fs::read_to_string(destination.join("rel").join("in.txt")).unwrap(),
+            "in",
+        );
+    }
+
+    /// Makes `path` unreadable, or reports that this machine will not. Used to force the
+    /// mid-walk failure the no-leftovers guarantee is about.
+    ///
+    /// The returned value only has to stay alive: on Windows it is the exclusive handle itself,
+    /// on Unix a guard that restores the mode. `impl Drop` would not do -- `File` does not
+    /// implement that trait, it just has a destructor.
+    fn make_unreadable(path: &Path) -> Option<impl Sized> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Opened with no sharing at all: another handle -- including the copy's read -- is
+            // refused while this one lives, which is what a locked file is.
+            let held = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(path)
+                .ok()?;
+            // Confirm it really does block a read on this filesystem before relying on it.
+            fs::File::open(path).err()?;
+            Some(held)
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o000)).ok()?;
+            // Root ignores the mode; where the file is still readable there is nothing to force.
+            fs::File::open(path).err()?;
+            struct Restore(std::path::PathBuf);
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o644));
+                }
+            }
+            Some(Restore(path.to_path_buf()))
+        }
+    }
+
+    /// WS-7.1: the two kinds of copy failure are told apart, and only one invites a retry.
+    ///
+    /// The front end offers "copy what can be read" on seeing `PARTIAL_COPY_HINT` and not
+    /// otherwise. A refusal made before anything is created would fail identically in the
+    /// forgiving mode, so offering the button there would be an invitation to press one that
+    /// cannot work.
+    ///
+    /// **The matching constant is `PARTIAL_COPY_HINT` in `src/services/native.ts`.** Nothing
+    /// checks the two against each other at build time; this test and its TypeScript twin are
+    /// what keep them in step.
+    #[test]
+    fn only_an_entry_that_could_not_be_copied_carries_the_hint_that_invites_a_retry() {
+        assert_eq!(
+            PARTIAL_COPY_HINT, "Some entries could not be copied.",
+            "if this changes, change `PARTIAL_COPY_HINT` in src/services/native.ts with it",
+        );
+
+        let tmp = unique_temp_dir("copy_hint");
+        let root: &Path = &tmp;
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("a.txt"), "a").unwrap();
+
+        // Decided before anything is created: no hint, because a retry changes nothing.
+        let taken = root.join("taken");
+        fs::create_dir(&taken).unwrap();
+        for refusal in [
+            copy_path(&clean_path_str(&source), &clean_path_str(&taken), false),
+            copy_path(
+                &clean_path_str(&source),
+                &clean_path_str(source.join("inside")),
+                false,
+            ),
+            copy_path(
+                &clean_path_str(root.join("missing")),
+                &clean_path_str(root.join("anywhere")),
+                false,
+            ),
+        ] {
+            let message = refusal.expect_err("refused");
+            assert!(
+                !message.contains(PARTIAL_COPY_HINT),
+                "a refusal made before anything is created must not invite a retry: {message}",
+            );
+        }
+
+        // An entry that cannot be read: the hint, so the retry is offered.
+        let locked = source.join("z-locked.bin");
+        fs::write(&locked, "locked").unwrap();
+        if let Some(held) = make_unreadable(&locked) {
+            let message = copy_path(
+                &clean_path_str(&source),
+                &clean_path_str(root.join("copy")),
+                false,
+            )
+            .expect_err("an unreadable entry fails the copy");
+            assert!(
+                message.contains(PARTIAL_COPY_HINT),
+                "an entry that could not be copied invites the retry: {message}",
+            );
+            // And the retry it invites really does succeed, which is what makes the offer honest.
+            let report = copy_path(
+                &clean_path_str(&source),
+                &clean_path_str(root.join("partial")),
+                true,
+            )
+            .expect("the forgiving mode takes what it can");
+            assert_eq!(report.skipped.len(), 1, "{:?}", report.skipped);
+            assert!(report.skipped[0].path.contains("z-locked.bin"));
+            assert_eq!(
+                fs::read_to_string(root.join("partial").join("a.txt")).unwrap(),
+                "a",
+                "and took the rest",
+            );
+            drop(held);
+        }
+    }
+
+    /// WS-7.1: a copy that fails part-way leaves neither a destination nor a staging tree.
+    ///
+    /// This is the finding itself. `copy_dir_recursive` created directories as it walked and
+    /// returned `Err` on the first entry it could not take, with **no cleanup on any error
+    /// path** -- so a failed copy left a half-populated folder beside the original, named as
+    /// though it were a finished copy.
+    #[test]
+    fn a_copy_that_fails_partway_leaves_no_destination_and_no_staging_tree() {
+        let tmp = unique_temp_dir("copy_fails");
+        let root: &Path = &tmp;
+        let source = root.join("source");
+        fs::create_dir_all(source.join("deep")).unwrap();
+        // Enough entries that the failure lands after some of them have been copied: the point
+        // is that a *partly built* tree is removed, not that nothing was ever started.
+        fs::write(source.join("a-first.txt"), "first").unwrap();
+        fs::write(source.join("deep").join("b.txt"), "b").unwrap();
+        let locked = source.join("z-locked.bin");
+        fs::write(&locked, "locked").unwrap();
+        let Some(held) = make_unreadable(&locked) else {
+            return; // This machine will not make a file unreadable; nothing to force.
+        };
+
+        let destination = root.join("copy");
+        let failure = copy_path(
+            &clean_path_str(&source),
+            &clean_path_str(&destination),
+            false,
+        )
+        .expect_err("an entry that cannot be read fails the copy by default");
+        assert!(
+            failure.contains("z-locked.bin"),
+            "the failure names the entry: {failure}",
+        );
+        // Nothing of the copy survives: not under the destination's name, and not under the
+        // hidden staging name either.
+        assert!(!destination.exists(), "no half-copied destination");
+        assert_eq!(leftovers(&destination), Vec::<String>::new());
+
+        // The source is untouched by the attempt.
+        assert_eq!(
+            fs::read_to_string(source.join("a-first.txt")).unwrap(),
+            "first"
+        );
+        drop(held);
+
+        // And once the entry is readable again the same copy succeeds, so the failure was about
+        // the entry and not about anything the attempt left behind.
+        let report = copy_path(
+            &clean_path_str(&source),
+            &clean_path_str(&destination),
+            false,
+        )
+        .expect("the copy works once nothing is locked");
+        assert!(report.skipped.is_empty());
+        assert_eq!(
+            fs::read_to_string(destination.join("z-locked.bin")).unwrap(),
+            "locked"
+        );
+        assert_eq!(leftovers(&destination), Vec::<String>::new());
+    }
+
+    /// WS-7.1: `copy_what_is_readable` returns what it left out, and still copies the rest.
+    ///
+    /// The default is the opposite, because the finding is that a copy was reported successful
+    /// while incomplete: without the flag, an entry that cannot be copied fails the whole thing.
+    #[test]
+    fn copying_what_is_readable_lists_what_it_left_and_takes_the_rest() {
+        let tmp = unique_temp_dir("copy_partial");
+        let root: &Path = &tmp;
+        let source = root.join("source");
+        fs::create_dir_all(source.join("sub")).unwrap();
+        fs::write(source.join("ok.txt"), "ok").unwrap();
+        fs::write(source.join("sub").join("also-ok.txt"), "also ok").unwrap();
+
+        // A link whose target cannot be recreated stands in for the unreadable entry: on an
+        // account without the privilege a *file* symbolic link cannot be made, which is the one
+        // case a copy genuinely cannot do anything about. Where it can be made, the copy takes
+        // everything and the skipped list is empty -- which this asserts either way, because
+        // what is being pinned is that the two modes differ only in what they do about it.
+        let link = source.join("link.txt");
+        #[cfg(windows)]
+        let link_made = std::os::windows::fs::symlink_file(source.join("ok.txt"), &link).is_ok();
+        #[cfg(not(windows))]
+        let link_made = std::os::unix::fs::symlink(source.join("ok.txt"), &link).is_ok();
+
+        let destination = root.join("copy");
+        let report = copy_path(
+            &clean_path_str(&source),
+            &clean_path_str(&destination),
+            true,
+        )
+        .expect("copying what is readable does not fail on an entry it skips");
+        // Whatever happened to the link, the readable entries came across.
+        assert_eq!(
+            fs::read_to_string(destination.join("ok.txt")).unwrap(),
+            "ok"
+        );
+        assert_eq!(
+            fs::read_to_string(destination.join("sub").join("also-ok.txt")).unwrap(),
+            "also ok",
+        );
+        assert!(report.copied >= 3, "copied {}", report.copied);
+        assert_eq!(leftovers(&destination), Vec::<String>::new());
+        if link_made {
+            // It could be made in the source, so it could be made in the copy: nothing skipped.
+            assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+            assert!(links::read(&destination.join("link.txt"))
+                .unwrap()
+                .is_some());
+        }
+        // Every skipped entry names itself and a reason; neither is ever blank.
+        for skipped in &report.skipped {
+            assert!(!skipped.path.is_empty() && !skipped.reason.is_empty());
+        }
+    }
+
+    /// WS-7.1: a copy of a link itself (not a tree containing one) is a link.
+    #[test]
+    fn copying_a_link_itself_produces_a_link_not_its_contents() {
+        let tmp = unique_temp_dir("copy_link_itself");
+        let root: &Path = &tmp;
+        let target = root.join("target");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("inside.txt"), "inside").unwrap();
+        let link = root.join("link");
+        if !try_directory_link(&link, &target) {
+            return;
+        }
+
+        let destination = root.join("link-copy");
+        let report = copy_path(&clean_path_str(&link), &clean_path_str(&destination), false)
+            .expect("a link copies");
+        assert_eq!(report.copied, 1);
+        assert!(
+            links::read(&destination).unwrap().is_some(),
+            "the copy is a link, not a folder holding the target's contents",
+        );
+    }
+
+    /// WS-7.1: the staging name is hidden, unique per copy, and a sibling of the destination.
+    ///
+    /// A sibling because the rename into place must stay on one filesystem; hidden so an
+    /// interrupted copy's tree does not show up as a folder the user has to wonder about; unique
+    /// so two windows copying into the same folder cannot collide.
+    #[test]
+    fn the_staging_name_is_a_hidden_unique_sibling_of_the_destination() {
+        let destination = Path::new("C:/work/project/thing");
+        let first = staging_name(destination).unwrap();
+        let second = staging_name(destination).unwrap();
+        assert_eq!(
+            first.parent(),
+            destination.parent(),
+            "a sibling, so the rename is a rename"
+        );
+        let name = first.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with('.'), "hidden: {name}");
+        assert!(name.contains("thing"), "names what it is becoming: {name}");
+        assert!(
+            name.contains(&std::process::id().to_string()),
+            "carries this process's id: {name}",
+        );
+        assert_ne!(first, second, "two copies into one folder do not collide");
+        assert!(
+            staging_name(Path::new("/")).is_none(),
+            "a path with no name has no staging name"
+        );
+    }
+
     /// WS-2: a save replaces a file's content and nothing else about it. The saved file used
     /// to be the editor's temporary file renamed into its place, and so arrived with none of
     /// what the filesystem knew about the file being edited.
@@ -1815,7 +2393,12 @@ mod tests {
         manager.create_file_with(at("a.txt"), "body").unwrap();
         assert!(manager.create_file_with(at("a.txt:x"), "stream").is_err());
         assert!(manager.rename_path(at("a.txt"), at("prn.txt")).is_err());
-        assert!(copy_path(&clean_path_str(at("a.txt")), &clean_path_str(at("b.txt."))).is_err());
+        assert!(copy_path(
+            &clean_path_str(at("a.txt")),
+            &clean_path_str(at("b.txt.")),
+            false
+        )
+        .is_err());
         assert_eq!(fs::read_to_string(at("a.txt")).unwrap(), "body");
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
 
@@ -1929,11 +2512,17 @@ mod tests {
 
         let destination = tmp_dir.join("existing.txt");
         fs::write(&destination, "keep me").unwrap();
-        assert!(copy_path(&clean_path_str(&file_path), &clean_path_str(&destination)).is_err());
+        assert!(copy_path(
+            &clean_path_str(&file_path),
+            &clean_path_str(&destination),
+            false
+        )
+        .is_err());
         assert_eq!(fs::read_to_string(&destination).unwrap(), "keep me");
         assert!(copy_path(
             &clean_path_str(&tmp_dir),
-            &clean_path_str(tmp_dir.join("nested"))
+            &clean_path_str(tmp_dir.join("nested")),
+            false
         )
         .is_err());
 

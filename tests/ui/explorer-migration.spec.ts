@@ -411,7 +411,10 @@ test("copy and paste goes through the copy operation; a name collision is refuse
   await page.keyboard.press("Control+v");
   await expect
     .poll(() => calls(page, "copy_path"))
-    .toEqual([{ src: "/work/a.ts", dest: "/work/dest/a.ts" }]);
+    // WS-7.1: `copyWhatIsReadable` is false on the first attempt -- an entry that cannot be
+    // copied fails the whole copy and leaves nothing behind, and only then is the forgiving
+    // mode offered, named for what it is.
+    .toEqual([{ src: "/work/a.ts", dest: "/work/dest/a.ts", copyWhatIsReadable: false }]);
   await expect(row(page, "dest")).toHaveAttribute("aria-expanded", "true");
   await expect(tree(page).getByRole("treeitem", { name: "a.ts" })).toHaveCount(2);
   // Into a folder already holding one: the operation refuses, and says so.
@@ -419,6 +422,11 @@ test("copy and paste goes through the copy operation; a name collision is refuse
   await row(page, "taken").focus();
   await page.keyboard.press("Control+v");
   await expect(appAlert(page).first()).toContainText("already exists");
+  // WS-7.1: and it is reported, not turned into an offer to copy what can be read. That offer
+  // exists for an entry the copy could not take; a destination that already exists is decided
+  // before anything is created and would be refused identically on a retry, so offering it here
+  // would be an invitation to press a button that cannot work.
+  await expect(page.getByRole("dialog", { name: "Copy what can be read?" })).toHaveCount(0);
 });
 
 test("cut and paste moves several entries through the rename operation", async ({ page }) => {

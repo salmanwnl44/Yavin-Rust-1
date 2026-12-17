@@ -217,7 +217,7 @@ fn make_link(path: &Path, target: &str, kind: Option<&str>) -> std::io::Result<(
     #[cfg(windows)]
     {
         match kind {
-            Some("junction") => junction::create(path, target),
+            Some("junction") => ide_workspace::links::create_junction(path, target),
             Some("directory") => std::os::windows::fs::symlink_dir(target, path),
             _ => std::os::windows::fs::symlink_file(target, path),
         }
@@ -554,94 +554,6 @@ fn write_file(
         let _ = fs::remove_file(temp);
     }
     written
-}
-
-#[cfg(windows)]
-mod junction {
-    //! A junction (directory mount point) made with its reparse point, as `mklink /J` does.
-    use std::fs;
-    use std::io;
-    use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::AsRawHandle;
-    use std::path::Path;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    };
-    use windows_sys::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
-    use windows_sys::Win32::System::IO::DeviceIoControl;
-
-    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
-
-    pub fn create(link: &Path, target: &str) -> io::Result<()> {
-        fs::create_dir(link)?;
-        let made = set(link, target);
-        if made.is_err() {
-            let _ = fs::remove_dir(link);
-        }
-        made
-    }
-
-    fn set(link: &Path, target: &str) -> io::Result<()> {
-        let plain = target
-            .strip_prefix(r"\\?\")
-            .or_else(|| target.strip_prefix(r"\??\"))
-            .unwrap_or(target);
-        let substitute: Vec<u16> = format!(r"\??\{plain}").encode_utf16().collect();
-        let print: Vec<u16> = plain.encode_utf16().collect();
-        let (sub_len, print_len) = (substitute.len() * 2, print.len() * 2);
-        // MountPointReparseBuffer: four u16 offsets/lengths, then both names NUL-terminated.
-        let data_len = 8 + sub_len + 2 + print_len + 2;
-        let too_long = || {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "the junction's target is too long",
-            )
-        };
-        let mut buffer = Vec::with_capacity(8 + data_len);
-        buffer.extend(IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
-        buffer.extend(
-            u16::try_from(data_len)
-                .map_err(|_| too_long())?
-                .to_le_bytes(),
-        );
-        buffer.extend(0u16.to_le_bytes());
-        buffer.extend(0u16.to_le_bytes());
-        buffer.extend((sub_len as u16).to_le_bytes());
-        buffer.extend(((sub_len + 2) as u16).to_le_bytes());
-        buffer.extend((print_len as u16).to_le_bytes());
-        for unit in substitute
-            .iter()
-            .chain([&0u16])
-            .chain(print.iter())
-            .chain([&0u16])
-        {
-            buffer.extend(unit.to_le_bytes());
-        }
-        let handle = fs::OpenOptions::new()
-            .write(true)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
-            .open(link)?;
-        let mut returned = 0u32;
-        // SAFETY: `buffer` is a complete REPARSE_DATA_BUFFER of the length passed, and the
-        // handle is open for the duration of the call.
-        let ok = unsafe {
-            DeviceIoControl(
-                handle.as_raw_handle() as _,
-                FSCTL_SET_REPARSE_POINT,
-                buffer.as_ptr() as _,
-                buffer.len() as u32,
-                std::ptr::null_mut(),
-                0,
-                &mut returned,
-                std::ptr::null_mut(),
-            )
-        };
-        if ok == 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
-    }
 }
 
 #[cfg(test)]
