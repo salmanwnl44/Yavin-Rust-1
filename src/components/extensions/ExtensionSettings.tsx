@@ -16,6 +16,7 @@ import {
   type SettingRow,
 } from "../../services/extensions/extensionSettings";
 import { CardButton } from "./ExtensionCard";
+import { attachInventoryFeed } from "../../services/extensions/inventoryFeed";
 
 const SOURCE: Record<SettingRow["source"], string> = {
   workspace: "this workspace",
@@ -61,6 +62,17 @@ export function ExtensionSettings({
     if (workspace !== null) stops.push(settings.subscribe(workspace, redraw));
     return () => stops.forEach((stop) => stop());
   }, [settings, workspace]);
+  // FEXT-3.3: a profile created, renamed or deleted in another window is a change to the list
+  // this page is showing. Until now the only thing that noticed was a *failed* save -- which
+  // meant the list was wrong until the person tried to save and was told no. That path stays, as
+  // the fallback for a change that arrives between this read and the write.
+  useEffect(
+    () =>
+      attachInventoryFeed({
+        refreshInventory: () => profiles.refresh().catch(() => undefined),
+      }),
+    [profiles],
+  );
   const [layer, setLayer] = useState<SettingLayer>("profile");
   const [drafts, setDrafts] = useState<Record<string, SettingDraft>>({});
   const [problems, setProblems] = useState<Record<string, string>>({});

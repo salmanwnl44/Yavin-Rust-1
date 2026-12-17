@@ -1,9 +1,9 @@
 /**
  * What the window shows while the manager is running a lifecycle operation (FEXT-2.4).
  *
- * One of them runs at a time -- the manager queues restart, reload, trust and dispose, because
- * each replaces the host (`manager.ts`) -- and every control that asks for one is held while it
- * does. The reason is decided from the manager's own snapshot rather than from state a view
+ * One of them runs at a time -- the manager queues restart, reload, trust, dispose and taking on
+ * another window's inventory, four of which replace the host (`manager.ts`) -- and every control
+ * that asks for one is held while it does. The reason is decided from the manager's own snapshot rather than from state a view
  * keeps, so a control is held by an operation started anywhere: the Extensions menu, the runtime
  * diagnostics, a profile switch, safe mode, the inventory notice, an extension's Settings page,
  * or the window itself.
@@ -16,6 +16,7 @@ export const LIFECYCLE_RUNNING: Record<LifecycleKind, string> = {
   reload: "Extensions are reloading.",
   trust: "Workspace trust is being applied to the extensions.",
   dispose: "Extensions are stopping.",
+  inventory: "Extensions installed in another window are being taken on.",
 };
 
 /** Why a lifecycle control is held, or nothing while no operation is running. */
