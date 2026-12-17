@@ -632,6 +632,12 @@ export function createDocumentService(io: DocumentIO, options: DocumentServiceOp
         "proposed",
         `${doc.name} is a proposal; it is never saved over its file.`,
       );
+    // Past the step, with the write on its way: the caller is told the document is saving, not
+    // made to wait for the disk (ED-5.1). So this return is not "it is written" -- and every
+    // caller that acts on the outcome refuses to start while a save is in flight (`anySaving` in
+    // Save All, closing the window, closing editors, switching workspace) or re-reads the
+    // document afterwards rather than trusting what came back. Pinned by the two `ED-5.1` tests;
+    // a new caller that does neither is what they exist to catch.
     if (doc.save.kind === "saving") return doc;
     // Refused only for a known conflict, which the user resolves first. A file that could
     // not be read is tried: the native side compares it with the base before replacing it.
