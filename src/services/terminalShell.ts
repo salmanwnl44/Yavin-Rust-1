@@ -124,7 +124,21 @@ export function msysDrivePath(path: string): string | null {
  * What an OSC 7 URL means here; `null` when it cannot be read (the folder stays as it was).
  * `local` is the native side's verdict on the URL's host.
  */
+/**
+ * The longest reported URI accepted, matching the native scanner's own cap.
+ *
+ * `terminal_shell.rs` caps the URI at 2048 bytes and refuses control characters before it
+ * reports one (TERM-5.3). This is the second half of that rule, on the side that *stores* it:
+ * the scanner is not the only way a sequence reaches here (a replay, a test, a future
+ * transport), and the state this fills is read by reveal and by "new terminal here".
+ */
+const MAX_REPORTED_URI = 2048;
+
 export function cwdFromOsc7(uri: string, local: boolean, pathStyle: PathStyle): ReportedCwd | null {
+  // A reported folder is a hint from program output, not something Yavin asked for: anything
+  // can write OSC 7. Over-long or control-bearing is as invalid as malformed.
+  if (uri.length > MAX_REPORTED_URI) return null;
+  if (/[\u0000-\u001f\u007f]/.test(uri)) return null;
   const match = /^file:\/\/([^/]*)(\/.*)?$/i.exec(uri);
   if (!match) return null;
   const [, host, raw = "/"] = match;
@@ -145,6 +159,12 @@ export function cwdFromOsc7(uri: string, local: boolean, pathStyle: PathStyle): 
   // On Windows a path is a drive's or a share's; a bare `/x` names nothing there.
   if (pathStyle !== "posix" && !/^([A-Za-z]:\/|\/\/)/.test(resolved))
     return { kind: "unmapped", uri };
+  // Absolute, which on POSIX the `file://` form already guarantees and on Windows the check
+  // above does -- asserted rather than assumed, because `fsPath` is what decides and a
+  // relative result would become a path resolved against whatever Yavin's own cwd happens to
+  // be, at the point where it is used to reveal a folder.
+  if (!(pathStyle === "posix" ? resolved.startsWith("/") : /^([A-Za-z]:\/|\/\/)/.test(resolved)))
+    return null;
   return { kind: "local", uri, path: resolved };
 }
 
