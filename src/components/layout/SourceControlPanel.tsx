@@ -16,7 +16,11 @@ import {
 import { useGitRevision } from "../../services/git/revision";
 import { guardedAffecting } from "../../services/git/sync";
 import { abortRequest, skipRequest } from "../../services/git/operationConfirm";
-import type { RefreshField } from "../../services/git/store";
+import {
+  fallbackInterval,
+  fieldsToRefresh,
+  type RefreshReason,
+} from "../../services/git/refreshPolicy";
 import { RepositoriesSection } from "../git/RepositoriesSection";
 import { CommitComposer } from "../git/CommitComposer";
 import type { CommitBoxHandle } from "../git/CommitComposer";
@@ -97,6 +101,13 @@ const DISCARD_SCOPE =
   "Discard All restores tracked changes -- files modified, deleted or changed type in the working tree.";
 
 /** The change list shows a filter box once it has more files than this. */
+/**
+ * How recently the repository being switched to must have been refreshed for the switch to show
+ * its cached state instead of re-reading it. Flipping between two worktrees is the case: six
+ * git calls each way, for data read moments ago.
+ */
+const SWITCH_FRESHNESS = 5000;
+
 const FILTER_FROM = 20;
 const GROUPED_STORAGE_KEY = "yavin.scm.grouped";
 
@@ -418,8 +429,13 @@ export function SourceControlPanel({
   // every trigger used to request. Switching *which worktree* is active is a
   // different kind of event -- any field could be stale after a switch, not
   // just entries -- so that case still requests a full refresh, unless the
-  // target's own RepoStore has already been polled every 5s in the background
-  // (see the loop below) recently enough that it's already at most that fresh.
+  // target's own RepoStore was already refreshed within `SWITCH_FRESHNESS`.
+  //
+  // That shortcut used to be justified by the five-second poll, which GIT-8.3 removed -- but it
+  // never depended on it. `lastRefreshedAt` advances only when a refresh actually completed
+  // (there is a test for that), so a store fresh within five seconds really was read five
+  // seconds ago, whether by a focus, a watcher event or an earlier switch. With no poll the
+  // shortcut fires less often, not less correctly.
   const lastActiveRepoRef = useRef<typeof activeRepo>(null);
   const lastRevisionRef = useRef(revision);
   useEffect(() => {
@@ -437,7 +453,7 @@ export function SourceControlPanel({
       // genuine worktree switch, closes that window.
       setRecovery(null);
       setRowLimits({});
-      if (Date.now() - activeRepo.store.lastRefreshedAt < 5000) return;
+      if (Date.now() - activeRepo.store.lastRefreshedAt < SWITCH_FRESHNESS) return;
       // Silent, like every other refresh nobody asked for: this repository already has
       // data on screen, and announcing the top-up would disable the panel over it.
       void activeRepo.store.refresh(undefined, { silent: true });
@@ -463,36 +479,61 @@ export function SourceControlPanel({
     return () => window.removeEventListener("focus", update);
   }, [activeRepo]);
 
-  // Keeps every open repo's status live (the Repositories section and the activity-bar
-  // count) while this panel is visible. Focus refreshes every repo fully. The timer
-  // refreshes the active repo fully but every other repo's `entries` only: nothing
-  // watches a background worktree's working tree, so status is the one thing the poll
-  // must cover, while the per-repository `.git` watcher already reports its
-  // branch/refs/stash/operation-state changes (unless the watcher failed to start). Measured: 10 open worktrees cost 60
-  // Git processes (1.85 s of wall time) per 5 s tick when every field was polled.
+  // Keeps every open repo's status live (the Repositories section and the activity-bar count)
+  // while this panel is visible, without polling for what a watcher already reports (GIT-8.3).
+  //
+  // This used to be an unconditional five-second `setInterval` over every open repository.
+  // Measured: 10 worktrees cost 60 Git processes (1.85 s of wall time) per tick when every
+  // field was polled, and even narrowed to `entries` it was one `status` per worktree per five
+  // seconds, forever, for a working tree that had not changed. The watchers already report
+  // every change: the per-repository `.git` watcher covers branch, refs, stashes and operation
+  // state, and the workspace file watcher bumps `revision` for the active repository's working
+  // tree (the effect above). So the timer is now only for repositories whose watcher *failed
+  // to start*, where a slow poll is all that stands between the user and indefinitely stale
+  // data -- and it is not created at all when every watcher is healthy.
+  //
+  // `isWatcherDown` was already consulted here; it decided how *much* to poll. It decides
+  // whether to poll now, which is what the finding is about.
   useEffect(() => {
     if (!visible) return;
-    const update = (fields?: RefreshField[]) => {
-      for (const entry of registrySnapshot.repos) {
-        // A repository whose watcher is down gets the full poll: nothing else would report
-        // its branch, ref, stash or operation-state changes.
-        const background =
-          fields &&
-          entry.repoId !== registrySnapshot.activeRepoId &&
-          !gitRegistry.isWatcherDown(entry.repoId);
-        // The poll and the focus refresh are both silent: they happen whether or not
-        // anyone is looking, and a view that flickers every five seconds reads as broken.
-        void entry.store.refresh(background ? fields : undefined, { silent: true });
+    const targets = () =>
+      registrySnapshot.repos.map((entry) => ({
+        entry,
+        target: {
+          active: entry.repoId === registrySnapshot.activeRepoId,
+          watcherDown: gitRegistry.isWatcherDown(entry.repoId),
+          unusable: entry.status !== "ready",
+        },
+      }));
+    const update = (reason: RefreshReason) => {
+      for (const { entry, target } of targets()) {
+        const fields = fieldsToRefresh(reason, target);
+        if (fields === null) continue;
+        // Silent, whichever reason: these happen whether or not anyone is looking, and a view
+        // that flickers on a timer reads as broken.
+        void entry.store.refresh(fields, {
+          silent: true,
+          // A background catch-up does not need the expanded contents of untracked folders --
+          // the panel expands one on demand -- and `-uall` is what approaches the output cap
+          // on a repository with a large un-ignored tree.
+          untracked: target.active && reason === "focus" ? "all" : "normal",
+        });
       }
     };
-    const onFocus = () => update();
+    const onFocus = () => update("focus");
     window.addEventListener("focus", onFocus);
-    const timer = setInterval(() => {
-      if (document.visibilityState === "visible") update(["entries"]);
-    }, 5000);
+    // Only for repositories nothing else reports -- see `fallbackInterval` for the two cases
+    // and why they get different intervals. `null` means no timer is created at all.
+    const every = fallbackInterval(targets().map(({ target }) => target));
+    const timer =
+      every === null
+        ? undefined
+        : setInterval(() => {
+            if (document.visibilityState === "visible") update("fallback");
+          }, every);
     return () => {
       window.removeEventListener("focus", onFocus);
-      clearInterval(timer);
+      if (timer !== undefined) clearInterval(timer);
     };
   }, [visible, registrySnapshot.repos, registrySnapshot.activeRepoId]);
 

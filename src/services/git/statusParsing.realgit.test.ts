@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { writeFileSync, rmSync } from "node:fs";
+import { mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { forEachAutocrlf } from "./testing/realGit.ts";
 import { parseGitEntries } from "./parsers/status.ts";
@@ -96,3 +96,46 @@ forEachAutocrlf("real status marks every conflict stage combination as a conflic
   const conflicted = byBasename(entries, "c.txt")!;
   assert.equal(conflicted.conflict, true, "both-modified (UU) must read as a conflict");
 });
+
+forEachAutocrlf(
+  "GIT-8.3 real status: -unormal names an untracked folder once, -uall names what is inside it",
+  async (r) => {
+    // One seeded commit, so the repository is not in its initial state -- `status` reports
+    // untracked entries the same way either side of that, but the fixture should be ordinary.
+    writeFileSync(join(r.root, "tracked.txt"), r.text("t\n"));
+    r.git("add", "-A");
+    r.git("commit", "-qm", "seed");
+
+    // An untracked folder with files inside it. This is the case the two forms disagree about,
+    // and the one that makes `-uall` expensive on a repository with a large un-ignored tree.
+    mkdirSync(join(r.root, "fresh", "nested"), { recursive: true });
+    writeFileSync(join(r.root, "fresh", "a.txt"), r.text("a\n"));
+    writeFileSync(join(r.root, "fresh", "b.txt"), r.text("b\n"));
+    writeFileSync(join(r.root, "fresh", "nested", "c.txt"), r.text("c\n"));
+
+    const inFresh = (entries: GitEntry[]) =>
+      entries
+        .map((entry) => entry.path.replace(/\\/g, "/"))
+        .filter((path) => path.includes("/fresh"))
+        .sort();
+
+    // The background form: the folder, once. Both forms go through the same parser -- that is
+    // what this test is for, since the panel now asks for whichever suits the moment.
+    const normal = inFresh(
+      parseGitEntries(await r.repository.status({ untracked: "normal" }), r.root),
+    );
+    assert.equal(normal.length, 1, `-unormal must report the folder once, got ${normal.join()}`);
+    assert.ok(
+      normal[0]!.endsWith("/fresh/") || normal[0]!.endsWith("/fresh"),
+      `and it must be the folder itself, got ${normal[0]}`,
+    );
+
+    // The default, which the first load and an explicit refresh still ask for: every file.
+    const all = inFresh(parseGitEntries(await r.repository.status(), r.root));
+    assert.deepEqual(
+      all.map((path) => path.slice(path.indexOf("/fresh"))),
+      ["/fresh/a.txt", "/fresh/b.txt", "/fresh/nested/c.txt"],
+      "-uall must still expand the folder: the panel needs this when the user opens one",
+    );
+  },
+);
