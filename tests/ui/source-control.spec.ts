@@ -109,8 +109,14 @@ async function panel(page: Page, scenario: Partial<Scenario> = {}) {
               case "merge":
               case "cherry-pick":
               case "revert":
+              // GIT-12.2: an interrupted patch application resolves the same three ways.
+              case "am":
                 if (argv.includes("--abort")) return "abort";
                 return argv.includes("--skip") ? "skip" : "continue";
+              // GIT-12.2: leaving a bisect is `bisect reset`, not a flag, but it is the same
+              // user action -- the banner's one button -- so it is tagged as one.
+              case "bisect":
+                return argv.includes("reset") ? "abort" : null;
               case "add":
                 return "stage";
               case "restore":
@@ -262,6 +268,16 @@ const emit = (page: Page, event: string, payload: unknown) =>
         data,
       ),
     [event, payload] as const,
+  );
+
+/** Every argument of the last `git_exec` whose first positional was `subcommand`. */
+const gitArgv = (page: Page, subcommand: string) =>
+  page.evaluate(
+    (name) =>
+      (window as unknown as { __calls: { command: string; args: { args?: string[] } }[] }).__calls
+        .filter((call) => call.command === "git_exec" && call.args.args?.[0] === name)
+        .at(-1)?.args.args ?? [],
+    subcommand,
   );
 
 const gitCalls = (page: Page, action: string) =>
@@ -2082,4 +2098,74 @@ test("GIT-11.3 deleting the file in a conflict sends it to the Recycle Bin", asy
   await expect
     .poll(() => deletedPaths(page))
     .toEqual([{ path: "/work/theirs-gone.ts", permanent: false }]);
+});
+
+test("GIT-12.2 a repository left mid-`am` offers the patch actions, not Abort Rebase", async ({
+  page,
+}) => {
+  // `git am` and `git rebase --apply` share the `rebase-apply` directory, so an interrupted
+  // patch application used to be reported as a rebase. The banner then offered "Abort Rebase",
+  // which ran `git rebase --abort`, failed, and left the `am` exactly where it was.
+  const region = await panel(page, { state: "am", status: "UU conflict.ts\0" });
+
+  const banner = region.getByRole("alert").filter({ hasText: "in progress" });
+  await expect(banner).toContainText(/patch application in progress/i);
+  await expect(banner).not.toContainText(/rebase/i);
+  await expect(banner).toContainText("Resolve 1 conflicted file, stage each one, then continue.");
+
+  // All three, because an `am` does process a sequence of patches.
+  await expect(banner.getByRole("button", { name: "Abort" })).toBeEnabled();
+  await expect(banner.getByRole("button", { name: "Skip" })).toBeEnabled();
+  await expect(banner.getByRole("button", { name: "Continue" })).toBeDisabled();
+
+  await update(page, { status: "M  conflict.ts\0" });
+  await expect(banner.getByRole("button", { name: "Continue" })).toBeEnabled();
+  await banner.getByRole("button", { name: "Continue" }).click();
+  await expect.poll(() => gitCalls(page, "continue")).toBe(1);
+  expect(await gitArgv(page, "am"), "the resolution runs `git am`, not `git rebase`").toContain(
+    "--continue",
+  );
+});
+
+test("GIT-12.2 a running bisect offers only a reset, and says what it does", async ({ page }) => {
+  // There is no "continue" for a bisect: the next step is marking the current commit good or
+  // bad, which this panel does not collect. A button that cannot work is worse than none.
+  const region = await panel(page, { state: "bisect", status: "" });
+
+  const banner = region.getByRole("alert").filter({ hasText: "in progress" });
+  await expect(banner).toContainText(/bisect in progress/i);
+  await expect(banner).toContainText("A bisect is running.");
+  await expect(banner.getByRole("button", { name: "Continue" })).toHaveCount(0);
+  await expect(banner.getByRole("button", { name: "Skip" })).toHaveCount(0);
+
+  // Named for what it runs, and its confirmation does not claim to undo resolved conflicts --
+  // a bisect has none.
+  const reset = banner.getByRole("button", { name: "Reset bisect" });
+  await expect(reset).toBeEnabled();
+  await reset.click();
+  const dialog = page.getByRole("dialog", { name: "Reset bisect" });
+  await expect(dialog).toContainText("the branch goes back to where the search started", {
+    ignoreCase: true,
+  });
+  await expect(dialog).not.toContainText(/conflicts you have already resolved/i);
+  await dialog.getByRole("button", { name: "Reset Bisect" }).click();
+  await expect.poll(() => gitCalls(page, "abort")).toBe(1);
+  expect(await gitArgv(page, "bisect"), "leaving a bisect is `bisect reset`").toContain("reset");
+});
+
+test("GIT-12.2 the gap between picks of a range is not an idle repository", async ({ page }) => {
+  // The user resolved a conflicted pick and pressed the ordinary Commit, which clears
+  // CHERRY_PICK_HEAD while `sequencer/todo` still lists picks to do. That read as idle, so the
+  // panel offered a normal commit on top of a half-applied sequence.
+  const region = await panel(page, { state: "sequencer", status: "" });
+
+  const banner = region.getByRole("alert").filter({ hasText: "in progress" });
+  await expect(banner).toContainText(/cherry-pick sequence in progress/i);
+  await expect(banner).toContainText("still waiting to be applied");
+  // Nothing is mid-apply, so there is no commit to skip past.
+  await expect(banner.getByRole("button", { name: "Skip" })).toHaveCount(0);
+
+  await banner.getByRole("button", { name: "Continue" }).click();
+  await expect.poll(() => gitCalls(page, "continue")).toBe(1);
+  expect(await gitArgv(page, "cherry-pick")).toContain("--continue");
 });

@@ -14,8 +14,29 @@ import type { DialogRequest } from "../../components/ui/AppDialog";
  */
 const files = (count: number) => `${count} file${count === 1 ? " is" : "s are"}`;
 
-/** `operation` as the banner names it: "Merge", "Rebase", "Cherry-pick", "Revert". */
-export function abortQuestion(operation: string, conflictsLeft: number): string {
+/**
+ * `operation` as the banner names it: "Merge", "Rebase", "Cherry-pick", "Revert", and since
+ * GIT-12.2 also "Patch application", "Bisect" and "Cherry-pick sequence".
+ *
+ * `kind` is the state's own name, because two of the new states do not undo what the old
+ * sentence promises they do:
+ *
+ * - **bisect** resolves nothing and undoes nothing; `git bisect reset` returns the branch to
+ *   where the search started. Telling the user their resolved conflicts are about to be thrown
+ *   away would be a lie about an operation that has none.
+ * - **sequencer** does not rewind a commit the user made by hand. Aborting the gap between
+ *   picks clears the remaining sequence and warns "You seem to have moved HEAD. Not rewinding"
+ *   -- measured, not assumed. The commits already landed stay.
+ */
+export function abortQuestion(
+  operation: string,
+  conflictsLeft: number,
+  kind?: "bisect" | "sequencer",
+): string {
+  if (kind === "bisect")
+    return "Reset the bisect? The branch goes back to where the search started. Nothing else is undone.";
+  if (kind === "sequencer")
+    return "Abandon the rest of this sequence? The commits it has already applied stay; the ones still waiting are dropped.";
   const left = conflictsLeft > 0 ? ` ${files(conflictsLeft)} still in conflict.` : "";
   return `Abort the ${operation.toLowerCase()}? Everything done in it so far is undone, including conflicts you have already resolved.${left}`;
 }
@@ -28,10 +49,11 @@ export const abortRequest = (
   operation: string,
   conflictsLeft: number,
   abort: () => void | Promise<unknown>,
+  kind?: "bisect" | "sequencer",
 ): DialogRequest => ({
-  title: `Abort ${operation.toLowerCase()}`,
-  message: abortQuestion(operation, conflictsLeft),
-  confirmLabel: `Abort ${operation}`,
+  title: kind === "bisect" ? "Reset bisect" : `Abort ${operation.toLowerCase()}`,
+  message: abortQuestion(operation, conflictsLeft, kind),
+  confirmLabel: kind === "bisect" ? "Reset Bisect" : `Abort ${operation}`,
   danger: true,
   submit: () => void abort(),
 });

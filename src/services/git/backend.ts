@@ -17,7 +17,15 @@ export interface RepoInfo {
 }
 
 /** An operation Git is halfway through, as reported by `git_repo_state`. */
-export type GitOperation = "" | "merge" | "rebase" | "cherry-pick" | "revert";
+/**
+ * What the repository is in the middle of, as `repo_state` reports it.
+ *
+ * `am`, `bisect` and `sequencer` were added for GIT-12.2. They are not interchangeable with the
+ * four above: `bisect` has no commit sequence to continue or skip, and `sequencer` is the *gap*
+ * between picks of a range -- no `CHERRY_PICK_HEAD`, but work still listed in `sequencer/todo`.
+ */
+export type GitOperation =
+  "" | "merge" | "rebase" | "cherry-pick" | "revert" | "am" | "bisect" | "sequencer";
 
 /** Resolves any path inside a repository to that repository's real, canonical root. */
 export function openRepo(path: string): Promise<RepoInfo> {

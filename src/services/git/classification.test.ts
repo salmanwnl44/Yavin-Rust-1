@@ -48,6 +48,11 @@ const CLASSIFIED: Record<string, Scope> = {
   merge: "local",
   "cherry-pick": "local",
   revert: "local",
+  // Resolving an interrupted `git am` and leaving a bisect (GIT-12.2). Both rewrite the working
+  // tree and HEAD, so both take the local lock -- `bisect reset` moves the branch back to where
+  // the search started, which is a checkout however it is spelled.
+  am: "local",
+  bisect: "local",
   remote: "read", // only the bare listing; any verb is not read (see `operation_scope`)
   worktree: "read", // only `worktree list`
   fetch: "network",
