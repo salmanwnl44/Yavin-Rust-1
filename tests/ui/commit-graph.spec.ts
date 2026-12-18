@@ -442,3 +442,77 @@ test("the keyboard's menu key opens a commit's menu too", async ({ page }) => {
   await page.keyboard.press("Shift+F10");
   await expect(page.getByRole("menu", { name: "Commit actions" })).toBeVisible();
 });
+
+test("GIT-9.3 six concurrent lanes are all drawn inside the gutter", async ({ page }) => {
+  // The gutter was sized at four lanes while the coordinate function kept multiplying the raw
+  // lane out, so a fifth or sixth concurrent branch was painted past the SVG's own width: the
+  // commits were in the list with no dot and no connector at all.
+  //
+  // Six tips, each with its own root, so the lane algorithm has six lanes live at once.
+  const section = await graph(page, {
+    commits: [
+      { hash: "t1", parents: ["r1"], subject: "Tip one" },
+      { hash: "t2", parents: ["r2"], subject: "Tip two" },
+      { hash: "t3", parents: ["r3"], subject: "Tip three" },
+      { hash: "t4", parents: ["r4"], subject: "Tip four" },
+      { hash: "t5", parents: ["r5"], subject: "Tip five" },
+      { hash: "t6", parents: ["r6"], subject: "Tip six" },
+      { hash: "r1", parents: [], subject: "Root one" },
+      { hash: "r2", parents: [], subject: "Root two" },
+      { hash: "r3", parents: [], subject: "Root three" },
+      { hash: "r4", parents: [], subject: "Root four" },
+      { hash: "r5", parents: [], subject: "Root five" },
+      { hash: "r6", parents: [], subject: "Root six" },
+    ],
+  });
+
+  // Every commit is listed -- the rows were never the problem.
+  for (const subject of ["Tip one", "Tip two", "Tip three", "Tip four", "Tip five", "Tip six"])
+    await expect(row(section, subject)).toBeVisible();
+
+  // And every dot is inside *its own* SVG. This is the invariant the finding names, measured
+  // against the real laid-out geometry rather than against the width formula.
+  //
+  // `circle[r="3.5"]` is the commit dot -- `NODE_RADIUS` in `InlineGraphSection`. The section
+  // also holds icon SVGs whose own circles sit inside their own 14px viewports, so matching
+  // every circle would pass whatever the gutter did.
+  const outside = await section.evaluate((root) =>
+    [...root.querySelectorAll('svg circle[r="3.5"]')]
+      .map((dot) => {
+        const svg = dot.closest("svg")!;
+        const d = dot.getBoundingClientRect();
+        const s = svg.getBoundingClientRect();
+        return { left: d.left - s.left, right: d.right - (s.left + s.width), width: s.width };
+      })
+      // Half a pixel of tolerance: these are fractional CSS pixels, not integers.
+      .filter((box) => box.left < -0.5 || box.right > 0.5),
+  );
+  expect(outside, "every dot is inside the SVG it is drawn in").toEqual([]);
+
+  // Six lanes means a gutter six lanes wide, not four: the clipping is gone because the gutter
+  // grew, not because the lanes were folded into one.
+  const gutter = await section.evaluate((root) => {
+    const dot = root.querySelector('svg circle[r="3.5"]');
+    return dot ? dot.closest("svg")!.getBoundingClientRect().width : 0;
+  });
+  expect(gutter, "the gutter follows the lanes in view").toBeGreaterThan(6 * 12);
+});
+
+test("GIT-9.3 a linear history keeps a one-lane gutter", async ({ page }) => {
+  // The other direction: the width follows what is on screen, so an ordinary repository does
+  // not pay for a wide gutter it has no use for.
+  const section = await graph(page, {
+    commits: [
+      { hash: "c3", parents: ["c2"], subject: "Third" },
+      { hash: "c2", parents: ["c1"], subject: "Second" },
+      { hash: "c1", parents: [], subject: "First" },
+    ],
+  });
+  await expect(row(section, "Third")).toBeVisible();
+  const gutter = await section.evaluate((root) => {
+    const dot = root.querySelector('svg circle[r="3.5"]');
+    return dot ? dot.closest("svg")!.getBoundingClientRect().width : 0;
+  });
+  expect(gutter, "one lane plus the padding").toBeLessThanOrEqual(2 * 12 + 6);
+  expect(gutter, "and the gutter is really there").toBeGreaterThan(0);
+});
