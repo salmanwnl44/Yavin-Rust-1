@@ -222,6 +222,56 @@ pub mod job {
             }
         }
 
+        /// Lets the job's processes outlive it: clears kill-on-close before the handle closes.
+        ///
+        /// For a terminal whose shell exited by itself (TERM-6.1). `start notepad`, a GUI editor,
+        /// `gradle --daemon`, `adb start-server`, a detached dev server -- all were killed when
+        /// the shell exited, because the job that groups them ends its processes when its handle
+        /// closes. The user typing `exit` is not a request to end what they deliberately left
+        /// running.
+        ///
+        /// Cleared on release rather than never set (`lasting()` does that): until the shell
+        /// exits by itself, kill-on-close is the safety net that stops a crash of Yavin leaving
+        /// shells behind. Nothing else about the job changes, so `terminate` still works on it.
+        pub fn release(&self) -> bool {
+            // SAFETY: a plain Win32 call on the handle this value owns; the information
+            // structure is zeroed, so every limit including `LimitFlags` is cleared.
+            unsafe {
+                let limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                SetInformationJobObject(
+                    self.0,
+                    JobObjectExtendedLimitInformation,
+                    &limits as *const _ as *const core::ffi::c_void,
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                ) != 0
+            }
+        }
+
+        /// Whether the job still ends its processes when its handle closes.
+        ///
+        /// Read back from the kernel rather than tracked alongside it, so `release` is checked
+        /// by its effect and not by a second flag that could agree while the call did nothing.
+        pub fn kills_on_close(&self) -> Option<bool> {
+            use windows_sys::Win32::System::JobObjects::QueryInformationJobObject;
+            // SAFETY: a plain Win32 query on the owned handle, into a zeroed structure of the
+            // size the call is told; `written` is ignored beyond the call's own success.
+            unsafe {
+                let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                let mut written: u32 = 0;
+                let ok = QueryInformationJobObject(
+                    self.0,
+                    JobObjectExtendedLimitInformation,
+                    &mut limits as *mut _ as *mut core::ffi::c_void,
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                    &mut written,
+                );
+                (ok != 0).then_some(
+                    limits.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                        != 0,
+                )
+            }
+        }
+
         /// Ends every process in the job now.
         pub fn terminate(&self) -> bool {
             use windows_sys::Win32::System::JobObjects::TerminateJobObject;
@@ -1137,6 +1187,125 @@ setInterval(() => {}, 1000);"#,
             std::thread::sleep(Duration::from_millis(50));
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// TERM-6.1: a released job's processes outlive it, and `terminate` still ends them.
+    ///
+    /// The mechanism a shell that exits by itself relies on. Tested at the job rather than
+    /// through a shell because this is the whole of the behaviour -- whether a `start notepad`
+    /// survives `exit` is exactly whether a released job's grandchild survives the handle
+    /// closing -- and a job plus a real child says so without a pseudoconsole, a shell's
+    /// quoting, or a wait for either.
+    #[cfg(windows)]
+    #[test]
+    fn a_released_job_leaves_its_processes_running_and_can_still_end_them() {
+        let Some(node) = node() else { return };
+        let dir = temp("job-release");
+        // The same shape as the kill-on-close test above: a "shell" with a child of its own, so
+        // what is checked is a grandchild of the job's own process, as a detached dev server or
+        // a `gradle --daemon` is.
+        std::fs::write(
+            dir.join("parent.js"),
+            r#"const child = require("child_process").spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+process.stdout.write(String(child.pid) + "\n");
+setInterval(() => {}, 1000);"#,
+        )
+        .unwrap();
+        let job = job::Job::new().expect("a job object");
+        assert_eq!(
+            job.kills_on_close(),
+            Some(true),
+            "a new job ends its processes when it closes -- the safety net for a crash of Yavin"
+        );
+        let mut parent = Command::new(&node)
+            .arg("parent.js")
+            .current_dir(&dir)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        assert!(job.assign(&parent));
+        let mut line = String::new();
+        BufReader::new(parent.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let grandchild: u32 = line.trim().parse().unwrap();
+        let alive = |pid: u32| {
+            let output = Command::new(&node)
+                .args(["-e", &format!("try {{ process.kill({pid}, 0); console.log('alive') }} catch {{ console.log('gone') }}")])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&output.stdout).trim() == "alive"
+        };
+        assert!(alive(grandchild));
+
+        // Released: the kernel agrees, read back rather than assumed.
+        assert!(job.release(), "the limit was cleared");
+        assert_eq!(job.kills_on_close(), Some(false));
+
+        // Closing the handle now leaves both running. Given a moment, because the failure this
+        // guards against -- the processes being killed -- is not instant either.
+        drop(job);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            parent.try_wait().unwrap().is_none(),
+            "the shell was killed by the job closing"
+        );
+        assert!(
+            alive(grandchild),
+            "what the shell started was killed by the job closing"
+        );
+
+        // Nothing was leaked by the test: these are ordinary processes now, with no job holding
+        // them, so they are ended the ordinary way.
+        let _ = parent.kill();
+        let _ = Command::new(&node)
+            .args([
+                "-e",
+                &format!("try {{ process.kill({grandchild}) }} catch {{}}"),
+            ])
+            .output();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A released job still groups its processes: `terminate` ends them together.
+    ///
+    /// `release` clears every limit, so this is the check that it did not also undo what the job
+    /// is for. App exit relies on it for a session whose shell is still running.
+    #[cfg(windows)]
+    #[test]
+    fn a_released_job_can_still_be_terminated_as_a_whole() {
+        let Some(node) = node() else { return };
+        let job = job::Job::new().expect("a job object");
+        let mut child = Command::new(&node)
+            .args(["-e", "setInterval(() => {}, 1000)"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        assert!(job.assign(&child));
+        assert!(job.release());
+        assert!(job.terminate(), "a released job still terminates");
+        let started = Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "terminate did not end the released job's process"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// A job made `lasting` never killed on close in the first place; `release` is for one that
+    /// did, so the two agree on where they end up.
+    #[cfg(windows)]
+    #[test]
+    fn a_lasting_job_and_a_released_one_agree() {
+        assert_eq!(
+            job::Job::lasting().expect("a job object").kills_on_close(),
+            Some(false)
+        );
+        let released = job::Job::new().expect("a job object");
+        assert!(released.release());
+        assert_eq!(released.kills_on_close(), Some(false));
     }
 
     #[test]
