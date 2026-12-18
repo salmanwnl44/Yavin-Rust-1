@@ -16,6 +16,10 @@ c2-test-profiles = []
 [dependencies]
 notify = "=9.0.0-rc.5"
 rfd = "0.15"
+# Only to name what a native dialog can be parented to (WS-11.1): the pickers take a
+# `HasWindowHandle + HasDisplayHandle` so this crate need not depend on `tauri`. One version is
+# shared with rfd, tao, wry and tauri, so a `tauri::Window` satisfies the bound directly.
+raw-window-handle = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # EXT-33 E1: verifying a brokered C1 program's identity (SHA-256) at every launch.

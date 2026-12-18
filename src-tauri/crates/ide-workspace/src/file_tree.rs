@@ -1452,36 +1452,64 @@ pub fn reveal_in_os_explorer(path: &Path) -> Result<(), String> {
     }
 }
 
-/// Native folder picker.
-pub fn pick_workspace_folder() -> Result<Option<String>, String> {
-    let folder = rfd::FileDialog::new()
-        .set_title("Open Workspace Folder")
-        .pick_folder();
+/// What a native dialog can be made modal to (WS-11.1).
+///
+/// The three pickers took no parent, so a dialog could open *behind* Yavin: the window looked
+/// frozen with no visible reason, because the thing waiting for an answer was hidden by the
+/// thing waiting for the dialog.
+///
+/// Spelled as a trait bound over `raw-window-handle` rather than as a `tauri::Window`, so this
+/// crate does not gain a dependency on `tauri`. Tauri, `tao`, `wry` and `rfd` all resolve to one
+/// `raw-window-handle` 0.6, so a `tauri::Window` satisfies it directly.
+pub trait DialogParent:
+    raw_window_handle::HasWindowHandle + raw_window_handle::HasDisplayHandle
+{
+}
+impl<W> DialogParent for W where
+    W: raw_window_handle::HasWindowHandle + raw_window_handle::HasDisplayHandle
+{
+}
 
-    Ok(folder.map(clean_path_str))
+/// A dialog stacked above and modal to `parent`.
+fn parented<W: DialogParent>(dialog: rfd::AsyncFileDialog, parent: &W) -> rfd::AsyncFileDialog {
+    dialog.set_parent(parent)
+}
+
+/// Native folder picker.
+pub async fn pick_workspace_folder<W: DialogParent>(parent: &W) -> Result<Option<String>, String> {
+    let folder = parented(rfd::AsyncFileDialog::new(), parent)
+        .set_title("Open Workspace Folder")
+        .pick_folder()
+        .await;
+
+    Ok(folder.map(|handle| clean_path_str(handle.path())))
 }
 
 /// Native file picker.
-pub fn pick_file() -> Result<Option<String>, String> {
-    let file = rfd::FileDialog::new().set_title("Open File").pick_file();
+pub async fn pick_file<W: DialogParent>(parent: &W) -> Result<Option<String>, String> {
+    let file = parented(rfd::AsyncFileDialog::new(), parent)
+        .set_title("Open File")
+        .pick_file()
+        .await;
 
-    Ok(file.map(clean_path_str))
+    Ok(file.map(|handle| clean_path_str(handle.path())))
 }
 
 /// Native save file picker, opening in `directory` when given.
-pub fn pick_save_file(
+pub async fn pick_save_file<W: DialogParent>(
+    parent: &W,
     default_name: Option<String>,
     directory: Option<&Path>,
 ) -> Result<Option<String>, String> {
-    let mut dialog = rfd::FileDialog::new().set_title("Save File As");
+    let mut dialog = parented(rfd::AsyncFileDialog::new(), parent).set_title("Save File As");
     if let Some(name) = default_name {
         dialog = dialog.set_file_name(&name);
     }
     if let Some(directory) = directory {
         dialog = dialog.set_directory(directory);
     }
-    let file = dialog.save_file();
-    Ok(file.map(clean_path_str))
+    let file = dialog.save_file().await;
+    Ok(file.map(|handle| clean_path_str(handle.path())))
 }
 
 #[cfg(test)]

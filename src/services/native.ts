@@ -961,6 +961,21 @@ export const onResourceChanges = (handler: (batch: ResourceChangeBatch) => void)
   onNativeEvent("resource-changes", asResourceChangeBatch, handler);
 
 /**
+ * A folder chosen in the native dialog, the moment the dialog closes (WS-11.1).
+ *
+ * The one boundary the window cannot see for itself: `open_folder_dialog` shows the dialog and
+ * enters the folder in a single command, so from here there is no moment at which the user
+ * stopped choosing and the opening began. Without this the window sits silent for the seconds
+ * of work after the dialog closes -- and since it no longer freezes, silent reads as ignored.
+ */
+export const onWorkspaceOpening = (handler: (path: string) => void) =>
+  onNativeEvent(
+    "workspace-opening",
+    (payload) => (typeof payload === "string" && payload ? payload : null),
+    handler,
+  );
+
+/**
  * Which shared store another Yavin window has written (WS-6.4).
  *
  * Every window is its own process, and these files are shared between them. A window that reads

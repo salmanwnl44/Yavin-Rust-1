@@ -942,17 +942,49 @@ fn reveal_in_explorer(state: State<'_, Workspace>, path: String) -> Result<(), S
     })
 }
 
-// Native dialogs stay on the main thread (required on macOS).
-#[tauri::command]
-fn open_folder_dialog(
+/// Picks a folder and enters it, without the window freezing while either happens (WS-11.1).
+///
+/// Two separate problems, both from this having been a plain `#[tauri::command]`, which Tauri
+/// runs on the UI thread:
+///
+/// * The dialog blocked it. `rfd::AsyncFileDialog` does not -- on Windows it runs the dialog on
+///   a thread of its own, and on macOS it dispatches to the main queue, so it is correct to
+///   await from anywhere. That is why the old "native dialogs stay on the main thread" comment
+///   is gone rather than worked around: it was true of the blocking API, not of this one.
+/// * `enter_workspace` blocked it for seconds afterwards -- stopping debug adapters (up to
+///   `LEAVING_BUDGET`), telling the extension hosts, revoking Local Git handles, starting the
+///   watcher. None of that needs the main thread, so it runs on a blocking worker.
+///
+/// `workspace-opening` marks the boundary between the two, which is the one thing the renderer
+/// cannot observe: dialog and entry are a single command, so from the outside there is no moment
+/// at which the user stopped choosing and the folder started opening. Without it the window sits
+/// silent for the seconds after the dialog closes.
+///
+/// Emitted only once a folder has actually been chosen -- a cancelled dialog leaves no trace --
+/// and only here. `open_workspace` needs none: its caller already knows, because there is no
+/// dialog in front of the work.
+#[tauri::command(async)]
+async fn open_folder_dialog(
     app: AppHandle,
+    window: tauri::Window,
     webview: tauri::Webview,
-    state: State<'_, Workspace>,
-    watch: State<'_, Watch>,
 ) -> Result<Option<String>, String> {
-    file_tree::pick_workspace_folder()?
-        .map(|path| enter_workspace(&app, webview.label(), &state, &watch, &path))
-        .transpose()
+    let Some(path) = file_tree::pick_workspace_folder(&window).await? else {
+        return Ok(None);
+    };
+    let _ = app.emit("workspace-opening", &path);
+    let label = webview.label().to_string();
+    entering(app, label, path).await.map(Some)
+}
+
+/// Runs `enter_workspace` off the UI thread and flattens the join error into the same `Result`.
+///
+/// A panic in the worker would otherwise surface as a join error with nothing said; the window
+/// is left without a workspace either way, so it is reported like any other failure to open one.
+async fn entering(app: AppHandle, window: String, path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || enter_workspace(&app, &window, &path))
+        .await
+        .map_err(|e| format!("Opening the folder did not finish: {e}"))?
 }
 
 /// A chosen folder as a workspace, and the one spelling of its root the UI is given back.
@@ -1108,13 +1140,16 @@ const EXIT_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
 /// session -- so less of it.
 const LEAVING_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 
-fn enter_workspace(
-    app: &AppHandle,
-    window: &str,
-    state: &State<'_, Workspace>,
-    watch: &State<'_, Watch>,
-    path: &str,
-) -> Result<String, String> {
+/// Enters `path` as the workspace, reporting the one spelling of its root the UI is given back.
+///
+/// State is resolved from `app` rather than taken as `State<'_, _>` parameters (WS-11.1). Those
+/// are borrows tied to a command's own frame, and this now runs on a blocking worker: the slow
+/// parts -- stopping debug adapters, telling the extension hosts, revoking Local Git handles and
+/// starting the watcher -- took seconds with the window frozen behind them, because the command
+/// was synchronous and so ran on the UI thread.
+fn enter_workspace(app: &AppHandle, window: &str, path: &str) -> Result<String, String> {
+    let state = app.state::<Workspace>();
+    let watch = app.state::<Watch>();
     let (manager, root) = workspace_for(Path::new(path))?;
     let watched = manager.root().to_path_buf();
     *state.0.lock().map_err(|e| e.to_string())? = Some(manager);
@@ -1139,7 +1174,7 @@ fn enter_workspace(
         .workspace_entered(window, entered.as_deref());
     // Its terminals are not: switching workspace detaches their views and the workspace's
     // TerminalService keeps them (TERMINAL-03); the page and the application end them.
-    watch_workspace(app, watch, &watched);
+    watch_workspace(app, &watch, &watched);
     // Said, not waited for: the workspace is open either way, and a user who sees the editor
     // come up should be told what is still winding down behind it rather than held until it is.
     if let Some(message) = report.describe() {
@@ -1160,21 +1195,23 @@ fn enter_workspace(
 /// file. A folder that has been moved or deleted since is reported as an error rather than
 /// silently leaving the previous workspace in place.
 #[tauri::command(async)]
-fn open_workspace(
+async fn open_workspace(
     app: AppHandle,
     webview: tauri::Webview,
-    state: State<'_, Workspace>,
-    watch: State<'_, Watch>,
     path: String,
 ) -> Result<String, String> {
-    enter_workspace(&app, webview.label(), &state, &watch, &path)
+    // Already `(async)` before WS-11.1, so this path never froze the window -- but it ran
+    // `enter_workspace` on an async-runtime thread, where its blocking waits held a runtime
+    // worker. The same blocking worker as the dialog path, so both behave alike.
+    let label = webview.label().to_string();
+    entering(app, label, path).await
 }
 
 // A side-effect-free folder picker: unlike `open_folder_dialog`, this never replaces
 // the active file-tree workspace. Used to add an extra repository to Source Control.
-#[tauri::command]
-fn pick_folder_dialog() -> Result<Option<String>, String> {
-    file_tree::pick_workspace_folder()
+#[tauri::command(async)]
+async fn pick_folder_dialog(window: tauri::Window) -> Result<Option<String>, String> {
+    file_tree::pick_workspace_folder(&window).await
 }
 
 /// Makes the files a restored session recorded outside the workspace readable again (ED-2.1).
@@ -1229,31 +1266,37 @@ fn restore_external_files(
     Ok(RestoredExternals { restored, refused })
 }
 
-#[tauri::command]
-fn open_file_dialog(
+#[tauri::command(async)]
+async fn open_file_dialog(
+    window: tauri::Window,
     state: State<'_, Workspace>,
     external: State<'_, ExternalFiles>,
 ) -> Result<Option<String>, String> {
-    file_tree::pick_file()?
+    file_tree::pick_file(&window)
+        .await?
         .map(|path| chosen_file(&state, &external, Path::new(&path)))
         .transpose()
 }
 
 /// The Save As dialog, opening in the workspace. What is chosen must be inside the workspace,
 /// as every path Yavin writes must.
-#[tauri::command]
-fn save_file_dialog(
+#[tauri::command(async)]
+async fn save_file_dialog(
+    window: tauri::Window,
     state: State<'_, Workspace>,
     external: State<'_, ExternalFiles>,
     default_name: Option<String>,
 ) -> Result<Option<String>, String> {
+    // Read and released before the dialog is awaited: holding the workspace lock across a dialog
+    // the user may leave open for minutes would block every other file command behind it.
     let root = state
         .0
         .lock()
         .map_err(|e| e.to_string())?
         .as_ref()
         .map(|manager| manager.root().to_path_buf());
-    file_tree::pick_save_file(default_name, root.as_deref())?
+    file_tree::pick_save_file(&window, default_name, root.as_deref())
+        .await?
         .map(|path| chosen_file(&state, &external, Path::new(&path)))
         .transpose()
 }

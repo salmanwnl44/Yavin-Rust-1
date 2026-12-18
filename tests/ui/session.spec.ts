@@ -41,6 +41,13 @@ async function desktop(
     missing?: string[];
     /** Folders `open_workspace` refuses, as a moved or deleted folder would be. */
     unopenable?: string[];
+    /**
+     * Milliseconds `open_workspace` takes, standing in for the real work of entering a folder --
+     * stopping debug adapters, telling the extension hosts, revoking Local Git handles, starting
+     * a watcher (WS-11.1). Held open rather than merely slow, so a test can look at the window
+     * *while* it is happening.
+     */
+    slowOpen?: number;
     /** Milliseconds each file read takes, for watching what happens during a restore. */
     slowReads?: number;
     /** Files added to the fixed tree, for a test that needs a Markdown or a read-only one. */
@@ -172,6 +179,8 @@ async function desktop(
           if (command === "open_workspace") {
             const path = args.path as string;
             if (unopenable.has(path) || !directories.has(path)) throw `${path} does not exist`;
+            if (setup.slowOpen)
+              return new Promise((resolve) => setTimeout(() => resolve(path), setup.slowOpen));
             return path;
           }
           if (command === "get_default_workspace") return setup.defaultWorkspace ?? null;
@@ -884,4 +893,51 @@ test("ED-2.1 an outside file that cannot be permitted is named, not silently dro
   await expect(page.getByRole("tab", { name: /notes\.txt/ })).toHaveCount(0);
   await expect(appAlert(page)).toContainText("could not be reopened");
   await expect(appAlert(page)).toContainText("C:/elsewhere/notes.txt");
+});
+
+test("WS-11.1 the window stays usable while a folder opens, and says what it is doing", async ({
+  page,
+}) => {
+  // `open_folder_dialog` and `open_workspace` were synchronous `#[tauri::command]`s, which Tauri
+  // runs on the UI thread. Entering a folder stops the previous workspace's debug adapters (up
+  // to a two-second budget), tells its extension hosts, revokes its Local Git handles and starts
+  // a watcher -- seconds of work with the window frozen behind it, unable to repaint or respond.
+  await desktop(page, {
+    session: { folders: ["/other", "/work"] },
+    slowOpen: 1500,
+  });
+
+  await page.getByRole("tab", { name: "Welcome" }).click();
+  await welcome(page).getByRole("button", { name: /^work/ }).click();
+
+  // While the open is still in flight: the window says so rather than looking idle. A window
+  // that no longer freezes has to speak, or "responsive" reads as "ignored my click".
+  const busy = page.getByTestId("status-busy");
+  await expect(busy).toHaveText(/Opening folder/);
+
+  // And it is genuinely usable meanwhile -- not merely repainting. Opening the command palette
+  // needs a keystroke handled and a dialog rendered, both of which a frozen UI thread cannot do.
+  await page.keyboard.press("Control+Shift+p");
+  const palette = page.getByRole("combobox", { name: /Search files or commands/ });
+  await expect(palette).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(palette).toHaveCount(0);
+
+  // The open then completes normally, and the message goes with it.
+  await expect(entry(page, "a.ts")).toBeVisible();
+  await expect(busy).toHaveCount(0);
+});
+
+test("WS-11.1 a folder that fails to open clears the message", async ({ page }) => {
+  // `whileBusy` clears in a `finally`: a failed open must not leave the window claiming to be
+  // opening a folder forever, which is worse than the freeze it replaced.
+  await desktop(page, {
+    session: { folders: ["/work", "/other"] },
+    unopenable: ["/work"],
+  });
+
+  await welcome(page).getByRole("button", { name: /^work/ }).click();
+
+  await expect(page.getByText(/Cannot open \/work/)).toBeVisible();
+  await expect(page.getByTestId("status-busy")).toHaveCount(0);
 });
