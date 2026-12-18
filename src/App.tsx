@@ -3530,8 +3530,24 @@ export default function App() {
         folders: workspace.folders,
         msys: session.shell.pathStyle === "msys",
       }),
-    open: (target: unknown) => {
+    open: async (target: unknown) => {
       const { path, line, column } = target as { path: string; line?: number; column?: number };
+      // Checked here rather than in `resolve` (TERM-8.2): `resolve` runs on every pointer move
+      // over a row, and a stat per move would be one per cell crossed. A click happens once.
+      //
+      // `list_workspace_files` describes the path itself, whatever it is, and refuses a path
+      // that is not there -- the lightest native call that answers the question, and the one the
+      // Explorer already uses, so the answer is its view of the disk rather than a second one.
+      try {
+        const entry = (await native("list_workspace_files", { path, maxDepth: 1 })) as {
+          is_dir?: boolean;
+        } | null;
+        // A path that has become a folder is not a file to open either, and opening it would
+        // show an empty editor for it -- the same wrong answer by a different route.
+        if (entry?.is_dir !== false) return `${path} is not a file any more.`;
+      } catch {
+        return `${path} is not there any more.`;
+      }
       const at = column ?? 1;
       openLocation(
         path,
@@ -3539,6 +3555,7 @@ export default function App() {
           ? { startLineNumber: line, startColumn: at, endLineNumber: line, endColumn: at }
           : undefined,
       );
+      return null;
     },
     skipShell: (event: KeyboardEvent) =>
       keyContext.current.commands.some(
