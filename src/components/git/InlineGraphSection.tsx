@@ -2,7 +2,13 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { RepoEntry } from "../../services/git/registry";
 import { useCommitGraph, useRepoSnapshot } from "../../services/git/hooks";
 import { guardedAffecting } from "../../services/git/sync";
-import { GRAPH_COLOR_COUNT } from "../../services/git/graph/model";
+import {
+  GRAPH_COLOR_COUNT,
+  GRAPH_LANE_WIDTH,
+  graphDrawLane,
+  graphLaneOverflows,
+  gutterWidthFor,
+} from "../../services/git/graph/model";
 import type { GraphScope } from "../../services/git/graph/incremental.ts";
 import { parseCommitDetails } from "../../services/git/parsers/log";
 import { CommitHoverCard } from "./CommitHoverCard";
@@ -49,7 +55,7 @@ const CloudGlyph = () => (
 );
 
 const ROW_HEIGHT = 22;
-const LANE_WIDTH = 12;
+const LANE_WIDTH = GRAPH_LANE_WIDTH;
 const NODE_RADIUS = 3.5;
 /** Rows shown at first, and how many more each "Show more commits" adds. */
 const PAGE_ROWS = 30;
@@ -65,7 +71,18 @@ const PALETTE = [
   "#2dd4bf",
 ];
 const colorFor = (i: number) => PALETTE[i % GRAPH_COLOR_COUNT] ?? PALETTE[0];
-const laneX = (lane: number) => lane * LANE_WIDTH + LANE_WIDTH / 2;
+/**
+ * Where a lane's centre sits, in the gutter's own coordinates (GIT-9.3).
+ *
+ * Clamped through `graphDrawLane`, so there is no way to ask for an x outside the SVG: the
+ * previous version multiplied the raw lane out past a gutter sized for four, and anything beyond
+ * it was painted into nothing.
+ */
+const laneX = (lane: number) => graphDrawLane(lane) * LANE_WIDTH + LANE_WIDTH / 2;
+
+/** A connector or dot folded into the overflow lane is drawn narrower and dimmed. */
+const overflowStroke = (lane: number) => (graphLaneOverflows(lane) ? 0.75 : 1.25);
+const overflowOpacity = (lane: number) => (graphLaneOverflows(lane) ? 0.55 : 1);
 
 /** The commit selected in the sidebar graph, with its detail shown below the row list (not
  * interleaved between rows -- the SVG connector lines are keyed to each row's fixed
@@ -333,7 +350,8 @@ export function InlineGraphSection({
     setVisibleCount(next);
     if (next > snapshot.layout.nodes.length && snapshot.hasMore) loadMore();
   };
-  const gutterWidth = Math.max(1, Math.min(snapshot.layout.laneCount, 4)) * LANE_WIDTH + 6;
+  // Sized for the lanes actually on screen, not for `laneCount` over the whole loaded history.
+  const gutterWidth = gutterWidthFor(visible, edges);
   const totalHeight = visible.length * ROW_HEIGHT;
   /**
    * Where the selected commit sits, and how far everything below it has to move.
@@ -564,6 +582,12 @@ export function InlineGraphSection({
                   edge.toRow !== null && edge.toRow < visibleCount ? edge.toRow : visibleCount;
                 const y2 = toRow * ROW_HEIGHT + ROW_HEIGHT / 2 + shift(toRow);
                 const color = colorFor(edge.color);
+                // An edge with either end in the overflow lane is a line whose real lane is not
+                // the one it is drawn in, so it is drawn as compressed rather than silently
+                // pretending to be the twelfth lane's own.
+                const folded = Math.max(edge.fromLane, edge.toLane);
+                const width = overflowStroke(folded);
+                const opacity = overflowOpacity(folded);
                 if (x1 === x2)
                   return (
                     <line
@@ -573,7 +597,8 @@ export function InlineGraphSection({
                       x2={x2}
                       y2={y2}
                       stroke={color}
-                      strokeWidth={1.25}
+                      strokeWidth={width}
+                      opacity={opacity}
                     />
                   );
                 const midY = (y1 + y2) / 2;
@@ -582,7 +607,8 @@ export function InlineGraphSection({
                     key={i}
                     d={`M ${x1} ${y1} C ${x1} ${midY}, ${x2} ${midY}, ${x2} ${y2}`}
                     stroke={color}
-                    strokeWidth={1.25}
+                    strokeWidth={width}
+                    opacity={opacity}
                     fill="none"
                   />
                 );
@@ -598,7 +624,14 @@ export function InlineGraphSection({
                     fill={isHead ? "#000" : colorFor(node.color)}
                     stroke={colorFor(node.color)}
                     strokeWidth={isHead ? 1.5 : 0}
-                  />
+                    opacity={overflowOpacity(node.lane)}
+                  >
+                    {/* GIT-9.3: a commit folded into the overflow lane is still a commit the
+                        user can find, so it says which lane it really belongs to. */}
+                    {graphLaneOverflows(node.lane) && (
+                      <title>{`Lane ${node.lane + 1}, folded into the last lane`}</title>
+                    )}
+                  </circle>
                 );
               })}
             </svg>

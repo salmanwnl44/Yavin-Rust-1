@@ -27,6 +27,57 @@ export interface GraphLayout {
 /** Number of distinct colors to cycle through; the UI maps these to an actual palette. */
 export const GRAPH_COLOR_COUNT = 8;
 
+/** The gutter's width per lane, in CSS pixels. */
+export const GRAPH_LANE_WIDTH = 12;
+
+/**
+ * The most lanes the gutter ever draws (GIT-9.3).
+ *
+ * Kept at twelve: a wide gutter is 150px, which sits acceptably beside the commit rows in a
+ * panel that is often only 250px across. Narrowing `GRAPH_LANE_WIDTH` to fit more would make
+ * the 3.5px node dots overlap, and a second scroll axis inside a vertically scrolling list is
+ * worse than folding the lanes past the twelfth together and saying so.
+ */
+export const MAX_GRAPH_LANES = 12;
+
+/**
+ * The lane a node or edge is actually drawn in: its own, or the overflow lane.
+ *
+ * The gutter used to be sized at `min(laneCount, 4)` lanes while `laneX` kept returning
+ * `lane * 12 + 6` for every lane, so a fifth concurrent branch was painted outside the SVG's own
+ * width and simply vanished -- the commits were in the list, with no dot and no line. Clamping
+ * here is what makes "no node or edge is ever placed beyond the SVG's width" true by
+ * construction rather than by hoping the cap is generous enough.
+ */
+export const graphDrawLane = (lane: number): number =>
+  Math.min(Math.max(lane, 0), MAX_GRAPH_LANES - 1);
+
+/** Whether `lane` is folded into the overflow lane, so the UI can draw it as compressed. */
+export const graphLaneOverflows = (lane: number): boolean => lane >= MAX_GRAPH_LANES - 1;
+
+/**
+ * How wide the gutter has to be for exactly what is on screen (GIT-9.3).
+ *
+ * Measured from the rows *in view* rather than from the whole loaded layout, so scrolling into
+ * a merge-heavy stretch of history widens the gutter there instead of making every row in a
+ * mostly-linear repository pay for the deepest fan-out anywhere in it.
+ *
+ * `+ 6` is the half-lane of padding between the last lane's centre and the row text, which the
+ * original expression also carried.
+ */
+export function gutterWidthFor(
+  nodes: readonly Pick<GraphNode, "lane">[],
+  edges: readonly Pick<GraphEdge, "fromLane" | "toLane">[],
+): number {
+  let widest = 0;
+  for (const node of nodes) widest = Math.max(widest, graphDrawLane(node.lane));
+  for (const edge of edges)
+    widest = Math.max(widest, graphDrawLane(edge.fromLane), graphDrawLane(edge.toLane));
+  // At least one lane wide even with nothing to draw: the gutter is a column of the layout, and
+  // a zero-width one would let the first row's text sit where the dots belong.
+  return (widest + 1) * GRAPH_LANE_WIDTH + 6;
+}
+
 /**
  * The lane bookkeeping one page of layout leaves behind for the next one.
  *

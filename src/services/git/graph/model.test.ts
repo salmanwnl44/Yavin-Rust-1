@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { appendCommitGraph, buildCommitGraph } from "./model.ts";
+import {
+  appendCommitGraph,
+  buildCommitGraph,
+  GRAPH_LANE_WIDTH,
+  graphDrawLane,
+  graphLaneOverflows,
+  gutterWidthFor,
+  MAX_GRAPH_LANES,
+} from "./model.ts";
 import type { GraphChunk, GraphLayout } from "./model.ts";
 import type { RawCommit } from "../parsers/log.ts";
 
@@ -174,4 +182,74 @@ test("GIT-9.2: a page of nothing leaves the layout it was given alone", () => {
   const built = appendCommitGraph(null, [commit("c1", [])]);
   const again = appendCommitGraph(built, []);
   assert.deepEqual(again.layout, built.layout);
+});
+
+/**
+ * The gutter's width, and the overflow lane (GIT-9.3).
+ *
+ * The gutter was sized at `min(laneCount, 4)` lanes while the coordinate function kept
+ * multiplying the raw lane out, so a fifth concurrent branch was painted past the SVG's own
+ * width: the commits were listed with no dot and no connector. These pin both halves of the
+ * fix -- the width follows what is on screen, and no lane can produce an x beyond it.
+ */
+
+const at = (lane: number) => ({ lane });
+const between = (fromLane: number, toLane: number) => ({ fromLane, toLane });
+
+test("GIT-9.3 the gutter is as wide as the lanes in view, up to the cap", () => {
+  // One lane: the minimum, and never zero -- a zero-width gutter would let the first row's
+  // text sit where the dots belong.
+  assert.equal(gutterWidthFor([at(0)], []), 1 * GRAPH_LANE_WIDTH + 6);
+  assert.equal(gutterWidthFor([], []), 1 * GRAPH_LANE_WIDTH + 6, "an empty graph still has one");
+
+  // Four, which is where the old hard cap sat, and six, which it used to clip.
+  assert.equal(gutterWidthFor([at(0), at(3)], []), 4 * GRAPH_LANE_WIDTH + 6);
+  assert.equal(gutterWidthFor([at(0), at(5)], []), 6 * GRAPH_LANE_WIDTH + 6);
+
+  // Beyond the cap the width stops growing: the lanes fold instead.
+  assert.equal(gutterWidthFor([at(19)], []), MAX_GRAPH_LANES * GRAPH_LANE_WIDTH + 6);
+  assert.equal(
+    gutterWidthFor([at(MAX_GRAPH_LANES - 1)], []),
+    gutterWidthFor([at(200)], []),
+    "every lane past the cap shares the same drawn lane, so the width is the same",
+  );
+});
+
+test("GIT-9.3 an edge's own lanes widen the gutter, not just the nodes'", () => {
+  // An edge can reach a lane no visible *node* occupies -- a merge whose parent is below the
+  // window is drawn to the window's bottom edge in its parent's lane. Sizing from nodes alone
+  // would clip exactly those lines.
+  assert.equal(gutterWidthFor([at(0)], [between(0, 4)]), 5 * GRAPH_LANE_WIDTH + 6);
+  assert.equal(gutterWidthFor([at(0)], [between(7, 0)]), 8 * GRAPH_LANE_WIDTH + 6);
+});
+
+test("GIT-9.3 no lane is ever drawn outside the gutter it was sized for", () => {
+  // The invariant the finding names, asserted directly rather than inferred: for any set of
+  // lanes, every drawn centre plus the node radius is inside the width.
+  const NODE_RADIUS = 3.5;
+  for (const lanes of [[0], [0, 1, 2, 3], [0, 5], [0, 11], [0, 12], [0, 40], [99, 100]]) {
+    const nodes = lanes.map(at);
+    const width = gutterWidthFor(nodes, []);
+    for (const lane of lanes) {
+      const centre = graphDrawLane(lane) * GRAPH_LANE_WIDTH + GRAPH_LANE_WIDTH / 2;
+      assert.ok(
+        centre + NODE_RADIUS <= width,
+        `lane ${lane} is drawn at ${centre} in a gutter ${width} wide`,
+      );
+      assert.ok(centre - NODE_RADIUS >= 0, `lane ${lane} is drawn at a negative x`);
+    }
+  }
+});
+
+test("GIT-9.3 only the lanes past the cap are marked as folded", () => {
+  assert.equal(graphLaneOverflows(0), false);
+  assert.equal(graphLaneOverflows(MAX_GRAPH_LANES - 2), false);
+  // The last drawn lane is the overflow lane: it carries its own commits *and* everything
+  // beyond, so it is marked whether or not anything was actually folded into it. Marking it
+  // only when something folded would mean the mark appeared and disappeared as rows scrolled.
+  assert.equal(graphLaneOverflows(MAX_GRAPH_LANES - 1), true);
+  assert.equal(graphLaneOverflows(MAX_GRAPH_LANES + 50), true);
+  // A negative lane is not a thing the layout produces, but it must not escape the gutter if
+  // one ever arrives.
+  assert.equal(graphDrawLane(-3), 0);
 });
