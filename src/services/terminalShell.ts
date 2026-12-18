@@ -138,7 +138,6 @@ export function cwdFromOsc7(uri: string, local: boolean, pathStyle: PathStyle): 
   // A reported folder is a hint from program output, not something Yavin asked for: anything
   // can write OSC 7. Over-long or control-bearing is as invalid as malformed.
   if (uri.length > MAX_REPORTED_URI) return null;
-  // eslint-disable-next-line no-control-regex -- the point is to find control characters
   if (/[\u0000-\u001f\u007f]/.test(uri)) return null;
   const match = /^file:\/\/([^/]*)(\/.*)?$/i.exec(uri);
   if (!match) return null;
