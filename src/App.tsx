@@ -2001,6 +2001,25 @@ export default function App() {
     extensionRegistry.getSnapshot,
     extensionRegistry.getSnapshot,
   );
+  /**
+   * Whether a panel other than the Explorer claims `view` (ED-12.3).
+   *
+   * The Explorer is the fallback, so this is the exact set of views that are *not* it: the
+   * built-in panels, plus whichever extension containers are installed right now. An `ext:` name
+   * for a container that has gone is deliberately not claimed -- the Explorer shows instead of
+   * the window showing nothing, which is what a restored session pointing at an uninstalled
+   * extension's view used to do.
+   */
+  const claimedView = (view: string) =>
+    view === "search" ||
+    view === "git" ||
+    view === "history" || // LG-08
+    view === "run" || // IDE-04
+    view === "debug" || // IDE-05
+    view === "extensions" || // IDE-07
+    // IDE-08: an installed container owns its tab; an uninstalled one owns nothing.
+    extensionSnapshot.viewContainers.some((container) => `ext:${container.id}` === view);
+
   /** What an extension said (`window.show*Message`), shown until dismissed. */
   const [extensionNote, setExtensionNote] = useState<{ level: string; text: string } | null>(null);
   useEffect(
@@ -4828,7 +4847,6 @@ export default function App() {
               }
             }}
             onOpenSettings={() => setSettingsOpen(true)}
-            onOpenAccounts={() => openPalette("commands")}
           />
 
           {/* Dynamic File Tree Explorer */}
@@ -4954,17 +4972,13 @@ export default function App() {
           <Sidebar
             key={`explorer:${workspacePath}`}
             extensionMenuItems={explorerExtensionItems}
-            visible={
-              isSidebarOpen &&
-              activeActivityTab !== "search" &&
-              activeActivityTab !== "git" &&
-              activeActivityTab !== "history" && // LG-08
-              activeActivityTab !== "run" && // IDE-04
-              activeActivityTab !== "debug" && // IDE-05
-              activeActivityTab !== "extensions" && // IDE-07
-              !activeActivityTab.startsWith("ext:") // IDE-08
-            }
-            activeTab={activeActivityTab}
+            // The Explorer is the fallback for any view nothing else owns (ED-12.3), which is
+            // why this asks whether a panel claims the tab rather than listing the tabs it is
+            // not. `asLayout` validates the *shape* of a restored `sidebarView`, so a
+            // well-formed name for a view that no longer exists -- an uninstalled extension's
+            // container -- passes validation and arrives here. That tolerance is deliberate (the
+            // extension may come back), so the falling back belongs here, not in the validator.
+            visible={isSidebarOpen && !claimedView(activeActivityTab)}
             workspacePath={workspacePath}
             // Only once the window has taken the folder: the provider's tree arrives through a
             // synchronous store update, a render before the workspace path does, and an

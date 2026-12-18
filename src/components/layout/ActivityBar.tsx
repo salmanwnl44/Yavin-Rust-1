@@ -6,7 +6,6 @@ export function ActivityBar({
   extensionsBadge = "",
   onSelectTab,
   onOpenSettings,
-  onOpenAccounts = onOpenSettings,
   extensionTabs = [],
   showLocalHistory = false,
 }: {
@@ -21,8 +20,6 @@ export function ActivityBar({
   onOpenSettings: () => void;
   /** Local History is unfinished (nothing records history yet): shown only when asked for. */
   showLocalHistory?: boolean;
-  /** The account button; there are no accounts yet. */
-  onOpenAccounts?: () => void;
 }) {
   const topTabs = [
     {
@@ -268,21 +265,12 @@ export function ActivityBar({
         })}
       </div>
 
-      {/* Bottom Profile & Settings */}
+      {/* ED-12.3: an Accounts button stood here. Yavin has no accounts, and it was wired to
+          `openPalette("commands")` -- so it claimed to be about accounts and opened the command
+          palette. Removed rather than repointed at Settings: its own default for the prop was
+          `onOpenSettings`, which would have kept a control that says one thing and does
+          another. It comes back when there is something for it to open. */}
       <div className="mt-auto flex flex-col items-center gap-1.5 w-full">
-        <button
-          onClick={onOpenAccounts}
-          title="Accounts"
-          aria-label="Accounts"
-          className="group relative flex size-10 items-center justify-center rounded-lg text-ink-3 hover:text-ink-2 hover:bg-[#080808] transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
-        >
-          <div
-            aria-hidden="true"
-            className="size-5 rounded-full bg-gradient-to-tr from-zinc-700 to-zinc-500 flex items-center justify-center text-[10px] font-bold text-white"
-          >
-            S
-          </div>
-        </button>
         <button
           onClick={onOpenSettings}
           title="Settings (Ctrl+,)"

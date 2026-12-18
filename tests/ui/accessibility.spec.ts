@@ -51,9 +51,14 @@ test("arrow keys rove focus between Activity Bar tabs without a mouse", async ({
 test("the bottom buttons are named, not announced as their avatar glyph or icon", async ({
   page,
 }) => {
-  // The account button contains the text "S"; without an explicit name it announced as "S".
-  await expect(page.getByRole("button", { name: "Accounts", exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Settings", exact: true })).toBeVisible();
+  // ED-12.3: an Accounts button stood beside it, named here because its avatar glyph "S"
+  // otherwise announced as "S". Yavin has no accounts and it opened the command palette, so it
+  // is gone rather than renamed -- an accessible name for a control that does the wrong thing
+  // only makes the wrong thing easier to find.
+  await expect(page.getByRole("button", { name: "Accounts", exact: true })).toHaveCount(0);
+  // And nothing in the Activity Bar announces as the bare glyph it used to.
+  await expect(page.getByRole("button", { name: "S", exact: true })).toHaveCount(0);
 });
 
 test("the editor region is a named main landmark", async ({ page }) => {
