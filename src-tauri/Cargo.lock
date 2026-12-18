@@ -1963,6 +1963,7 @@ name = "ide-workspace"
 version = "0.1.0"
 dependencies = [
  "notify",
+ "raw-window-handle",
  "rfd",
  "serde",
  "serde_json",

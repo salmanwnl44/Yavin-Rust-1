@@ -85,6 +85,7 @@ import { languageLabel } from "./services/language";
 import {
   native,
   onResourceChanges,
+  onWorkspaceOpening,
   onWatcherStatus,
   PARTIAL_COPY_HINT,
   refreshWhenWritten,
@@ -1617,14 +1618,43 @@ export default function App() {
     return !unsaved.length || (await keepOrDiscard("switch-workspace", unsaved));
   };
 
+  /**
+   * What the status bar says while a slow operation is in flight (WS-11.1).
+   *
+   * Driven from the awaits below rather than from a native event: the renderer is the caller and
+   * already knows, so an event would be a second source of truth for one fact, free to disagree
+   * with the await it duplicates.
+   */
+  const [busy, setBusy] = useState<string | undefined>(undefined);
+  /** Runs `work` with `message` shown, and clears it however `work` ends. */
+  const whileBusy = async <T,>(message: string, work: () => Promise<T>): Promise<T> => {
+    setBusy(message);
+    try {
+      return await work();
+    } finally {
+      setBusy(undefined);
+    }
+  };
+  // The dialog closing is the only part of an open the window cannot see for itself: the native
+  // command shows the dialog and enters the folder in one call. `whileBusy` below clears the
+  // message when the renderer's own half finishes, so this only ever turns it on.
+  useEffect(() => onWorkspaceOpening(() => setBusy("Opening folder\u2026")), []);
+
   const handleOpenFolderDialog = () =>
     run(async () => {
       if (!(await canLeaveWorkspace())) return;
+      // The dialog itself is deliberately outside the message: saying "Opening folder…" while
+      // the user is still choosing one describes work nobody has started. The native side emits
+      // `workspace-opening` the moment the dialog closes, and the subscription above turns the
+      // message on from there -- the one boundary this call cannot see, because the dialog and
+      // the opening are a single command.
       const selected = await native("open_folder_dialog");
       if (!selected) return;
       // A folder picked from the dialog restores what it had open just as one picked from
       // the recent list does: how the folder was chosen should not change what comes back.
-      await enterWorkspace(selected, workspaceIn(sessionRef.current, selected));
+      await whileBusy("Opening folder\u2026", () =>
+        enterWorkspace(selected, workspaceIn(sessionRef.current, selected)),
+      );
     });
 
   /** Opening a folder from the recent list: the same thing, without the dialog. */
@@ -1633,7 +1663,9 @@ export default function App() {
       if (!(await canLeaveWorkspace())) return;
       let root: string;
       try {
-        root = await native("open_workspace", { path: folder });
+        root = await whileBusy("Opening folder\u2026", () =>
+          native("open_workspace", { path: folder }),
+        );
       } catch (reason) {
         // The entry is kept. A folder can fail to open because it is gone, but just as
         // easily because a drive is not mounted or a VPN is down, and silently deleting
@@ -5250,6 +5282,7 @@ export default function App() {
           languageStatus={languageStatus}
           extensionItems={extensionStatusItems}
           extensionCrash={extensionCrash}
+          busy={busy}
           onGoToLine={() => {
             const goToLine = commands.find((command) => command.id === "go.line");
             if (goToLine && !goToLine.disabled) void run(async () => goToLine.run());

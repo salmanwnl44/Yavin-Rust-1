@@ -241,6 +241,65 @@ mod tests {
         );
     }
 
+    /// Every command that opens a native dialog is `#[tauri::command(async)]` (WS-11.1).
+    ///
+    /// A plain `#[tauri::command]` runs on the UI thread. These four each show a dialog and --
+    /// for the folder ones -- then enter a workspace, which stops debug adapters, tells the
+    /// extension hosts, revokes Local Git handles and starts a watcher. Synchronous, that froze
+    /// the window for as long as the dialog was up and for seconds afterwards.
+    ///
+    /// Read from the source because this is exactly the kind of change that is easy to undo by
+    /// accident: dropping `(async)` compiles, passes every other test, and silently puts the
+    /// freeze back. Nothing else would notice.
+    #[test]
+    fn every_command_that_opens_a_dialog_is_asynchronous() {
+        let source = include_str!("lib.rs");
+        for command in [
+            "open_folder_dialog",
+            "pick_folder_dialog",
+            "open_file_dialog",
+            "save_file_dialog",
+            // Not a dialog, but the other way into `enter_workspace`: the recent list and the
+            // restored session. It froze the window for the same seconds, for the same reason.
+            "open_workspace",
+        ] {
+            let at = source
+                .find(&format!("async fn {command}("))
+                .unwrap_or_else(|| panic!("{command} is declared, and is an `async fn`"));
+            // The attribute sits immediately above the declaration, after any doc comment.
+            let before = &source[..at];
+            let attribute = before
+                .rfind("#[tauri::command")
+                .expect("the command carries a `#[tauri::command...]` attribute");
+            assert!(
+                before[attribute..].starts_with("#[tauri::command(async)]"),
+                "{command} must be `#[tauri::command(async)]`, or it runs on the UI thread: \
+                 found {:?}",
+                before[attribute..].lines().next().unwrap_or_default()
+            );
+        }
+    }
+
+    /// `enter_workspace` takes no `State<'_, _>`, so it can run on a blocking worker (WS-11.1).
+    ///
+    /// Those are borrows tied to a command's own frame. Adding one back would not fail to
+    /// compile -- it would force `enter_workspace` to be called inline on the command's thread
+    /// again, which is the freeze.
+    #[test]
+    fn entering_a_workspace_borrows_no_command_state() {
+        let source = include_str!("lib.rs");
+        let at = source
+            .find("fn enter_workspace(")
+            .expect("enter_workspace is declared");
+        let signature = &source[at..];
+        let end = signature.find(')').expect("the parameter list ends");
+        assert!(
+            !signature[..end].contains("State<"),
+            "enter_workspace must resolve state from the AppHandle: {:?}",
+            &signature[..end]
+        );
+    }
+
     /// The main window is granted exactly these commands, and the capability that grants them
     /// names no other window. A new window of any kind -- an extension's panel among them --
     /// starts with none of Yavin's commands.

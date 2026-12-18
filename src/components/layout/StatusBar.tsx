@@ -35,6 +35,15 @@ interface StatusBarProps {
    * usually looking at their code, not at the view that would have told them.
    */
   extensionCrash?: { text: string; title: string; onClick: () => void };
+  /**
+   * A slow operation the user is waiting on, named (WS-11.1).
+   *
+   * Opening a folder stops the previous workspace's debug adapters, tells its extension hosts,
+   * revokes its Local Git handles and starts a watcher. That is seconds of real work. The window
+   * no longer freezes through it, which means it now looks idle instead -- so it has to say what
+   * it is doing, or "responsive" reads as "ignored my click".
+   */
+  busy?: string;
 }
 
 /** Extensions' items on one side (EXT-25): their text in Yavin's style; the tooltip names who. */
@@ -116,6 +125,7 @@ export function StatusBar({
   languageStatus,
   extensionItems,
   extensionCrash,
+  busy,
 }: StatusBarProps) {
   useSyncExternalStore(subscribeProblems, problemsVersion, problemsVersion);
   const branch = useRepoSnapshot(useActiveRepo()?.store)?.branch;
@@ -123,6 +133,18 @@ export function StatusBar({
   return (
     <footer className="flex h-6 items-center justify-between border-t border-[#151515] bg-black px-3 text-[11px] text-zinc-400">
       <div className="flex min-w-0 items-center gap-3">
+        {/* WS-11.1: said while the work is in flight, and gone the moment it is not. `role` is
+            `status` so it is announced without stealing focus from whatever is being used
+            meanwhile -- the point of the change is that the window stays usable. */}
+        {busy && (
+          <span
+            role="status"
+            data-testid="status-busy"
+            className="flex shrink-0 items-center gap-1 text-zinc-300"
+          >
+            {busy}
+          </span>
+        )}
         {/* Present only while restricted, so a trusted window carries no permanent badge --
             and it is the way back to the decision. */}
         {extensionCrash && (
