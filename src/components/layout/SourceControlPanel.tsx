@@ -112,7 +112,43 @@ const OPERATION_LABEL: Record<Exclude<GitOperation, "">, string> = {
   rebase: "Rebase",
   "cherry-pick": "Cherry-pick",
   revert: "Revert",
+  am: "Patch application",
+  bisect: "Bisect",
+  sequencer: "Cherry-pick sequence",
 };
+
+/**
+ * Which of the banner's three buttons an operation actually supports (GIT-12.2).
+ *
+ * A button that cannot work is worse than no button: before this, an interrupted `git am` was
+ * reported as a rebase, so the banner offered "Abort Rebase", which ran `git rebase --abort`,
+ * failed, and left the `am` exactly where it was.
+ *
+ * - `bisect` gets abort alone. There is no "continue" for a bisect -- the next step is `good` or
+ *   `bad`, a decision the panel does not collect -- and nothing to skip.
+ * - `merge` keeps its existing exception: no sequence of commits, so nothing to skip.
+ * - `sequencer` is the gap between picks. Continue resumes the remaining ones and abort clears
+ *   the sequence; there is no single current commit to skip past.
+ */
+const OPERATION_ACTIONS: Record<
+  Exclude<GitOperation, "">,
+  { abort: boolean; skip: boolean; continue: boolean }
+> = {
+  merge: { abort: true, skip: false, continue: true },
+  rebase: { abort: true, skip: true, continue: true },
+  "cherry-pick": { abort: true, skip: true, continue: true },
+  revert: { abort: true, skip: true, continue: true },
+  am: { abort: true, skip: true, continue: true },
+  bisect: { abort: true, skip: false, continue: false },
+  sequencer: { abort: true, skip: false, continue: true },
+};
+
+/**
+ * What the banner's abort button says. "Reset bisect" rather than "Abort Bisect" because
+ * `git bisect reset` is what it runs and what Git's own documentation calls it.
+ */
+const abortLabelOf = (operation: Exclude<GitOperation, "">) =>
+  operation === "bisect" ? "Reset bisect" : "Abort";
 
 /** Whether `path` is `root` itself or lies inside it, by the rules in `resource.ts`. */
 const rootContains = (root: string, path: string): boolean => containsPath(root, path);
@@ -1838,9 +1874,13 @@ export function SourceControlPanel({
                           {OPERATION_LABEL[operationInProgress]} in progress
                         </p>
                         <p className="text-[11px] text-ink-2">
-                          {conflictCount > 0
-                            ? `Resolve ${conflictCount} conflicted file${conflictCount === 1 ? "" : "s"}, stage each one, then continue.`
-                            : "No conflicts remain. Continue when ready."}
+                          {operationInProgress === "bisect"
+                            ? "A bisect is running. Reset it to put the branch back where it was."
+                            : operationInProgress === "sequencer"
+                              ? "Commits from this range are still waiting to be applied."
+                              : conflictCount > 0
+                                ? `Resolve ${conflictCount} conflicted file${conflictCount === 1 ? "" : "s"}, stage each one, then continue.`
+                                : "No conflicts remain. Continue when ready."}
                         </p>
                         <div className="flex gap-1.5">
                           <button
@@ -1851,17 +1891,20 @@ export function SourceControlPanel({
                                   OPERATION_LABEL[operationInProgress],
                                   conflictCount,
                                   () => guarded("abort", () => activeRepo.store.repository.abort()),
+                                  operationInProgress === "bisect" ||
+                                    operationInProgress === "sequencer"
+                                    ? operationInProgress
+                                    : undefined,
                                 ),
                               )
                             }
                             className="flex-1 rounded bg-surface-hover py-1 text-[11px] text-ink transition-colors hover:bg-border-strong disabled:opacity-40"
                           >
-                            Abort
+                            {abortLabelOf(operationInProgress)}
                           </button>
-                          {/* Merge has no commit sequence to advance past -- Git itself has no
-                              `merge --skip`, so this is only offered for the three operations
-                              that genuinely process one. */}
-                          {operationInProgress !== "merge" && (
+                          {/* Only the states that have a commit sequence to advance past, and a
+                              step to resume: see OPERATION_ACTIONS for why each is what it is. */}
+                          {OPERATION_ACTIONS[operationInProgress].skip && (
                             <button
                               disabled={busy || loading || dirty}
                               onClick={() =>
@@ -1876,17 +1919,19 @@ export function SourceControlPanel({
                               Skip
                             </button>
                           )}
-                          <button
-                            disabled={busy || loading || dirty || conflictCount > 0}
-                            onClick={() =>
-                              void guarded("continue", () =>
-                                activeRepo.store.repository.continueOperation(),
-                              )
-                            }
-                            className="flex-1 rounded bg-accent py-1 text-[11px] text-white transition-colors hover:bg-accent-hover disabled:opacity-40"
-                          >
-                            Continue
-                          </button>
+                          {OPERATION_ACTIONS[operationInProgress].continue && (
+                            <button
+                              disabled={busy || loading || dirty || conflictCount > 0}
+                              onClick={() =>
+                                void guarded("continue", () =>
+                                  activeRepo.store.repository.continueOperation(),
+                                )
+                              }
+                              className="flex-1 rounded bg-accent py-1 text-[11px] text-white transition-colors hover:bg-accent-hover disabled:opacity-40"
+                            >
+                              Continue
+                            </button>
+                          )}
                         </div>
                       </div>
                     )}

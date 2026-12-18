@@ -21,6 +21,9 @@ import { relativePath } from "../resource.ts";
  */
 /** Mirrors the boundary's own rule, so a bad hash fails here with a readable message rather
  * than as an opaque validation refusal from Rust. */
+const NOTHING_IN_PROGRESS =
+  "No merge, rebase, cherry-pick, revert, patch application or bisect is in progress.";
+
 function requireHash(hash: string): string {
   const trimmed = hash.trim();
   if (!/^[0-9a-fA-F]{7,64}$/.test(trimmed))
@@ -736,22 +739,49 @@ export class Repository {
   }
   /**
    * Advances past the current commit without applying it -- real, Git-supported for
-   * rebase/cherry-pick/revert (each processes a sequence of commits). Merge has no
+   * rebase/cherry-pick/revert/am (each processes a sequence of commits). Merge has no
    * such sequence, so Git itself has no `merge --skip`; refused here with a specific
    * message rather than letting Git's own generic argument-error text through, since
    * (unlike every other refusal this codebase exposes as-is) that text wouldn't be
-   * semantically clear about why.
+   * semantically clear about why. Bisect and a stopped sequencer have no single current
+   * commit either, and are refused the same way (GIT-12.2).
    */
   async skip(): Promise<string> {
     const op = await this.state();
-    if (!op) throw new Error("No merge, rebase, cherry-pick or revert is in progress.");
+    if (!op) throw new Error(NOTHING_IN_PROGRESS);
     if (op === "merge")
       throw new Error("Merge has no commits to skip -- abort or continue instead.");
+    if (op === "bisect") throw new Error("A bisect has no commits to skip -- reset it instead.");
+    if (op === "sequencer")
+      throw new Error(
+        "There is no commit being applied to skip -- continue the sequence, or abandon it.",
+      );
+    if (op === "am") return this.run(["am", "--skip"]);
     return this.run([op, "--skip"]);
   }
   private async abortOrContinue(flag: "--abort" | "--continue"): Promise<string> {
     const op = await this.state();
-    if (!op) throw new Error("No merge, rebase, cherry-pick or revert is in progress.");
+    if (!op) throw new Error(NOTHING_IN_PROGRESS);
+    // Leaving a bisect is `bisect reset`, not a flag: there is no `git bisect --abort`.
+    if (op === "bisect") {
+      if (flag === "--continue")
+        throw new Error(
+          "A bisect has no step to continue -- mark the current commit good or bad, or reset it.",
+        );
+      return this.run(["bisect", "reset"]);
+    }
+    // The gap between picks of a range: `sequencer/todo` still lists work, but no
+    // `CHERRY_PICK_HEAD` says which verb is mid-flight. `cherry-pick` drives it, because abort
+    // and continue are the *same* sequencer machinery for both verbs -- measured: `git revert
+    // --abort` clears a sequence started by `git cherry-pick`, and Git's own refusal when
+    // neither is running names the pair as one state ("no cherry-pick or revert in progress").
+    // `--continue` then reads the todo, whose every line carries its own verb, so it resumes a
+    // revert sequence as readily as a pick one.
+    if (op === "sequencer") return this.run(["cherry-pick", flag]);
+    // Spelled out rather than left to `[op, flag]` below: every new state of GIT-12.2 names its
+    // subcommand here as a literal, so both the argv-parity check (which reads the types) and the
+    // classification check (which reads the text) can see what this method actually runs.
+    if (op === "am") return this.run(["am", flag]);
     return this.run([op, flag]);
   }
 

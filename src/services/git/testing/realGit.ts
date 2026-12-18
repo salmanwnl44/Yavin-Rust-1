@@ -1,5 +1,13 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -164,7 +172,7 @@ function install() {
           return { repoId: root, root, repositoryId: commonDirOf(root) };
         }
         case "git_repo_state":
-          return "";
+          return cwd ? repoStateOf(cwd) : "";
         case "git_probe_worktree": {
           // Mirrors `probe_worktree` in git.rs.
           if (!cwd || !existsSync(cwd)) return "missing";
@@ -219,6 +227,48 @@ function install() {
 }
 
 /** Runs `git` directly (for building fixtures and for ground truth). */
+/**
+ * Mirrors `repo_state` in `git.rs`, in the same way the `git_probe_worktree` arm above mirrors
+ * `probe_worktree`: the harness replaces the Tauri transport, so a command Rust answers from the
+ * filesystem has to be answered from the filesystem here too.
+ *
+ * It used to return `""` unconditionally, which quietly made every state look idle. That is fine
+ * for a suite that never asks, and wrong for one that does -- `Repository.abort()`, `continue()`
+ * and `skip()` all branch on it.
+ *
+ * **This is a mirror, not the ladder itself.** The order of the checks is pinned by the Rust
+ * tests in `git.rs`; what the real-git suites built on this get is the other half -- that real
+ * Git leaves the files the ladder reads, in the situations the panel meets them, and that the
+ * resolutions the panel offers for each state really work against Git (GIT-12.2).
+ */
+function repoStateOf(cwd: string): string {
+  const gitDir = spawnSync("git", ["rev-parse", "--absolute-git-dir"], {
+    cwd,
+    encoding: "utf8",
+    env: gitEnv(),
+  });
+  if (gitDir.status !== 0) return "";
+  const dir = gitDir.stdout.trim();
+  const has = (name: string) => existsSync(join(dir, name));
+  if (has("rebase-apply/applying")) return "am";
+  if (has("rebase-merge") || has("rebase-apply")) return "rebase";
+  if (has("MERGE_HEAD")) return "merge";
+  if (has("CHERRY_PICK_HEAD")) return "cherry-pick";
+  if (has("REVERT_HEAD")) return "revert";
+  if (has("BISECT_LOG")) return "bisect";
+  if (sequencerRunning(dir)) return "sequencer";
+  return "";
+}
+
+/** As `sequencer_running` in `git.rs`: a todo of comments and blanks has no work left. */
+function sequencerRunning(gitDir: string): boolean {
+  const todo = join(gitDir, "sequencer", "todo");
+  if (!existsSync(todo)) return false;
+  return readFileSync(todo, "utf8")
+    .split(/\r?\n/)
+    .some((line) => line.trim() !== "" && !line.trimStart().startsWith("#"));
+}
+
 export function git(cwd: string, ...args: string[]): string {
   const result = spawnSync("git", args, { cwd, encoding: "utf8", env: gitEnv() });
   if (result.status !== 0) throw new Error(`git ${args.join(" ")}: ${result.stderr}`);

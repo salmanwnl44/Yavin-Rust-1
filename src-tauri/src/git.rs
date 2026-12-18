@@ -16,6 +16,7 @@ use ide_workspace::{
 use serde::Serialize;
 use std::{
     collections::HashMap,
+    fs,
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -1012,7 +1013,13 @@ fn git_dir_of(repo: &Repo) -> Result<PathBuf, String> {
 fn repo_state(repo: &Repo) -> Result<String, String> {
     let dir = git_dir_of(repo)?;
     let has = |name: &str| dir.join(name).exists();
-    Ok(if has("rebase-merge") || has("rebase-apply") {
+    // `git am` and `git rebase --apply` share the `rebase-apply` directory, and only the
+    // `applying` file inside it tells them apart -- so `am` has to be checked FIRST. Reported as
+    // "rebase", the banner offered "Abort Rebase", which runs `git rebase --abort` and fails:
+    // there is no rebase to abort, and the interrupted `am` is left exactly where it was.
+    Ok(if has("rebase-apply/applying") {
+        "am"
+    } else if has("rebase-merge") || has("rebase-apply") {
         "rebase"
     } else if has("MERGE_HEAD") {
         "merge"
@@ -1020,10 +1027,36 @@ fn repo_state(repo: &Repo) -> Result<String, String> {
         "cherry-pick"
     } else if has("REVERT_HEAD") {
         "revert"
+    } else if has("BISECT_LOG") {
+        "bisect"
+    } else if sequencer_running(&dir) {
+        // Checked last, and only when no `CHERRY_PICK_HEAD`/`REVERT_HEAD` is present: that pair
+        // covers a pick that is *stopped on a conflict*, which the two arms above already name
+        // more precisely. What is left is the gap between picks of a range -- `cherry-pick A..B`
+        // that stopped, with work still to do -- where the state used to read as idle and the
+        // panel offered a normal commit, which would have committed on top of a half-applied
+        // sequence.
+        "sequencer"
     } else {
         ""
     }
     .to_string())
+}
+
+/// Whether a `sequencer/todo` still names work to do.
+///
+/// The file is left in place by a finished sequence as well as a stopped one, so its existence
+/// alone says nothing; what matters is whether a non-comment, non-blank line remains. A line
+/// starting with `#` is a comment, as in a rebase todo.
+///
+/// A read failure means "no sequence", not an error: this runs inside a cheap state probe the
+/// panel calls on every refresh, and a transient failure to read one file should not make the
+/// whole repository look broken.
+fn sequencer_running(git_dir: &Path) -> bool {
+    fs::read_to_string(git_dir.join("sequencer/todo")).is_ok_and(|todo| {
+        todo.lines()
+            .any(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+    })
 }
 
 /// Whether an open worktree's folder can still be used as one:
@@ -1209,6 +1242,10 @@ const SYMBOLIC_REF: &[FlagRule] = &[flag("--short")];
 // generic argument error.
 const ABORT_CONTINUE: &[FlagRule] = &[flag("--abort"), flag("--continue"), flag("--skip")];
 const MERGE: &[FlagRule] = &[flag("--abort"), flag("--continue")];
+// Finishing or abandoning an interrupted `git am` (GIT-12.2). Deliberately only the three
+// resolution flags and no positional: `am <mbox>` would *start* applying a mailbox the renderer
+// named, which is a write of arbitrary commits, not the resolution of one already in progress.
+const AM: &[FlagRule] = &[flag("--abort"), flag("--continue"), flag("--skip")];
 // `--all` (every ref, for the graph's "All" scope) and a single trailing branch name
 // (its "pick a branch" scope) are the only two ways `graphLog`'s ref scope can widen
 // past the implicit HEAD-only default; `validate_shape` pins the exact shape.
@@ -1279,6 +1316,12 @@ fn rules_for(subcommand: &str) -> Option<&'static [FlagRule]> {
         "check-ref-format" => CHECK_REF_FORMAT,
         "symbolic-ref" => SYMBOLIC_REF,
         "rebase" => ABORT_CONTINUE,
+        "am" => AM,
+        // `bisect` takes NONE, with `validate_shape` pinning it to exactly `["reset"]`: `reset`
+        // is the only bisect verb the panel offers. `start`, `good`, `bad` and `run` drive a
+        // search -- `run` executes an arbitrary command -- and none of them is "get out of this
+        // state", which is all the banner needs.
+        "bisect" => NONE,
         "merge" => MERGE,
         "cherry-pick" => ABORT_CONTINUE,
         "revert" => ABORT_CONTINUE,
@@ -1667,6 +1710,16 @@ fn validate_shape(subcommand: &str, flags: &[&str], positionals: &[&str]) -> Res
                 "only starting a merge/rebase onto an existing branch, or --abort/--continue/\
                  --skip on one already in progress, is allowed",
             ),
+        },
+        // Only the three resolution flags, each alone, and never a path or mailbox positional.
+        "am" => match (flags, positionals) {
+            (["--abort"], []) | (["--continue"], []) | (["--skip"], []) => Ok(()),
+            _ => refuse("only --abort/--continue/--skip on an `am` already in progress is allowed"),
+        },
+        // Leaving a bisect, and nothing else: see the `rules_for` entry for why no other verb.
+        "bisect" => match (flags, positionals) {
+            ([], ["reset"]) => Ok(()),
+            _ => refuse("only `bisect reset` is allowed"),
         },
         // Applying or undoing one commit. The target must be a plain object name, not an
         // arbitrary revision expression: `HEAD~5..HEAD` or `main..feature` would apply a whole
@@ -4506,6 +4559,11 @@ mod tests {
             // GIT-12.4: the two reads that name a file's bytes.
             &["ls-files", "-s", "--", "a.txt"],
             &["hash-object", "--", "a.txt"],
+            // GIT-12.2: resolving an interrupted `am`, and leaving a bisect.
+            &["am", "--abort"],
+            &["am", "--continue"],
+            &["am", "--skip"],
+            &["bisect", "reset"],
         ];
         for shape in shapes {
             let a = args(shape);
@@ -4605,6 +4663,54 @@ mod tests {
             vec!["hash-object"],
             vec!["hash-object", "--", "a.txt", "b.txt"],
             vec!["ls-files", "-s", "--", "../outside.txt"],
+        ] {
+            let a = args(&refused);
+            let result = validate_args(&a[0], &a[1..]);
+            assert!(
+                result.is_err(),
+                "{refused:?} must be refused, got {result:?}"
+            );
+        }
+    }
+
+    /// Leaving an interrupted `am` or a running bisect, and nothing wider (GIT-12.2).
+    ///
+    /// Both subcommands have forms that *start* work rather than finish it: `am <mbox>` applies
+    /// a mailbox of commits the caller named, and `bisect run <cmd>` executes an arbitrary
+    /// command on every step of a search. Neither is "get out of this state", which is all the
+    /// banner asks for, so neither is reachable.
+    #[test]
+    fn leaving_an_interrupted_patch_or_bisect_is_allowed_and_nothing_wider() {
+        for allowed in [
+            vec!["am", "--abort"],
+            vec!["am", "--continue"],
+            vec!["am", "--skip"],
+            vec!["bisect", "reset"],
+        ] {
+            let a = args(&allowed);
+            let result = validate_args(&a[0], &a[1..]);
+            assert!(result.is_ok(), "{allowed:?} must validate, got {result:?}");
+        }
+
+        for refused in [
+            // `am` with a positional applies a mailbox: arbitrary commits, not a resolution.
+            vec!["am", "--", "patch.mbox"],
+            vec!["am", "patch.mbox"],
+            vec!["am", "--3way", "patch.mbox"],
+            // Two resolutions at once is not a shape this app ever sends.
+            vec!["am", "--abort", "--continue"],
+            // Bare `am` waits on stdin for a mailbox.
+            vec!["am"],
+            // Driving a search is not leaving one.
+            vec!["bisect", "start"],
+            vec!["bisect", "good"],
+            vec!["bisect", "bad"],
+            vec!["bisect", "run", "cargo", "test"],
+            // `reset` takes an optional commit; the app never names one, so neither may Git.
+            vec!["bisect", "reset", "other-branch"],
+            vec!["bisect"],
+            // Flags are refused outright: the rule list for `bisect` is empty.
+            vec!["bisect", "--abort"],
         ] {
             let a = args(&refused);
             let result = validate_args(&a[0], &a[1..]);
@@ -4997,6 +5103,73 @@ mod tests {
         assert_eq!(result.err().as_deref(), Some("Cancelled"));
         assert!(started.elapsed() < Duration::from_secs(1));
         drop(held);
+    }
+
+    /// The ladder's order, on the one pair that shares a directory (GIT-12.2).
+    ///
+    /// `git am` and `git rebase --apply` both work out of `rebase-apply`; only the `applying`
+    /// file inside it tells them apart. Checked in the wrong order, an interrupted `am` reads as
+    /// a rebase, and the banner's "Abort Rebase" runs `git rebase --abort`, which fails and
+    /// leaves the `am` untouched -- the fault this closes.
+    ///
+    /// Written against the files rather than by driving a real `git am`, because what is being
+    /// pinned is the *order of the checks*, and the files are what the order reads.
+    #[test]
+    fn an_interrupted_patch_application_is_not_reported_as_a_rebase() {
+        let (dir, _git) = fixture();
+        let repo = open(&dir);
+        let git_dir = git_dir_of(&repo).unwrap();
+        assert_eq!(repo_state(&repo).unwrap(), "");
+
+        // A rebase that uses the apply backend: the directory alone.
+        fs::create_dir_all(git_dir.join("rebase-apply")).unwrap();
+        assert_eq!(repo_state(&repo).unwrap(), "rebase");
+
+        // The same directory, plus the one file that makes it an `am`.
+        fs::write(git_dir.join("rebase-apply/applying"), "").unwrap();
+        assert_eq!(
+            repo_state(&repo).unwrap(),
+            "am",
+            "`applying` has to be checked before the directory it sits in"
+        );
+    }
+
+    /// A bisect, and the gap between picks of a range (GIT-12.2).
+    ///
+    /// The sequencer arm is last and conditional: a pick stopped *on a conflict* carries
+    /// `CHERRY_PICK_HEAD` and is already named more precisely by the arm above it. What is left
+    /// is the gap -- the user resolved the conflict and pressed the panel's ordinary Commit,
+    /// which clears `CHERRY_PICK_HEAD` while `sequencer/todo` still lists picks to do. That read
+    /// as idle, so the panel offered a normal commit on top of a half-applied sequence.
+    #[test]
+    fn a_bisect_and_a_half_applied_sequence_are_each_named() {
+        let (dir, _git) = fixture();
+        let repo = open(&dir);
+        let git_dir = git_dir_of(&repo).unwrap();
+
+        fs::write(git_dir.join("BISECT_LOG"), "git bisect start\n").unwrap();
+        assert_eq!(repo_state(&repo).unwrap(), "bisect");
+        fs::remove_file(git_dir.join("BISECT_LOG")).unwrap();
+
+        // A todo with nothing left to do is not a running sequence: Git leaves the file behind.
+        fs::create_dir_all(git_dir.join("sequencer")).unwrap();
+        fs::write(git_dir.join("sequencer/todo"), "# comment only\n\n").unwrap();
+        assert_eq!(
+            repo_state(&repo).unwrap(),
+            "",
+            "a todo of comments and blank lines has no work left"
+        );
+
+        fs::write(git_dir.join("sequencer/todo"), "pick 1234567 a commit\n").unwrap();
+        assert_eq!(repo_state(&repo).unwrap(), "sequencer");
+
+        // And while a pick is stopped on a conflict, the more precise name wins.
+        fs::write(git_dir.join("CHERRY_PICK_HEAD"), "1234567\n").unwrap();
+        assert_eq!(
+            repo_state(&repo).unwrap(),
+            "cherry-pick",
+            "a stopped pick is named as one, not as the sequence it belongs to"
+        );
     }
 
     #[test]
