@@ -1833,13 +1833,125 @@ test("a hyperlink a program printed goes to the native opener, not a window of i
   await page.mouse.move(at(3).x, at(3).y);
   await page.mouse.click(at(3).x, at(3).y);
 
+  // The terminal's own entry point (TERM-8.1), not the Git view's: a clicked link is a gesture
+  // and can be asked about, which is what lets a plain-http LAN address be openable at all.
   await expect
-    .poll(async () => (await calls(page, "open_external_url")).map((c) => c.args.url))
+    .poll(async () => (await calls(page, "open_terminal_link")).map((c) => c.args.url))
     .toContain("https://example.test/notes");
+  // https to a named host: nothing to ask, so nothing was asked and nothing was confirmed.
+  expect((await calls(page, "open_terminal_link")).map((c) => c.args.confirmed)).toEqual([false]);
   expect(await page.evaluate(() => (window as unknown as { __opened: string[] }).__opened)).toEqual(
     [],
   );
   expect(asked).toEqual([]);
+});
+
+test("TERM-8.1 a LAN link a dev server printed is opened once the user has seen where it goes", async ({
+  page,
+}) => {
+  await desktop(page);
+  await openPanel(page);
+  const [id] = await terminalIds(page);
+  // What `vite` prints: the loopback line and the "Network:" line beside it. The second used to
+  // be underlined and then refused on click with "Only a plain https:// URL may be opened".
+  await output(page, id, "  Local:   http://localhost:5173/\r\n");
+  await output(page, id, "  Network: http://192.168.1.20:5173/\r\n");
+  await expect(view(page, id)).toContainText("192.168.1.20");
+
+  const screen = view(page, id).locator(".xterm-screen");
+  const box = (await screen.boundingBox())!;
+  const rows = await view(page, id).locator(".xterm-rows > div").count();
+  const height = box.height / rows;
+  const width = await view(page, id).evaluate((element) => {
+    const measure = element.querySelector(".xterm-char-measure-element") as HTMLElement;
+    return measure.getBoundingClientRect().width / (measure.textContent?.length || 1);
+  });
+  /** The middle of a cell on a given row and column. */
+  const at = (row: number, column: number) => ({
+    x: box.x + width * (column + 0.5),
+    y: box.y + height * (row + 0.5),
+  });
+
+  const asked: string[] = [];
+  page.on("dialog", (dialog) => {
+    asked.push(dialog.message());
+    void dialog.accept();
+  });
+
+  // Column 15 is inside the Network URL on the second row.
+  await page.mouse.move(at(1, 15).x, at(1, 15).y);
+  await page.mouse.click(at(1, 15).x, at(1, 15).y);
+
+  await expect
+    .poll(async () => (await calls(page, "open_terminal_link")).map((c) => c.args.url))
+    .toContain("http://192.168.1.20:5173/");
+  // Asked, with the whole URL in the question -- the text a link is drawn over says nothing
+  // about where it leads -- and the agreement recorded for the launcher.
+  expect(asked.join("\n")).toContain("http://192.168.1.20:5173/");
+  expect(asked.join("\n")).toContain("local network");
+  expect((await calls(page, "open_terminal_link")).map((c) => c.args.confirmed)).toEqual([true]);
+
+  // The loopback line on the first row is this machine: opened with nothing asked.
+  await page.mouse.move(at(0, 15).x, at(0, 15).y);
+  await page.mouse.click(at(0, 15).x, at(0, 15).y);
+  await expect
+    .poll(async () => (await calls(page, "open_terminal_link")).map((c) => c.args.url))
+    .toContain("http://localhost:5173/");
+  expect(asked).toHaveLength(1);
+});
+
+test("TERM-8.1 a link the launcher would refuse is not underlined at all", async ({ page }) => {
+  await desktop(page);
+  await openPanel(page);
+  const [id] = await terminalIds(page);
+  // A `file:` URL in output is not a link Yavin can open, and underlining it promises something
+  // the click cannot deliver. The addon's pattern is Yavin's, so it is never underlined.
+  await output(page, id, "see file:///C:/Windows/System32/cmd.exe for details\r\n");
+  await expect(view(page, id)).toContainText("cmd.exe");
+
+  const screen = view(page, id).locator(".xterm-screen");
+  const box = (await screen.boundingBox())!;
+  const rows = await view(page, id).locator(".xterm-rows > div").count();
+  const height = box.height / rows;
+  const width = await view(page, id).evaluate((element) => {
+    const measure = element.querySelector(".xterm-char-measure-element") as HTMLElement;
+    return measure.getBoundingClientRect().width / (measure.textContent?.length || 1);
+  });
+  const at = (column: number) => ({
+    x: box.x + width * (column + 0.5),
+    y: box.y + height * 0.5,
+  });
+
+  const asked: string[] = [];
+  page.on("dialog", (dialog) => {
+    asked.push(dialog.message());
+    void dialog.accept();
+  });
+
+  // Column 12 is inside the `file:` URL.
+  await page.mouse.move(at(12).x, at(12).y);
+  await page.mouse.click(at(12).x, at(12).y);
+
+  // Nothing underlined means nothing clicked: no call, and no question either.
+  await expect.poll(async () => (await calls(page, "open_terminal_link")).length).toBe(0);
+  expect(await calls(page, "open_external_url")).toEqual([]);
+  expect(asked).toEqual([]);
+  // And no complaint, which is what tells "it was never a link" apart from "it was a link and
+  // the handler refused it". A pattern loose enough to underline this would reach the handler,
+  // which reports what it refused -- so the absence of that message is the assertion that
+  // carries the underlining rule, rather than the absence of a native call.
+  await expect(page.getByRole("status").filter({ hasText: "cannot be opened" })).toHaveCount(0);
+
+  // The same output also carries an https URL, which must still be underlined and openable --
+  // otherwise this test would pass with links switched off entirely.
+  await output(page, id, "and https://example.test/docs for the rest\r\n");
+  await expect(view(page, id)).toContainText("example.test/docs");
+  const second = { x: box.x + width * 12.5, y: box.y + height * 1.5 };
+  await page.mouse.move(second.x, second.y);
+  await page.mouse.click(second.x, second.y);
+  await expect
+    .poll(async () => (await calls(page, "open_terminal_link")).map((c) => c.args.url))
+    .toContain("https://example.test/docs");
 });
 
 test("a command finishing in a terminal asks Git to refresh; its output does not", async ({

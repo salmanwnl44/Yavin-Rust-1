@@ -111,6 +111,7 @@ pub const COMMANDS: &[&str] = &[
     "git_remove_stale_lock",
     "git_probe_worktree",
     "open_external_url",
+    "open_terminal_link",
     "available_checkers",
     "workspace_trust",
     "set_workspace_trust",

@@ -14,6 +14,11 @@ import {
 } from "../../services/terminal";
 import { asTerminalError } from "../../services/terminalProtocol";
 import { findPathLinks, type PathLink } from "../../services/terminalIde";
+import {
+  classifyTerminalLink,
+  confirmationPrompt,
+  OPENABLE_LINK,
+} from "../../services/terminalLinks";
 import type { TerminalService, TerminalSessionView } from "../../services/terminalService";
 import type { TerminalUi, TerminalViewHandle } from "../../services/terminalUi";
 
@@ -142,13 +147,30 @@ export function TerminalView({
     if (!container) return;
 
     /**
-     * Where every link in this terminal goes: the validated native launcher, the same one the
-     * Git view uses. Terminal output is not trusted input, so the launcher -- not the web view
-     * -- decides what may be opened, and a local file or a UNC path is refused there.
+     * Where every link in this terminal goes: the native launcher, which classifies the URL and
+     * decides what may be handed to the OS. Terminal output is not trusted input -- anything
+     * that can write to a terminal can print a link, and an OSC 8 hyperlink can label itself
+     * anything at all -- so the launcher, not the web view, is what decides.
+     *
+     * The classification happens here as well (TERM-8.1), for the two things native cannot do
+     * from where it sits: not underline what cannot be opened, and ask before opening what the
+     * user should see first. The URL handed over is the one that was printed; native does its
+     * own classification and its own rewriting, so this side never decides the target.
      */
     const openLink = (event: MouseEvent, uri: string) => {
       event.preventDefault();
-      void native("open_external_url", { url: uri }).catch((error) => notice(String(error)));
+      const link = classifyTerminalLink(uri);
+      if (link.kind === "refused") {
+        notice(`That link cannot be opened from Yavin: ${uri}`);
+        return;
+      }
+      const prompt = confirmationPrompt(link);
+      // `window.confirm` blocks the UI thread, which is the convention the Ports view already
+      // uses; #28 moves these onto a Yavin dialog together.
+      if (prompt !== null && !window.confirm(prompt)) return;
+      void native("open_terminal_link", { url: uri, confirmed: prompt !== null }).catch((error) =>
+        notice(String(error)),
+      );
     };
 
     const term = new XTerm({
@@ -178,7 +200,9 @@ export function TerminalView({
     term.loadAddon(fit);
     term.loadAddon(search);
     // URLs a program printed become clickable, through the same launcher as everything else.
-    term.loadAddon(new WebLinksAddon(openLink));
+    // The pattern is Yavin's rather than the addon's default, so a URL the launcher would refuse
+    // is not underlined in the first place (TERM-8.1).
+    term.loadAddon(new WebLinksAddon(openLink, { urlRegex: OPENABLE_LINK }));
     term.open(container);
     // The panel may still be laying out; measuring on the next frame avoids telling the
     // session a size that is about to change.
