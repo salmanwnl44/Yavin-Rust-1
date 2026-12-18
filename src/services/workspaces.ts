@@ -401,6 +401,7 @@ function terminalUiFor(id: WorkspaceId): TerminalUi {
         terminalSettings.updateUser({ layout });
       },
       shellIntegration: () => terminalSettings.shellIntegration(id),
+      killProcessTreeOnClose: () => terminalSettings.killProcessTreeOnClose(id),
     });
     terminalUis.set(id, ui);
   }

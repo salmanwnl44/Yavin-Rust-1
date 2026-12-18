@@ -47,6 +47,7 @@ export function openRequestFor(
   dimensions: TerminalDimensions,
   generation: Generation,
   workspaceId: WorkspaceId,
+  killProcessTreeOnClose = false,
 ): TerminalOpenRequest {
   return {
     sessionId: id as TerminalId,
@@ -55,6 +56,9 @@ export function openRequestFor(
     profile: profile ? { ...profile, args: [...profile.args], env: [...profile.env] } : null,
     cwd: cwd || null,
     dimensions,
+    // TERM-6.2: defaulted here so a caller that does not care gets the behaviour TERM-6.1
+    // established -- a shell's own exit leaves what it started running.
+    killProcessTreeOnClose,
   };
 }
 

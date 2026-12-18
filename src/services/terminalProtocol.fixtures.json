@@ -486,7 +486,8 @@
     "dimensions": {
       "cols": 80,
       "rows": 24
-    }
+    },
+    "killProcessTreeOnClose": false
   },
   "session": {
     "sessionId": "terminal-a1-1",

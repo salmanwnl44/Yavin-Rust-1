@@ -109,6 +109,13 @@ export interface TerminalSpec {
   dimensions?: TerminalDimensions;
   /** What its shell is expected to report (TERMINAL-05A); unsupported when not said. */
   integration?: ShellIntegrationHint;
+  /**
+   * Whether its shell's own exit takes what it started with it (TERM-6.2); off when not said.
+   *
+   * Read once, at open, and kept on the session: it ends the way it was started, so changing the
+   * setting does not change how terminals already running will end.
+   */
+  killProcessTreeOnClose?: boolean;
 }
 
 /** One session as the service shows it: immutable, replaced whenever its state changes. */
@@ -245,6 +252,8 @@ interface SessionRecord {
   attachments: Set<Attachment>;
   /** What its shell is expected to report: each generation's shell state starts from it. */
   integration: ShellIntegrationHint | undefined;
+  /** TERM-6.2, as it was when this generation opened. */
+  killProcessTreeOnClose: boolean;
 }
 
 export function createTerminalService(
@@ -465,6 +474,7 @@ export function createTerminalService(
       dimensions,
       generation,
       workspaceId,
+      record.killProcessTreeOnClose,
     );
     const opening = closeLeftoverShells(() => native.closeAll())
       .then(() =>
@@ -607,6 +617,7 @@ export function createTerminalService(
         closed: false,
         attachments: new Set(),
         integration: spec.integration,
+        killProcessTreeOnClose: spec.killProcessTreeOnClose ?? false,
       };
       sessions.set(id, record);
       const dimensions = spec.dimensions ?? DEFAULT_DIMENSIONS;

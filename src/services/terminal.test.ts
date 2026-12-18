@@ -173,10 +173,19 @@ test("a launch carries its profile whole, in the workspace that opens it", () =>
     profile: bash,
     cwd: null,
     dimensions: size,
+    // TERM-6.2: not asked for, so the default -- a shell's own exit leaves what it started
+    // running. The caller that does ask is `TerminalUi`, from the setting.
+    killProcessTreeOnClose: false,
   });
   // A copy: the request never shares the profile's arrays.
   assert.notEqual(request.profile!.args, bash.args);
   assert.equal(validateProfile(request.profile!), null);
+
+  // Asked for: carried, so the session ends the way it was started.
+  assert.equal(
+    openRequestFor("t1", bash, null, size, 3 as Generation, workspace, true).killProcessTreeOnClose,
+    true,
+  );
 });
 
 test("a folder asked for overrides the profile's; an empty one means none", () => {

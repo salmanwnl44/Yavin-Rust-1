@@ -163,6 +163,11 @@ export interface TerminalUiSettings {
   saveLayout(layout: TerminalLayout): void;
   /** Whether a terminal started now reads its shell's integration (OSC 7/133). */
   shellIntegration(): boolean;
+  /**
+   * Whether a terminal started now takes what it started with it on its shell's own exit
+   * (TERM-6.2). Read at open, like `shellIntegration`: one already running keeps how it started.
+   */
+  killProcessTreeOnClose?(): boolean;
 }
 
 export function createTerminalUi(
@@ -316,6 +321,9 @@ export function createTerminalUi(
         profile,
         ...(options.cwd ? { cwd: options.cwd } : {}),
         ...(integration ? { integration } : {}),
+        // TERM-6.2, read once here for the same reason integration is: a terminal ends the way
+        // it started, so changing the setting does not change terminals already running.
+        ...(settings?.killProcessTreeOnClose?.() ? { killProcessTreeOnClose: true as const } : {}),
       });
       if (options.show !== false) show(id);
       else set({});

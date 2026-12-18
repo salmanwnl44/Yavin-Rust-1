@@ -694,6 +694,15 @@ export interface TerminalOpenRequest {
   /** Overrides the profile's folder; `null` keeps it (or the workspace root). */
   cwd: string | null;
   dimensions: TerminalDimensions;
+  /**
+   * Whether a shell that exits *by itself* takes what it started with it (TERM-6.2).
+   *
+   * Carried on the open request rather than read natively when the shell exits: a session should
+   * end the way it was started, and someone changing the setting should not change how terminals
+   * already running will end. Settings live in this side's storage, so the native side has no
+   * place to read it from in any case.
+   */
+  killProcessTreeOnClose: boolean;
 }
 
 /**

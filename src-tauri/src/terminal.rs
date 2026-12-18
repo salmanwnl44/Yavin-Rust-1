@@ -207,6 +207,13 @@ struct Session {
     dimensions: Mutex<TerminalDimensions>,
     /// This generation's output and lifecycle, in order, to its subscribers.
     stream: Arc<OutputStream>,
+    /// Whether this generation's own exit takes what it started with it (TERM-6.2).
+    ///
+    /// Carried on the open request and kept here, so a session ends the way it was started: the
+    /// user changing the setting does not change how terminals already running will end. Not
+    /// read natively at reap time -- settings live in the webview's storage, and there is no
+    /// native place to read them from.
+    kill_process_tree_on_close: bool,
     /// How this generation is ending (TERM-6.1), set before `end` or the reaper acts on it.
     ///
     /// One answer rather than a pair of flags: this replaced a `closing` boolean that `close`,
@@ -650,6 +657,7 @@ pub fn open(
         state: Mutex::new(TerminalState::Spawning),
         dimensions: Mutex::new(request.dimensions),
         stream: stream.clone(),
+        kill_process_tree_on_close: request.kill_process_tree_on_close,
         ending: Mutex::new(Ending::Natural),
     });
 
@@ -741,7 +749,11 @@ fn reap(
     // page reloading, Yavin exiting -- still takes the whole job. So is a shell that was
     // already being closed when it exited: `end(false)` hung it up, and the grace timer is
     // still coming for the job.
-    if session.ending().requested() {
+    //
+    // `terminal.killProcessTreeOnClose` makes the strict behaviour available to anyone who wants
+    // a terminal to leave nothing behind (TERM-6.2). It governs only this case: the endings the
+    // user asked for are above, so no setting can leak processes.
+    if session.ending().requested() || session.kill_process_tree_on_close {
         session.tree.kill();
     } else {
         session.tree.release();

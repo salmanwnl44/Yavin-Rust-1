@@ -693,6 +693,17 @@ pub struct TerminalOpenRequest {
     #[serde(deserialize_with = "required")]
     pub cwd: Option<String>,
     pub dimensions: TerminalDimensions,
+    /// Whether a shell that exits *by itself* takes what it started with it (TERM-6.2).
+    ///
+    /// Carried on the open request rather than read natively when the shell exits: a session
+    /// should end the way it was started, and someone changing the setting should not change how
+    /// terminals already running will end. Settings live in the webview's storage, so the native
+    /// side has no place to read it from in any case.
+    ///
+    /// Absent means `false`, the default: a shell's own exit leaves what it started running. An
+    /// older renderer that does not send the field gets that behaviour, not the strict one.
+    #[serde(default)]
+    pub kill_process_tree_on_close: bool,
 }
 
 /// The most UTF-8 one write request carries; larger input arrives as several, in order.
