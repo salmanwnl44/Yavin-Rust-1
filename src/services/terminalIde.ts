@@ -81,6 +81,42 @@ export function revealableFolder(
   return { ok: true, path: reported.path };
 }
 
+/** Asks the disk whether a folder is there. Injected, so the checks above stay unit-testable. */
+export type FolderProbe = (path: string) => Promise<boolean>;
+
+/**
+ * `revealableFolder`, and then: is it still there? (TERM-5.3)
+ *
+ * The shape checks belong in the pure path above, where the state is kept. Existence does not:
+ * it is a question about the disk *now*, and the answer goes stale the moment it is given -- a
+ * shell reports a folder, the user deletes it in another window, and the state still names it.
+ * So it is asked at the point of use, and what the caller gets back is still only as true as
+ * the instant it was asked.
+ *
+ * Without this, revealing a folder that had gone failed inside the Explorer with "could not be
+ * shown", which describes the Explorer's trouble rather than the folder's, and "new terminal
+ * here" started a shell in a folder that was not there.
+ */
+export async function revealableFolderOnDisk(
+  shell: TerminalShellState,
+  folders: readonly string[],
+  exists: FolderProbe,
+): Promise<RevealFolder> {
+  const folder = revealableFolder(shell, folders);
+  if (!folder.ok) return folder;
+  // A probe that itself fails is not evidence the folder is gone, and saying it is would turn
+  // a transient error into a wrong statement about the disk. Reported as what it is.
+  let there: boolean;
+  try {
+    there = await exists(folder.path);
+  } catch (error) {
+    return { ok: false, reason: `${folder.path} could not be checked: ${String(error)}` };
+  }
+  return there
+    ? folder
+    : { ok: false, reason: `${folder.path} is where the terminal's shell is, but it is gone.` };
+}
+
 // --- Terminal output -> editor ------------------------------------------------------------------
 
 /** A path-looking piece of one line of terminal output: a candidate, not yet a resource. */

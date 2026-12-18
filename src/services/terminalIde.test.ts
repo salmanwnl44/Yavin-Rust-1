@@ -5,6 +5,7 @@ import {
   findPathLinks,
   resolvePathLink,
   revealableFolder,
+  revealableFolderOnDisk,
   terminalCwdFor,
   watchFinishedCommands,
 } from "./terminalIde.ts";
@@ -282,4 +283,54 @@ test("one workspace's IDE actions never reach another's terminals", async () => 
   await services.dispose(A);
   assert.equal(fake.count("kill"), 1);
   assert.equal(services.forWorkspace(B).list().length, 1);
+});
+
+// --- TERM-5.3: a reported folder is a hint ------------------------------------------------------
+
+test("TERM-5.3 reveal: a reported folder that has gone is not offered, and says so", async () => {
+  const shell = reported("file://BOX/c/work/src");
+  const gone = async () => false;
+  const there = async () => true;
+
+  // It passed every shape check -- local, mapped, inside the workspace -- and is still not
+  // somewhere a reveal can go. Before this, the Explorer failed with "could not be shown",
+  // which describes the Explorer's trouble rather than the folder's.
+  const missing = await revealableFolderOnDisk(shell, WORK, gone);
+  assert.equal(missing.ok, false);
+  assert.match((missing as { reason: string }).reason, /C:\/work\/src is where the terminal/);
+  assert.match((missing as { reason: string }).reason, /gone/);
+
+  // One that is still there is offered, unchanged.
+  assert.deepEqual(await revealableFolderOnDisk(shell, WORK, there), {
+    ok: true,
+    path: "C:/work/src",
+  });
+});
+
+test("TERM-5.3 reveal: the shape checks still come first, without touching the disk", async () => {
+  // A remote or out-of-workspace folder is refused for what it is, not for being missing --
+  // and no probe runs, because there is no local path to ask the disk about.
+  let probes = 0;
+  const count = async () => {
+    probes += 1;
+    return true;
+  };
+  const remote = await revealableFolderOnDisk(reported("file://far/home/ci", false), WORK, count);
+  assert.match((remote as { reason: string }).reason, /another machine \(far\)/);
+  const outside = await revealableFolderOnDisk(reported("file:///d/elsewhere"), WORK, count);
+  assert.match((outside as { reason: string }).reason, /outside the workspace/);
+  assert.equal(probes, 0, "a folder refused on its shape is not also asked about on disk");
+});
+
+test("TERM-5.3 reveal: a probe that fails is reported as that, not as a missing folder", async () => {
+  // A transient error is not evidence the folder is gone, and saying it is would be a wrong
+  // statement about the disk.
+  const broke = await revealableFolderOnDisk(reported("file://BOX/c/work/src"), WORK, async () => {
+    throw new Error("the drive did not answer");
+  });
+  assert.equal(broke.ok, false);
+  const reason = (broke as { reason: string }).reason;
+  assert.match(reason, /could not be checked/);
+  assert.match(reason, /the drive did not answer/);
+  assert.doesNotMatch(reason, /gone/, "an unanswered probe must not be reported as a gone folder");
 });

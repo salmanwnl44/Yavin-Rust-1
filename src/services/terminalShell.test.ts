@@ -321,3 +321,49 @@ test("a session ended changes no shell state", async () => {
   );
   assert.equal(service.get(id)!.shell.commandState, "idle");
 });
+
+// --- TERM-5.3: a reported folder is a hint, checked before it becomes state ---------------------
+
+test("TERM-5.3 an over-long or control-bearing reported folder is invalid, like a malformed one", () => {
+  // The native scanner caps the URI at 2048 bytes and refuses control characters before it
+  // reports one; this is the same rule on the side that stores it, because the scanner is not
+  // the only way a sequence can reach here.
+  const long = `file:///home/${"a".repeat(2048)}`;
+  assert.equal(cwdFromOsc7(long, true, "posix"), null, "over the cap");
+  // Exactly at the cap is still accepted: the limit is a limit, not an off-by-one.
+  const atCap = `file:///home/${"a".repeat(2048 - "file:///home/".length)}`;
+  assert.equal(atCap.length, 2048);
+  assert.ok(cwdFromOsc7(atCap, true, "posix"), "at the cap");
+
+  for (const bad of ["file:///home/me\u0000/x", "file:///home/\u001b[31m", "file:///a\u007f"]) {
+    assert.equal(cwdFromOsc7(bad, true, "posix"), null, JSON.stringify(bad));
+  }
+});
+
+test("TERM-5.3 a reported folder that is not absolute is invalid", () => {
+  // Not `file://`-shaped at all: a relative or bare path is a hint from program output that
+  // says nothing Yavin can act on. Left invalid rather than resolved against Yavin's own cwd,
+  // which is where a relative path would otherwise land at the point it is used.
+  for (const bad of ["home/me", "./x", "../x", "C:/work", "/home/me", ""]) {
+    assert.equal(cwdFromOsc7(bad, true, "posix"), null, JSON.stringify(bad));
+  }
+});
+
+test("TERM-5.3 an invalid reported folder leaves the previous one in place", () => {
+  const shell = reduceShell(initialShellState({ integration: "available", pathStyle: "posix" }), {
+    signal: "cwd",
+    uri: "file:///home/me/good",
+    local: true,
+  });
+  assert.equal((shell.reported as { path: string }).path, "/home/me/good");
+
+  // The shell reports rubbish next. What must not happen is the state forgetting where it was,
+  // or taking the rubbish: a reveal would then act on neither.
+  const after = reduceShell(shell, {
+    signal: "cwd",
+    uri: `file:///home/${"x".repeat(4096)}`,
+    local: true,
+  });
+  assert.deepEqual(after.reported, shell.reported, "the folder it did report is still the folder");
+  assert.equal(after.invalid, shell.invalid + 1, "and the rubbish is counted as invalid");
+});

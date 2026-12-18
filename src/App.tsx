@@ -14,7 +14,7 @@ import { useTerminalUiState } from "./services/terminalHooks";
 import { terminalFolder } from "./services/terminalShell";
 import {
   editorTerminalCwd,
-  revealableFolder,
+  revealableFolderOnDisk,
   resolvePathLink,
   terminalCwdFor,
   watchFinishedCommands,
@@ -3504,18 +3504,35 @@ export default function App() {
    * Shows `id`'s folder in the Explorer: the one its shell reported, when that is a local folder
    * of this workspace. Otherwise says why, and shows nothing -- a guess would be worse.
    */
+  /**
+   * Whether a folder is still on disk (TERM-5.3).
+   *
+   * `list_workspace_files` at one level: the lightest native call that answers it, and the one
+   * the Explorer already uses, so the answer is the Explorer's own view of the disk rather than
+   * a second opinion. A folder that is not there refuses the listing; the `is_dir` check is for
+   * a path that has become a *file*, which a reveal would also be wrong about.
+   */
+  const folderIsOnDisk = async (path: string) => {
+    const listing = (await native("list_workspace_files", { path, maxDepth: 1 })) as {
+      is_dir?: boolean;
+    } | null;
+    return listing?.is_dir === true;
+  };
   const revealTerminalFolder = (id: TerminalId) => {
     const session = terminalUi.service.get(id);
     if (!session) return;
-    const folder = revealableFolder(session.shell, workspace.folders);
-    if (!folder.ok) {
-      reportError(folder.reason);
-      return;
-    }
     setActiveActivityTab("explorer");
     setIsSidebarOpen(true);
-    void explorerStore.reveal(folder.path).then((shown) => {
-      if (!shown) reportError(`${folder.path} could not be shown in the Explorer.`);
+    // Checked against the disk, not just against the state: the shell reported this folder at
+    // some point, and it may have been deleted since (TERM-5.3).
+    void revealableFolderOnDisk(session.shell, workspace.folders, folderIsOnDisk).then((folder) => {
+      if (!folder.ok) {
+        reportError(folder.reason);
+        return;
+      }
+      void explorerStore.reveal(folder.path).then((shown) => {
+        if (!shown) reportError(`${folder.path} could not be shown in the Explorer.`);
+      });
     });
   };
   /** The IDE's side of the terminals, for the panel and its views. */
