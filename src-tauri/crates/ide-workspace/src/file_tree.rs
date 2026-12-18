@@ -862,6 +862,26 @@ fn announce(path: &Path) {
     }
 }
 
+/// `path` in the form Explorer is given (WS-11.2).
+///
+/// It used to be `canonicalize()`, which goes the *other* way -- to the extended-length
+/// `\\?\C:\...` form. The caller had just stripped that prefix, so this put it straight back,
+/// and `explorer.exe` does not accept it: Reveal opened the user's Documents folder instead of
+/// the file's own.
+///
+/// `plain_form` is the one helper that keeps a path a path: it removes the prefix only when the
+/// plain spelling names the same folder, and returns the path untouched when it would not -- a
+/// path too long to spell plainly, or a component plain Win32 paths cannot express. Such a path
+/// is left verbatim and Explorer is given it as-is, which is the honest outcome: better to hand
+/// over the only correct spelling than a shorter one that names something else.
+///
+/// Deliberately not `clean_path_str`, which strips the prefix unconditionally, and not
+/// `src-tauri/src/paths.rs`'s `normalise`, which lowercases to build a comparison key.
+#[cfg(target_os = "windows")]
+fn reveal_form(path: &Path) -> PathBuf {
+    crate::paths::plain_form(path.to_path_buf())
+}
+
 /// How many names this open file has, if it can be asked.
 #[cfg(windows)]
 fn windows_link_count(file: &fs::File) -> Option<u32> {
@@ -1371,26 +1391,34 @@ fn copy_tree(
 }
 
 /// Reveals path in the native file explorer.
-pub fn reveal_in_os_explorer(path: &str) -> Result<(), String> {
-    let p = Path::new(path);
+pub fn reveal_in_os_explorer(path: &Path) -> Result<(), String> {
+    let p = path;
     if !p.exists() {
-        return Err(format!("Path does not exist: {}", path));
+        return Err(format!("Path does not exist: {}", p.display()));
     }
 
     #[cfg(target_os = "windows")]
     {
         use std::process::Command;
-        let canonical = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
         // One process created at a time, Yavin-wide: see `process::creating_a_process`.
         let _creating = crate::process::creating_a_process();
+        let shown = reveal_form(p);
         if p.is_dir() {
             Command::new("explorer")
-                .arg(&canonical)
+                .arg(&shown)
                 .spawn()
                 .map_err(|e| e.to_string())?;
         } else {
+            // `/select,<path>` is one argument, and Rust quotes an argument containing a space
+            // for `CreateProcess`. It does NOT quote a comma -- `Command` only quotes for
+            // spaces, tabs and quotes -- and Explorer splits its own command line on commas, so
+            // `a,b.txt` used to select nothing and open the wrong folder. Quoting the path
+            // ourselves keeps the comma inside one argument as far as Explorer is concerned.
+            //
+            // This is the fallback: `shell_reveal` in the binary crate selects the item through
+            // the shell API, which needs no command line at all (WS-11.2).
             Command::new("explorer")
-                .arg(format!("/select,{}", canonical.to_string_lossy()))
+                .arg(format!("/select,\"{}\"", shown.to_string_lossy()))
                 .spawn()
                 .map_err(|e| e.to_string())?;
         }
@@ -2032,6 +2060,56 @@ mod tests {
             "a revisited directory loads nothing: {:?}",
             b.children.as_ref().map(|c| c.len())
         );
+    }
+
+    /// Reveal hands Explorer a path Explorer accepts, and never re-adds the prefix (WS-11.2).
+    ///
+    /// The fault was `p.canonicalize()`: the caller had just stripped `\\?\`, and this put it
+    /// straight back, so `explorer.exe` was given a form it does not accept and opened the
+    /// user's Documents folder instead of the file's own.
+    ///
+    /// The two directions that matter are that an ordinary path comes back *without* the
+    /// prefix -- which canonicalising would break -- and that a path only reachable in verbatim
+    /// form keeps it, which `clean_path_str` would break by stripping it unconditionally. The
+    /// normalisation itself is `plain_form`, covered case by case in `paths.rs`.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn reveal_hands_explorer_a_path_it_accepts_and_never_re_adds_the_prefix() {
+        let tmp = unique_temp_dir("ws112_reveal");
+        fs::create_dir_all(&tmp).unwrap();
+        let root: &Path = &tmp;
+        let file = root.join("a,file with a comma.txt");
+        fs::write(&file, b"x").unwrap();
+
+        // An existing file, canonicalised the way the old code did it, is the verbatim form.
+        let canonical = file.canonicalize().unwrap();
+        assert!(
+            canonical.to_string_lossy().starts_with(r"\\?\"),
+            "the fixture has to actually reproduce what canonicalize returns: {}",
+            canonical.display()
+        );
+
+        // What Reveal now sends: the same folder, in the form Explorer accepts.
+        let shown = reveal_form(&canonical);
+        assert!(
+            !shown.to_string_lossy().starts_with(r"\\?\"),
+            "canonicalising again is the bug: {}",
+            shown.display()
+        );
+        assert_eq!(
+            shown.canonicalize().unwrap(),
+            canonical,
+            "and it still names the same file"
+        );
+
+        // A path the plain form cannot hold is handed over verbatim rather than in a shorter
+        // spelling that names something else -- or nothing.
+        let reserved = PathBuf::from(r"\\?\C:\Work\CON");
+        assert_eq!(reveal_form(&reserved), reserved);
+        let long = PathBuf::from(format!(r"\\?\C:\{}", "a".repeat(300)));
+        assert_eq!(reveal_form(&long), long);
+
+        fs::remove_dir_all(root).ok();
     }
 
     #[test]

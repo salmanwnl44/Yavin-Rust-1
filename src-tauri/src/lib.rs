@@ -92,6 +92,7 @@ mod paths;
 mod ports;
 mod process_capability;
 mod registry_trust;
+mod reveal;
 mod session;
 mod store_events;
 mod terminal;
@@ -928,7 +929,16 @@ fn duplicate_path(
 #[tauri::command(async)]
 fn reveal_in_explorer(state: State<'_, Workspace>, path: String) -> Result<(), String> {
     with_workspace(&state, |manager| {
-        file_tree::reveal_in_os_explorer(&file_tree::clean_path_str(manager.validate_path(&path)?))
+        let target = manager.validate_path(&path)?;
+        // The shell API selects the item with no command line to split on a comma (WS-11.2).
+        // `clean_path_str` is deliberately gone from here: it strips `\\?\` unconditionally, so
+        // a path that is only reachable in that form was handed over in a spelling that names
+        // something else, or nothing. `reveal_in_os_explorer` now does the conversion itself,
+        // with the one helper that only ever returns a path naming the same folder.
+        if reveal::shell_reveal(&target) {
+            return Ok(());
+        }
+        file_tree::reveal_in_os_explorer(&target)
     })
 }
 
