@@ -311,6 +311,21 @@ impl OutputStream {
     }
 
     /// Every subscriber has been sent the end: nothing of this stream is held any more.
+    /// How many retired subscription ids are held: what the pruning tests measure.
+    #[cfg(test)]
+    pub fn retired_len(&self) -> usize {
+        self.lock().retired.len()
+    }
+
+    /// Nobody is attached: every subscriber has gone, and the stream has not been released.
+    ///
+    /// What the `ended` sweep asks of a parked stream (TERM-7.1) -- a view that could still want
+    /// its replay has a subscriber; one with none is waiting for a close that may never come.
+    pub fn has_no_subscriber(&self) -> bool {
+        let state = self.lock();
+        state.subscribers.is_empty() && !state.released
+    }
+
     pub fn is_finished(&self) -> bool {
         self.lock().finished
     }
@@ -501,6 +516,12 @@ impl OutputStream {
         state.replay_bytes = 0;
         state.running = None;
         state.end = None;
+        // TERM-7.1: `retired` grows one entry per subscription the stream ever had, and it is
+        // only there so a late acknowledgement is recognised rather than unknown. Once released
+        // the same answer comes from `released` itself: `ack` returns `Ok` and `subscribe`
+        // refuses, both without consulting this, so no entry here would ever be read again.
+        state.retired.clear();
+        state.retired.shrink_to_fit();
         self.changed.notify_all();
     }
 
@@ -537,8 +558,11 @@ impl OutputStream {
         }
         let limits_low = self.limits.subscriber_low;
         let mut state = self.lock();
-        if state.retired.contains(id) {
-            return Ok(()); // late, after its stream ended: nothing left to release
+        if state.released || state.retired.contains(id) {
+            // Late, after its stream ended or was released: nothing left to release. Released is
+            // checked here too because `release` clears `retired` (TERM-7.1) -- without it a
+            // late acknowledgement would stop being harmless and start being an error.
+            return Ok(());
         }
         let Some(subscriber) = state.subscribers.iter_mut().find(|s| &s.id == id) else {
             return Err(TerminalError::new(

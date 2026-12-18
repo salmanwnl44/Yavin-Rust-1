@@ -5,6 +5,10 @@ use ide_terminal_protocol::{
     TerminalOutputChunk, TerminalProfile, TerminalShellEvent, FIRST_SEQUENCE,
 };
 use std::path::Path;
+// Only `ending_a_session_does_not_wait_on_the_console_host` uses this, and that test is
+// Windows-only -- `cargo clippy -D warnings` on Linux fails on the unused import otherwise.
+#[cfg(windows)]
+use std::sync::mpsc;
 use std::sync::Condvar;
 use std::time::Instant;
 
@@ -2522,4 +2526,326 @@ fn an_open_request_without_the_setting_leaves_what_the_shell_started_running() {
         !parsed.kill_process_tree_on_close,
         "a request with no setting is the default, not the strict behaviour"
     );
+}
+
+// -------------------------------------------------------------------------------------------
+// TERM-7.1 lifecycle: the page-load path, the close race, pruning and the fallback folder
+
+/// The page that opened these shells going away ends them, rather than leaving them for the
+/// renderer's fallback sweep.
+///
+/// A source guard, in `commands.rs`'s `include_str!` idiom: the behaviour itself is
+/// `close_all`, which has its own tests above, and what this pins is the wiring -- that the
+/// `PageLoadEvent::Started` branch actually calls it. Reaching that branch for real needs a
+/// running Tauri app with a webview that reloads, which no unit test has.
+#[test]
+fn a_page_load_ends_the_window_s_terminals() {
+    let lib = include_str!("lib.rs");
+    let started = lib
+        .split_once("PageLoadEvent::Started")
+        .expect("the page-load handler")
+        .1;
+    // The branch, up to the `}` that closes it -- `page_loaded` is its first statement.
+    let branch = started
+        .split_once("\n            }")
+        .expect("the branch ends")
+        .0;
+    assert!(
+        branch.contains("terminal::close_all"),
+        "a page load must end the window's terminals, not leave them to the renderer:\n{branch}"
+    );
+    assert!(
+        branch.contains("terminal::TERMINAL_WINDOW"),
+        "and only for the window that can hold them:\n{branch}"
+    );
+}
+
+/// Closing after the reaper has already forgotten the session leaves nothing parked.
+///
+/// The race TERM-7.1 names: `close` used to look the session up, then mark it, while the
+/// reaper decides under the registry lock whether to release the stream or park it in `ended`.
+/// A reaper landing between the two parked a stream the renderer had already forgotten -- and
+/// only `close` frees a parked stream, so nothing ever would. This is that order, forced.
+#[test]
+fn a_close_that_arrives_after_the_reaper_releases_the_parked_stream() {
+    let terminals = Terminals::default();
+    let recorder = open_recorded(&terminals, "t-after", 1).unwrap();
+    answer_cursor_query(&terminals, &recorder, "t-after");
+    let session = terminals
+        .registry()
+        .sessions
+        .get(&id("t-after"))
+        .cloned()
+        .expect("it is running");
+
+    // The reaper's half, with the ending still Natural: the stream is parked for a view.
+    terminals.forget(&session);
+    assert_eq!(terminals.registry().ended.len(), 1, "parked for a view");
+    assert!(terminals.registry().sessions.is_empty(), "and forgotten");
+
+    // The close the renderer sent anyway. It has to reach the parked stream.
+    close(
+        &terminals,
+        TerminalCloseRequest {
+            session_id: id("t-after"),
+            generation: generation(1),
+        },
+    );
+    assert!(
+        terminals.registry().ended.is_empty(),
+        "a close after the reaper must release the parked stream, not leak it"
+    );
+    session.end(true);
+}
+
+/// Closing before the reaper runs never parks the stream at all.
+///
+/// The other order. `close` marks the session under the same lock `forget` reads the reason
+/// under, so the reaper can only see `Closed` and release -- it cannot park something the
+/// renderer has already let go of.
+#[test]
+fn a_close_before_the_reaper_is_seen_by_it_and_nothing_is_parked() {
+    let terminals = Terminals::default();
+    let recorder = open_recorded(&terminals, "t-before", 1).unwrap();
+    answer_cursor_query(&terminals, &recorder, "t-before");
+    let session = terminals
+        .registry()
+        .sessions
+        .get(&id("t-before"))
+        .cloned()
+        .expect("it is running");
+
+    close(
+        &terminals,
+        TerminalCloseRequest {
+            session_id: id("t-before"),
+            generation: generation(1),
+        },
+    );
+    assert!(
+        session.ending().requested(),
+        "the close is recorded before the reaper can read it"
+    );
+    terminals.forget(&session);
+    assert!(
+        terminals.registry().ended.is_empty(),
+        "a reaper that sees the close releases the stream instead of parking it"
+    );
+    session.end(true);
+}
+
+/// A parked stream nobody attached to is swept; one with a subscriber is left alone.
+///
+/// The backstop for the whole class: a page that closed, or a renderer that crashed, sends no
+/// close, so without this a parked stream would wait for one that never comes.
+#[test]
+fn a_parked_stream_with_no_subscriber_is_swept_and_one_with_a_subscriber_is_not() {
+    let terminals = Terminals::default();
+    let watched = open_recorded(&terminals, "t-watched", 1).unwrap();
+    answer_cursor_query(&terminals, &watched, "t-watched");
+    let lonely = open_recorded(&terminals, "t-lonely", 1).unwrap();
+    answer_cursor_query(&terminals, &lonely, "t-lonely");
+    let sessions: Vec<Arc<Session>> = ["t-watched", "t-lonely"]
+        .iter()
+        .map(|name| {
+            terminals
+                .registry()
+                .sessions
+                .get(&id(name))
+                .cloned()
+                .expect("running")
+        })
+        .collect();
+    for session in &sessions {
+        terminals.forget(session);
+    }
+    assert_eq!(terminals.registry().ended.len(), 2, "both parked");
+
+    // The lonely one's subscribers all go -- the view and the service's lifecycle one, which is
+    // what a renderer that crashed leaves behind (a send that fails removes it). The watched
+    // one keeps both.
+    for gone in [
+        subscription("t-lonely", 1),
+        SubscriptionId::new("t-lonely-1-service").unwrap(),
+    ] {
+        unsubscribe(
+            &terminals,
+            TerminalUnsubscribeRequest {
+                subscription_id: gone,
+            },
+        );
+    }
+
+    // Swept with no grace, so the test does not wait out `ENDED_GRACE`; the predicate is what
+    // is being checked, not the constant.
+    Terminals::sweep_ended(&mut terminals.registry(), Duration::ZERO);
+    let parked: Vec<TerminalId> = terminals.registry().ended.keys().cloned().collect();
+    assert_eq!(
+        parked,
+        vec![id("t-watched")],
+        "only the stream nobody is attached to is swept"
+    );
+    for session in &sessions {
+        session.end(true);
+    }
+}
+
+/// Subscribing and unsubscribing many times leaves nothing behind.
+///
+/// `subscriptions` only dropped *finished* streams, and only at 256 entries, so an id of a live
+/// stream was never removed -- and the 256-entry pass locks every stream from the caller's
+/// thread. `retired` grew the same way, one entry per subscription the stream ever had.
+#[test]
+fn a_thousand_subscriptions_on_one_stream_leave_the_registry_as_they_found_it() {
+    let terminals = Terminals::default();
+    let recorder = open_recorded(&terminals, "t-churn", 1).unwrap();
+    answer_cursor_query(&terminals, &recorder, "t-churn");
+    let before = terminals.registry().subscriptions.len();
+
+    for round in 0..1_000 {
+        let id_of = SubscriptionId::new(format!("t-churn-1-round-{round}")).unwrap();
+        subscribe(
+            &terminals,
+            TerminalSubscribeRequest {
+                subscription_id: id_of.clone(),
+                session_id: id("t-churn"),
+                generation: generation(1),
+            },
+            Arc::new(Recorder::default()),
+        )
+        .unwrap();
+        unsubscribe(
+            &terminals,
+            TerminalUnsubscribeRequest {
+                subscription_id: id_of,
+            },
+        );
+    }
+
+    assert_eq!(
+        terminals.registry().subscriptions.len(),
+        before,
+        "an unsubscribed id is removed, so the map does not grow with churn"
+    );
+
+    let session = terminals
+        .registry()
+        .sessions
+        .get(&id("t-churn"))
+        .cloned()
+        .expect("running");
+    close(
+        &terminals,
+        TerminalCloseRequest {
+            session_id: id("t-churn"),
+            generation: generation(1),
+        },
+    );
+    terminals.forget(&session);
+    assert_eq!(
+        session.stream.retired_len(),
+        0,
+        "a released stream keeps no retired ids: nothing can arrive that they would answer"
+    );
+    assert!(
+        !terminals.registry().newest.contains_key(&id("t-churn")),
+        "and the generation it had is not kept once the renderer has let the id go"
+    );
+    session.end(true);
+}
+
+/// A restart still refuses an older launch, even though release forgets the generation.
+///
+/// Why `newest` is dropped where the stream is *released* and nowhere else: release is where
+/// the renderer has let the id go, and it never reuses one. A restart does reuse it -- and
+/// happens while the session is still held -- so the guard has to survive that.
+#[test]
+fn a_restart_still_refuses_a_launch_older_than_the_one_running() {
+    let terminals = Terminals::default();
+    let recorder = open_recorded(&terminals, "t-again", 2).unwrap();
+    answer_cursor_query(&terminals, &recorder, "t-again");
+    let Err(refused) = open_recorded(&terminals, "t-again", 1) else {
+        panic!("a launch older than the one running must be refused, not run");
+    };
+    assert_eq!(refused.code, TerminalErrorCause::ProtocolError);
+    let session = terminals
+        .registry()
+        .sessions
+        .get(&id("t-again"))
+        .cloned()
+        .expect("the newer one is still running");
+    session.end(true);
+}
+
+/// A workspace folder that is gone sends the terminal home, saying so.
+///
+/// `resolve_cwd` returned the fallback unchecked, so a folder deleted or renamed while it was
+/// open failed deep inside the spawn as "Cannot start <shell>: not found" -- which names the
+/// shell, and the shell was fine.
+#[test]
+fn a_workspace_folder_that_is_gone_starts_the_terminal_at_home() {
+    let gone = env::temp_dir().join("yavin-term-7-1-no-such-folder");
+    assert!(!gone.is_dir(), "the fixture must really be missing");
+    let resolved = resolve_cwd(None, gone).expect("a terminal still opens");
+    assert_eq!(
+        resolved,
+        plain_form(default_cwd()),
+        "it falls back to home rather than failing inside the spawn"
+    );
+    // A folder that is there is still used, unchanged: the check must not redirect everything.
+    let real = env::temp_dir();
+    assert_eq!(
+        resolve_cwd(None, real.clone()).unwrap(),
+        plain_form(real),
+        "a workspace folder that exists is still where the terminal starts"
+    );
+}
+
+/// Ending a session returns without waiting on the console host.
+///
+/// `ClosePseudoConsole` can block until the console host has finished, and a host with output
+/// still in flight is itself waiting. `end` used to do that inline -- including from the
+/// event-loop thread at app exit, where the wait is the window refusing to go away.
+///
+/// A host that blocks cannot be arranged on demand, and a test that merely times a hang-up
+/// that happened to be quick would pass either way. So the wait is made real instead: the test
+/// holds the lock `hang_up` must take, which is exactly as unavailable as a busy console host,
+/// and asks whether `end` still returns. Inline, it cannot.
+#[cfg(windows)]
+#[test]
+fn ending_a_session_does_not_wait_on_the_console_host() {
+    let terminals = Terminals::default();
+    let recorder = start(&terminals, "t-quick", 1);
+    let session = terminals
+        .registry()
+        .sessions
+        .get(&id("t-quick"))
+        .cloned()
+        .expect("running");
+
+    let held = session.master.lock().unwrap();
+    let (returned, from_end) = mpsc::channel();
+    let ending = session.clone();
+    let caller = thread::spawn(move || {
+        let wait = ending.end(false);
+        let _ = returned.send(());
+        wait
+    });
+    assert!(
+        from_end.recv_timeout(Duration::from_secs(10)).is_ok(),
+        "end must return while the hang-up is still blocked, not wait on it"
+    );
+
+    // Released, the hang-up finishes -- so it really was waiting on this and nothing else.
+    drop(held);
+    let wait = caller.join().expect("the caller returned");
+    assert!(
+        wait.recv_timeout(Duration::from_secs(30)).is_ok(),
+        "the hang-up never finished"
+    );
+    assert!(
+        recorder.wait(Duration::from_secs(30), Recorder::ended),
+        "the end was never reported"
+    );
+    session.kill_now();
 }

@@ -1478,6 +1478,15 @@ pub fn run() {
                 webview
                     .state::<ExtHostSessions>()
                     .page_loaded(webview.label());
+                // TERM-7.1: the page that opened these shells is gone, so they go with it. The
+                // renderer's `closeLeftoverShells` was the only thing ending them, and it cannot
+                // run during unload -- an IPC call does not finish there, which is why the
+                // leftovers exist at all. So the old page's shells kept running until the next
+                // terminal was opened and that fallback got around to them. It stays as the
+                // fallback it is, for a page that never opens a terminal again.
+                if webview.label() == terminal::TERMINAL_WINDOW {
+                    terminal::close_all(&webview.state::<Terminals>());
+                }
                 // EXT-31: the page that showed its webviews is gone; the webview origin is
                 // served to this webview, and its frames guarded.
                 let webviews = webview.state::<extension_webviews::Webviews>();
