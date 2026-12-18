@@ -11,6 +11,7 @@
  * | -------------------------------------- | ------------------------------------------------- |
  * | user and workspace profiles, defaults  | sessions, processes, pids, generations            |
  * | shell integration on/off (and override)| output, scrollback, the replay buffer             |
+ * | end a shell's processes on its own exit | nothing a released process tree still holds       |
  * | font size, split ratio, panel height   | the shell's folder, its command, any exit status  |
  * | the format's version                   | xterm instances, focus, find, bells, notices      |
  *
@@ -53,6 +54,19 @@ export interface UserTerminalSettings {
   defaultProfile: string | null;
   /** Whether shells' integration (OSC 7/133) is read; on unless turned off. */
   shellIntegration: boolean;
+  /**
+   * Whether a shell that exits *by itself* takes what it started with it (TERM-6.2).
+   *
+   * Off by default, which is the behaviour TERM-6.1 established: `start notepad`, a GUI editor,
+   * `gradle --daemon`, `adb start-server` or a detached dev server go on running, because typing
+   * `exit` is not a request to end them. On restores the strict behaviour for anyone who wants a
+   * terminal to leave nothing behind.
+   *
+   * It does not govern the endings the user asked for -- Kill Terminal, closing a tab whose
+   * shell still runs, a page reload, Yavin exiting. Those always take the whole tree, so there
+   * is no setting that can leak processes.
+   */
+  killProcessTreeOnClose: boolean;
   /** The layout last used anywhere: what a workspace with none of its own starts with. */
   layout: TerminalLayout | null;
 }
@@ -62,6 +76,8 @@ export interface WorkspaceTerminalSettings {
   defaultProfile: string | null;
   /** `null`: as the user setting says. */
   shellIntegration: boolean | null;
+  /** `null`: as the user setting says. See `UserTerminalSettings.killProcessTreeOnClose`. */
+  killProcessTreeOnClose: boolean | null;
   layout: TerminalLayout | null;
 }
 
@@ -80,12 +96,14 @@ const EMPTY_USER: UserTerminalSettings = {
   profiles: [],
   defaultProfile: null,
   shellIntegration: true,
+  killProcessTreeOnClose: false,
   layout: null,
 };
 const EMPTY_WORKSPACE: WorkspaceTerminalSettings = {
   profiles: [],
   defaultProfile: null,
   shellIntegration: null,
+  killProcessTreeOnClose: null,
   layout: null,
 };
 
@@ -252,10 +270,19 @@ export function decodeUserSettings(text: string | null): Decoded<UserTerminalSet
     if (typeof body.shellIntegration === "boolean") shellIntegration = body.shellIntegration;
     else problems.push("The shell integration setting could not be read.");
   }
+  // Unreadable means the default, not the strict behaviour: a corrupt setting must not quietly
+  // start killing what terminals leave running.
+  let killProcessTreeOnClose = false;
+  if (body.killProcessTreeOnClose !== undefined) {
+    if (typeof body.killProcessTreeOnClose === "boolean")
+      killProcessTreeOnClose = body.killProcessTreeOnClose;
+    else problems.push("The setting for ending a terminal's processes could not be read.");
+  }
   const value: UserTerminalSettings = {
     profiles: readProfiles(body.profiles, problems),
     defaultProfile: readDefault(body.defaultProfile, problems),
     shellIntegration,
+    killProcessTreeOnClose,
     layout: readLayout(body.layout, problems),
   };
   return { value, status: problems.length ? "repaired" : "ok", problems };
@@ -271,10 +298,18 @@ export function decodeWorkspaceSettings(text: string | null): Decoded<WorkspaceT
     if (typeof body.shellIntegration === "boolean") shellIntegration = body.shellIntegration;
     else problems.push("The workspace's shell integration setting could not be read.");
   }
+  let killProcessTreeOnClose: boolean | null = null;
+  if (body.killProcessTreeOnClose !== undefined && body.killProcessTreeOnClose !== null) {
+    if (typeof body.killProcessTreeOnClose === "boolean")
+      killProcessTreeOnClose = body.killProcessTreeOnClose;
+    else
+      problems.push("The workspace's setting for ending a terminal's processes could not be read.");
+  }
   const value: WorkspaceTerminalSettings = {
     profiles: readProfiles(body.profiles, problems),
     defaultProfile: readDefault(body.defaultProfile, problems),
     shellIntegration,
+    killProcessTreeOnClose,
     layout: readLayout(body.layout, problems),
   };
   return { value, status: problems.length ? "repaired" : "ok", problems };
@@ -303,6 +338,11 @@ export interface TerminalSettingsStore {
   updateWorkspace(id: WorkspaceId, patch: Partial<WorkspaceTerminalSettings>): void;
   /** Whether a workspace's shells read their integration: its override, else the user's. */
   shellIntegration(id: WorkspaceId): boolean;
+  /**
+   * Whether a workspace's shells take what they started with them on their own exit: its
+   * override, else the user's (TERM-6.2).
+   */
+  killProcessTreeOnClose(id: WorkspaceId): boolean;
   /** What went wrong reading or writing, since last asked: for the window to show once. */
   takeProblems(): string[];
   /** Any change: a setting updated, or a problem found. */
@@ -425,6 +465,9 @@ export function createTerminalSettings(
     },
     shellIntegration(id) {
       return store.workspace(id).shellIntegration ?? store.user().shellIntegration;
+    },
+    killProcessTreeOnClose(id) {
+      return store.workspace(id).killProcessTreeOnClose ?? store.user().killProcessTreeOnClose;
     },
     takeProblems() {
       const taken = problems;

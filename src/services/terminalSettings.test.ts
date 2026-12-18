@@ -60,12 +60,19 @@ test("settings read back as written, under a version", () => {
     profiles: [profile("user-1", { login: true })],
     defaultProfile: "user-1",
     shellIntegration: false,
+    killProcessTreeOnClose: true,
     layout: { fontSize: 15, splitRatio: 0.3, panelHeight: 400 },
   };
   const text = encodeSettings(user);
   assert.equal(JSON.parse(text).version, TERMINAL_SETTINGS_VERSION);
   assert.deepEqual(decodeUserSettings(text), { value: user, status: "ok", problems: [] });
-  const workspace = { profiles: [], defaultProfile: null, shellIntegration: null, layout: null };
+  const workspace = {
+    profiles: [],
+    defaultProfile: null,
+    shellIntegration: null,
+    killProcessTreeOnClose: null,
+    layout: null,
+  };
   assert.deepEqual(decodeWorkspaceSettings(encodeSettings(workspace)).value, workspace);
 });
 
@@ -76,6 +83,8 @@ test("nothing stored is the defaults: integration on, no profiles, no layout", (
     profiles: [],
     defaultProfile: null,
     shellIntegration: true,
+    // TERM-6.2: off by default, so a shell's own exit leaves what it started running.
+    killProcessTreeOnClose: false,
     layout: null,
   });
 });
@@ -401,10 +410,88 @@ test("nothing about sessions is ever kept", async () => {
   for (const text of storage.items.values())
     assert.deepEqual(Object.keys(JSON.parse(text)).sort(), [
       "defaultProfile",
+      "killProcessTreeOnClose",
       "layout",
       "profiles",
       "shellIntegration",
       "version",
     ]);
   assert.ok(storage.items.has(workspaceKey(A)));
+});
+
+test("TERM-6.2 killProcessTreeOnClose: the workspace overrides the user, and a bad value is the default", () => {
+  const storage = new MemoryStorage();
+  const settings = createTerminalSettings(storage);
+
+  // Off by default: a shell's own exit leaves what it started running (TERM-6.1).
+  assert.equal(settings.killProcessTreeOnClose(A), false);
+
+  settings.updateUser({ killProcessTreeOnClose: true });
+  assert.equal(settings.killProcessTreeOnClose(A), true, "the user's setting applies");
+
+  // A workspace override wins in both directions, and `null` goes back to the user's.
+  settings.updateWorkspace(A, { killProcessTreeOnClose: false });
+  assert.equal(settings.killProcessTreeOnClose(A), false, "the workspace overrides");
+  settings.updateWorkspace(A, { killProcessTreeOnClose: null });
+  assert.equal(settings.killProcessTreeOnClose(A), true, "null is the user's setting");
+
+  // A hand-edited or foreign value is the default, not the strict behaviour: a corrupt setting
+  // must not quietly start killing what terminals leave running.
+  const bad = decodeUserSettings(
+    JSON.stringify({ version: TERMINAL_SETTINGS_VERSION, killProcessTreeOnClose: "yes" }),
+  );
+  assert.equal(bad.value.killProcessTreeOnClose, false);
+  assert.equal(bad.status, "repaired");
+  assert.ok(
+    bad.problems.some((problem) => problem.includes("ending a terminal's processes")),
+    `said what went wrong: ${bad.problems.join("; ")}`,
+  );
+});
+
+test("TERM-6.2 the setting reaches the native open request, as it was when the terminal started", async () => {
+  const storage = new MemoryStorage();
+  const settings = createTerminalSettings(storage);
+  const registry = createProfileRegistry(async () => SHELLS, settings);
+  await registry.load();
+  const fake = new FakeNative();
+  const service = createTerminalService(A, fake);
+  const ui = createTerminalUi(service, registry.forWorkspace(A), {
+    layout: null,
+    saveLayout: () => {},
+    shellIntegration: () => settings.shellIntegration(A),
+    killProcessTreeOnClose: () => settings.killProcessTreeOnClose(A),
+  });
+
+  // Off: the flag is sent as false, which the native reaper reads as "release the tree".
+  ui.newTerminal();
+  await settle();
+  const first = fake.calls.find((call) => call.command === "open")!;
+  assert.equal((first.args as { killProcessTreeOnClose: boolean }).killProcessTreeOnClose, false);
+
+  // On, and a terminal started now carries it.
+  settings.updateUser({ killProcessTreeOnClose: true });
+  ui.newTerminal();
+  await settle();
+  const opens = fake.calls.filter((call) => call.command === "open");
+  assert.equal(
+    (opens[opens.length - 1]!.args as { killProcessTreeOnClose: boolean }).killProcessTreeOnClose,
+    true,
+  );
+
+  // The session keeps the policy it was launched under: turning the setting off again does not
+  // change how a terminal already running will end. A restart is a new launch, so it is the one
+  // place the new value takes effect -- which is the same rule shell integration follows.
+  settings.updateUser({ killProcessTreeOnClose: false });
+  const running = service.getSnapshot().sessions;
+  assert.equal(running.length, 2, "both terminals are open");
+  const before = fake.calls.filter((call) => call.command === "open").length;
+  await service.restart(running[1]!.sessionId);
+  await settle();
+  const after = fake.calls.filter((call) => call.command === "open");
+  assert.equal(after.length, before + 1, "the restart opened a new generation");
+  assert.equal(
+    (after[after.length - 1]!.args as { killProcessTreeOnClose: boolean }).killProcessTreeOnClose,
+    true,
+    "a restart relaunches the session as it was started, not as the setting now reads",
+  );
 });

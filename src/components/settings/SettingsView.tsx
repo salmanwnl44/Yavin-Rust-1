@@ -426,6 +426,9 @@ function TerminalSection({
   const workspaceIntegration =
     workspace === null ? null : settings.workspace(workspace).shellIntegration;
   const userIntegration = settings.user().shellIntegration;
+  const workspaceKillTree =
+    workspace === null ? null : settings.workspace(workspace).killProcessTreeOnClose;
+  const userKillTree = settings.user().killProcessTreeOnClose;
   const offered = snapshot.profiles.filter((entry) => entry.scope !== "workspace");
   return (
     <section aria-label="Terminal" className="mb-5">
@@ -469,6 +472,51 @@ function TerminalSection({
               aria-label="Shell integration"
               checked={userIntegration}
               onChange={(event) => settings.updateUser({ shellIntegration: event.target.checked })}
+            />
+          )}
+        </div>
+      </div>
+      {/* TERM-6.2. Worded for what the user sees -- a process that keeps running after the
+          terminal is gone -- rather than for the job object underneath it. */}
+      <div
+        role="group"
+        aria-label="End a terminal's processes on exit"
+        className="mb-3 grid grid-cols-[1fr_auto] gap-x-4 rounded px-2 py-1.5"
+      >
+        <div>
+          <div className="font-medium text-zinc-200">End a terminal's processes on exit</div>
+          <p className="text-[11px] text-zinc-500">
+            {"When a shell exits by itself, also end what it started \u2014 a background server, " +
+              "a daemon, an editor opened from it. Off by default, so those keep running. " +
+              "Killing a terminal, closing its tab or quitting Yavin always ends them, whichever " +
+              "way this is set. Applies to terminals started from now on."}
+          </p>
+        </div>
+        <div className="self-center">
+          {scope === "workspace" && workspace !== null ? (
+            <select
+              aria-label="End a terminal's processes on exit"
+              value={workspaceKillTree === null ? "inherit" : workspaceKillTree ? "on" : "off"}
+              onChange={(event) =>
+                settings.updateWorkspace(workspace, {
+                  killProcessTreeOnClose:
+                    event.target.value === "inherit" ? null : event.target.value === "on",
+                })
+              }
+              className="rounded border border-[#2a2a2a] bg-[#111111] px-1.5 py-0.5"
+            >
+              <option value="inherit">As your setting ({userKillTree ? "on" : "off"})</option>
+              <option value="on">On</option>
+              <option value="off">Off</option>
+            </select>
+          ) : (
+            <input
+              type="checkbox"
+              aria-label="End a terminal's processes on exit"
+              checked={userKillTree}
+              onChange={(event) =>
+                settings.updateUser({ killProcessTreeOnClose: event.target.checked })
+              }
             />
           )}
         </div>

@@ -148,6 +148,9 @@ fn request(session: &str, launch: u64) -> TerminalOpenRequest {
         profile: None,
         cwd: None,
         dimensions: TerminalDimensions::new(120, 30).unwrap(),
+        // TERM-6.2 off, which is the default: a shell's own exit leaves what it started running.
+        // The one test that wants the strict behaviour sets it on its own request.
+        kill_process_tree_on_close: false,
     }
 }
 
@@ -871,6 +874,7 @@ fn stalled_session(terminals: &Terminals, session: &str) -> Receiver<Vec<u8>> {
         state: Mutex::new(TerminalState::Running),
         dimensions: Mutex::new(TerminalDimensions::new(80, 24).unwrap()),
         stream,
+        kill_process_tree_on_close: false,
         ending: Mutex::new(Ending::Natural),
     });
     terminals
@@ -2472,5 +2476,50 @@ fn a_shell_that_exits_by_itself_has_its_tree_released_and_a_killed_one_does_not(
         session.tree.kills_on_close(),
         Some(true),
         "a killed terminal's tree is terminated, never released"
+    );
+}
+
+/// TERM-6.2: with the setting on, a shell's own exit takes what it started with it again.
+///
+/// The strict behaviour stays available. Checked on the *same* fixture as
+/// `a_shell_that_exits_by_itself_leaves_what_it_started_running`, with the one flag flipped, so
+/// the two tests differ in exactly the thing the setting controls.
+#[test]
+fn the_setting_restores_a_shell_taking_what_it_started_with_it() {
+    let terminals = Terminals::default();
+    let mut request = request("t-strict", 1);
+    request.kill_process_tree_on_close = true;
+    let recorder = open_recorded_with(&terminals, request, launch()).unwrap();
+    answer_cursor_query(&terminals, &recorder, "t-strict");
+    let shell = identify(shell_pid(&recorder));
+    let writer = start_background_writer(&terminals, "t-strict", &recorder, "strict");
+
+    type_in(&terminals, "t-strict", 1, "exit\r");
+    assert!(
+        recorder.wait(Duration::from_secs(30), Recorder::ended),
+        "the shell's own exit was never reported"
+    );
+    // The policy travels on the open request, so the session ends the way it was started.
+    assert_nothing_left(shell, &writer);
+}
+
+/// The flag is absent from an older renderer's request, and absent means the default.
+///
+/// `#[serde(default)]` rather than a required field: a renderer that predates the setting must
+/// get the behaviour TERM-6.1 established, not the strict one it never asked for.
+#[test]
+fn an_open_request_without_the_setting_leaves_what_the_shell_started_running() {
+    let without = serde_json::json!({
+        "sessionId": "t-older",
+        "workspaceId": WORKSPACE,
+        "generation": 1,
+        "profile": null,
+        "cwd": null,
+        "dimensions": { "cols": 120, "rows": 30 },
+    });
+    let parsed: TerminalOpenRequest = serde_json::from_value(without).expect("an older request");
+    assert!(
+        !parsed.kill_process_tree_on_close,
+        "a request with no setting is the default, not the strict behaviour"
     );
 }
