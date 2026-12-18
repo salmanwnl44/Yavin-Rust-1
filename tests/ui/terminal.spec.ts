@@ -2332,7 +2332,10 @@ test("a page closes the shells an earlier page left running before it opens its 
   expect(order).toContain("terminal_open");
 });
 
-test("Kill All Terminals closes every terminal at once", async ({ page }) => {
+test("Kill All Terminals kills every terminal at once", async ({ page }) => {
+  // This asserted `terminal_close` for each -- the gentle path, which is the finding (TERM-7.2):
+  // the item sat next to "Kill Terminal" in the same menu and did the opposite of it, so a shell
+  // that ignores its close request simply stayed.
   await desktop(page);
   await openPanel(page);
   await terminalIds(page);
@@ -2344,13 +2347,13 @@ test("Kill All Terminals closes every terminal at once", async ({ page }) => {
   await page.getByRole("menuitem", { name: "Kill All Terminals" }).click();
 
   await expect(page.getByRole("region", { name: "No terminals" })).toBeVisible();
-  // Every shell is closed natively, not just removed from the UI. Containment rather than
+  // Every shell is killed natively, not just removed from the UI. Containment rather than
   // equality: React's development StrictMode mounts and unmounts each view once before the
-  // real mount, which legitimately closes the same id earlier too.
+  // real mount, which legitimately acts on the same id earlier too.
   await expect
     .poll(async () => {
-      const closed = new Set((await calls(page, "terminal_close")).map((c) => c.args.id));
-      return ids.every((id) => closed.has(id));
+      const killed = new Set((await calls(page, "terminal_kill")).map((c) => c.args.id));
+      return ids.every((id) => killed.has(id));
     })
     .toBe(true);
 });
