@@ -114,6 +114,7 @@
     "allow-git-remove-stale-lock",
     "allow-git-probe-worktree",
     "allow-open-external-url",
+    "allow-open-terminal-link",
     "allow-available-checkers",
     "allow-workspace-trust",
     "allow-set-workspace-trust",

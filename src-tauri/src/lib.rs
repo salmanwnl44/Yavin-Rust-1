@@ -123,7 +123,7 @@ use extension_service::{
     extensions_safe_mode, extensions_set_enabled, extensions_set_grants, extensions_start_over,
     ExtensionService,
 };
-use external::open_external_url;
+use external::{open_external_url, open_terminal_link};
 use git::{
     git_cancel_repo, git_clone_repo, git_close_repo, git_exec, git_init_repo, git_open_repo,
     git_probe_worktree, git_remove_stale_lock, git_repo_state, git_stale_lock, git_unwatch_repo,
@@ -1670,6 +1670,7 @@ pub fn run() {
             git_remove_stale_lock,
             git_probe_worktree,
             open_external_url,
+            open_terminal_link,
             available_checkers,
             workspace_trust,
             set_workspace_trust,

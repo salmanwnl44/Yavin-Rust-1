@@ -409,6 +409,8 @@ interface Commands {
   git_close_repo: { args: { repoId: string }; result: void };
   git_probe_worktree: { args: { repoId: string }; result: "ready" | "missing" | "invalid" };
   open_external_url: { args: { url: string }; result: void };
+  /** TERM-8.1: a link a program printed, with whether the user was shown it and agreed. */
+  open_terminal_link: { args: { url: string; confirmed: boolean }; result: void };
   list_listening_ports: { args: undefined; result: ListeningPort[] };
   available_checkers: { args: undefined; result: { id: string; label: string }[] };
   /** A stopped or timed-out run is an `outcome`, not an error; `root` is where it ran. */
