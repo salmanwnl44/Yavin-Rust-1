@@ -17,9 +17,17 @@ export interface PanelView {
   /** Shown in the tab strip. */
   label: string;
   /**
-   * Kept mounted while another view is showing, rather than unmounted. The terminal must be:
-   * its shells live in the component, and unmounting would kill the user's running processes.
-   * Everything else is cheap to rebuild and is unmounted so it holds no timers when unseen.
+   * Kept mounted while another view is showing, rather than unmounted. Everything else is cheap
+   * to rebuild and is unmounted so it holds no timers when unseen.
+   *
+   * The terminal is kept because its *view* is expensive, not because its shells are fragile.
+   * This used to say "its shells live in the component, and unmounting would kill the user's
+   * running processes" -- untrue in both halves: a session belongs to the workspace's
+   * TerminalService and the native runtime, and unmounting a `TerminalView` only detaches from
+   * it (`src/components/terminal/TerminalView.tsx:53`). What unmounting would actually cost is
+   * the xterm instance and its scrollback: remounting re-creates the terminal, its addons and
+   * its DOM, and refills it from the session's replay, which holds only the recent output. So
+   * the flag is right and the reason given for it was not.
    */
   keepMounted?: boolean;
 }
