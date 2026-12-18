@@ -52,7 +52,7 @@ use std::{
     io::{Read, Write},
     path::PathBuf,
     sync::{
-        mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError},
+        mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError},
         Arc, Mutex, Weak,
     },
     thread,
@@ -72,6 +72,15 @@ const INPUT_QUEUE: usize = 64;
 const CLOSE_GRACE: Duration = Duration::from_secs(2);
 
 /// One PTY read. The output stream batches reads into chunks of up to `LIMITS.max_chunk_bytes`.
+/// How long a stream of a shell that exited by itself is kept for a view that may attach.
+///
+/// Generous: this is a *leak* bound, not a feature timeout. A view that wants the replay
+/// subscribes long before this, and one that has subscribed is never swept.
+const ENDED_GRACE: Duration = Duration::from_secs(300);
+
+/// How long app exit waits, in total, for pseudoconsoles to close (TERM-7.1).
+const EXIT_HANG_UP: Duration = Duration::from_secs(2);
+
 const READ_BUFFER: usize = 8192;
 
 /// How long the reaper waits, once the shell has ended, for output to stop arriving. ConPTY
@@ -287,16 +296,36 @@ impl Session {
         drop(master);
     }
 
+    /// Hangs up on a thread of its own, signalling when it is done.
+    ///
+    /// Dropping the master closes the pseudoconsole, and `ClosePseudoConsole` can wait on the
+    /// console host -- which, if the shell still has output in flight, is itself waiting. The
+    /// reaper has always done this on its own thread for that reason (see `reap`); `end` did it
+    /// inline, including from the event-loop thread at app exit, where that wait is the window
+    /// refusing to go away. So every hang-up goes off-thread now (TERM-7.1).
+    fn hang_up_off_thread(self: &Arc<Self>) -> Receiver<()> {
+        let (done, wait) = channel();
+        let session = self.clone();
+        thread::spawn(move || {
+            session.hang_up();
+            // The receiver is dropped by a caller that stopped waiting; nothing to report to.
+            let _ = done.send(());
+        });
+        wait
+    }
+
     /// Ends the session: hung up gently, then killed if still there after `CLOSE_GRACE`; or,
     /// `forced`, its whole process tree at once. The reaper reports the end either way.
-    fn end(self: &Arc<Self>, forced: bool) {
+    ///
+    /// The returned channel reports when the hang-up finished, for a caller that must bound how
+    /// long it waits (`close_all`). Dropping it is how a caller says it will not wait.
+    fn end(self: &Arc<Self>, forced: bool) -> Receiver<()> {
         self.advance(TerminalState::Exiting);
         if forced {
             self.kill_now();
-            self.hang_up();
-            return;
+            return self.hang_up_off_thread();
         }
-        self.hang_up();
+        let wait = self.hang_up_off_thread();
         let session: Weak<Session> = Arc::downgrade(self);
         thread::spawn(move || {
             thread::sleep(CLOSE_GRACE);
@@ -305,6 +334,7 @@ impl Session {
                 session.kill_now();
             }
         });
+        wait
     }
 
     fn kill_now(&self) {
@@ -338,8 +368,9 @@ struct Registry {
     /// older one -- a late request from before a restart -- is refused rather than run.
     newest: HashMap<TerminalId, Generation>,
     /// The stream of a session that ended by itself, kept (with its bounded replay) until the
-    /// session is closed, so a view can attach to it and show how it ended.
-    ended: HashMap<TerminalId, Arc<OutputStream>>,
+    /// session is closed, so a view can attach to it and show how it ended. With the moment it
+    /// was parked, for the sweep below.
+    ended: HashMap<TerminalId, (Instant, Arc<OutputStream>)>,
 }
 
 /// Every terminal session of the application.
@@ -394,6 +425,11 @@ impl Terminals {
     }
 
     /// Records a subscription's stream, dropping finished streams once there are many.
+    ///
+    /// The 256-entry pass is the backstop, not the mechanism: `forget_subscription` removes an
+    /// id as it is unsubscribed, so an id of a *live* stream no longer stays forever and this
+    /// pass -- which locks every stream from the caller's thread -- is reached far less often
+    /// (TERM-7.1).
     fn record(&self, id: SubscriptionId, stream: Arc<OutputStream>) {
         let mut registry = self.registry();
         if registry.subscriptions.len() >= 256 {
@@ -402,6 +438,11 @@ impl Terminals {
                 .retain(|_, stream| !stream.is_finished());
         }
         registry.subscriptions.insert(id, stream);
+    }
+
+    /// Drops a subscription's entry: it has unsubscribed, so no acknowledgement follows.
+    fn forget_subscription(&self, id: &SubscriptionId) {
+        self.registry().subscriptions.remove(id);
     }
 
     fn stream_of(&self, id: &SubscriptionId) -> Result<Arc<OutputStream>, TerminalError> {
@@ -421,6 +462,7 @@ impl Terminals {
     /// its stream is kept for views to attach to until the session is closed.
     fn forget(&self, session: &Arc<Session>) {
         let mut registry = self.registry();
+        Self::sweep_ended(&mut registry, ENDED_GRACE);
         if registry
             .sessions
             .get(&session.id)
@@ -429,14 +471,77 @@ impl Terminals {
             registry.sessions.remove(&session.id);
             if session.ending().requested() {
                 session.stream.release();
+                // The renderer asked for this close, so it has let the id go -- and it never
+                // reuses one (`terminal-<time>-<n>`). Only a restart reuses an id, and that
+                // happens while the session is still held, so the guard still covers it.
+                registry.newest.remove(&session.id);
             } else {
                 registry
                     .ended
-                    .insert(session.id.clone(), session.stream.clone());
+                    .insert(session.id.clone(), (Instant::now(), session.stream.clone()));
             }
         } else {
             session.stream.release();
         }
+    }
+
+    /// Releases parked streams nobody is attached to and nobody will close (TERM-7.1).
+    ///
+    /// A stream lands in `ended` when a shell exits by itself, so a view can attach and show how
+    /// it ended; `close` releases it when the tab goes. Nothing releases one whose view never
+    /// came back -- a page that closed, a renderer that crashed. Rather than trust that every
+    /// park is matched by a close, this sweeps: parked longer than `ENDED_GRACE` with no
+    /// subscriber, and it is freed. So the class of leak the atomic transition above fixes
+    /// cannot come back through some other path either.
+    ///
+    /// Called from the registry operations rather than a timer: a leak only matters while the
+    /// process is doing something, and a thread here would be one more thing to shut down.
+    /// Takes `registry` already locked, so a caller holding it does not deadlock.
+    ///
+    /// `grace` is a parameter so a test can sweep without waiting out `ENDED_GRACE` or
+    /// back-dating a clock; the production callers all pass that constant.
+    fn sweep_ended(registry: &mut Registry, grace: Duration) {
+        let now = Instant::now();
+        let stale: Vec<TerminalId> = registry
+            .ended
+            .iter()
+            .filter(|(_, (parked, stream))| {
+                now.duration_since(*parked) >= grace && stream.has_no_subscriber()
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in stale {
+            if let Some((_, stream)) = registry.ended.remove(&id) {
+                stream.release();
+                registry.newest.remove(&id);
+            }
+        }
+    }
+
+    /// Marks a live session as ending for `reason`, under the lock `forget` takes.
+    ///
+    /// `None` when the session is no longer registered -- the reaper got there first -- which
+    /// tells the caller to take the already-ended path instead (TERM-7.1).
+    ///
+    /// The lookup and the marking have to be one step. `close` used to `find` (taking and
+    /// releasing the registry lock) and *then* mark, and `forget` reads the reason under that
+    /// same lock to decide whether to release the stream or park it in `ended`. A reaper running
+    /// between the two parked a stream the renderer had already forgotten, and only
+    /// `release_ended` frees one -- which nobody would ever call for it.
+    fn mark_ending(
+        &self,
+        id: &TerminalId,
+        generation: Generation,
+        reason: Ending,
+    ) -> Option<Arc<Session>> {
+        let registry = self.registry();
+        let session = registry
+            .sessions
+            .get(id)
+            .filter(|session| session.generation == generation)
+            .cloned()?;
+        session.ending_is(reason);
+        Some(session)
     }
 
     /// Releases the kept stream of an ended session, if it is of `generation`.
@@ -445,10 +550,11 @@ impl Terminals {
         if registry
             .ended
             .get(id)
-            .is_some_and(|stream| stream.generation() == generation)
+            .is_some_and(|(_, stream)| stream.generation() == generation)
         {
-            if let Some(stream) = registry.ended.remove(id) {
+            if let Some((_, stream)) = registry.ended.remove(id) {
                 stream.release();
+                registry.newest.remove(id);
             }
             return true;
         }
@@ -543,7 +649,7 @@ pub fn open(
         registry
             .newest
             .insert(request.session_id.clone(), request.generation);
-        if let Some(stream) = registry.ended.remove(&request.session_id) {
+        if let Some((_, stream)) = registry.ended.remove(&request.session_id) {
             stream.release();
         }
         registry.sessions.remove(&request.session_id)
@@ -828,13 +934,14 @@ pub fn resize(terminals: &Terminals, request: TerminalResizeRequest) -> Result<(
 /// Ends a generation gently, and lets go of it once it has ended. Closing a session that has
 /// already ended releases what was kept of it; a stale generation is left alone.
 pub fn close(terminals: &Terminals, request: TerminalCloseRequest) {
-    if let Some(session) = terminals
-        .find(&request.session_id)
-        .filter(|s| s.generation == request.generation)
+    if let Some(session) =
+        terminals.mark_ending(&request.session_id, request.generation, Ending::Closed)
     {
-        session.ending_is(Ending::Closed);
         session.end(false);
     } else {
+        // Either it had already ended, or the reaper forgot it between this call arriving and
+        // the lock being taken -- in which case its stream is parked in `ended` and this is what
+        // releases it.
         terminals.release_ended(&request.session_id, request.generation);
     }
 }
@@ -842,9 +949,10 @@ pub fn close(terminals: &Terminals, request: TerminalCloseRequest) {
 /// Ends a generation and everything it started, now, and lets go of it once it has ended. A
 /// stale generation is left alone.
 pub fn kill(terminals: &Terminals, request: TerminalKillRequest) -> Result<(), TerminalError> {
-    if let Some(session) = terminals
-        .find(&request.session_id)
-        .filter(|s| s.generation == request.generation)
+    // Marked under the registry lock, for the race `close` describes: the reaper reads the
+    // reason under that same lock.
+    if let Some(session) =
+        terminals.mark_ending(&request.session_id, request.generation, Ending::Killed)
     {
         if !session.tree.is_contained() && session.pid.is_none() {
             return Err(TerminalError::new(
@@ -852,7 +960,6 @@ pub fn kill(terminals: &Terminals, request: TerminalKillRequest) -> Result<(), T
                 "Cannot end that terminal's processes.",
             ));
         }
-        session.ending_is(Ending::Killed);
         session.end(true);
     } else {
         terminals.release_ended(&request.session_id, request.generation);
@@ -874,7 +981,12 @@ pub fn subscribe(
             .sessions
             .get(&request.session_id)
             .map(|session| session.stream.clone())
-            .or_else(|| registry.ended.get(&request.session_id).cloned())
+            .or_else(|| {
+                registry
+                    .ended
+                    .get(&request.session_id)
+                    .map(|(_, stream)| stream.clone())
+            })
     }
     .ok_or_else(|| {
         TerminalError::new(
@@ -898,6 +1010,9 @@ pub fn unsubscribe(terminals: &Terminals, request: TerminalUnsubscribeRequest) {
     if let Ok(stream) = terminals.stream_of(&request.subscription_id) {
         stream.unsubscribe(&request.subscription_id);
     }
+    // The entry was only there so a late acknowledgement would be recognised; an unsubscribe
+    // says none is coming, so it goes now rather than waiting for the 256-entry pass.
+    terminals.forget_subscription(&request.subscription_id);
 }
 
 /// A subscriber's cumulative acknowledgement (see `OutputStream::ack`).
@@ -918,18 +1033,44 @@ pub fn stats(terminals: &Terminals, id: &TerminalId) -> Option<StreamStats> {
     terminals.find(id).map(|session| session.stream.stats())
 }
 
+/// The one webview that may open a terminal, as `capabilities/default.json` grants it.
+///
+/// `commands.rs`'s capability test pins that file to exactly this window, so an extension's own
+/// panel has none of Yavin's commands and can hold no session. That is what makes it safe for a
+/// page load in this window to end every session (TERM-7.1): within a process there is one such
+/// window, and sessions record the workspace they belong to, not the webview.
+pub const TERMINAL_WINDOW: &str = "main";
+
 /// Ends every session now and keeps nothing: the page reloaded, or Yavin is exiting.
 pub fn close_all(terminals: &Terminals) {
     let (sessions, ended): (Vec<_>, Vec<_>) = {
         let mut registry = terminals.registry();
         (
             registry.sessions.values().cloned().collect(),
-            registry.ended.drain().map(|(_, stream)| stream).collect(),
+            registry
+                .ended
+                .drain()
+                .map(|(_, (_, stream))| stream)
+                .collect(),
         )
     };
-    for session in sessions {
-        session.ending_is(Ending::AppExit);
-        session.end(true);
+    // The tree of each is killed before its hang-up (`end(true)` does that first), so what is
+    // waited for here is only the pseudoconsole closing. Bounded: a console host that will not
+    // finish must not be what keeps the window on screen. Past the bound the process exits and
+    // the OS closes the handles -- the shells are already dead.
+    let waits: Vec<Receiver<()>> = sessions
+        .into_iter()
+        .map(|session| {
+            session.ending_is(Ending::AppExit);
+            session.end(true)
+        })
+        .collect();
+    let deadline = Instant::now() + EXIT_HANG_UP;
+    for wait in waits {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || wait.recv_timeout(left).is_err() {
+            break;
+        }
     }
     for stream in ended {
         stream.release();
@@ -1216,12 +1357,27 @@ fn default_cwd() -> PathBuf {
 /// Where a terminal starts. Must be a directory that exists: a missing or file path would
 /// otherwise fail deep inside the spawn with a message that names nothing useful.
 fn resolve_cwd(requested: Option<&str>, fallback: PathBuf) -> Result<PathBuf, TerminalError> {
+    let invalid = |message: String| TerminalError::new(TerminalErrorCause::InvalidCwd, message);
     let Some(requested) = requested.filter(|path| !path.is_empty()) else {
-        // The fallback is usually the workspace root, which is canonical and so, on Windows,
-        // in the extended-length form a shell cannot start in (see `plain_form`).
+        // The fallback is usually the workspace root -- which may be gone: a folder deleted or
+        // renamed while it was open (TERM-7.1). Unchecked, that failed deep inside the spawn as
+        // "Cannot start <shell>: not found", which names the shell and not the real problem.
+        if !fallback.is_dir() {
+            // Home, so a terminal still opens -- somewhere plainly not the workspace, rather
+            // than refusing and leaving the user with no terminal at all.
+            let home = default_cwd();
+            if !home.is_dir() {
+                return Err(invalid(format!(
+                    "{} is gone, and no folder could be found to start in instead.",
+                    fallback.display()
+                )));
+            }
+            return Ok(plain_form(home));
+        }
+        // Canonical, and so on Windows in the extended-length form a shell cannot start in
+        // (see `plain_form`).
         return Ok(plain_form(fallback));
     };
-    let invalid = |message: String| TerminalError::new(TerminalErrorCause::InvalidCwd, message);
     if requested.contains(['\0', '\r', '\n']) {
         return Err(invalid(
             "A terminal's folder cannot contain a line break or NUL.".into(),
