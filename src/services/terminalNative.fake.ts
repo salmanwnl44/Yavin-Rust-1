@@ -14,6 +14,13 @@ type Receive = (message: unknown) => void;
 export class FakeNative implements TerminalNative {
   calls: { command: string; args: unknown }[] = [];
   failOpen: string | null = null;
+  /**
+   * When set, `resize` rejects with it -- a native resize that failed (TERM-7.2).
+   *
+   * The call is still recorded, so a test can see the attempt as well as the failure, which is
+   * what distinguishes "not retried" from "retried and failed again".
+   */
+  failResize: string | null = null;
   /** When set, opens wait until `release()`. */
   hold = false;
   private held: (() => void)[] = [];
@@ -95,6 +102,7 @@ export class FakeNative implements TerminalNative {
   }
   async resize(request: unknown) {
     this.calls.push({ command: "resize", args: request });
+    if (this.failResize) throw this.failResize;
   }
   async close(request: { sessionId: string; generation: number }) {
     this.calls.push({ command: "close", args: request });

@@ -222,3 +222,46 @@ test("no session is started by reading or subscribing", async () => {
   assert.deepEqual(service.list(), []);
   assert.equal(ui.getSnapshot().primary, null as TerminalId | null);
 });
+
+test("TERM-7.2 Kill All kills, and closeAll is still the gentle path", async () => {
+  // "Kill All Terminals" sits in the same menu as "Kill Terminal" and called `closeAll` -- the
+  // gentle path, the opposite of its neighbour. A shell ignoring its close request (a pager
+  // waiting on a key, a shell with a trap) simply stayed.
+  const { ui, service, fake } = await setup();
+  ui.newTerminal();
+  await settle();
+  ui.newTerminal();
+  await settle();
+  const ids = service.list().map((session) => session.sessionId);
+  assert.equal(ids.length, 2, "two terminals to end");
+
+  ui.killAll();
+  await settle();
+  const killed = fake.calls.filter((call) => call.command === "kill");
+  assert.deepEqual(
+    killed.map((call) => (call.args as { sessionId: string }).sessionId).sort(),
+    [...ids].sort(),
+    "every terminal was killed",
+  );
+  assert.equal(fake.count("close"), 0, "and none was merely closed");
+});
+
+test("TERM-7.2 closeAll stays gentle, for teardown rather than the menu", async () => {
+  // Kept as well as `killAll`: disposing the service and leaving a workspace are not the user
+  // asking for anything to be killed.
+  const { ui, service, fake } = await setup();
+  ui.newTerminal();
+  await settle();
+  const ids = service.list().map((session) => session.sessionId);
+
+  ui.closeAll();
+  await settle();
+  assert.deepEqual(
+    fake.calls
+      .filter((call) => call.command === "close")
+      .map((call) => (call.args as { sessionId: string }).sessionId),
+    ids,
+    "closed, not killed",
+  );
+  assert.equal(fake.count("kill"), 0);
+});

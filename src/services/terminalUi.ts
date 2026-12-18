@@ -123,7 +123,17 @@ export interface TerminalUi {
   close(id: TerminalId): void;
   /** Ends a terminal and everything it started, now (Kill Terminal). */
   kill(id: TerminalId): void;
+  /**
+   * Closes every terminal gently, as `close` does one.
+   *
+   * Kept beside `killAll` because teardown wants this one: disposing the service and leaving a
+   * workspace are not the user asking for anything to be killed. "Kill All Terminals" is
+   * `killAll` (TERM-7.2) -- it used to be this, which made it the opposite of the "Kill
+   * Terminal" sitting next to it in the same menu.
+   */
   closeAll(): void;
+  /** Ends every terminal and everything they started, now (Kill All Terminals). */
+  killAll(): void;
   rename(id: TerminalId, title: string): void;
   /**
    * Restart (the terminal's menu, the ended terminal's button): offered first to whoever runs
@@ -385,6 +395,9 @@ export function createTerminalUi(
     },
     closeAll() {
       for (const id of sessionIds()) ui.close(id);
+    },
+    killAll() {
+      for (const id of sessionIds()) ui.kill(id);
     },
     rename(id, title) {
       service.rename(id, title);

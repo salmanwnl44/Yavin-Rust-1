@@ -359,7 +359,9 @@ export function TerminalPanel({
       { label: "Restart", run: () => ui.restart(id), enabled: true },
       { label: "Close Terminal", run: () => ui.close(id), enabled: true },
       { label: "Kill Terminal", run: () => ui.kill(id), enabled: true },
-      { label: "Kill All Terminals", run: () => ui.closeAll(), enabled: sessions.length > 1 },
+      // TERM-7.2: the kill path, like the "Kill Terminal" above it. This called `closeAll`,
+      // the gentle path -- so the menu offered two items named Kill, one of which did not.
+      { label: "Kill All Terminals", run: () => ui.killAll(), enabled: sessions.length > 1 },
     ];
   };
   const openMenuItems = menu ? menuItems(menu.id) : [];

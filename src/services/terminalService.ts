@@ -663,15 +663,25 @@ export function createTerminalService(
     async resize(id, dimensions) {
       const record = recordOf(id);
       const size = usableSize(dimensions.cols, dimensions.rows);
+      // The recorded size is what deduplicates: a fit to the size already recorded does nothing.
       if (size.cols === record.view.dimensions.cols && size.rows === record.view.dimensions.rows)
         return;
-      update(record, { dimensions: size });
-      if (record.view.state !== "Running") return;
+      // Nothing running to resize, so there is no native call that could fail: the size is the
+      // view's and is recorded as it is.
+      if (record.view.state !== "Running") {
+        update(record, { dimensions: size });
+        return;
+      }
       await native
         .resize({ sessionId: id, generation: record.view.generation, dimensions: size })
         .catch((error) => {
           throw asTerminalError(error);
         });
+      // Recorded only now (TERM-7.2). Recording it first meant a native resize that failed was
+      // never retried: the record already claimed the new size, so the next fit to that same
+      // size -- the one the view keeps asking for -- was deduplicated away, and the shell went
+      // on wrapping its output at the old width for as long as the terminal lived.
+      update(record, { dimensions: size });
     },
 
     rename(id, title) {
