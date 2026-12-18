@@ -504,6 +504,9 @@ fn start_background_writer(
 
 /// After a generation's end: the shell's process is gone, and the background process it
 /// started has stopped (the file it appends to no longer grows) -- nothing is left orphaned.
+///
+/// For every ending the *user asked for*. A shell that exited by itself releases what it
+/// started instead (TERM-6.1): see `assert_what_it_started_is_still_running`.
 fn assert_nothing_left(shell: Process, writer: &BackgroundWriter) {
     thread::sleep(Duration::from_millis(500));
     let after = writer.size();
@@ -543,8 +546,32 @@ fn killing_a_terminal_ends_everything_its_shell_started() {
     assert!(!registered(&terminals, "t-tree"));
 }
 
+/// After a shell exited by itself: the shell is gone, and what it started is still running.
+///
+/// The opposite of `assert_nothing_left`, and deliberately so (TERM-6.1). Typing `exit` is not a
+/// request to end a `start notepad`, a GUI editor, a `gradle --daemon`, an `adb start-server` or
+/// a detached dev server.
+fn assert_what_it_started_is_still_running(shell: Process, writer: &BackgroundWriter) {
+    assert!(
+        !still_running(shell),
+        "the shell's process {shell:?} is still running"
+    );
+    let after = writer.size();
+    thread::sleep(Duration::from_millis(1500));
+    assert!(
+        writer.size() > after,
+        "what the shell started was killed with it"
+    );
+}
+
+/// TERM-6.1: a shell that exits by itself leaves what it started running.
+///
+/// This test asserted the opposite -- `assert_nothing_left`, the same assertion the kill and
+/// close tests make -- which is the finding stated as a guarantee. The reaper called
+/// `session.tree.kill()` for every ending alike, so the Job Object that groups the shell's
+/// processes took them all down when the user typed `exit`.
 #[test]
-fn a_shell_that_exits_by_itself_takes_what_it_started_with_it() {
+fn a_shell_that_exits_by_itself_leaves_what_it_started_running() {
     let terminals = Terminals::default();
     let recorder = start(&terminals, "t-leave", 1);
     let shell = identify(shell_pid(&recorder));
@@ -560,7 +587,7 @@ fn a_shell_that_exits_by_itself_takes_what_it_started_with_it() {
         matches!(events.last(), Some(Event::Exit(_))),
         "ended without an exit: {events:?}"
     );
-    assert_nothing_left(shell, &writer);
+    assert_what_it_started_is_still_running(shell, &writer);
     assert_protocol_order(&events, 1);
     assert!(!registered(&terminals, "t-leave"));
 }
@@ -844,7 +871,7 @@ fn stalled_session(terminals: &Terminals, session: &str) -> Receiver<Vec<u8>> {
         state: Mutex::new(TerminalState::Running),
         dimensions: Mutex::new(TerminalDimensions::new(80, 24).unwrap()),
         stream,
-        closing: std::sync::atomic::AtomicBool::new(false),
+        ending: Mutex::new(Ending::Natural),
     });
     terminals
         .registry()
@@ -2301,4 +2328,149 @@ fn a_profile_variable_can_be_written_in_terms_of_another() {
     // Nothing is dropped or reordered.
     assert_eq!(unix.len(), 4);
     assert_eq!(unix[1], ("SECOND".to_string(), "two".to_string()));
+}
+
+/// TERM-6.1: the ending is recorded before the session ends, and the first writer wins.
+///
+/// `close`, `kill` and `close_all` all set one `closing` boolean, so the reaper could not tell a
+/// shell the user deliberately left running from one they asked to be killed -- and killed the
+/// whole job either way. `Ending` is the one record of which happened, and `requested()` is what
+/// both the reaper and the replay read.
+#[test]
+fn how_a_generation_ended_is_recorded_once_and_not_overwritten() {
+    assert!(!Ending::Natural.requested(), "a shell's own exit");
+    for reason in [Ending::Closed, Ending::Killed, Ending::AppExit] {
+        assert!(reason.requested(), "{reason:?} is the user asking");
+    }
+
+    let terminals = Terminals::default();
+    let recorder = open_recorded(&terminals, "t-ending", 1).unwrap();
+    let session = terminals.find(&id("t-ending")).expect("the session");
+    assert_eq!(
+        session.ending(),
+        Ending::Natural,
+        "a running shell has not been asked to end"
+    );
+
+    // A kill that races a close is not downgraded by it, and a close that arrives after is not
+    // either: whichever asked first is what happened.
+    session.ending_is(Ending::Killed);
+    session.ending_is(Ending::Closed);
+    assert_eq!(session.ending(), Ending::Killed);
+    // And `Natural` never overwrites a reason -- the reaper reads this after `end` has run.
+    session.ending_is(Ending::Natural);
+    assert_eq!(session.ending(), Ending::Killed);
+
+    kill(
+        &terminals,
+        TerminalKillRequest {
+            session_id: id("t-ending"),
+            generation: generation(1),
+        },
+    )
+    .unwrap();
+    assert!(recorder.wait(Duration::from_secs(30), Recorder::ended));
+}
+
+/// Each way of ending a session records itself, which is what the reaper then branches on.
+///
+/// Checked through the public entry points rather than by setting the field, because the finding
+/// was precisely that three entry points wrote the same value: a test that sets it by hand would
+/// have passed before this change too.
+#[test]
+fn each_way_of_ending_records_itself() {
+    let terminals = Terminals::default();
+
+    let closed = open_recorded(&terminals, "t-closed", 1).unwrap();
+    let session = terminals.find(&id("t-closed")).expect("the session");
+    close(
+        &terminals,
+        TerminalCloseRequest {
+            session_id: id("t-closed"),
+            generation: generation(1),
+        },
+    );
+    assert_eq!(session.ending(), Ending::Closed, "closing a tab");
+    assert!(closed.wait(Duration::from_secs(30), Recorder::ended));
+
+    let killed = open_recorded(&terminals, "t-killed", 1).unwrap();
+    let session = terminals.find(&id("t-killed")).expect("the session");
+    kill(
+        &terminals,
+        TerminalKillRequest {
+            session_id: id("t-killed"),
+            generation: generation(1),
+        },
+    )
+    .unwrap();
+    assert_eq!(session.ending(), Ending::Killed, "Kill Terminal");
+    assert!(killed.wait(Duration::from_secs(30), Recorder::ended));
+
+    let exiting = open_recorded(&terminals, "t-exit", 1).unwrap();
+    let session = terminals.find(&id("t-exit")).expect("the session");
+    close_all(&terminals);
+    assert_eq!(session.ending(), Ending::AppExit, "the app exiting");
+    assert!(exiting.wait(Duration::from_secs(30), Recorder::ended));
+}
+
+/// TERM-6.1: the reaper releases the tree of a shell that exited by itself, and kills the rest.
+///
+/// The wiring between `Ending` and the job, which is the finding itself: the reaper called
+/// `session.tree.kill()` unconditionally, so `start notepad`, a GUI editor, `gradle --daemon`,
+/// `adb start-server` or a detached dev server all died when the user typed `exit`.
+///
+/// Checked by reading the job's kill-on-close limit back from the kernel after the session has
+/// ended, rather than by watching a grandchild: that the release itself leaves processes running
+/// is proven directly in `ide-workspace`'s own job tests. What is checked here is that the
+/// reaper chooses it -- and nothing else in the suite noticed when that choice was removed.
+#[cfg(windows)]
+#[test]
+fn a_shell_that_exits_by_itself_has_its_tree_released_and_a_killed_one_does_not() {
+    let terminals = Terminals::default();
+    let natural = open_recorded(&terminals, "t-natural", 1).unwrap();
+    answer_cursor_query(&terminals, &natural, "t-natural");
+    let session = terminals.find(&id("t-natural")).expect("the session");
+    assert_eq!(
+        session.tree.kills_on_close(),
+        Some(true),
+        "a running shell's tree is the safety net: it ends with Yavin however Yavin ends"
+    );
+
+    // The shell exits on its own, the way a user ends a terminal they are finished with.
+    type_in(&terminals, "t-natural", 1, "exit\r\n");
+    assert!(
+        natural.wait(Duration::from_secs(30), Recorder::ended),
+        "saw {:?}",
+        natural.text()
+    );
+    assert_eq!(
+        session.ending(),
+        Ending::Natural,
+        "nobody asked for this ending"
+    );
+    assert_eq!(
+        session.tree.kills_on_close(),
+        Some(false),
+        "what the shell started is left running"
+    );
+
+    // Kill Terminal is the opposite, and the tree is never released for it.
+    let killed = open_recorded(&terminals, "t-killed-tree", 1).unwrap();
+    answer_cursor_query(&terminals, &killed, "t-killed-tree");
+    let session = terminals.find(&id("t-killed-tree")).expect("the session");
+    kill(
+        &terminals,
+        TerminalKillRequest {
+            session_id: id("t-killed-tree"),
+            generation: generation(1),
+        },
+    )
+    .unwrap();
+    assert!(killed.wait(Duration::from_secs(30), Recorder::ended));
+    assert_eq!(session.ending(), Ending::Killed);
+    assert_eq!(
+        session.tree.kills_on_close(),
+        Some(true),
+        "a killed terminal's tree is terminated, never released"
+    );
 }

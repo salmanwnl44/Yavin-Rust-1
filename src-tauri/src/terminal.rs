@@ -15,9 +15,15 @@
 //!   reader drain, has the stream deliver the end -- after the last chunk -- and removes the
 //!   session.
 //!
-//! A shell and everything it starts are one process tree: a Windows Job Object that ends its
-//! processes when its handle closes (so they end with Yavin however Yavin ends), and on Unix the
-//! shell's own process group (portable-pty starts the shell as a session leader).
+//! A shell and everything it starts are one process tree: a Windows Job Object, and on Unix the
+//! shell's own process group (portable-pty starts the shell as a session leader). The job ends
+//! its processes when its handle closes, so a crash of Yavin leaves no shells behind.
+//!
+//! A shell that exits *by itself* releases its tree instead (TERM-6.1): `start notepad`, a GUI
+//! editor, `gradle --daemon`, `adb start-server` or a detached dev server go on running, because
+//! typing `exit` is not a request to end what was deliberately left running. Every ending the
+//! user asked for -- Kill Terminal, closing a tab whose shell still runs, a page reload, Yavin
+//! exiting -- still takes the whole tree. `Ending` is the one record of which happened.
 //!
 //! The map of sessions is locked only to look one up, add one or remove one; every session
 //! has its own locks, so one terminal never waits on another.
@@ -142,6 +148,28 @@ impl ProcessTree {
         }
     }
 
+    /// Lets the tree's processes outlive Yavin, for a shell that exited by itself (TERM-6.1).
+    ///
+    /// On Windows that is clearing the job's kill-on-close limit. On Unix there is nothing to
+    /// do: the group is only ever signalled deliberately, so processes in it already survive --
+    /// the behaviour this restores on Windows is the one Unix always had.
+    fn release(&self) {
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            job.release();
+        }
+    }
+
+    /// Whether the tree still ends its processes when Yavin lets go of it.
+    ///
+    /// Read back from the kernel, so a test of the reaper's choice sees what actually happened
+    /// to the job rather than a flag this side kept alongside it. `None` where there is no tree
+    /// (no job could be made) or on a platform with no such notion.
+    #[cfg(all(windows, test))]
+    fn kills_on_close(&self) -> Option<bool> {
+        self.job.as_ref().and_then(|job| job.kills_on_close())
+    }
+
     /// Whether the shell is held in a tree that can be ended as a whole.
     fn is_contained(&self) -> bool {
         #[cfg(windows)]
@@ -179,12 +207,53 @@ struct Session {
     dimensions: Mutex<TerminalDimensions>,
     /// This generation's output and lifecycle, in order, to its subscribers.
     stream: Arc<OutputStream>,
-    /// It was closed or killed: once it has ended, its replay is released rather than kept for a
-    /// view to attach to.
-    closing: std::sync::atomic::AtomicBool,
+    /// How this generation is ending (TERM-6.1), set before `end` or the reaper acts on it.
+    ///
+    /// One answer rather than a pair of flags: this replaced a `closing` boolean that `close`,
+    /// `kill` and `close_all` all set alike, so the reaper could not tell a shell the user
+    /// deliberately left running from one they asked to be killed -- and killed the whole job
+    /// either way.
+    ending: Mutex<Ending>,
+}
+
+/// Why a generation is ending. `Natural` is also its value while it still runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ending {
+    /// The shell exited by itself, or has not ended yet. What it started is left running.
+    Natural,
+    /// The tab was closed: hung up, then the whole job after `CLOSE_GRACE`, so closing a tab is
+    /// not a way to leak processes.
+    Closed,
+    /// Kill Terminal: the whole job, now.
+    Killed,
+    /// The page reloaded, or Yavin is exiting: the whole job, now, and nothing is kept.
+    AppExit,
+}
+
+impl Ending {
+    /// Whether the user asked for this ending, which is what decides both that the replay is
+    /// released rather than kept and that the process tree is killed rather than let go.
+    fn requested(self) -> bool {
+        !matches!(self, Ending::Natural)
+    }
 }
 
 impl Session {
+    fn ending(&self) -> Ending {
+        *self.ending.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Records why this generation is ending, before it is ended.
+    ///
+    /// First writer wins: a tab closed while the shell was already exiting on its own is still a
+    /// natural exit, and a kill that races the close is not downgraded by it.
+    fn ending_is(&self, reason: Ending) {
+        let mut ending = self.ending.lock().unwrap_or_else(|e| e.into_inner());
+        if *ending == Ending::Natural && reason != Ending::Natural {
+            *ending = reason;
+        }
+    }
+
     fn state(&self) -> TerminalState {
         *self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -358,7 +427,7 @@ impl Terminals {
             .is_some_and(|current| Arc::ptr_eq(current, session))
         {
             registry.sessions.remove(&session.id);
-            if session.closing.load(std::sync::atomic::Ordering::SeqCst) {
+            if session.ending().requested() {
                 session.stream.release();
             } else {
                 registry
@@ -581,7 +650,7 @@ pub fn open(
         state: Mutex::new(TerminalState::Spawning),
         dimensions: Mutex::new(request.dimensions),
         stream: stream.clone(),
-        closing: std::sync::atomic::AtomicBool::new(false),
+        ending: Mutex::new(Ending::Natural),
     });
 
     {
@@ -664,8 +733,19 @@ fn reap(
 ) {
     let status = child.wait();
     session.advance(TerminalState::Exiting);
-    // The shell is gone; nothing it started outlives it.
-    session.tree.kill();
+    // The shell is gone. What it started outlives it only when the shell exited by itself
+    // (TERM-6.1): `start notepad`, a GUI editor, `gradle --daemon`, `adb start-server`, a
+    // detached dev server. Typing `exit` is not a request to end those.
+    //
+    // Every ending the user asked for -- Kill Terminal, a tab closed while the shell ran, the
+    // page reloading, Yavin exiting -- still takes the whole job. So is a shell that was
+    // already being closed when it exited: `end(false)` hung it up, and the grace timer is
+    // still coming for the job.
+    if session.ending().requested() {
+        session.tree.kill();
+    } else {
+        session.tree.release();
+    }
     // Closing the pseudoconsole is what lets a ConPTY reader reach its end. Closed apart from
     // the reaper: closing it can wait on the console host.
     {
@@ -752,9 +832,7 @@ pub fn close(terminals: &Terminals, request: TerminalCloseRequest) {
         .find(&request.session_id)
         .filter(|s| s.generation == request.generation)
     {
-        session
-            .closing
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        session.ending_is(Ending::Closed);
         session.end(false);
     } else {
         terminals.release_ended(&request.session_id, request.generation);
@@ -774,9 +852,7 @@ pub fn kill(terminals: &Terminals, request: TerminalKillRequest) -> Result<(), T
                 "Cannot end that terminal's processes.",
             ));
         }
-        session
-            .closing
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        session.ending_is(Ending::Killed);
         session.end(true);
     } else {
         terminals.release_ended(&request.session_id, request.generation);
@@ -852,9 +928,7 @@ pub fn close_all(terminals: &Terminals) {
         )
     };
     for session in sessions {
-        session
-            .closing
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        session.ending_is(Ending::AppExit);
         session.end(true);
     }
     for stream in ended {
