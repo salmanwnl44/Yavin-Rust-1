@@ -5,6 +5,9 @@ use ide_terminal_protocol::{
     TerminalOutputChunk, TerminalProfile, TerminalShellEvent, FIRST_SEQUENCE,
 };
 use std::path::Path;
+// Only `ending_a_session_does_not_wait_on_the_console_host` uses this, and that test is
+// Windows-only -- `cargo clippy -D warnings` on Linux fails on the unused import otherwise.
+#[cfg(windows)]
 use std::sync::mpsc;
 use std::sync::Condvar;
 use std::time::Instant;
