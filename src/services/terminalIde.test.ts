@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  cellRanges,
   editorTerminalCwd,
   findPathLinks,
+  logicalLine,
   resolvePathLink,
   revealableFolder,
   revealableFolderOnDisk,
   terminalCwdFor,
   watchFinishedCommands,
+  type TerminalRow,
 } from "./terminalIde.ts";
 import { initialShellState, reduceShell, type TerminalShellState } from "./terminalShell.ts";
 import { createTerminalService, createTerminalServices } from "./terminalService.ts";
@@ -333,4 +336,111 @@ test("TERM-5.3 reveal: a probe that fails is reported as that, not as a missing 
   assert.match(reason, /could not be checked/);
   assert.match(reason, /the drive did not answer/);
   assert.doesNotMatch(reason, /gone/, "an unanswered probe must not be reported as a gone folder");
+});
+
+// --- TERM-8.2: path links across wrapped rows, at real cell columns -----------------------------
+
+/** A row of plain text, one cell per character. */
+const row = (text: string, isWrapped = false): TerminalRow => ({
+  text,
+  widths: [...text].map(() => 1),
+  isWrapped,
+});
+
+/** A row where every character in `wide` takes two cells and every one in `zero` takes none. */
+const mixedRow = (text: string, wide: string, zero = "", isWrapped = false): TerminalRow => ({
+  text,
+  widths: [...text].map((char) => (zero.includes(char) ? 0 : wide.includes(char) ? 2 : 1)),
+  isWrapped,
+});
+
+/** Every cell range a match in the joined text maps to. */
+const rangesFor = (rows: readonly TerminalRow[], needle: string): ReturnType<typeof cellRanges> => {
+  const line = logicalLine(rows);
+  assert.ok(line, "the first row starts a logical line");
+  const start = line.text.indexOf(needle);
+  assert.notEqual(start, -1, `${needle} is in the joined text`);
+  return cellRanges(line.spans, start, start + needle.length);
+};
+
+test("TERM-8.2 a path wrapped across two rows is one link spanning both", () => {
+  // 80 columns, and a path longer than that. Reading one row at a time split it in two, and the
+  // tail -- `components/App.tsx` out of `C:/work/src/very/long/.../components/App.tsx` -- passed
+  // the shape test on its own, so a click opened a file that does not exist.
+  const path = `C:/work/src/${"deeply/".repeat(10)}components/App.tsx`;
+  assert.ok(path.length > 80, "the path is longer than the row");
+  const head = `see ${path}`.slice(0, 80);
+  const tail = `see ${path}`.slice(80);
+  const rows = [row(head), row(tail, true)];
+
+  const line = logicalLine(rows);
+  assert.ok(line);
+  assert.equal(line.text, `see ${path}`, "the rows are joined into the line that was printed");
+
+  // One link, found in the joined text, not two fragments.
+  const links = findPathLinks(line.text);
+  assert.equal(links.length, 1);
+  assert.equal(links[0]!.path, path);
+
+  // Its range crosses both rows: the first from where the path starts to the row's end, the
+  // second from column 1 to where the path ends.
+  const ranges = cellRanges(line.spans, links[0]!.start, links[0]!.end);
+  assert.deepEqual(ranges, [
+    { row: 0, startColumn: 5, endColumn: 80 },
+    { row: 1, startColumn: 1, endColumn: tail.length },
+  ]);
+});
+
+test("TERM-8.2 wide characters shift cell columns away from string offsets", () => {
+  // A CJK character occupies two cells. Using the string offset as a column put the underline
+  // and the click target one cell to the left for every wide character before the path -- most
+  // of a line, in a locale that prints them.
+  const text = "エラー src/main.ts";
+  const rows = [mixedRow(text, "エラー")];
+  const offset = text.indexOf("src/main.ts");
+  assert.equal(offset, 4, "four characters before the path");
+
+  assert.deepEqual(rangesFor(rows, "src/main.ts"), [
+    // Three wide characters (6 cells) and a space: the path begins at cell 8, not cell 5.
+    { row: 0, startColumn: 8, endColumn: 18 },
+  ]);
+
+  // A combining mark takes no cells of its own, so it must not advance the column either.
+  const combining = "e\u0301 src/main.ts";
+  assert.deepEqual(rangesFor([mixedRow(combining, "", "\u0301")], "src/main.ts"), [
+    { row: 0, startColumn: 3, endColumn: 13 },
+  ]);
+});
+
+test("TERM-8.2 only the wrapped rows join, and a match inside the last row maps to it", () => {
+  // Three rows where only the middle one continues the first: the third is a line of its own and
+  // must not be joined, or a path in it would be attributed to the wrong row.
+  const rows = [row("first "), row("part src/a.ts", true), row("second src/b.ts")];
+  const line = logicalLine(rows);
+  assert.ok(line);
+  assert.equal(line.text, "first part src/a.ts", "the third row is not part of this line");
+
+  assert.deepEqual(rangesFor(rows, "src/a.ts"), [{ row: 1, startColumn: 6, endColumn: 13 }]);
+  // `src/b.ts` is not in this logical line at all.
+  assert.equal(line.text.includes("src/b.ts"), false);
+
+  // A row that is itself a continuation starts no line: the provider is asked about every row
+  // the pointer touches, and only the first should answer with the line's links.
+  assert.equal(logicalLine([row("part src/a.ts", true), row("second")]), null);
+  assert.equal(logicalLine([]), null);
+
+  // A match entirely inside the last joined row maps to that row alone.
+  const three = [row("a"), row("b", true), row("src/c.ts", true)];
+  assert.deepEqual(rangesFor(three, "src/c.ts"), [{ row: 2, startColumn: 1, endColumn: 8 }]);
+});
+
+test("TERM-8.2 a match ending exactly at a row's edge does not reach into the next", () => {
+  // Half-open against half-open. Off by one here would underline the first cell of the next row,
+  // which is a different character entirely.
+  const rows = [row("see src/a.ts"), row("more text", true)];
+  assert.deepEqual(rangesFor(rows, "src/a.ts"), [{ row: 0, startColumn: 5, endColumn: 12 }]);
+
+  // And a match starting exactly at a row's edge belongs to that row, not the one before.
+  const split = [row("see "), row("src/a.ts", true)];
+  assert.deepEqual(rangesFor(split, "src/a.ts"), [{ row: 1, startColumn: 1, endColumn: 8 }]);
 });
