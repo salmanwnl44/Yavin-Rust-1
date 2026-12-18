@@ -136,9 +136,13 @@ export function validateDimensions(value: unknown): TerminalError | null {
 // Profiles
 
 /**
- * How a terminal is launched: only what today's launch plumbing already carries (`terminal_open`
- * takes a shell, arguments, environment pairs and a folder). A login-shell switch is not a
- * field: the native side has no notion of one, and a profile asks for it through `args`.
+ * How a terminal is launched: what `terminal_open` carries -- a shell, arguments, environment
+ * pairs, a folder, and whether to start it as a login shell.
+ *
+ * This said a login-shell switch was "not a field" because the native side had no notion of one
+ * and a profile asked for it through `args`. TERMINAL-05 made it a field (`login`, below), and
+ * the native side translates it per shell and refuses shells without a login mode
+ * (`src-tauri/src/terminal.rs:1115`). The comment outlived the design it described.
  */
 export interface TerminalProfile {
   id: string;
