@@ -554,6 +554,50 @@ test("a resize while the shell is starting reaches it once it runs", async () =>
   ]);
 });
 
+test("TERM-7.2 a resize that failed is retried by the next fit to the same size", async () => {
+  const fake = new FakeNative();
+  const service = createTerminalService(A, fake);
+  const { id } = await running(service);
+  const size = { cols: 100, rows: 30 };
+
+  // The native resize fails. The recorded size must stay as it was, or the next fit -- which the
+  // view keeps making at the size it measured -- is deduplicated away and the shell wraps its
+  // output at the old width for as long as the terminal lives.
+  fake.failResize = "Io: the console could not be resized.";
+  await assert.rejects(() => service.resize(id, size));
+  assert.deepEqual(
+    service.get(id)!.dimensions,
+    { cols: 80, rows: 24 },
+    "a failed resize leaves the recorded size alone",
+  );
+
+  // The same fit again: attempted, not swallowed.
+  await assert.rejects(() => service.resize(id, size));
+  assert.equal(fake.count("resize"), 2, "the second fit reached the native side too");
+
+  // And once the native side accepts it, the size is recorded and the retrying stops.
+  fake.failResize = null;
+  await service.resize(id, size);
+  assert.deepEqual(service.get(id)!.dimensions, size);
+  await service.resize(id, size);
+  assert.equal(fake.count("resize"), 3, "a size that was accepted is deduplicated again");
+});
+
+test("TERM-7.2 a resize the shell never saw is still recorded", async () => {
+  // No native call happens while the shell is starting, so there is nothing that could have
+  // failed: the size is the view's own measurement and belongs in the record either way. This is
+  // the case the fix must not break -- making the record wait for a call that is never made
+  // would lose the size the terminal opens at.
+  const fake = new FakeNative();
+  const service = createTerminalService(A, fake);
+  fake.hold = true;
+  const id = service.open({ title: "Shell", profile: profileOf("cmd.exe") });
+  await settle();
+  await service.resize(id, { cols: 132, rows: 40 });
+  assert.equal(fake.count("resize"), 0);
+  assert.deepEqual(service.get(id)!.dimensions, { cols: 132, rows: 40 });
+});
+
 // --- K. Re-attach (TERM-1) --------------------------------------------------------------------
 
 /** Waits for a backoff of `ms` to fire, whatever the loop does in between. */
