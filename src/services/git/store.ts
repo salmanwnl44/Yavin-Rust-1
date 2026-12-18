@@ -242,6 +242,8 @@ export class RepoStore {
     promise: Promise<void>;
     epoch: number;
     silent: boolean;
+    /** How much untracked detail it asked for, so a narrower one cannot satisfy a wider. */
+    untracked: "all" | "normal";
   } | null = null;
   /**
    * Bumped when a mutation starts and again when it finishes. A refresh may only be
@@ -325,7 +327,7 @@ export class RepoStore {
    */
   async refresh(
     fields: readonly RefreshField[] = ALL_REFRESH_FIELDS,
-    { silent = false }: { silent?: boolean } = {},
+    { silent = false, untracked = "all" }: { silent?: boolean; untracked?: "all" | "normal" } = {},
   ): Promise<void> {
     const requested = new Set(fields);
     const inFlight = this.inFlightRefresh;
@@ -335,12 +337,22 @@ export class RepoStore {
       isSubsetOf(requested, inFlight.fields) &&
       // A refresh the user asked for does not hide behind a silent one already running:
       // it would finish without ever having said it was working.
-      inFlight.silent === silent
+      inFlight.silent === silent &&
+      // Nor does a request for the expanded untracked listing hide behind one that asked only
+      // for folder names (GIT-8.3): it would resolve with less than it asked for. The reverse
+      // is fine -- `-uall` is a superset of `-unormal`.
+      (inFlight.untracked === untracked || inFlight.untracked === "all")
     ) {
       return inFlight.promise;
     }
-    const promise = this.doRefresh(fields, silent);
-    this.inFlightRefresh = { fields: requested, promise, epoch: this.mutationEpoch, silent };
+    const promise = this.doRefresh(fields, silent, untracked);
+    this.inFlightRefresh = {
+      fields: requested,
+      promise,
+      epoch: this.mutationEpoch,
+      silent,
+      untracked,
+    };
     try {
       await promise;
     } finally {
@@ -348,7 +360,11 @@ export class RepoStore {
     }
   }
 
-  private async doRefresh(fields: readonly RefreshField[], silent = false): Promise<void> {
+  private async doRefresh(
+    fields: readonly RefreshField[],
+    silent = false,
+    untracked: "all" | "normal" = "all",
+  ): Promise<void> {
     const claimed = new Map<RefreshField, number>();
     for (const field of fields) claimed.set(field, ++this.fieldGeneration[field]);
     this.activeRefreshes++;
@@ -359,7 +375,7 @@ export class RepoStore {
       this.patch({ loading: true });
     }
     try {
-      await this.fetchAndApply(claimed);
+      await this.fetchAndApply(claimed, untracked);
     } finally {
       this.activeRefreshes--;
       if (!silent) this.visibleRefreshes--;
@@ -369,14 +385,17 @@ export class RepoStore {
     }
   }
 
-  private async fetchAndApply(claimed: ReadonlyMap<RefreshField, number>): Promise<void> {
+  private async fetchAndApply(
+    claimed: ReadonlyMap<RefreshField, number>,
+    untracked: "all" | "normal",
+  ): Promise<void> {
     const wants = (field: RefreshField) => claimed.has(field);
     // Still ours: no newer refresh (or mutation) has claimed this field since.
     const live = (field: RefreshField) => this.fieldGeneration[field] === claimed.get(field);
     try {
       const [status, branchInfo, refs, remotes, stashList, operationInProgress] = await Promise.all(
         [
-          wants("entries") ? this.repository.statusWithEncoding() : undefined,
+          wants("entries") ? this.repository.statusWithEncoding({ untracked }) : undefined,
           wants("branch") ? this.repository.branchInfo() : undefined,
           wants("branches") ? this.repository.refs() : undefined,
           wants("remotes") ? this.repository.remotes() : undefined,

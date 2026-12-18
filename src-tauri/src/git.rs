@@ -1142,6 +1142,10 @@ const STATUS: &[FlagRule] = &[
     flag("--branch"),
     flag("-z"),
     flag("-uall"),
+    // GIT-8.3: the background form. `-uall` names every file inside an untracked folder, which
+    // is what approaches the output cap on a large un-ignored tree; `-unormal` names the folder
+    // once, and the panel only needs the contents when the user expands one.
+    flag("-unormal"),
     flag("--untracked-files=no"),
 ];
 // Deliberately not `--show-toplevel`, `--absolute-git-dir` or `--git-common-dir`. Yavin runs all

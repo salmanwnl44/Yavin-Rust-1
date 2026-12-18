@@ -101,6 +101,17 @@ function relativeToRoot(root: string, absolutePath: string): string {
  * generic, guarded `git_exec` native command -- all sequencing, pre-checks and error
  * interpretation live here, not in Rust.
  */
+/**
+ * How much of an untracked folder `status` should list (GIT-8.3).
+ *
+ * `all` names every file inside one, which is what the panel needs when the user expands it --
+ * and what approaches the output cap on a repository with a large un-ignored tree. `normal`
+ * names the folder once. Both forms are read by the same parser, which has a real-git test.
+ */
+export type StatusOptions = { untracked?: "all" | "normal" };
+
+const untrackedFlag = (untracked: "all" | "normal") => (untracked === "all" ? "-uall" : "-unormal");
+
 export class Repository {
   readonly repoId: string;
   readonly root: string;
@@ -193,8 +204,8 @@ export class Repository {
     return output.stdout;
   }
 
-  status(): Promise<string> {
-    return this.run(["status", "--porcelain=v1", "-z", "-uall", "--", "."]);
+  status({ untracked = "all" }: StatusOptions = {}): Promise<string> {
+    return this.run(["status", "--porcelain=v1", "-z", untrackedFlag(untracked), "--", "."]);
   }
 
   /**
@@ -207,8 +218,18 @@ export class Repository {
    * `notUtf8` means a path in this output has had bytes replaced by U+FFFD, so the name shown
    * for it is not the name on disk and cannot be sent back as a pathspec.
    */
-  async statusWithEncoding(): Promise<{ text: string; notUtf8: boolean }> {
-    const output = await this.execute(["status", "--porcelain=v1", "-z", "-uall", "--", "."]);
+  async statusWithEncoding({ untracked = "all" }: StatusOptions = {}): Promise<{
+    text: string;
+    notUtf8: boolean;
+  }> {
+    const output = await this.execute([
+      "status",
+      "--porcelain=v1",
+      "-z",
+      untrackedFlag(untracked),
+      "--",
+      ".",
+    ]);
     return { text: output.stdout, notUtf8: output.stdout_not_utf8 === true };
   }
 

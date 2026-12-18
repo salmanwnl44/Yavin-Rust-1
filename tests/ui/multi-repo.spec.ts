@@ -23,6 +23,11 @@ interface Scenario {
   pick?: string;
   /** Pre-seeds `localStorage["yavin.git.repos"]` before the app loads, for testing restore/migration. */
   seedStorage?: unknown;
+  /**
+   * When set, `git_watch_repo` fails -- which is how `GitRegistry` learns a repository is
+   * unwatched and `isWatcherDown` becomes true (GIT-8.3).
+   */
+  watchError?: string;
 }
 
 function repo(branchName: string, status = ""): RepoScenario {
@@ -108,6 +113,7 @@ async function panel(page: Page, scenario: Scenario) {
             return { repoId: path, root: path, repositoryId: `${path}/.git` };
           }
           if (command === "git_repo_state") return "";
+          if (command === "git_watch_repo" && s.watchError) throw s.watchError;
           if (command === "git_exec") {
             const repoId = args.repoId as string;
             const found = s.repos[repoId] ?? {};
@@ -760,7 +766,16 @@ test("switching the active repository clears a pending discard-undo offer", asyn
   await expect(region.getByText("Undo last discard")).toHaveCount(0);
 });
 
-test("the poll refreshes the active repository fully but a background one with a single status", async ({
+/**
+ * A focus regain refreshes the active repository fully and a background one with one status.
+ *
+ * This test used to assert the same split for the five-second *poll*, which is the GIT-8.3
+ * finding: with healthy watchers there is now no poll at all, and the two new tests at the
+ * bottom of this file pin that. The split itself still exists and still matters -- it is what
+ * takes a focus regain across 13 worktrees from 78 git calls to 6 + 12 -- so what changed here
+ * is which event the tally is taken across, not what is being asserted about it.
+ */
+test("a focus regain refreshes the active repository fully but a background one with a single status", async ({
   page,
 }) => {
   const region = await panel(page, {
@@ -795,10 +810,13 @@ test("the poll refreshes the active repository fully but a background one with a
     });
 
   const before = await tally();
-  await page.waitForTimeout(5600);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  // The refreshes are silent, so there is no loading state to wait on -- only the calls.
+  await expect.poll(async () => (await tally()).otherStatus).toBeGreaterThan(before.otherStatus);
+  await page.waitForTimeout(300);
   const after = await tally();
 
-  // Background: only the porcelain-v1 status; nothing else.
+  // Background: only the porcelain-v1 status; nothing else. Its `.git` watcher reports the rest.
   expect(after.workRefs).toBe(before.workRefs);
   expect(after.workStatus - before.workStatus).toBe(1);
   // Active: the full six-field refresh (two status calls plus branches).
@@ -1030,4 +1048,82 @@ test("GIT-12.1 a worktree added outside Yavin appears in the switcher without a 
   await emit(page, "git-changed", { repositoryId: "/work/.git", kind: "worktrees" });
 
   await expect(region.getByText("1 more worktree")).toBeVisible();
+});
+
+/**
+ * GIT-8.3: nothing is polled while the watchers are healthy.
+ *
+ * The panel ran an unconditional five-second `setInterval` over every open repository. Measured
+ * at the time: 10 worktrees cost 60 Git processes per tick. The watchers already report every
+ * change, so an idle minute should cost nothing at all.
+ *
+ * Counted through the recorded `git_exec` calls rather than by intercepting IPC, and with
+ * Playwright's clock so a minute passes in the test rather than in the suite.
+ */
+test("GIT-8.3 an idle minute costs no git calls while the watchers are healthy", async ({
+  page,
+}) => {
+  await page.clock.install();
+  await panel(page, {
+    workspace: "/work",
+    repos: { "/work": repo("main"), "/work-feature": repo("feature") },
+  });
+  const gitCalls = () =>
+    page.evaluate(
+      () =>
+        (window as unknown as { __calls: { command: string }[] }).__calls.filter(
+          (call) => call.command === "git_exec",
+        ).length,
+    );
+
+  // Let the initial load settle: what is being measured is the *idle* cost, not the first one.
+  await page.clock.runFor(2_000);
+  await page.waitForTimeout(300);
+  const settled = await gitCalls();
+
+  // A minute of nothing happening. Before this change that was twelve ticks of `status` for
+  // every open repository.
+  await page.clock.runFor(60_000);
+  await page.waitForTimeout(300);
+  expect(await gitCalls()).toBe(settled);
+});
+
+/**
+ * GIT-8.3: a repository whose watcher failed to start is still refreshed -- on a slow timer.
+ *
+ * The fallback stays rather than trusting the watchers completely: `git_watch_repo` can fail,
+ * `GitRegistry` already records that, and a repository with no refresh at all is worse than one
+ * refreshed once a minute. What must not happen is the old five-second poll coming back.
+ */
+test("GIT-8.3 a repository with no watcher is polled once a minute, not every five seconds", async ({
+  page,
+}) => {
+  await page.clock.install();
+  await panel(page, {
+    workspace: "/work",
+    repos: { "/work": repo("main") },
+    watchError: "the watcher could not start",
+  });
+  const gitCalls = () =>
+    page.evaluate(
+      () =>
+        (window as unknown as { __calls: { command: string }[] }).__calls.filter(
+          (call) => call.command === "git_exec",
+        ).length,
+    );
+
+  await page.clock.runFor(2_000);
+  await page.waitForTimeout(300);
+  const settled = await gitCalls();
+
+  // Ten seconds: two ticks of the old five-second poll, and not yet one of the new timer.
+  await page.clock.runFor(10_000);
+  await page.waitForTimeout(300);
+  expect(await gitCalls()).toBe(settled);
+
+  // Past the minute, the fallback runs -- and because this repository has no watcher it is a
+  // full refresh, not the single `entries` call a watched one would get.
+  await page.clock.runFor(55_000);
+  await page.waitForTimeout(300);
+  expect(await gitCalls()).toBeGreaterThan(settled);
 });
