@@ -72,8 +72,15 @@ export interface DeleteTarget {
 }
 
 interface SidebarProps {
+  /**
+   * Whether the Explorer is the sidebar view (ED-12.3).
+   *
+   * There was an `activeTab` as well, for a placeholder this showed when the tab was not the
+   * Explorer's. The caller decides which views are its own, so it knows this outright -- and the
+   * Explorer is now the fallback for every name nothing claims, which leaves nothing for a
+   * second prop to say.
+   */
   visible: boolean;
-  activeTab: string;
   workspacePath: string;
   /** Every workspace root, as the provider projects it (see `services/explorerProvider.ts`). */
   roots: ProjectedNode[];
@@ -115,16 +122,7 @@ interface SidebarProps {
 }
 
 export function Sidebar(props: SidebarProps) {
-  const {
-    visible,
-    activeTab,
-    workspacePath,
-    roots,
-    decorations,
-    onLoadDirectory,
-    provider,
-    store,
-  } = props;
+  const { visible, workspacePath, roots, decorations, onLoadDirectory, provider, store } = props;
 
   // The Explorer's UI state lives in its store (App owns it, one per workspace), keyed by node
   // identity and following the provider's renames and deletions.
@@ -859,20 +857,12 @@ export function Sidebar(props: SidebarProps) {
   );
   const draggedIds = useMemo(() => new Set(dragged.map((node) => node.id)), [dragged]);
 
-  // Another view's placeholder is shown beside the tree, which stays mounted and hidden: the
-  // windowing observes the tree's scroll container, and a remount would leave it observing a
-  // detached one -- the tree then drew only a few rows -- and would lose the scroll position.
-  const explorerShown = activeTab === "explorer";
-  const placeholder = !explorerShown && (
-    <aside
-      hidden={!visible}
-      className="w-64 shrink-0 border-r border-[#181818] bg-[#050505] p-4 text-xs text-zinc-400"
-    >
-      <p>{activeTab === "git" ? "Source control actions" : activeTab} are not connected yet.</p>
-      <p className="mt-2">Use Explorer to browse files and view Git status badges.</p>
-    </aside>
-  );
-
+  // ED-12.3: a placeholder paragraph stood here, reading "<view> are not connected yet" for any
+  // tab the Sidebar did not recognise. Every view it named is in fact connected and has its own
+  // panel; the only names that reached it were ones nothing owns -- a restored `sidebarView` for
+  // an uninstalled extension's container, say. For those the Explorer is now shown (the caller
+  // decides, see `claimedView` in `App.tsx`), so the text described nothing real and the window
+  // no longer has a state in which it sits empty.
   const headerRoot = multiRoot ? rootOf(focused) : firstRoot;
   const rootName = multiRoot
     ? "Workspace"
@@ -896,9 +886,11 @@ export function Sidebar(props: SidebarProps) {
 
   return (
     <>
-      {placeholder}
       <aside
-        hidden={!visible || !explorerShown}
+        // Hidden, not unmounted: the windowing observes the tree's scroll container, and a
+        // remount would leave it observing a detached one -- the tree then drew only a few rows
+        // -- and would lose the scroll position.
+        hidden={!visible}
         onContextMenu={openRootMenu}
         className="flex w-[260px] flex-col border-r border-[#141414] bg-black select-none text-[12px] shrink-0 font-sans"
       >

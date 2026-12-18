@@ -941,3 +941,52 @@ test("WS-11.1 a folder that fails to open clears the message", async ({ page }) 
   await expect(page.getByText(/Cannot open \/work/)).toBeVisible();
   await expect(page.getByTestId("status-busy")).toHaveCount(0);
 });
+
+test("ED-12.3 a view that no longer exists restores with the Explorer, not an empty sidebar", async ({
+  page,
+}) => {
+  // `asLayout` checks the *shape* of a restored `sidebarView`, so `ext:gone.view` is well formed
+  // and passes -- deliberately, since the extension may be reinstalled and should get its view
+  // back. The Sidebar then had no panel for it and showed nothing at all, because every `ext:`
+  // name was excluded from the Explorer as well. Falling back belongs here, not in the validator.
+  await desktop(page, {
+    session: {
+      folders: ["/work"],
+      workspaces: [
+        {
+          folder: "/work",
+          files: ["/work/a.ts"],
+          active: "/work/a.ts",
+          layout: { sidebarView: "ext:gone.view", sidebarOpen: true, panelOpen: false },
+        } as StoredWorkspace,
+      ],
+    },
+  });
+
+  // The Explorer is shown, with the folder's files in it.
+  await expect(entry(page, "a.ts")).toBeVisible();
+  // And none of the text the placeholder used to carry for an unrecognised view.
+  await expect(page.getByText(/are not connected yet/)).toHaveCount(0);
+  await expect(page.getByText(/Use Explorer to browse files/)).toHaveCount(0);
+});
+
+test("ED-12.3 a view that does exist still wins over the Explorer", async ({ page }) => {
+  // The fallback must not swallow the real panels: `claimedView` is the whole of the rule, so a
+  // mistake there would show the Explorer for Debug as readily as for a view that has gone.
+  await desktop(page, {
+    session: {
+      folders: ["/work"],
+      workspaces: [
+        {
+          folder: "/work",
+          files: ["/work/a.ts"],
+          active: "/work/a.ts",
+          layout: { sidebarView: "debug", sidebarOpen: true, panelOpen: false },
+        } as StoredWorkspace,
+      ],
+    },
+  });
+
+  await expect(page.getByRole("complementary", { name: "Debug" })).toBeVisible();
+  await expect(entry(page, "a.ts")).toHaveCount(0);
+});
