@@ -229,6 +229,14 @@ export type TerminalErrorCause =
   | "InvalidCwd"
   | "PermissionDenied"
   | "WriteFailed"
+  /**
+   * The input queue was full: nothing was queued, and the same piece may be sent again.
+   *
+   * Distinct from `WriteFailed` because the input queue branches on it (TERM-4.1): "wait and
+   * send this piece again" and "the shell has stopped taking input" call for opposite actions,
+   * and matching on the message text is not a contract.
+   */
+  | "WriteQueueFull"
   | "ResizeFailed"
   | "ProcessFailed"
   | "TerminationFailed"
@@ -252,6 +260,7 @@ export const TERMINAL_ERROR_CAUSES: readonly TerminalErrorCause[] = [
   "InvalidCwd",
   "PermissionDenied",
   "WriteFailed",
+  "WriteQueueFull",
   "ResizeFailed",
   "ProcessFailed",
   "TerminationFailed",
@@ -715,6 +724,18 @@ export interface TerminalWriteRequest {
   sessionId: TerminalId;
   generation: Generation;
   data: string;
+  /**
+   * Where this piece sits in its generation's input, counted from zero (TERM-4.1).
+   *
+   * Each piece is its own `invoke`, and nothing promises concurrent invokes arrive in the order
+   * they were issued -- so without this the shell could be handed a paste with its middle
+   * rearranged, which it cannot tell from typing. The session accepts piece `n` only once it
+   * has accepted `n - 1`; a piece out of order is refused and nothing is queued.
+   *
+   * Per session *and* generation: a restart starts the count again, so a piece left over from
+   * the generation before cannot block the new shell's first keystroke.
+   */
+  sequence: number;
 }
 
 export const MAX_WRITE_BYTES = 64 * 1024;

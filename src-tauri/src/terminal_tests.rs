@@ -10,6 +10,7 @@ use std::path::Path;
 #[cfg(windows)]
 use std::sync::mpsc;
 use std::sync::Condvar;
+use std::sync::LazyLock;
 use std::time::Instant;
 
 const WORKSPACE: &str = "file://c:/test-workspace";
@@ -203,6 +204,14 @@ fn open_recorded_with(
 ) -> Result<Arc<Recorder>, TerminalError> {
     let owned = request.session_id.as_str().to_string();
     let (session, launch_no) = (owned.as_str(), request.generation.get());
+    // A new generation counts its input from zero, so the caller's idea of the next piece does
+    // too (TERM-4.1). Cleared here rather than left to each test: `TYPED` is one map for the
+    // whole process while a `Terminals` is one per test, so without this an earlier test that
+    // typed into the same name and launch leaves a count behind for a later one.
+    TYPED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(owned.clone(), launch_no));
     let service = Arc::new(Recorder::default());
     open(
         terminals,
@@ -226,16 +235,46 @@ fn open_recorded_with(
     Ok(recorder)
 }
 
-fn type_in(terminals: &Terminals, session: &str, launch: u64, text: &str) {
-    write(
+/// What the caller believes the next input sequence is, per session and generation (TERM-4.1).
+///
+/// A count of its own rather than a read of the session's: a test that asked the session what it
+/// expected and then sent exactly that would agree with any counting bug the session had. This
+/// is the frontend's side of the contract, kept independently, so a session that advanced its
+/// count twice for one piece -- or advanced it for a piece it refused -- desynchronises here and
+/// the next `type_in` fails.
+static TYPED: LazyLock<Mutex<HashMap<(String, u64), u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Sends one piece at the sequence the caller believes is next, advancing only on acceptance.
+///
+/// Not advancing on a refusal is the contract, not a convenience: the native side does not
+/// advance either, so the same piece is what comes next. A helper that advanced regardless would
+/// hide a session that counted a refused piece.
+fn try_type_in(
+    terminals: &Terminals,
+    session: &str,
+    launch: u64,
+    text: &str,
+) -> Result<(), TerminalError> {
+    let mut typed = TYPED.lock().unwrap_or_else(|e| e.into_inner());
+    let next = typed.entry((session.to_owned(), launch)).or_insert(0);
+    let sent = write(
         terminals,
         TerminalWriteRequest {
             session_id: id(session),
             generation: generation(launch),
             data: text.into(),
+            sequence: *next,
         },
-    )
-    .unwrap();
+    );
+    if sent.is_ok() {
+        *next += 1;
+    }
+    sent
+}
+
+fn type_in(terminals: &Terminals, session: &str, launch: u64, text: &str) {
+    try_type_in(terminals, session, launch, text).unwrap();
 }
 
 /// Opens a real shell and waits until it is ready for input. ConPTY asks for the cursor
@@ -618,6 +657,7 @@ fn a_stale_generation_never_touches_the_current_launch() {
             session_id: id("t-gen"),
             generation: generation(2),
             data: "x".into(),
+            sequence: 0,
         },
     );
     assert_eq!(
@@ -849,6 +889,11 @@ impl ChildKiller for NoProcess {
 
 /// A `Running` session whose input nobody reads.
 fn stalled_session(terminals: &Terminals, session: &str) -> Receiver<Vec<u8>> {
+    // Its own generation, so its own count -- see `open_recorded_with`.
+    TYPED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(session.to_owned(), 1));
     let (input, queued) = sync_channel(INPUT_QUEUE);
     let stream = OutputStream::start(
         id(session),
@@ -863,6 +908,7 @@ fn stalled_session(terminals: &Terminals, session: &str) -> Receiver<Vec<u8>> {
     let session = Arc::new(Session {
         id: id(session),
         generation: generation(1),
+        next_sequence: Mutex::new(0),
         metadata: TerminalSessionMetadata {
             session_id: id(session),
             workspace_id: WORKSPACE.into(),
@@ -902,6 +948,7 @@ fn input_to_a_shell_that_stops_reading_is_refused_instead_of_blocking() {
             session_id: id("t-stall"),
             generation: generation(1),
             data: "x".into(),
+            sequence: INPUT_QUEUE as u64,
         },
     );
     assert!(
@@ -909,10 +956,122 @@ fn input_to_a_shell_that_stops_reading_is_refused_instead_of_blocking() {
         "a write waited on the shell"
     );
     let error = full.unwrap_err();
-    assert_eq!(error.code, TerminalErrorCause::WriteFailed);
+    // TERM-4.1: a full queue says so. This assertion read `WriteFailed` until the cause existed,
+    // which is exactly the ambiguity the finding was about -- "wait and send this again" and
+    // "the shell has stopped taking input" arrived as the same answer, so the caller could only
+    // guess, and guessing wrong either drops a piece or retries into a dead shell.
+    assert_eq!(error.code, TerminalErrorCause::WriteQueueFull);
     // Another terminal is not held up by the stalled one.
     let _other = stalled_session(&terminals, "t-other");
     type_in(&terminals, "t-other", 1, "y");
+}
+
+/// TERM-4.1: a refused piece is the one that comes next, and the queue takes it once there is
+/// room. This is the whole point of a distinct retry answer -- a caller that waits and sends the
+/// same piece again gets it delivered, in its place, with nothing after it jumping ahead.
+#[test]
+fn a_piece_a_full_queue_refused_is_accepted_once_the_queue_drains() {
+    let terminals = Terminals::default();
+    let queued = stalled_session(&terminals, "t-retry");
+    for n in 0..INPUT_QUEUE {
+        type_in(&terminals, "t-retry", 1, &format!("{n},"));
+    }
+    let refused = write(
+        &terminals,
+        TerminalWriteRequest {
+            session_id: id("t-retry"),
+            generation: generation(1),
+            data: "last,".into(),
+            sequence: INPUT_QUEUE as u64,
+        },
+    );
+    assert_eq!(
+        refused.unwrap_err().code,
+        TerminalErrorCause::WriteQueueFull
+    );
+
+    // The reader takes one piece, so there is room for exactly one more.
+    let first = queued.recv().expect("the queue had a piece in it");
+    assert_eq!(first, b"0,".to_vec());
+
+    // The same sequence, because a refused piece did not advance the count. If `write` had
+    // advanced it on the refusal, this would come back a protocol error instead.
+    write(
+        &terminals,
+        TerminalWriteRequest {
+            session_id: id("t-retry"),
+            generation: generation(1),
+            data: "last,".into(),
+            sequence: INPUT_QUEUE as u64,
+        },
+    )
+    .expect("the retry was refused after the queue drained");
+
+    // Everything in order, nothing missing, nothing twice.
+    let mut got = String::from("0,");
+    for _ in 1..=INPUT_QUEUE {
+        got.push_str(&String::from_utf8(queued.recv().unwrap()).unwrap());
+    }
+    let expected: String = (0..INPUT_QUEUE)
+        .map(|n| format!("{n},"))
+        .chain(std::iter::once("last,".to_owned()))
+        .collect();
+    assert_eq!(got, expected);
+}
+
+/// TERM-4.1: a piece out of order is refused, nothing is queued, and the sequence is per
+/// generation -- so a restart is not blocked by a count the shell before it left behind.
+#[test]
+fn an_input_piece_out_of_order_is_refused_and_a_new_generation_counts_again() {
+    let terminals = Terminals::default();
+    let queued = stalled_session(&terminals, "t-order");
+
+    // Piece 1 before piece 0: refused, and the writer never saw it.
+    let ahead = write(
+        &terminals,
+        TerminalWriteRequest {
+            session_id: id("t-order"),
+            generation: generation(1),
+            data: "ahead".into(),
+            sequence: 1,
+        },
+    );
+    assert_eq!(ahead.unwrap_err().code, TerminalErrorCause::ProtocolError);
+    assert!(
+        queued.try_recv().is_err(),
+        "a piece out of order reached the writer"
+    );
+
+    // Piece 0 is still what it wants, and piece 0 twice is refused the second time: the shell
+    // is not handed the same keystroke again because an invoke was retried.
+    type_in(&terminals, "t-order", 1, "a");
+    let again = write(
+        &terminals,
+        TerminalWriteRequest {
+            session_id: id("t-order"),
+            generation: generation(1),
+            data: "a".into(),
+            sequence: 0,
+        },
+    );
+    assert_eq!(again.unwrap_err().code, TerminalErrorCause::ProtocolError);
+    assert_eq!(queued.recv().unwrap(), b"a".to_vec());
+    assert!(queued.try_recv().is_err());
+
+    // A second generation of the same id: its own session, so its own count. The first
+    // generation accepted one piece; this one still wants piece 0.
+    let queued_again = stalled_session(&terminals, "t-order");
+    write(
+        &terminals,
+        TerminalWriteRequest {
+            session_id: id("t-order"),
+            generation: generation(1),
+            data: "fresh".into(),
+            sequence: 0,
+        },
+    )
+    .expect("a new generation counts its input from zero");
+    assert_eq!(queued_again.recv().unwrap(), b"fresh".to_vec());
 }
 
 #[test]
@@ -925,6 +1084,9 @@ fn oversized_input_is_refused_before_it_is_queued() {
             session_id: id("t-big"),
             generation: generation(1),
             data: "x".repeat(ide_terminal_protocol::MAX_WRITE_BYTES + 1),
+            // The size is checked before the sequence, so this is the next one: the test would
+            // otherwise pass for the wrong reason.
+            sequence: 0,
         },
     );
     assert_eq!(big.unwrap_err().code, TerminalErrorCause::ProtocolError);
@@ -940,6 +1102,7 @@ fn requests_for_a_session_that_does_not_exist_are_typed() {
             session_id: id("nobody"),
             generation: generation(1),
             data: "x".into(),
+            sequence: 0,
         },
     );
     assert_eq!(
@@ -1446,14 +1609,8 @@ fn answer_cursor_query(terminals: &Terminals, recorder: &Recorder, session: &str
         r.text().contains("\u{1b}[6n") || r.text().contains("yavin-") || r.ended()
     });
     if asked && recorder.text().contains("\u{1b}[6n") {
-        let _ = write(
-            terminals,
-            TerminalWriteRequest {
-                session_id: id(session),
-                generation: generation(1),
-                data: "\x1b[1;1R".into(),
-            },
-        );
+        // Through the counter, so a `type_in` after this one is still in sequence.
+        let _ = try_type_in(terminals, session, 1, "\x1b[1;1R");
     }
 }
 

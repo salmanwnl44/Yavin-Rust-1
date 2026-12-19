@@ -37,6 +37,7 @@ import type {
   TerminalProfile,
   TerminalSession,
   TerminalStream,
+  TerminalWriteRequest,
 } from "./terminalProtocol.ts";
 import { workspaceIdOf } from "./workspaceManager.ts";
 
@@ -423,4 +424,25 @@ test("acknowledgements and subscriptions name their subscriber", () => {
   assert.ok(isSubscriptionId(fixtures.ackRequest.subscriptionId));
   assert.ok(isSequence(fixtures.ackRequest.seq));
   assert.ok(isSubscriptionId(fixtures.subscribeRequest.subscriptionId));
+});
+
+test("TERM-4.1 an input piece names where it sits in its generation's input", () => {
+  // The same fixture `fixtures.rs` reads, so a field renamed on one side fails on both. The
+  // sequence is what lets the session refuse a piece that arrived out of order, which is the
+  // whole of this finding: without it the shell's input order was whatever order the webview
+  // happened to deliver concurrent invokes in.
+  const request: TerminalWriteRequest = fixtures.writeRequest;
+  assert.equal(request.sequence, 0);
+  assert.ok(isTerminalId(request.sessionId));
+  assert.ok(isGeneration(request.generation));
+  assert.equal(request.data, "echo hi\r");
+});
+
+test("TERM-4.1 a full queue is its own cause, not the one meaning the shell has stopped", () => {
+  // Two different actions hang off telling these apart -- retry this piece, or do not -- so the
+  // distinction has to survive the wire rather than live in the message text.
+  const full = asTerminalError("WriteQueueFull: The shell is not reading its input.");
+  assert.equal(full.code, "WriteQueueFull");
+  assert.notEqual(full.code, asTerminalError("WriteFailed: x").code);
+  assert.ok(TERMINAL_ERROR_CAUSES.includes("WriteQueueFull"));
 });
