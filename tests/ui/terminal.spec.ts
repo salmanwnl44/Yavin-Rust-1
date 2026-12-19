@@ -123,6 +123,10 @@ async function desktop(
     packagePermissions?: Record<string, string[]>;
     /** EXT-07: the native side refuses to change grants (`Code: message`). */
     failGrants?: string;
+    /** TERM-8.2: paths the listing refuses, as a file deleted since it was printed does. */
+    missingFiles?: string[];
+    /** TERM-8.2: paths the listing answers as folders, as a replaced file does. */
+    directories?: string[];
   } = {},
 ) {
   await page.addInitScript(
@@ -549,6 +553,32 @@ async function desktop(
             // One folder, for a reveal to show, and one file.
             if (command === "list_workspace_files" && args.path === "/work/src")
               return { path: "/work/src", name: "src", is_dir: true, children: [] };
+            // A file answers for itself, as the native command does: it describes whatever path
+            // it is given, not only a folder. Asked for anything this workspace does not have,
+            // it fails -- which is how a path that has gone behaves (TERM-8.2), and the old
+            // fallback of answering with the root folder for every path made that unobservable.
+            if (command === "list_workspace_files") {
+              const files = [
+                "/work/file.ts",
+                ...Object.keys(setup.workspaceFiles ?? {}).map((name) => `/work/${name}`),
+              ];
+              if (files.includes(String(args.path)))
+                return {
+                  path: String(args.path),
+                  name: String(args.path).replace(/^.*\//, ""),
+                  is_dir: false,
+                  children: null,
+                };
+              if (setup.missingFiles?.includes(String(args.path)))
+                throw new Error(`${String(args.path)}: No such file or directory`);
+              if (setup.directories?.includes(String(args.path)))
+                return {
+                  path: String(args.path),
+                  name: String(args.path).replace(/^.*\//, ""),
+                  is_dir: true,
+                  children: [],
+                };
+            }
             if (command === "list_workspace_files")
               return {
                 path: "/work",
@@ -1790,6 +1820,100 @@ test("a file path printed in a terminal opens in the editor on a click, at its l
   expect((await calls(page, "read_file_content")).map((c) => c.args.path)).not.toContain(
     "/etc/passwd.txt",
   );
+});
+
+test("TERM-8.2 a path that has gone since it was printed is reported, not opened empty", async ({
+  page,
+}) => {
+  // `resolve` leaves existence to the open on purpose -- it runs on every pointer move over a
+  // row -- so a path deleted since the build printed it still resolves. The open used to show an
+  // empty editor for it, which looks like a file with no contents.
+  await desktop(page, { unixShell: true, missingFiles: ["/work/gone.ts"] });
+  await openPanel(page);
+  const [id] = await terminalIds(page);
+  await output(page, id, "/work/gone.ts:3 failed\r\n");
+  await expect(view(page, id)).toContainText("/work/gone.ts:3");
+
+  const screen = view(page, id).locator(".xterm-screen");
+  const box = (await screen.boundingBox())!;
+  const rows = await view(page, id).locator(".xterm-rows > div").count();
+  const height = box.height / rows;
+  const width = await view(page, id).evaluate((element) => {
+    const measure = element.querySelector(".xterm-char-measure-element") as HTMLElement;
+    return measure.getBoundingClientRect().width / (measure.textContent?.length || 1);
+  });
+
+  await page.mouse.move(box.x + width * 3.5, box.y + height * 0.5);
+  await page.mouse.click(box.x + width * 3.5, box.y + height * 0.5);
+
+  // Said, in the terminal's own status line, and no tab for a file that is not there.
+  await expect(page.getByRole("status").filter({ hasText: "/work/gone.ts" })).toBeVisible();
+  await expect(page.getByRole("status").filter({ hasText: "not there any more" })).toBeVisible();
+  await expect(page.getByRole("tab", { name: /gone\.ts/ })).toHaveCount(0);
+});
+
+test("TERM-8.2 a path that is now a folder is told apart from one that has gone", async ({
+  page,
+}) => {
+  // A build that replaces `out.js` with a folder of the same name is the ordinary way this
+  // happens. The listing answers -- so the path is *there* -- and it is still not a file to
+  // open; opening it showed an empty editor, the same wrong answer by a different route.
+  await desktop(page, { unixShell: true, directories: ["/work/out.js"] });
+  await openPanel(page);
+  const [id] = await terminalIds(page);
+  await output(page, id, "/work/out.js written\r\n");
+  await expect(view(page, id)).toContainText("/work/out.js");
+
+  const screen = view(page, id).locator(".xterm-screen");
+  const box = (await screen.boundingBox())!;
+  const rows = await view(page, id).locator(".xterm-rows > div").count();
+  const height = box.height / rows;
+  const width = await view(page, id).evaluate((element) => {
+    const measure = element.querySelector(".xterm-char-measure-element") as HTMLElement;
+    return measure.getBoundingClientRect().width / (measure.textContent?.length || 1);
+  });
+
+  await page.mouse.move(box.x + width * 3.5, box.y + height * 0.5);
+  await page.mouse.click(box.x + width * 3.5, box.y + height * 0.5);
+
+  // Said as what it is, not as a missing file: the two have different causes and different fixes.
+  await expect(page.getByRole("status").filter({ hasText: "not a file any more" })).toBeVisible();
+  await expect(page.getByRole("tab", { name: /out\.js/ })).toHaveCount(0);
+});
+
+test("TERM-8.2 a path wrapped across two rows opens as one link, from either row", async ({
+  page,
+}) => {
+  // A path longer than the terminal is wide wraps. Reading one row at a time gave fragments, and
+  // a fragment could pass the shape test on its own -- so a click opened a path that was never
+  // printed. Long enough here to wrap at any panel width this suite produces.
+  const long = `/work/${"a".repeat(300)}/work/file.ts`;
+  await desktop(page, { unixShell: true, missingFiles: [long] });
+  await openPanel(page);
+  const [id] = await terminalIds(page);
+  await output(page, id, `at ${long}\r\n`);
+  await expect(view(page, id)).toContainText("aaaa");
+
+  const screen = view(page, id).locator(".xterm-screen");
+  const box = (await screen.boundingBox())!;
+  const rows = await view(page, id).locator(".xterm-rows > div").count();
+  const height = box.height / rows;
+  const width = await view(page, id).evaluate((element) => {
+    const measure = element.querySelector(".xterm-char-measure-element") as HTMLElement;
+    return measure.getBoundingClientRect().width / (measure.textContent?.length || 1);
+  });
+
+  // Click on the *second* row, which holds only the middle of the path. Without the join this
+  // row is not part of any link -- its text is a run of `a`s and says nothing about a file -- so
+  // the click would land on nothing at all.
+  await page.mouse.move(box.x + width * 4.5, box.y + height * 1.5);
+  await page.mouse.click(box.x + width * 4.5, box.y + height * 1.5);
+
+  // The whole wrapped path is what was clicked, so the whole path is what was looked for -- and
+  // it is not there. A fragment resolving to some other real file is the failure this prevents.
+  await expect(page.getByRole("status").filter({ hasText: "not there any more" })).toBeVisible();
+  await expect(page.getByRole("tab", { name: /file\.ts/ })).toHaveCount(0);
+  expect((await calls(page, "list_workspace_files")).map((c) => c.args.path)).toContain(long);
 });
 
 test("a hyperlink a program printed goes to the native opener, not a window of its own", async ({

@@ -218,6 +218,105 @@ export function resolvePathLink(
   };
 }
 
+// --- Terminal output -> cell ranges (TERM-8.2) --------------------------------------------------
+
+/**
+ * One row of a terminal's buffer, as this module needs it.
+ *
+ * `widths` is one entry per *character* of `text`, giving the cells that character occupies: 2
+ * for a wide character (CJK, most emoji), 0 for a combining mark that sits on the one before,
+ * 1 otherwise. xterm knows this per cell; the component reads it out and hands it over, so the
+ * mapping below is testable without a terminal, a DOM or a font.
+ */
+export interface TerminalRow {
+  text: string;
+  widths: readonly number[];
+  /** Whether this row is the continuation of the one above rather than a line of its own. */
+  isWrapped: boolean;
+}
+
+/** A row's text, and where it begins in the joined logical line. */
+interface RowSpan {
+  row: TerminalRow;
+  /** The row's index in the buffer, relative to the first row of the logical line. */
+  offset: number;
+  /** Where this row's text starts in the joined string. */
+  start: number;
+}
+
+/** A link's place in the buffer: a half-open range of cells on one row (`end` exclusive). */
+export interface CellRange {
+  /** Row index relative to the first row of the logical line. */
+  row: number;
+  /** One-based cell columns, as xterm's link ranges use. */
+  startColumn: number;
+  endColumn: number;
+}
+
+/**
+ * The logical line a row belongs to: this row joined with the rows that continue it.
+ *
+ * A terminal wraps a long line across rows and marks each continuation `isWrapped`. Reading one
+ * row and matching against it splits a wrapped path in two, and the tail can look enough like a
+ * path to pass the shape test on its own -- `src/components/App.tsx` out of
+ * `.../src/components/App.tsx` -- so a click opened a file that does not exist. The join is
+ * where that stops being possible.
+ *
+ * `rows` is the buffer from the start of the logical line onwards. A row that is itself wrapped
+ * is not the start of anything, so this answers `null` for it: the provider is asked about every
+ * row the pointer touches, and only the first should produce the line's links.
+ */
+export function logicalLine(
+  rows: readonly TerminalRow[],
+): { text: string; spans: RowSpan[] } | null {
+  const [first] = rows;
+  if (!first || first.isWrapped) return null;
+  const spans: RowSpan[] = [{ row: first, offset: 0, start: 0 }];
+  let text = first.text;
+  for (let index = 1; index < rows.length; index += 1) {
+    const row = rows[index]!;
+    if (!row.isWrapped) break;
+    spans.push({ row, offset: index, start: text.length });
+    text += row.text;
+  }
+  return { text, spans };
+}
+
+/**
+ * Where a match in the joined text sits in the buffer: one range per row it crosses.
+ *
+ * Two conversions happen here, and the issue is about both. The rows come apart because a match
+ * can span them; the columns come apart from the string offsets because a cell is not a
+ * character -- a wide character takes two, a combining mark takes none. Using offsets as columns
+ * shifted the underline and the click target on any line with CJK text before the path, which is
+ * most of them in a non-Latin locale.
+ */
+export function cellRanges(spans: readonly RowSpan[], start: number, end: number): CellRange[] {
+  const ranges: CellRange[] = [];
+  for (const span of spans) {
+    const rowEnd = span.start + span.row.text.length;
+    // Half-open against half-open: a match ending exactly where a row ends does not reach into
+    // the next one, and a zero-length overlap is not a range.
+    const from = Math.max(start, span.start);
+    const to = Math.min(end, rowEnd);
+    if (from >= to) continue;
+    ranges.push({
+      row: span.offset,
+      // One-based, as xterm's ranges are: the first cell is column 1.
+      startColumn: cellsBefore(span.row.widths, from - span.start) + 1,
+      endColumn: cellsBefore(span.row.widths, to - span.start),
+    });
+  }
+  return ranges;
+}
+
+/** The cells the first `characters` characters of a row occupy. */
+function cellsBefore(widths: readonly number[], characters: number): number {
+  let cells = 0;
+  for (let index = 0; index < characters; index += 1) cells += widths[index] ?? 1;
+  return cells;
+}
+
 // --- Terminal -> Git ----------------------------------------------------------------------------
 
 /**

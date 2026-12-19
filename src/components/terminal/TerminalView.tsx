@@ -13,7 +13,13 @@ import {
   type TerminalKeyAction,
 } from "../../services/terminal";
 import { asTerminalError } from "../../services/terminalProtocol";
-import { findPathLinks, type PathLink } from "../../services/terminalIde";
+import {
+  cellRanges,
+  findPathLinks,
+  logicalLine,
+  type PathLink,
+  type TerminalRow,
+} from "../../services/terminalIde";
 import {
   classifyTerminalLink,
   confirmationPrompt,
@@ -29,8 +35,15 @@ import type { TerminalUi, TerminalViewHandle } from "../../services/terminalUi";
 export interface TerminalViewIde {
   /** The file a path printed in this session names, if it is one the editor may open. */
   resolve(link: PathLink, session: TerminalSessionView): unknown;
-  /** Opens what `resolve` answered: only ever on a click. */
-  open(target: unknown): void;
+  /**
+   * Opens what `resolve` answered: only ever on a click.
+   *
+   * Answers why it could not, or `null` when it did (TERM-8.2). `resolve` leaves existence to
+   * the open on purpose -- it is asked on every pointer move, and a stat per move would be one
+   * per cell crossed -- so a path that has been deleted since it was printed resolves fine and
+   * fails here. It used to fail by opening an empty editor for it.
+   */
+  open(target: unknown): Promise<string | null>;
   /**
    * Whether a key belongs to the IDE rather than the shell (the command palette, the panel
    * toggle): such a key is not sent to the shell, and reaches the window's shortcuts instead.
@@ -244,23 +257,74 @@ export function TerminalView({
     // File paths a program printed (TERMINAL-06): only those that resolve to a workspace file
     // are offered, found when the pointer is over a line -- never per chunk of output -- and
     // opened only by a click. Web URLs stay with the web-link addon above.
+    /**
+     * One buffer row as `terminalIde` needs it: the text, the cells each character takes, and
+     * whether the row continues the one above (TERM-8.2).
+     *
+     * `getCell` is per *cell*, and a wide character occupies two of them -- the second reports an
+     * empty chars string. Walking cells and recording the width against the character is what
+     * turns xterm's cell view into the character view the string offsets are in.
+     */
+    const rowAt = (y: number): TerminalRow | null => {
+      const line = term.buffer.active.getLine(y);
+      if (!line) return null;
+      const widths: number[] = [];
+      let text = "";
+      // One cell object, refilled per cell: `getCell(x, cell)` writes into it rather than
+      // allocating, which matters when this runs on every pointer move over a row.
+      const cell = line.getCell(0);
+      if (!cell) return { text: "", widths: [], isWrapped: line.isWrapped };
+      for (let x = 0; x < line.length; x += 1) {
+        if (!line.getCell(x, cell)) break;
+        const chars = cell.getChars();
+        // The trailing cell of a wide character carries no characters of its own: its width was
+        // already counted against the character in the cell before it.
+        if (chars === "" && cell.getWidth() === 0) continue;
+        text += chars || " ";
+        // A combining mark arrives inside `chars` with the character it sits on, so the pair is
+        // one entry of `chars.length` characters -- the first carries the cells, the rest none.
+        widths.push(cell.getWidth());
+        for (let extra = 1; extra < chars.length; extra += 1) widths.push(0);
+      }
+      return { text, widths, isWrapped: line.isWrapped };
+    };
+
     const fileLinks = term.registerLinkProvider({
       provideLinks(y, callback) {
         const ide = report.current.ide;
-        const text = term.buffer.active.getLine(y - 1)?.translateToString(true);
-        if (!ide || !text) return callback(undefined);
-        const links = findPathLinks(text).flatMap((link) => {
+        if (!ide) return callback(undefined);
+        // xterm asks per row and underlines only what the answer puts on *that* row, so a row in
+        // the middle of a wrapped path has to be answered for in its own right. Walk up to the
+        // row that starts the logical line, join downwards from there, then keep the ranges that
+        // fall on the row asked about (TERM-8.2).
+        let first = y - 1;
+        while (first > 0 && rowAt(first)?.isWrapped) first -= 1;
+        const rows: TerminalRow[] = [];
+        for (let at = first; at < term.buffer.active.length; at += 1) {
+          const next = rowAt(at);
+          if (!next) break;
+          if (at > first && !next.isWrapped) break;
+          rows.push(next);
+        }
+        const line = logicalLine(rows);
+        if (!line || !line.text) return callback(undefined);
+        /** The row asked about, as an index from the start of the logical line. */
+        const wanted = y - 1 - first;
+        const links = findPathLinks(line.text).flatMap((link) => {
           const target = ide.resolve(link, latest.current);
-          return target
-            ? [
-                {
-                  range: { start: { x: link.start + 1, y }, end: { x: link.end, y } },
-                  text: link.text,
-                  decorations: { underline: true, pointerCursor: true },
-                  activate: () => report.current.ide?.open(target),
-                },
-              ]
-            : [];
+          if (!target) return [];
+          return cellRanges(line.spans, link.start, link.end)
+            .filter((cells) => cells.row === wanted)
+            .map((cells) => ({
+              range: { start: { x: cells.startColumn, y }, end: { x: cells.endColumn, y } },
+              text: link.text,
+              decorations: { underline: true, pointerCursor: true },
+              activate: () => {
+                void report.current.ide?.open(target).then((problem) => {
+                  if (problem) notice(problem);
+                });
+              },
+            }));
         });
         callback(links.length ? links : undefined);
       },
