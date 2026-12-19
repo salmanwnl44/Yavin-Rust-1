@@ -297,3 +297,94 @@ forEachAutocrlf(
     assert.equal(deleted.index, committed.index, "the index still holds it");
   },
 );
+
+// --- GIT-15.2: the user's diff.context cannot break Yavin's own patches -------------------------
+
+forEachAutocrlf(
+  "GIT-15.2 staging one hunk still applies in a repository configured for zero context",
+  async (r) => {
+    // `diff.context = 0` is a preference about *reading* diffs. It used to change what Yavin
+    // *produced*: `Repository.diff()` returned a zero-context patch, and `git apply` refuses one
+    // of those unless told `--unidiff-zero`, so staging a hunk failed outright. `-U3` is pinned
+    // in `diff()` now, so the configuration no longer reaches the patch.
+    //
+    // Set on this fixture alone rather than on the shared one: every other test in this file is
+    // about the patch path under Git's default, and should stay that way.
+    r.git("config", "diff.context", "0");
+    const abs = seedFile(r, "f.txt");
+    r.git("add", "f.txt");
+    r.git("commit", "-qm", "seed");
+    editTopAndBottom(r, abs);
+
+    const diff = await r.repository.diff(abs, false);
+    // Three lines of context either side, whatever the repository asked for: the hunk header
+    // says so, and it is the header `buildFilePatch` copies into the patch.
+    assert.match(diff, /^@@ -1,4 \+1,4 @@/m);
+    const parsed = parseUnifiedDiff(diff);
+    assert.equal(parsed.hunks.length, 2, "still two hunks, not two zero-context ones");
+
+    await r.repository.stageHunks(abs, diff, [1], await r.repository.blobIds(abs));
+
+    // Exactly the hunk that was chosen, and the other left in the working tree.
+    const staged = await r.repository.diff(abs, true);
+    assert.match(staged, /L20-bottom-changed/);
+    assert.doesNotMatch(staged, /L01-top-changed/);
+    const unstaged = await r.repository.diff(abs, false);
+    assert.match(unstaged, /L01-top-changed/);
+    assert.doesNotMatch(unstaged, /L20-bottom-changed/);
+  },
+);
+
+forEachAutocrlf(
+  "GIT-15.2 discarding one hunk still reverts only that hunk with zero context configured",
+  async (r) => {
+    // The same patch path in the other direction (`git apply -R`).
+    //
+    // Measured, not assumed: this one passes with or without the `-U3` pin, so unlike the
+    // staging case above it is not evidence for the fix. A reverse apply of this shape happens
+    // to survive zero context where the forward apply does not. Kept anyway, because "discard
+    // one hunk still discards one hunk" is a claim worth holding whatever the configuration --
+    // the failure mode on the other side of this is reverting the wrong region of a file.
+    r.git("config", "diff.context", "0");
+    const abs = seedFile(r, "f.txt");
+    r.git("add", "f.txt");
+    r.git("commit", "-qm", "seed");
+    editTopAndBottom(r, abs);
+
+    const diff = await r.repository.diff(abs, false);
+    await r.repository.discardHunks(abs, diff, [1], await r.repository.blobIds(abs));
+
+    const onDisk = readFileSync(abs, "utf8");
+    assert.match(onDisk, /L01-top-changed/, "the hunk that was kept is still there");
+    assert.doesNotMatch(onDisk, /L20-bottom-changed/, "the discarded hunk is gone");
+    assert.match(onDisk, /L20\b/, "and the line it reverted to is back");
+  },
+);
+
+forEachAutocrlf(
+  "GIT-15.2 a commit's file diff is cut into the same hunks as a working-tree one",
+  async (r) => {
+    // Both feed `parseUnifiedDiff` and the same viewer. With the context read from the
+    // repository, a commit's diff and a working-tree diff of the same change disagreed about
+    // hunk boundaries, so the hunks the view numbered depended on which of the two it was
+    // showing.
+    r.git("config", "diff.context", "0");
+    const abs = seedFile(r, "f.txt");
+    r.git("add", "f.txt");
+    r.git("commit", "-qm", "seed");
+    editTopAndBottom(r, abs);
+
+    const working = parseUnifiedDiff(await r.repository.diff(abs, false));
+    r.git("add", "f.txt");
+    r.git("commit", "-qm", "edit");
+    const hash = r.git("rev-parse", "HEAD").trim();
+    const committed = parseUnifiedDiff(await r.repository.commitFileDiff(hash, "f.txt"));
+
+    assert.equal(committed.hunks.length, working.hunks.length, "the same number of hunks");
+    assert.deepEqual(
+      committed.hunks.map((h) => h.header),
+      working.hunks.map((h) => h.header),
+      "and the same boundaries",
+    );
+  },
+);

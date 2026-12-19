@@ -396,8 +396,18 @@ export class Repository {
     return this.run(["blame", "--porcelain", "--", relativeToRoot(this.root, absolutePath)]);
   }
 
+  /**
+   * One file's unified diff, working tree or index.
+   *
+   * `-U3` is Git's own default and is pinned here rather than read from the repository
+   * (GIT-15.2). A patch Yavin builds is internal plumbing between its own diff view and its own
+   * `git apply`; the user's `diff.context` is a preference about *reading* diffs, and the two
+   * should not be the same knob. With `diff.context = 0` set, `buildFilePatch` produced a
+   * zero-context patch, which `git apply` refuses unless told `--unidiff-zero` -- so staging a
+   * hunk failed, in a repository that had done nothing wrong.
+   */
   diff(absolutePath: string, staged: boolean, oldAbsolutePath?: string): Promise<string> {
-    const args = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "-M"];
+    const args = ["diff", "-U3", "--no-ext-diff", "--no-textconv", "--no-color", "-M"];
     if (staged) args.push("--cached");
     args.push("--", relativeToRoot(this.root, absolutePath));
     if (oldAbsolutePath) args.push(relativeToRoot(this.root, oldAbsolutePath));
@@ -911,6 +921,10 @@ export class Repository {
     const paths = oldPath && oldPath !== path ? [oldPath, path] : [path];
     return this.run([
       "show",
+      // The same pinned context as `diff()` (GIT-15.2): both feed `parseFileDiffs` and the same
+      // viewer, so the hunks a commit shows and the hunks a working-tree change shows are
+      // counted the same way whatever the repository configures.
+      "-U3",
       "--no-ext-diff",
       "--no-textconv",
       "--no-color",

@@ -1160,6 +1160,19 @@ const STATUS: &[FlagRule] = &[
 const REV_PARSE: &[FlagRule] = &[flag("--verify"), flag("--is-shallow-repository")];
 const CAT_FILE: &[FlagRule] = &[flag("--filters")];
 const DIFF: &[FlagRule] = &[
+    // GIT-15.2: the context width every patch Yavin builds carries. An exact literal rather
+    // than a prefix or value rule for -U, because Yavin produces exactly one width and the
+    // allow-list should say so -- which also means `validate_shape` needs no numeric check for
+    // it, and `"diff"` keeps falling through to `paths_inside`.
+    //
+    // Spelled without the rule-constructor names on purpose: `argvParity.test.ts` reads this
+    // file with a regex that does not know comments from code, so naming one here would grant
+    // it. That is the test earning its keep, not a reason to write the comment differently.
+    //
+    // Without it, a repository with `diff.context = 0` made Yavin produce a zero-context
+    // patch, which `git apply` refuses without `--unidiff-zero` -- so staging a hunk failed
+    // in a repository whose owner had set a preference about *reading* diffs.
+    flag("-U3"),
     flag("--no-ext-diff"),
     flag("--no-textconv"),
     flag("--no-color"),
@@ -1207,7 +1220,10 @@ const SHOW: &[FlagRule] = &[
     flag("-z"),
     // Added for Repository.commitFileDiff() -- a single historical commit's diff for
     // one file, matching the exact flag set `diff()` already uses for a working-tree/
-    // index comparison (Module 9).
+    // index comparison (Module 9). `-U3` is part of that set (GIT-15.2): a commit's file
+    // diff feeds the same `parseFileDiffs`/`DiffEditor` pipeline, and the two producers
+    // disagreeing about hunk boundaries is what the view would show.
+    flag("-U3"),
     flag("--no-ext-diff"),
     flag("--no-textconv"),
     flag("--no-color"),
@@ -4573,6 +4589,78 @@ mod tests {
             let a = args(shape);
             let result = validate_args(&a[0], &a[1..]);
             assert!(result.is_ok(), "{shape:?} must validate, got {result:?}");
+        }
+    }
+
+    /// GIT-15.2: the one context width Yavin's patches carry, and nothing else.
+    ///
+    /// `-U3` is pinned as an exact literal rather than any `-U<n>`, because the point is that
+    /// Yavin produces exactly one width -- a patch built with another one is a patch its own
+    /// `git apply` may refuse, which is the bug. `--unidiff-zero` stays refused for the same
+    /// reason: it makes Git apply a patch *without* checking context, and once the producers
+    /// pin `-U3` no zero-context patch can be built, so accepting it would widen the allow-list
+    /// to a shape Yavin never generates.
+    #[test]
+    fn a_patch_carries_the_one_context_width_and_no_other() {
+        for permitted in [
+            &[
+                "diff",
+                "-U3",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "-M",
+                "--",
+                "a.txt",
+            ][..],
+            &["diff", "-U3", "--cached", "--", "a.txt"],
+            // `commitFileDiff`'s exact shape.
+            &[
+                "show",
+                "-U3",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "-M",
+                "--pretty=format:",
+                "0123456789abcdef0123456789abcdef01234567",
+                "--",
+                "a.txt",
+            ],
+        ] {
+            let a = args(permitted);
+            let result = validate_args(&a[0], &a[1..]);
+            assert!(
+                result.is_ok(),
+                "{permitted:?} must validate, got {result:?}"
+            );
+        }
+        for refused in [
+            &["diff", "-U0", "--", "a.txt"][..],
+            &["diff", "-U", "0", "--", "a.txt"],
+            &["diff", "-U10", "--", "a.txt"],
+            &["diff", "--unified=0", "--", "a.txt"],
+            &["diff", "--unidiff-zero", "--", "a.txt"],
+            &["apply", "--unidiff-zero"],
+            &["apply", "--cached", "--unidiff-zero"],
+            &[
+                "show",
+                "-U0",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "-M",
+                "--pretty=format:",
+                "0123456789abcdef0123456789abcdef01234567",
+                "--",
+                "a.txt",
+            ],
+        ] {
+            let a = args(refused);
+            assert!(
+                validate_args(&a[0], &a[1..]).is_err(),
+                "{refused:?} must be refused"
+            );
         }
     }
 
