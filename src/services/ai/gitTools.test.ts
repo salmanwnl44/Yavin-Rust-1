@@ -298,3 +298,42 @@ test("the AI tool layer never imports the native Git bridge or spawns processes"
     assert.doesNotMatch(source, /child_process|gitExec|git_exec|@tauri-apps/, file);
   }
 });
+
+// --- GIT-15.1: unstaging a rename takes both paths ----------------------------------------------
+
+test("GIT-15.1 unstaging a rename carries both of its paths; a plain change carries one", async () => {
+  // A staged rename is one index entry with two paths. `git reset HEAD <new>` unstages the
+  // addition and leaves the deletion of the old path staged -- so the tool unstaged half a
+  // rename and reported that it had unstaged the file.
+  const { tools, calls } = await fixture({ status: "R  new.ts\0old.ts\0M  plain.ts\0" });
+
+  const renamed = await tools.unstage(ref, { paths: ["new.ts"] });
+  assert.ok(renamed.ok, renamed.ok ? "" : renamed.message);
+  assert.deepEqual(calls, ["unstage(/work/new.ts,/work/old.ts)"]);
+
+  // Everything that is not a rename passes `undefined`, which is the call as it was before.
+  const plain = await tools.unstage(ref, { paths: ["plain.ts"] });
+  assert.ok(plain.ok, plain.ok ? "" : plain.message);
+  assert.deepEqual(calls, [
+    "unstage(/work/new.ts,/work/old.ts)",
+    "unstage(/work/plain.ts,undefined)",
+  ]);
+});
+
+test("GIT-15.1 staging a rename still passes one path, and the pairing is the validated one", async () => {
+  const { tools, calls } = await fixture({ status: "RM new.ts\0old.ts\0" });
+  // `git add <new path>` on a rename is complete on its own: nothing to carry.
+  const staged = await tools.stage(ref, { paths: ["new.ts"] });
+  assert.ok(staged.ok, staged.ok ? "" : staged.message);
+  assert.deepEqual(calls, ["stage(/work/new.ts)"]);
+
+  // Two targets in one call each keep their own pairing: the pairing is per target, not one
+  // "the rename" for the whole call.
+  const two = await fixture({ status: "R  a-new.ts\0a-old.ts\0R  b-new.ts\0b-old.ts\0" });
+  const both = await two.tools.unstage(ref, { paths: ["b-new.ts", "a-new.ts"] });
+  assert.ok(both.ok, both.ok ? "" : both.message);
+  assert.deepEqual(two.calls, [
+    "unstage(/work/b-new.ts,/work/b-old.ts)",
+    "unstage(/work/a-new.ts,/work/a-old.ts)",
+  ]);
+});

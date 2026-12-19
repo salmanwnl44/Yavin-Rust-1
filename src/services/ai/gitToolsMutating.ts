@@ -1,5 +1,6 @@
 import type { RepoEntry } from "../git/registry.ts";
 import type { RepoSnapshot } from "../git/store.ts";
+import type { GitEntry } from "../git/parsers/status.ts";
 import { guardedAffecting } from "../git/sync.ts";
 import { categorizeGitError } from "../git/parsers/errors.ts";
 import { getGitContext } from "./gitContext.ts";
@@ -144,6 +145,23 @@ export function createGitMutatingTools(options: {
     if (isFailure(entry)) return Promise.resolve(entry);
     const targets = absolutePaths(entry, args.paths);
     if (isFailure(targets)) return Promise.resolve(targets);
+    /**
+     * Each target's entry, as the precondition found it (GIT-15.1).
+     *
+     * A staged rename is one index entry with two paths, and `git reset HEAD <new>` leaves the
+     * deletion of the old one staged -- so unstaging through the tools unstaged half a rename,
+     * and the agent was told it had unstaged the file. `Repository.unstage` already takes the
+     * original path; what was missing was carrying it this far.
+     *
+     * Captured in `check` rather than re-read in `operation`, which is the invariant this file
+     * states: `run` refuses a snapshot that is busy or stale, so the state the precondition
+     * validated is the state the call acts on. Re-reading would let the tool unstage a rename
+     * pairing the caller's agent was never shown.
+     *
+     * One map per call of this tool, not one per tool: `staging` returns the function, and this
+     * is inside it, so nothing is carried from one call to the next.
+     */
+    const pairs = new Map<string, GitEntry>();
     return run(
       ref,
       tool,
@@ -160,13 +178,16 @@ export function createGitMutatingTools(options: {
           if (tool === "unstage" && (e.untracked || e.index === " ")) {
             return pre(`"${path}" is not staged.`);
           }
+          pairs.set(path, e);
         }
         return null;
       },
       async (e) => {
         for (const path of targets) {
+          // `stage` is left alone: `git add <new path>` on a rename is complete on its own.
           if (tool === "stage") await e.store.repository.stage(path);
-          else await e.store.repository.unstage(path);
+          // `undefined` for everything that is not a rename, which is today's call exactly.
+          else await e.store.repository.unstage(path, pairs.get(path)?.originalPath);
         }
         return `${tool === "stage" ? "Staged" : "Unstaged"} ${targets.length} file(s).`;
       },
