@@ -108,6 +108,10 @@ export class FakeNative implements TerminalNative {
    */
   async write(request: unknown) {
     this.calls.push({ command: "write", args: request });
+    // A native call that never answers: the IPC went out and nothing came back. Modelled
+    // because it is the one case where a caller cannot be freed by anything the drain loop
+    // does -- the loop is awaiting this very promise.
+    if (this.hangWrites) await new Promise<void>((go) => this.hungWrites.push(go));
     const { sessionId, generation, sequence } = request as {
       sessionId: string;
       generation: number;
@@ -119,7 +123,14 @@ export class FakeNative implements TerminalNative {
       throw `ProtocolError: That terminal expects input piece ${next} next, not ${sequence}.`;
     if (this.refuseWritesFrom !== null && sequence >= this.refuseWritesFrom)
       throw "WriteFailed: The shell has stopped taking input.";
+    if (this.inputCapacity !== null && this.queued.length >= this.inputCapacity)
+      throw "WriteQueueFull: The shell is not reading its input. Try again when it is.";
     this.inputSequences.set(key, next + 1);
+    if (this.inputCapacity !== null) {
+      const piece = (request as { data: string }).data;
+      this.queued.push(piece);
+      this.delivered.push(piece);
+    }
   }
 
   /**
@@ -129,6 +140,46 @@ export class FakeNative implements TerminalNative {
    * either: nothing was queued, so the same piece is still what comes next.
    */
   refuseWritesFrom: number | null = null;
+
+  /** When set, every `write` is recorded and then waits until `releaseWrites()`. */
+  hangWrites = false;
+  private hungWrites: (() => void)[] = [];
+
+  /** Lets every held `write` carry on, as a late IPC answer would. */
+  releaseWrites() {
+    this.hangWrites = false;
+    for (const go of this.hungWrites.splice(0)) go();
+  }
+
+  /**
+   * When set, the input queue holds this many pieces and a further one is refused with
+   * `WriteQueueFull` (TERM-4.2) -- the native `INPUT_QUEUE`, small enough for a test.
+   *
+   * The sequence check still runs first, as it does natively: the count advances only for a
+   * piece that was *queued*, so a refused piece leaves the same one next. A fake that advanced
+   * on a refusal would make the caller's retry look out of order and hide the bug this models.
+   */
+  inputCapacity: number | null = null;
+  /** What is in the queue now, waiting for the shell to read it. */
+  private queued: string[] = [];
+  /**
+   * Every piece the queue ever took, in the order it took them -- never emptied by a drain.
+   *
+   * Separate from `queued` on purpose: a test that asserted against the buffer would be
+   * asserting about what has *not* been read yet, so draining would make pieces it had already
+   * accepted disappear and a dropped piece would be indistinguishable from a read one.
+   */
+  private delivered: string[] = [];
+
+  /** The shell reads `count` pieces, as a real one does when it gets round to it. */
+  drainInput(count = 1) {
+    return this.queued.splice(0, count);
+  }
+
+  /** Everything the shell has been handed, in order, whether or not it has read it yet. */
+  readInput() {
+    return this.delivered.join("");
+  }
 
   /** How many pieces a generation actually took. */
   accepted(sessionId: string, generation: number) {

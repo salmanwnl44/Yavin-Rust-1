@@ -606,6 +606,224 @@ test("TERM-4.1 a piece refused mid-paste stops the rest of it reaching the shell
   assert.equal(fake.accepted(id, generation), 1);
 });
 
+// --- TERM-4.2: one ordered, back-pressured input queue per session ----------------------------
+
+/** A service whose full-queue retries do not make a test wait seconds. */
+const queueing = (fake: FakeNative, budget = 10_000) =>
+  createTerminalService(A, fake, { inputRetryDelays: [0], inputRetryBudget: budget });
+
+test("TERM-4.2 a queue of four that drains slowly takes all forty pieces, in order", async () => {
+  const fake = new FakeNative();
+  fake.inputCapacity = 4;
+  const service = queueing(fake);
+  const { id } = await running(service);
+  // Each piece is its own `write`, as keystrokes are -- forty of them against a queue that
+  // holds four, so most are refused at least once and have to be offered again.
+  const pieces = Array.from({ length: 40 }, (_, n) => `${n};`);
+  const writes = Promise.all(pieces.map((piece) => service.write(id, piece)));
+  // The shell reads two pieces at a time, which is the only reason the queue ever has room.
+  const reader = setInterval(() => fake.drainInput(2), 1);
+  try {
+    await writes;
+  } finally {
+    clearInterval(reader);
+  }
+  // All forty, in the order they were written, none skipped and none twice.
+  assert.equal(fake.readInput(), pieces.join(""));
+});
+
+test("TERM-4.2 a queue that never drains fails the write as a whole, nothing after the refusal", async () => {
+  const fake = new FakeNative();
+  fake.inputCapacity = 2;
+  // A budget of zero: the first refusal is already past it, so this is the retry giving up
+  // rather than a test waiting for it to.
+  const service = queueing(fake, 0);
+  const { id, generation } = await running(service);
+  await service.write(id, "ab");
+  await service.write(id, "cd");
+  // The queue is full now, and nothing reads it.
+  await assert.rejects(
+    () => service.write(id, "ef"),
+    (error: TerminalError) => error.code === "WriteQueueFull",
+  );
+  // The two that fitted are there; the refused one is not, and neither is anything after it.
+  assert.equal(fake.readInput(), "abcd");
+  assert.equal(fake.accepted(id, generation), 2);
+});
+
+test("TERM-4.2 a paste abandoned part-way closes the bracket it opened", async () => {
+  const fake = new FakeNative();
+  const service = queueing(fake, 0);
+  const { id, generation } = await running(service);
+  // One unit of three pieces, bracketed as xterm brackets a paste. The shell stops taking
+  // input after the first, so the text and the closing marker never get there by themselves.
+  fake.refuseWritesFrom = 1;
+  const paste = `\u001b[200~${"x".repeat(MAX_WRITE_BYTES)}y\u001b[201~`;
+  await assert.rejects(
+    () => service.write(id, paste),
+    (error: TerminalError) => error.code === "WriteFailed",
+  );
+  const sent = fake.calls
+    .filter((c) => c.command === "write")
+    .map((c) => (c.args as { data: string }).data);
+  // The opening marker went, the rest did not -- and the close was sent anyway, past the queue
+  // that had just refused. Without it the shell stays in paste mode and treats everything the
+  // user types next as pasted text, which looks exactly like a terminal that has stopped.
+  assert.ok(sent[0]!.startsWith("\u001b[200~"));
+  assert.equal(sent.at(-1), "\u001b[201~");
+  // Measured, not assumed: this shell refuses *everything* from the second piece on, so it
+  // refuses the marker too and only the first piece was taken. What the fix guarantees is that
+  // the marker is offered past the queue that failed, not that a shell which has stopped
+  // reading will take it -- there is nothing further to try in that case, and `closePaste`
+  // swallows the failure rather than turning a failed paste into two errors.
+  assert.equal(fake.accepted(id, generation), 1);
+});
+
+test("TERM-4.2 the closing marker waits out a full queue rather than leaving paste mode on", async () => {
+  const fake = new FakeNative();
+  fake.inputCapacity = 1;
+  // Budget zero, so the paste gives up at its first refusal -- with the queue still full. The
+  // marker is refused too at that moment, which is the case the first version of this fix got
+  // wrong: it tried once, gave up, and left the shell in paste mode for good.
+  const service = queueing(fake, 0);
+  const { id, generation } = await running(service);
+  const paste = `\u001b[200~${"x".repeat(MAX_WRITE_BYTES)}y\u001b[201~`;
+  const written = assert.rejects(
+    () => service.write(id, paste),
+    (error: TerminalError) => error.code === "WriteQueueFull",
+  );
+  // The shell reads what it was given, which is what makes room for the marker.
+  const reader = setInterval(() => fake.drainInput(1), 1);
+  try {
+    await written;
+    await settle();
+  } finally {
+    clearInterval(reader);
+  }
+  // Two pieces taken: the opening one, and the close -- so the shell is out of paste mode and
+  // the user's next keystroke is a keystroke.
+  assert.equal(fake.accepted(id, generation), 2);
+  assert.ok(fake.readInput().endsWith("\u001b[201~"));
+});
+
+test("TERM-4.2 a paste whose shell never opened a bracket is not closed on failure", async () => {
+  const fake = new FakeNative();
+  const service = queueing(fake, 0);
+  const { id } = await running(service);
+  fake.refuseWritesFrom = 1;
+  await assert.rejects(
+    () => service.write(id, "x".repeat(MAX_WRITE_BYTES) + "y"),
+    (error: TerminalError) => error.code === "WriteFailed",
+  );
+  // Nothing opened paste mode, so nothing closes it: an unasked-for `ESC[201~` is text the
+  // shell will act on, and typing it into a program that never asked is its own bug.
+  const sent = fake.calls
+    .filter((c) => c.command === "write")
+    .map((c) => (c.args as { data: string }).data);
+  assert.ok(!sent.includes("\u001b[201~"));
+});
+
+test("TERM-4.2 a restart between pieces drops the rest of the unit instead of writing it", async () => {
+  const fake = new FakeNative();
+  fake.inputCapacity = 1;
+  const service = queueing(fake);
+  const { id, generation } = await running(service);
+  // Three pieces into a queue of one. The first is taken; the second is refused and retried,
+  // which is where the restart lands.
+  const paste = "a".repeat(MAX_WRITE_BYTES) + "b".repeat(MAX_WRITE_BYTES) + "c";
+  // The rejection is caught before the restart, not after: `write` answers as soon as the
+  // restart drops its unit, and a promise nobody is listening to yet is an unhandled rejection
+  // in the test rather than anything the app does -- `send` in TerminalView attaches its
+  // handlers in the same expression.
+  const written = assert.rejects(
+    () => service.write(id, paste),
+    (error: TerminalError) => error.code === "StaleGeneration",
+  );
+  await settle();
+  service.restart(id);
+  await settle();
+  await written;
+  const next = service.get(id)!.generation as number;
+  assert.notEqual(next, generation);
+  // Nothing of the paste reached the new shell: the rest of it belonged to the one that is gone,
+  // and half a command run in a fresh shell is a command the user never typed there.
+  assert.equal(fake.accepted(id, next), 0);
+  assert.ok(
+    fake.calls
+      .filter((c) => c.command === "write")
+      .every((c) => (c.args as { generation: number }).generation === generation),
+  );
+});
+
+test("TERM-4.2 a restart frees input queued behind a native write that never answers", async () => {
+  const fake = new FakeNative();
+  const service = queueing(fake);
+  const { id } = await running(service);
+  // The first write goes out and nothing comes back. The drain loop is awaiting that very
+  // promise, so nothing the loop does can free what is queued behind it -- which is why the
+  // restart empties the queue itself rather than leaving it to the loop.
+  fake.hangWrites = true;
+  const stuck = assert.rejects(
+    () => service.write(id, "first"),
+    (error: TerminalError) => error.code === "StaleGeneration",
+  );
+  const behind = assert.rejects(
+    () => service.write(id, "second"),
+    (error: TerminalError) => error.code === "StaleGeneration",
+  );
+  await settle();
+  service.restart(id);
+  await settle();
+  // Both answered, not just the one behind: the restart answers the stuck unit now, and the
+  // loop's own answer when the call eventually returns reaches a settled promise.
+  await Promise.all([stuck, behind]);
+});
+
+test("TERM-4.2 a late answer to the old shell's write does not discard the new shell's input", async () => {
+  const fake = new FakeNative();
+  const service = queueing(fake);
+  const { id, generation } = await running(service);
+  // The old shell's write is still in flight when the restart happens, and new input is
+  // written for the new shell before that call finally answers. The drain loop then resumes
+  // holding a unit that is no longer in the queue -- and the unit that *is* at the head belongs
+  // to the new shell. Removing by position there would drop it and never answer its caller.
+  fake.hangWrites = true;
+  const old = assert.rejects(
+    () => service.write(id, "old"),
+    (error: TerminalError) => error.code === "StaleGeneration",
+  );
+  await settle();
+  service.restart(id);
+  await settle();
+  const next = service.get(id)!.generation as number;
+  const fresh = service.write(id, "new");
+  await settle();
+  fake.releaseWrites();
+  await old;
+  // The new shell's input was delivered and answered, not swallowed.
+  await fresh;
+  assert.equal(fake.accepted(id, next), 1);
+  assert.notEqual(next, generation);
+});
+
+test("TERM-4.2 input written while a restart is in flight waits for the new shell", async () => {
+  const fake = new FakeNative();
+  const service = queueing(fake);
+  const { id, generation } = await running(service);
+  service.restart(id);
+  await settle();
+  const next = service.get(id)!.generation as number;
+  await service.write(id, "hello");
+  // Written after the restart, so it is the new shell's input and starts its count again.
+  const sent = fake.calls
+    .filter((c) => c.command === "write")
+    .map((c) => c.args as { generation: number; sequence: number });
+  assert.deepEqual(sent, [
+    { sessionId: id, generation: next, data: "hello", sequence: 0 },
+  ] as never);
+  assert.notEqual(next, generation);
+});
+
 test("a resize while the shell is starting reaches it once it runs", async () => {
   const fake = new FakeNative();
   const service = createTerminalService(A, fake);
