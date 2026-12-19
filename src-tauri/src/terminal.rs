@@ -207,6 +207,17 @@ struct Session {
     pid: Option<u32>,
     /// Bounded: see `INPUT_QUEUE`.
     input: SyncSender<Vec<u8>>,
+    /// The next input piece this generation will accept, counted from zero (TERM-4.1).
+    ///
+    /// A paste is cut into pieces and each piece is its own `invoke`. Nothing promises concurrent
+    /// invokes arrive in the order they were issued, so the order the shell sees was the order
+    /// the webview happened to deliver -- a paste could reach the shell with its middle
+    /// rearranged, and a shell cannot tell that from what the user typed.
+    ///
+    /// Lives on the `Session` rather than beside the registry because it is per *generation*: a
+    /// restart starts a new `Session`, so the count starts again with it, and a piece left over
+    /// from the generation before cannot block the new shell's first keystroke.
+    next_sequence: Mutex<u64>,
     /// The PTY. `None` once hung up: dropping it closes the pseudoconsole (Windows) or the
     /// master (Unix), which tells the shell its terminal has gone.
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
@@ -757,6 +768,7 @@ pub fn open(
         started_at: now_ms(),
         pid,
         input,
+        next_sequence: Mutex::new(0),
         master: Mutex::new(Some(pair.master)),
         killer: Mutex::new(killer),
         tree,
@@ -907,13 +919,40 @@ fn reap(
 }
 
 /// Queues input for the shell; never waits for the shell to read it.
+///
+/// Three answers, and the caller does something different with each (TERM-4.1):
+///
+/// - `Ok`: queued, and the sequence advanced.
+/// - `WriteQueueFull`: queued *nothing*. Wait, then send this same piece again.
+/// - `WriteFailed` / `ProtocolError`: do not send this piece again.
+///
+/// The sequence is checked and advanced under one lock held across the `try_send`, so a refused
+/// piece never advances it and a concurrent piece cannot slip between the check and the send.
 pub fn write(terminals: &Terminals, request: TerminalWriteRequest) -> Result<(), TerminalError> {
     request.validate()?;
     let session = terminals.running(&request.session_id, request.generation)?;
+    let mut next = session
+        .next_sequence
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if request.sequence != *next {
+        // Nothing is queued. Out of order is a protocol error rather than a retry answer: the
+        // caller holds the pieces and knows which one is next, so this says its queue is wrong,
+        // not that the shell is busy.
+        return Err(TerminalError::protocol(format!(
+            "That terminal expects input piece {} next, not {}.",
+            *next, request.sequence
+        )));
+    }
     match session.input.try_send(request.data.into_bytes()) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            *next += 1;
+            Ok(())
+        }
+        // The sequence does NOT advance: this piece was not queued, and the caller is expected
+        // to send it again. Advancing here would make the retry itself out of order.
         Err(TrySendError::Full(_)) => Err(TerminalError::new(
-            TerminalErrorCause::WriteFailed,
+            TerminalErrorCause::WriteQueueFull,
             "The shell is not reading its input. Try again when it is.",
         )),
         Err(TrySendError::Disconnected(_)) => Err(TerminalError::new(

@@ -254,6 +254,17 @@ interface SessionRecord {
   integration: ShellIntegrationHint | undefined;
   /** TERM-6.2, as it was when this generation opened. */
   killProcessTreeOnClose: boolean;
+  /**
+   * The next input piece's sequence for the current generation (TERM-4.1).
+   *
+   * The native side accepts piece `n` only once it has accepted `n - 1`, so this counts what
+   * has been accepted rather than what has been sent: a refused piece does not advance it, and
+   * the caller is free to send that same piece again.
+   *
+   * Reset when a generation starts, because the count is per generation natively too -- a piece
+   * left over from the shell before must not block the new shell's first keystroke.
+   */
+  nextSequence: number;
 }
 
 export function createTerminalService(
@@ -456,6 +467,8 @@ export function createTerminalService(
     const subscriptionId = createSubscriptionId(`${id}-service`);
     record.lifecycle = openStream(id, generation, { joined: true });
     record.spawned = false;
+    // A new generation counts its input from zero, as the native session does (TERM-4.1).
+    record.nextSequence = 0;
     update(record, {
       generation,
       state: "Spawning",
@@ -618,6 +631,7 @@ export function createTerminalService(
         attachments: new Set(),
         integration: spec.integration,
         killProcessTreeOnClose: spec.killProcessTreeOnClose ?? false,
+        nextSequence: 0,
       };
       sessions.set(id, record);
       const dimensions = spec.dimensions ?? DEFAULT_DIMENSIONS;
@@ -663,12 +677,35 @@ export function createTerminalService(
       if (record.view.state !== "Running")
         throw new TerminalError("SessionEnded", "That terminal has ended.");
       const generation = record.view.generation;
-      // In order: the native side runs writes in the order they arrive.
-      await Promise.all(
-        chunkInput(data).map((piece) => native.write({ sessionId: id, generation, data: piece })),
-      ).catch((error) => {
-        throw asTerminalError(error);
-      });
+      // One piece at a time, each awaited before the next (TERM-4.1).
+      //
+      // The pieces used to be sent as one `Promise.all` fan-out, with a comment claiming the
+      // native side ran them in the order they arrived -- which was true, and was the problem:
+      // the order they *arrived* is the order the webview happened to deliver concurrent
+      // invokes, not the order they were issued. A pasted line could reach the shell with its
+      // middle rearranged, and a shell cannot tell that from typing.
+      //
+      // Each piece now carries its place in the generation's input and the session refuses one
+      // that is out of order, so correctness no longer depends on delivery order. Sending them
+      // one at a time is what keeps the sequence satisfiable here; the queue with back-pressure
+      // and the retry on a full queue are TERM-4.2's, which this is the native half of.
+      for (const piece of chunkInput(data)) {
+        try {
+          await native.write({
+            sessionId: id,
+            generation,
+            data: piece,
+            sequence: record.nextSequence,
+          });
+        } catch (error) {
+          throw asTerminalError(error);
+        }
+        // Advanced only on acceptance, and only while this is still the same generation: a
+        // restart between pieces starts its own count, and the rest of this unit belongs to a
+        // shell that has gone.
+        if (record.view.generation !== generation) return;
+        record.nextSequence += 1;
+      }
     },
 
     async resize(id, dimensions) {

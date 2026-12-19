@@ -285,6 +285,11 @@
       "message": "Cannot send input: the shell has closed its input."
     },
     {
+      "wire": "WriteQueueFull: The shell is not reading its input. Try again when it is.",
+      "code": "WriteQueueFull",
+      "message": "The shell is not reading its input. Try again when it is."
+    },
+    {
       "wire": "ResizeFailed: Cannot resize the terminal.",
       "code": "ResizeFailed",
       "message": "Cannot resize the terminal."
@@ -614,6 +619,12 @@
     "sessionId": "terminal-a1-1",
     "generation": 1,
     "seq": 12
+  },
+  "writeRequest": {
+    "sessionId": "terminal-a1-1",
+    "generation": 1,
+    "data": "echo hi\r",
+    "sequence": 0
   },
   "subscribeRequest": {
     "subscriptionId": "sub-2",

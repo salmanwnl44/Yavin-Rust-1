@@ -6,6 +6,7 @@ import { FakeNative } from "./terminalNative.fake.ts";
 
 type Receive = (message: unknown) => void;
 import { TerminalError } from "./terminalProtocol.ts";
+import { MAX_WRITE_BYTES } from "./terminalProtocol.ts";
 import type { TerminalId, WorkspaceId } from "./terminalProtocol.ts";
 
 const A = "file://c:/a" as WorkspaceId;
@@ -525,7 +526,7 @@ test("writes and resizes reach the current generation, and are refused once it h
   assert.deepEqual(
     fake.calls.filter((c) => c.command === "write" || c.command === "resize").map((c) => c.args),
     [
-      { sessionId: id, generation, data: "ls\r" },
+      { sessionId: id, generation, data: "ls\r", sequence: 0 },
       { sessionId: id, generation, dimensions: { cols: 100, rows: 30 } },
     ],
   );
@@ -534,6 +535,75 @@ test("writes and resizes reach the current generation, and are refused once it h
     () => service.write(id, "x"),
     (error: TerminalError) => error.code === "SessionEnded",
   );
+});
+
+test("TERM-4.1 a paste's pieces carry consecutive sequences, one at a time, in order", async () => {
+  const fake = new FakeNative();
+  const service = createTerminalService(A, fake);
+  const { id, generation } = await running(service);
+  // Three pieces, because `chunkInput` splits at `MAX_WRITE_BYTES`. The fake refuses anything
+  // but the next sequence, as the native session does, so a fan-out that numbered its pieces
+  // wrongly -- or sent them in whatever order the invokes resolved in -- fails here.
+  const paste = "a".repeat(MAX_WRITE_BYTES) + "b".repeat(MAX_WRITE_BYTES) + "c";
+  await service.write(id, paste);
+  const writes = fake.calls
+    .filter((c) => c.command === "write")
+    .map((c) => c.args as { generation: number; data: string; sequence: number });
+  assert.deepEqual(
+    writes.map((w) => w.sequence),
+    [0, 1, 2],
+  );
+  assert.equal(writes.map((w) => w.data).join(""), paste);
+  assert.ok(writes.every((w) => w.generation === generation));
+});
+
+test("TERM-4.1 a second write continues the count, and a restart starts it again", async () => {
+  const fake = new FakeNative();
+  const service = createTerminalService(A, fake);
+  const { id, generation } = await running(service);
+  await service.write(id, "one");
+  await service.write(id, "two");
+  const sequencesOf = (gen: number) =>
+    fake.calls
+      .filter((c) => c.command === "write")
+      .map((c) => c.args as { generation: number; sequence: number })
+      .filter((w) => w.generation === gen)
+      .map((w) => w.sequence);
+  // Two separate calls, not one paste: the count belongs to the generation, not to a unit.
+  assert.deepEqual(sequencesOf(generation), [0, 1]);
+
+  service.restart(id);
+  await settle();
+  const next = service.get(id)!.generation as number;
+  assert.notEqual(next, generation);
+  // A new shell, so a count of its own -- and the fake, which keeps the count per generation
+  // exactly as the native session does, would refuse this if the service carried 2 over.
+  await service.write(id, "fresh");
+  assert.deepEqual(sequencesOf(next), [0]);
+});
+
+test("TERM-4.1 a piece refused mid-paste stops the rest of it reaching the shell", async () => {
+  const fake = new FakeNative();
+  const service = createTerminalService(A, fake);
+  const { id, generation } = await running(service);
+  // The shell stops taking input after the first piece. Nothing after a refusal is delivered:
+  // a paste with a hole in its middle is worse than one that failed, because the shell cannot
+  // tell the difference and may well have run what was left.
+  fake.refuseWritesFrom = 1;
+  await assert.rejects(
+    () => service.write(id, "x".repeat(MAX_WRITE_BYTES * 3)),
+    (error: TerminalError) => error.code === "WriteFailed",
+  );
+  const delivered = fake.calls
+    .filter((c) => c.command === "write")
+    .map((c) => c.args as { sequence: number });
+  // Three pieces attempted at most, and only the first was taken: the second was refused and
+  // the third was never sent.
+  assert.deepEqual(
+    delivered.map((w) => w.sequence),
+    [0, 1],
+  );
+  assert.equal(fake.accepted(id, generation), 1);
 });
 
 test("a resize while the shell is starting reaches it once it runs", async () => {

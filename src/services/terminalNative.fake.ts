@@ -97,9 +97,46 @@ export class FakeNative implements TerminalNative {
   async ack(request: unknown) {
     this.calls.push({ command: "ack", args: request });
   }
+  /**
+   * Accepts a piece only when its sequence is the next one for that generation (TERM-4.1).
+   *
+   * The native session keeps this count and refuses anything else, so a fake that took any
+   * sequence -- or none -- would let a frontend that numbered its pieces wrongly pass every
+   * test and then reorder a paste against the real thing.
+   *
+   * The call is recorded either way, so a test can see the attempt as well as its answer.
+   */
   async write(request: unknown) {
     this.calls.push({ command: "write", args: request });
+    const { sessionId, generation, sequence } = request as {
+      sessionId: string;
+      generation: number;
+      sequence: number;
+    };
+    const key = `${sessionId}:${generation}`;
+    const next = this.inputSequences.get(key) ?? 0;
+    if (sequence !== next)
+      throw `ProtocolError: That terminal expects input piece ${next} next, not ${sequence}.`;
+    if (this.refuseWritesFrom !== null && sequence >= this.refuseWritesFrom)
+      throw "WriteFailed: The shell has stopped taking input.";
+    this.inputSequences.set(key, next + 1);
   }
+
+  /**
+   * When set, pieces from this sequence on are refused -- a shell that stopped taking input.
+   *
+   * The count does not advance for a refused piece, because the native side does not advance
+   * either: nothing was queued, so the same piece is still what comes next.
+   */
+  refuseWritesFrom: number | null = null;
+
+  /** How many pieces a generation actually took. */
+  accepted(sessionId: string, generation: number) {
+    return this.inputSequences.get(`${sessionId}:${generation}`) ?? 0;
+  }
+
+  /** The next input sequence each `sessionId:generation` will accept. */
+  private inputSequences = new Map<string, number>();
   async resize(request: unknown) {
     this.calls.push({ command: "resize", args: request });
     if (this.failResize) throw this.failResize;

@@ -409,6 +409,12 @@ pub enum TerminalErrorCause {
     InvalidCwd,
     PermissionDenied,
     WriteFailed,
+    /// The input queue was full: nothing was queued, and the same piece may be sent again.
+    ///
+    /// Distinct from `WriteFailed` because the frontend queue has to branch on it -- "wait and
+    /// send this piece again" and "the shell has stopped taking input" call for opposite
+    /// actions, and matching on prose is not a contract (TERM-4.1).
+    WriteQueueFull,
     ResizeFailed,
     ProcessFailed,
     TerminationFailed,
@@ -427,7 +433,7 @@ pub enum TerminalErrorCause {
 }
 
 impl TerminalErrorCause {
-    pub const ALL: [TerminalErrorCause; 16] = [
+    pub const ALL: [TerminalErrorCause; 17] = [
         TerminalErrorCause::InvalidSession,
         TerminalErrorCause::InvalidWorkspace,
         TerminalErrorCause::ShellUnavailable,
@@ -435,6 +441,7 @@ impl TerminalErrorCause {
         TerminalErrorCause::InvalidCwd,
         TerminalErrorCause::PermissionDenied,
         TerminalErrorCause::WriteFailed,
+        TerminalErrorCause::WriteQueueFull,
         TerminalErrorCause::ResizeFailed,
         TerminalErrorCause::ProcessFailed,
         TerminalErrorCause::TerminationFailed,
@@ -717,6 +724,16 @@ pub struct TerminalWriteRequest {
     pub session_id: TerminalId,
     pub generation: Generation,
     pub data: String,
+    /// Where this piece sits in its generation's input, counted from zero (TERM-4.1).
+    ///
+    /// A paste is cut into pieces and each piece is its own `invoke`; nothing in a webview
+    /// promises that concurrent invokes arrive in the order they were issued, so without a
+    /// number the shell could be handed a paste with its middle rearranged. The session accepts
+    /// piece `n` only once it has accepted `n - 1`.
+    ///
+    /// Per session *and* generation: a restart must not be blocked by a piece left over from
+    /// the generation before it, so the count starts again with each generation.
+    pub sequence: u64,
 }
 
 impl TerminalWriteRequest {
@@ -939,6 +956,7 @@ mod tests {
             session_id: id(),
             generation: FIRST_GENERATION,
             data,
+            sequence: 0,
         };
         assert!(write("x".repeat(MAX_WRITE_BYTES)).validate().is_ok());
         assert!(write("x".repeat(MAX_WRITE_BYTES + 1)).validate().is_err());

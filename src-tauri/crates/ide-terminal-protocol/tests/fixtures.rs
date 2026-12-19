@@ -209,3 +209,14 @@ fn acknowledgements_and_subscriptions_name_their_subscriber() {
     let subscribe: TerminalSubscribeRequest = round_trip(&f["subscribeRequest"]);
     assert_eq!(subscribe.subscription_id.as_str(), "sub-2");
 }
+
+#[test]
+fn an_input_piece_names_where_it_sits_in_its_generations_input() {
+    // TERM-4.1: the sequence is what lets the session refuse a piece that arrived out of order,
+    // so both sides have to agree it is there and what it is called on the wire.
+    let f = fixtures();
+    let write: TerminalWriteRequest = round_trip(&f["writeRequest"]);
+    assert_eq!(write.sequence, 0);
+    assert_eq!(write.data, "echo hi\r");
+    assert_eq!(write.generation.get(), 1);
+}
