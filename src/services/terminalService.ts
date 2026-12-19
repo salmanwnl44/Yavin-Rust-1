@@ -240,6 +240,50 @@ interface Attachment {
   retry: ReturnType<typeof setTimeout> | null;
 }
 
+/**
+ * One `write` call's pieces, delivered as a unit (TERM-4.2).
+ *
+ * A unit is what the caller sees one outcome for. A paste is one unit however many pieces
+ * `chunkInput` cut it into, because "half your paste arrived" is not an outcome anyone can act
+ * on: the shell has already run what it was given and cannot be told to forget it.
+ */
+interface InputUnit {
+  readonly pieces: readonly string[];
+  /** The next piece of this unit to deliver. */
+  index: number;
+  /** The generation this unit was written for; it belongs to no other. */
+  readonly generation: Generation;
+  /** How long this unit has actually spent waiting on a full queue, in total. */
+  waited: number;
+  /**
+   * Answers the `write` that created it.
+   *
+   * Two places end a unit: the drain loop, and a `launch` dropping what was queued for the shell
+   * it is replacing -- and both can reach the same unit, because `launch` can empty the queue
+   * while the loop is awaiting a native answer for the one at its head. The first answer is the
+   * one the caller sees: this is a promise's `resolve`/`reject`, which ignores every later call.
+   * No flag guards it, because a flag no test can distinguish from the promise's own behaviour
+   * is a flag that only looks like protection.
+   */
+  readonly settle: (problem: TerminalError | null) => void;
+}
+
+/**
+ * How long to wait before offering a refused piece again, and how long to keep trying.
+ *
+ * Short at first because a queue is usually full for as long as a shell takes to read one
+ * buffer, then longer so a shell that has genuinely stopped is not hammered. The total bound is
+ * the existing feel of the "not reading its input" message rather than a new setting: before
+ * this, the first refusal failed the write immediately with that message, so 30 s is the
+ * longest a user can now wait to be told the same thing.
+ */
+const INPUT_RETRY_DELAYS: readonly number[] = [5, 10, 25, 50, 100, 200, 400];
+const INPUT_RETRY_BUDGET = 30_000;
+
+/** Bracketed paste: what a terminal program sees around text that was pasted, not typed. */
+const PASTE_START = "\u001b[200~";
+const PASTE_END = "\u001b[201~";
+
 interface SessionRecord {
   view: TerminalSessionView;
   /** The lifecycle subscription's view of the current generation. */
@@ -265,6 +309,16 @@ interface SessionRecord {
    * left over from the shell before must not block the new shell's first keystroke.
    */
   nextSequence: number;
+  /**
+   * Input waiting to reach the shell, in the order it was written (TERM-4.2).
+   *
+   * One queue per session rather than a promise chain, so a generation that goes away can drop
+   * what was meant for it: the pieces of a unit belong to one shell, and handing the rest of a
+   * paste to the shell that replaced it would run half a command the user never typed there.
+   */
+  input: InputUnit[];
+  /** Whether a drain loop is running for this session. */
+  draining: boolean;
 }
 
 export function createTerminalService(
@@ -275,6 +329,10 @@ export function createTerminalService(
     isForeign?: (id: TerminalId) => boolean;
     /** The re-attach backoff (TERM-1), for tests that cannot wait seconds. */
     reattachDelays?: readonly number[];
+    /** The full-queue retry backoff (TERM-4.2), for tests that cannot wait seconds. */
+    inputRetryDelays?: readonly number[];
+    /** How long a unit may spend waiting on a full queue before it fails (TERM-4.2). */
+    inputRetryBudget?: number;
   } = {},
 ): TerminalService {
   const sessions = new Map<TerminalId, SessionRecord>();
@@ -460,6 +518,129 @@ export function createTerminalService(
     return true;
   };
 
+  /**
+   * Abandons what is left of a unit, leaving the shell in a state it can act on (TERM-4.2).
+   *
+   * If the part already delivered opened a bracketed paste, the closing marker is sent now --
+   * otherwise the shell stays in paste mode and treats the user's next keystrokes as pasted
+   * text, which is a terminal that has stopped responding as far as anyone can tell. Sent past
+   * the queue because the queue is what failed; a marker that waited behind the piece that
+   * could not be delivered would never arrive.
+   */
+  const closePaste = async (record: SessionRecord, unit: InputUnit) => {
+    const sent = unit.pieces.slice(0, unit.index).join("");
+    if (!sent.includes(PASTE_START) || sent.includes(PASTE_END)) return;
+    const delays = options.inputRetryDelays ?? INPUT_RETRY_DELAYS;
+    for (let attempt = 0; attempt <= delays.length; attempt += 1) {
+      if (unit.generation !== record.view.generation) return;
+      try {
+        await native.write({
+          sessionId: record.view.sessionId,
+          generation: unit.generation,
+          data: PASTE_END,
+          sequence: record.nextSequence,
+        });
+        record.nextSequence += 1;
+        return;
+      } catch (error) {
+        // A full queue is worth waiting out even here, and especially here: the marker is six
+        // bytes, and the alternative is a shell left in paste mode. Anything else means the
+        // shell is not taking input at all, so there is nothing further to try.
+        if (asTerminalError(error).code !== "WriteQueueFull") return;
+      }
+      await new Promise((resume) =>
+        setTimeout(resume, delays[Math.min(attempt, delays.length - 1)]!),
+      );
+    }
+  };
+
+  /**
+   * Sends one session's queued input, one piece at a time, waiting on the native answer.
+   *
+   * One loop per session: `record.draining` is the lock, and a `write` that arrives while it
+   * runs appends and returns. That single loop is what gives keystrokes and pastes one order.
+   *
+   * A full queue is waited out and the *same* piece offered again -- never skipped. A paste
+   * with a hole in the middle is worse than a paste that failed, because the shell runs what it
+   * was given and the user cannot see what is missing. Only when the wait runs past its budget
+   * does the whole remaining unit fail, as one outcome for one paste.
+   */
+  const drainInput = async (record: SessionRecord) => {
+    if (record.draining) return;
+    record.draining = true;
+    const delays = options.inputRetryDelays ?? INPUT_RETRY_DELAYS;
+    const budget = options.inputRetryBudget ?? INPUT_RETRY_BUDGET;
+    try {
+      while (record.input.length > 0) {
+        const unit = record.input[0]!;
+        // The shell this unit was written for has gone: its pieces belong to no other, and the
+        // rest of a paste handed to the shell that replaced it would run there instead.
+        if (unit.generation !== record.view.generation) {
+          record.input.shift();
+          unit.settle(new TerminalError("StaleGeneration", "That terminal was started again."));
+          continue;
+        }
+        let attempt = 0;
+        let problem: TerminalError | null = null;
+        while (unit.index < unit.pieces.length) {
+          let refusal: TerminalError | null = null;
+          try {
+            await native.write({
+              sessionId: record.view.sessionId,
+              generation: unit.generation,
+              data: unit.pieces[unit.index]!,
+              sequence: record.nextSequence,
+            });
+          } catch (error) {
+            refusal = asTerminalError(error);
+          }
+          // Checked after every await: a restart or a close can land between two pieces.
+          if (unit.generation !== record.view.generation) {
+            problem = new TerminalError("StaleGeneration", "That terminal was started again.");
+            break;
+          }
+          if (!refusal) {
+            record.nextSequence += 1;
+            unit.index += 1;
+            attempt = 0;
+            continue;
+          }
+          // Anything but a full queue means this piece will not be taken however long we wait.
+          if (refusal.code !== "WriteQueueFull") {
+            problem = refusal;
+            break;
+          }
+          // Checked before waiting again, and against time actually spent rather than the sum
+          // of the delays asked for: a native call that took ten seconds to answer has used ten
+          // seconds of the budget whatever the backoff says, and a zero delay would otherwise
+          // never reach any bound at all.
+          if (unit.waited >= budget) {
+            problem = refusal;
+            break;
+          }
+          const delay = delays[Math.min(attempt, delays.length - 1)]!;
+          const before = Date.now();
+          attempt += 1;
+          await new Promise((resume) => setTimeout(resume, delay));
+          unit.waited += Math.max(Date.now() - before, delay);
+        }
+        // By identity, not by position: a `launch` can empty the queue while this loop is
+        // awaiting a native answer, so the unit in hand may no longer be at the head -- and a
+        // blind `shift()` would then drop somebody else's input.
+        const at = record.input.indexOf(unit);
+        if (at !== -1) record.input.splice(at, 1);
+        if (problem) {
+          // The pieces after the one that was refused are dropped, not retried against a shell
+          // that has just shown it cannot take them.
+          await closePaste(record, unit);
+        }
+        unit.settle(problem);
+      }
+    } finally {
+      record.draining = false;
+    }
+  };
+
   /** Starts generation after generation of one session. */
   const launch = (record: SessionRecord, dimensions: TerminalDimensions) => {
     const id = record.view.sessionId;
@@ -469,6 +650,17 @@ export function createTerminalService(
     record.spawned = false;
     // A new generation counts its input from zero, as the native session does (TERM-4.1).
     record.nextSequence = 0;
+    // Input queued for the shell that is being replaced belongs to it alone (TERM-4.2): the
+    // rest of a paste delivered to the new shell would run half a command there instead.
+    //
+    // Emptied before `update` sets the new generation, so each unit is told the terminal
+    // restarted rather than silently dropped -- a caller that was awaiting its paste gets an
+    // answer either way, and the drain loop's own generation check (which runs after each
+    // await) catches the unit it was mid-way through.
+    for (const unit of record.input.splice(0))
+      unit.settle(new TerminalError("StaleGeneration", "That terminal was started again."));
+    // The unit the drain loop is mid-way through is among those: the loop's own answer when it
+    // resumes reaches a promise that has already been settled, which ignores it.
     update(record, {
       generation,
       state: "Spawning",
@@ -632,6 +824,8 @@ export function createTerminalService(
         integration: spec.integration,
         killProcessTreeOnClose: spec.killProcessTreeOnClose ?? false,
         nextSequence: 0,
+        input: [],
+        draining: false,
       };
       sessions.set(id, record);
       const dimensions = spec.dimensions ?? DEFAULT_DIMENSIONS;
@@ -677,35 +871,22 @@ export function createTerminalService(
       if (record.view.state !== "Running")
         throw new TerminalError("SessionEnded", "That terminal has ended.");
       const generation = record.view.generation;
-      // One piece at a time, each awaited before the next (TERM-4.1).
-      //
-      // The pieces used to be sent as one `Promise.all` fan-out, with a comment claiming the
-      // native side ran them in the order they arrived -- which was true, and was the problem:
-      // the order they *arrived* is the order the webview happened to deliver concurrent
-      // invokes, not the order they were issued. A pasted line could reach the shell with its
-      // middle rearranged, and a shell cannot tell that from typing.
-      //
-      // Each piece now carries its place in the generation's input and the session refuses one
-      // that is out of order, so correctness no longer depends on delivery order. Sending them
-      // one at a time is what keeps the sequence satisfiable here; the queue with back-pressure
-      // and the retry on a full queue are TERM-4.2's, which this is the native half of.
-      for (const piece of chunkInput(data)) {
-        try {
-          await native.write({
-            sessionId: id,
-            generation,
-            data: piece,
-            sequence: record.nextSequence,
-          });
-        } catch (error) {
-          throw asTerminalError(error);
-        }
-        // Advanced only on acceptance, and only while this is still the same generation: a
-        // restart between pieces starts its own count, and the rest of this unit belongs to a
-        // shell that has gone.
-        if (record.view.generation !== generation) return;
-        record.nextSequence += 1;
-      }
+      // Queued, not sent (TERM-4.2). The pieces used to go as one `Promise.all` fan-out, with
+      // a comment claiming the native side ran them in the order they arrived -- which was
+      // true, and was the problem: the order they *arrived* is the order the webview happened
+      // to deliver concurrent invokes. One queue per session gives keystrokes and pastes one
+      // order that does not depend on IPC delivery, and the sequence each piece carries
+      // (TERM-4.1) is what lets the session refuse anything that reaches it out of that order.
+      return new Promise<void>((resolve, reject) => {
+        record.input.push({
+          pieces: chunkInput(data),
+          index: 0,
+          generation,
+          waited: 0,
+          settle: (problem) => (problem ? reject(problem) : resolve()),
+        });
+        void drainInput(record);
+      });
     },
 
     async resize(id, dimensions) {
