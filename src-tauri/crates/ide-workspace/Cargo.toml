@@ -14,8 +14,8 @@ description = "Project management: file tree, search, git integration, and FS op
 c2-test-profiles = []
 
 [dependencies]
-notify = "=9.0.0-rc.5"
-rfd = "0.15"
+notify = "=9.0.1"
+rfd = "0.18"
 # Only to name what a native dialog can be parented to (WS-11.1): the pickers take a
 # `HasWindowHandle + HasDisplayHandle` so this crate need not depend on `tauri`. One version is
 # shared with rfd, tao, wry and tauri, so a `tauri::Window` satisfies the bound directly.
@@ -23,7 +23,7 @@ raw-window-handle = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # EXT-33 E1: verifying a brokered C1 program's identity (SHA-256) at every launch.
-sha2 = "0.10"
+sha2 = "0.11"
 # ED-4.1: the Recycle Bin, so that a delete in the Explorer can be taken back. It drives the
 # Windows shell's own file operation rather than our own Win32 calls, and refuses an item the
 # shell cannot recycle instead of destroying it.
@@ -33,7 +33,7 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 [target.'cfg(windows)'.dependencies]
 # A Job Object: language servers (and whatever they start) end with Yavin, however it ends.
 # The extension host sandbox (EXT-10): AppContainer, file ACLs, pipes, process attributes.
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Isolation", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Ioctl", "Win32_System_IO", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Isolation", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Ioctl", "Win32_System_IO", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
 
 # REL-3: see the workspace lint table -- a crate is not covered unless it opts in here.
 [lints]
