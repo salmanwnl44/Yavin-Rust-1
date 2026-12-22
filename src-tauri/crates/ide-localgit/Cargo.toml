@@ -11,7 +11,7 @@ description = "Yavin Local Git: a workspace-scoped, content-addressed local hist
 ide-workspace = { path = "../ide-workspace" }
 serde = { workspace = true }
 serde_json = { workspace = true }
-sha2 = "0.10"
+sha2 = "0.11"
 # `.yavinignore` patterns (gitignore *syntax*, fed only from `.yavinignore` text: Git's own
 # ignore files and configuration are never read).
 ignore = "0.4"
@@ -25,7 +25,7 @@ similar = { version = "3.3.0", default-features = false, features = ["std"] }
 
 [target.'cfg(windows)'.dependencies]
 # Tells a junction from a directory symbolic link (the reparse tag), without following either.
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [features]
 # Crash simulation at every durable boundary, for this crate's tests and the app's own.
@@ -37,7 +37,7 @@ ide-localgit = { path = ".", features = ["fault-injection"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 # The scale tests report the process's peak memory.
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
 
 # REL-3: see the workspace lint table -- a crate is not covered unless it opts in here.
 [lints]
